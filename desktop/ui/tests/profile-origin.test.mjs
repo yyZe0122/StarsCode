@@ -1,19 +1,27 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
-import { build } from "vite";
+import { source as load, starsDOM, menuItems } from "./test-bundle.mjs";
 
-async function source(name, language) {
+function source(name, language) {
   globalThis.window = { __STARSCODE_SYSTEM_LANGUAGE__: language };
-  const entry = fileURLToPath(new URL(`../src/${name}.ts`, import.meta.url));
-  const bundle = await build({ root: fileURLToPath(new URL("..", import.meta.url)),
-    configFile: false, publicDir: false, envDir: false, logLevel: "silent",
-    build: { write: false, minify: false, lib: { entry, formats: ["es"] } } });
-  const code = [bundle].flat()[0].output.find(item => item.isEntry).code;
-  return import("data:text/javascript;base64," + Buffer.from(code).toString("base64") + "#" + language);
+  return load(name);
 }
 
+// Only the text fields and controls used by the description and automatic binding editor.
+class Element extends EventTarget {
+  children = [];
+  options = [];
+  add(option) { this.options.push(option); }
+  append(...items) { this.children.push(...items); }
+  replaceChildren(...items) { this.children = items; }
+  matches() { return false; }
+  setAttribute() {}
+  get textContent() { return this.children.map(item => typeof item === "string" ? item : item.textContent).join(""); }
+  set textContent(value) { this.replaceChildren(value); }
+}
+globalThis.document = { createElement: () => new Element(), createElementNS: () => new Element() };
 const { profileDirectoryPage, profileDescription } = await source("profiles", "en");
+globalThis.Option = class { constructor(text, value) { Object.assign(this, { text, value }); } };
 
 test("preset filtering spans short pages, respects the cursor and never infers a role's origin", async () => {
   const rows = Array.from({ length: 107 }, (_, i) => ({
@@ -39,20 +47,6 @@ test("preset filtering spans short pages, respects the cursor and never infers a
   await assert.rejects(profileDirectoryPage(after => after ? Promise.reject(new Error("offline")) : list(), "quick"), /offline/);
 });
 
-// Only the text fields and controls used by the description and automatic binding editor.
-class Element extends EventTarget {
-  children = [];
-  options = [];
-  add(option) { this.options.push(option); }
-  append(...items) { this.children.push(...items); }
-  replaceChildren(...items) { this.children = items; }
-  matches() { return false; }
-  setAttribute() {}
-  get textContent() { return this.children.map(item => typeof item === "string" ? item : item.textContent).join(""); }
-  set textContent(value) { this.replaceChildren(value); }
-}
-globalThis.document = { createElement: () => new Element() };
-globalThis.Option = class { constructor(text, value) { Object.assign(this, { text, value }); } };
 const role = {
   schema_version: 1, profile_id: "review", display_name: "Quick investigation", state: "active", kind: "planet",
   role: "general", initial_prompt: "Review", binding: { slot: "default" }, mode: "plan", permission_ceiling: [],
@@ -116,4 +110,39 @@ test("edits and restores keep the reviewed version's origin, including omission"
       assert.deepEqual(editor.read(marked), marked);
     }
   }
+});
+
+test("the role menu opens the declared source and revision without a project or a write", async () => {
+  const { get } = starsDOM();
+  const panel = get("profiles-panel"), directory = get("profiles-directory"), detail = get("profile-detail");
+  panel.hidden = true;
+  panel.append(get("profile-library"), detail);
+  document.body.append(directory, panel);
+  const calls = [];
+  const profile = { ...role, workflow_preset: "docs" };
+  globalThis.window = Object.assign(new EventTarget(), { __STARSCODE_SYSTEM_LANGUAGE__: "en",
+    __TAURI_INTERNALS__: { async invoke(method, args) {
+      const data = args.__TAURI_TO_IPC_KEY__?.() ?? args;
+      calls.push([method, typeof data.params === "string" ? JSON.parse(data.params) : data.params]);
+      if (method === "profiles_list") return { profiles: [{ ...ref, kind: profile.kind, display_name: profile.display_name,
+        state: profile.state, workflow_preset: profile.workflow_preset }], truncated: false };
+      if (method === "profile_get") return { ...ref, profile };
+      assert.fail(method);
+    } },
+  });
+  const { allows, supports } = (await load("session")).ThreadSession.prototype;
+  const { createProfiles } = await load("profiles");
+  const negotiated = { major: 2, minor: 0, mode: "persistent", instance_id: "a".repeat(32), capabilities: ["core", "profiles"] };
+  const session = { allows, supports, workspace: "", generation: 1, connection: { status: "connected", negotiated } };
+  const ui = createProfiles(session, () => undefined, { locks: new Map() }, assert.fail);
+  ui.update();
+  ui.open();
+  await new Promise(resolve => setImmediate(resolve));
+  menuItems(directory.querySelector(".context-trigger"))[2].click();
+  await new Promise(resolve => setImmediate(resolve));
+  const details = detail.querySelector("details");
+  assert.ok(details.open);
+  assert.equal(document.activeElement, details.querySelector("summary"));
+  assert.ok(detail.textContent.includes(ref.revision));
+  assert.deepEqual(calls, [["profiles_list", { scope: "global" }], ["profile_get", { scope: "global", profile_id: ref.profile_id }]]);
 });

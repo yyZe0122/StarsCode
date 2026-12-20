@@ -1,13 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
-import { build } from "vite";
+import { source } from "./test-bundle.mjs";
 
-const entry = fileURLToPath(new URL("../src/bridge.ts", import.meta.url));
-const bundle = await build({ configFile: false, publicDir: false, envDir: false, logLevel: "silent",
-  build: { write: false, minify: false, lib: { entry, formats: ["es"] } } });
-const code = [bundle].flat()[0].output.find(item => item.isEntry).code;
-const url = "data:text/javascript;base64," + Buffer.from(code).toString("base64");
 const tree_id = "1".repeat(32), run_id = "2".repeat(32), revision = "3".repeat(64);
 const workspace = "work", input = "原文 / original";
 const ref = { scope: "global", profile_id: "star", revision };
@@ -21,9 +15,10 @@ test("two windows keep their resolved languages through reads, ticketed turns an
   Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: () => preference } });
   globalThis.window = { __STARSCODE_SYSTEM_LANGUAGE__: "zh" };
   t.after(() => { delete globalThis.localStorage; delete globalThis.window; });
-  const zh = await import(url + "#zh");
+  const zh = await source("bridge");
   preference = "en";
-  const en = await import(url + "#en");
+  const en = await source("bridge");
+  assert.notEqual(zh, en);
   const calls = [];
   window.__TAURI_INTERNALS__ = { async invoke(method, args) {
     const request = args.__TAURI_TO_IPC_KEY__?.() ?? args;
@@ -92,7 +87,7 @@ test("invalid language is rejected before dispatch and ticket waits still detect
     return run_id;
   } } };
   t.after(() => { delete globalThis.window; });
-  const bridge = await import(url + "#guard");
+  const bridge = await source("bridge");
   for (const prompt_language of [null, undefined, "", "system", "zh-CN", "EN", false, { zh: null }]) {
     await assert.rejects(bridge.start_turn({ ...guard, params: { workspace, input, prompt_language } }), { code: "write_not_submitted" });
     await assert.rejects(bridge.profile_preflight({ params: { workspace, ref, prompt_language } }), { code: "invalid_argument" });
@@ -120,7 +115,7 @@ test("get_command_receipt only reads the original ticket for pending, done and u
     return { command_receipt: outcomes[calls.length - 1][1] };
   } } };
   ctx.after(() => { delete globalThis.window; });
-  const bridge = await import(url + "#receipts");
+  const bridge = await source("bridge");
   for (const [request_id, command_receipt] of outcomes) {
     const params = { origin_instance: tree_id, request_id, method: "start_turn" };
     assert.deepEqual(await bridge.get_command_receipt({ params: { ...params } }), { command_receipt });

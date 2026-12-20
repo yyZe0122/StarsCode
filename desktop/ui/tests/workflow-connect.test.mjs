@@ -1,22 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
-import { build } from "vite";
+import { source, StarsElement, starsDOM, menuItems } from "./test-bundle.mjs";
 
-// Exercise the same entry points as the desktop UI without writing a bundle.
-async function source(name) {
-  const entry = fileURLToPath(new URL(`../src/${name}.ts`, import.meta.url));
-  const bundle = await build({ root: fileURLToPath(new URL("..", import.meta.url)),
-    configFile: false, envDir: false, publicDir: false, logLevel: "silent",
-    build: { write: false, minify: false, lib: { entry, formats: ["es"] } } });
-  const chunk = [bundle].flat()[0].output.find(item => item.type === "chunk" && item.isEntry);
-  return import("data:text/javascript;base64," + Buffer.from(chunk.code).toString("base64"));
-}
-
+globalThis.window = { __STARSCODE_SYSTEM_LANGUAGE__: "en" };
+starsDOM();
 const { connectTaskSummary, hasTaskSummary } = await source("workflow-summary");
 const { connectionTarget, commitConnection } = await source("workflow-connect");
 const { checkEdge, uniqueNodes } = await source("workflow-edges");
-const { allows } = (await source("session")).ThreadSession.prototype;
+const { allows, supports } = (await source("session")).ThreadSession.prototype;
 const port = (port_id = "task_summary", type_id = "task_summary", modality = "text") => ({ port_id, type_id, modality });
 const revision = "a".repeat(64);
 function graph(...planets) {
@@ -159,62 +150,10 @@ test("quick choices and the form reject occupied inputs, cycles and outgoing ter
 
 // Only the DOM pieces used by the editor. Keep event listeners (including
 // their AbortSignals) real, but drive animation frames and geometry by hand.
-class Element extends EventTarget {
-  constructor(tag) { super(); this.tag = tag; }
-  children = []; style = {}; dataset = {}; attrs = {}; className = ""; value = "";
-  scrollTop = 0; scrollLeft = 0; selectedIndex = -1; hidden = false; disabled = false;
-  get isConnected() { return this === document || !!this.parentElement?.isConnected; }
-  get options() { return this.children; }
-  get length() { return this.children.length; }
-  set length(n) { this.children.length = n; }
-  get textContent() { return this.text + this.children.map(n => n.textContent).join(""); }
-  set textContent(value) { this.replaceChildren(); this.text = value; }
-  text = "";
-  classList = {
-    contains: name => this.className.split(" ").includes(name),
-    add: name => { if (!this.classList.contains(name)) this.className += " " + name; },
-    remove: (...names) => { this.className = this.className.split(" ").filter(n => !names.includes(n)).join(" "); },
-    toggle: (name, on) => on ? this.classList.add(name) : this.classList.remove(name),
-  };
-  setAttribute(key, value) { this.attrs[key] = value; if (key === "class") this.className = value; }
-  removeAttribute(key) { delete this.attrs[key]; }
-  setCustomValidity() {}
-  show() { this.open = true; }
-  close() { this.open = false; }
-  focus() { document.activeElement = this; this.onfocus?.(); }
-  click(detail = 0) { if (!this.disabled) this.onclick?.({ detail }); }
-  matches(key) {
-    if (key === ":disabled") return this.disabled;
-    if (key === "[hidden]") return this.hidden;
-    return key.startsWith(".") ? this.classList.contains(key.slice(1)) : this.tag === key;
-  }
-  contains(node) { return !!node && (node === this || this.contains(node.parentElement)); }
-  closest(key) { return this.matches(key) ? this : this.parentElement?.closest(key); }
-  querySelectorAll(key) {
-    return this.children.flatMap(n => [...(n.matches(key) ? [n] : []), ...n.querySelectorAll(key)]);
-  }
-  querySelector(key) { return this.querySelectorAll(key)[0] ?? null; }
-  remove() {
-    if (this.parentElement) this.parentElement.children.splice(this.parentElement.children.indexOf(this), 1);
-    this.parentElement = null;
-  }
-  add(node) { this.append(node); }
-  append(...items) {
-    for (const item of items) {
-      const node = typeof item === "string" ? Object.assign(new Element("text"), { text: item }) : item;
-      node.remove();
-      node.parentElement = this;
-      this.children.push(node);
-    }
-  }
-  replaceChildren(...items) {
-    for (const node of this.children) node.parentElement = null;
-    this.children = [];
-    this.text = "";
-    this.append(...items);
-  }
-  scrollIntoView() {}
-  getBoundingClientRect() { return this.rect; }
+class Element extends StarsElement {
+  focus() { super.focus(); this.onfocus?.(); }
+  click(detail = 0) { if (!this.disabled) this.onclick?.({ detail, target: this, preventDefault() {} }); }
+  getBoundingClientRect() { return this.rect ?? super.getBoundingClientRect(); }
   setPointerCapture(id) { this.pointer = id; }
   hasPointerCapture(id) { return this.pointer === id; }
   releasePointerCapture() { this.pointer = undefined; }
@@ -224,7 +163,8 @@ function setup(ctx) {
   const frames = new Map(), calls = [];
   let next = 0;
   const globals = {
-    window: Object.assign(new EventTarget(), { __STARSCODE_SYSTEM_LANGUAGE__: "en",
+    MouseEvent: Event,
+    window: Object.assign(new EventTarget(), { __STARSCODE_SYSTEM_LANGUAGE__: "en", setTimeout, clearTimeout, getSelection() {},
       __TAURI_INTERNALS__: { invoke(method) { calls.push(method); throw Error("Unexpected IPC"); } } }),
     document: Object.assign(new Element("document"), { createElement: tag => new Element(tag),
       createElementNS: (_, tag) => new Element(tag), elementFromPoint: () => document.hover }),
@@ -238,12 +178,13 @@ function setup(ctx) {
     cancelAnimationFrame(id) { frames.delete(id); },
   };
   Object.assign(globalThis, globals);
+  document.body = document;
   ctx.after(() => {
     for (const key of Object.keys(globals)) delete globalThis[key];
     assert.deepEqual(calls, []);
   });
   const ack = { major: 2, minor: 0, mode: "persistent", instance_id: "1".repeat(32), capabilities: ["core", "workflows"] };
-  const session = { allows, workspace: "project", connection: { status: "connected", negotiated: ack } };
+  const session = { allows, supports, workspace: "project", connection: { status: "connected", negotiated: ack } };
   return { session, ack, frames, paint() { for (const [id, fn] of frames) { frames.delete(id); fn(); } } };
 }
 
@@ -259,7 +200,7 @@ async function editor(ctx, initial) {
   const { createWorkflowDraft } = await source("workflow-draft");
   const { createWorkflowGraphEditor } = await source("workflow-graph-editor");
   const draft = createWorkflowDraft("global", initial);
-  const ui = createWorkflowGraphEditor(draft, env.session, () => true);
+  const ui = createWorkflowGraphEditor(draft, env.session, () => true, { edgeState() {} });
   const dialog = new Element("dialog");
   document.append(dialog);
   dialog.append(ui.fields);
@@ -270,56 +211,112 @@ async function editor(ctx, initial) {
     menu: ui.fields.querySelector(".workflow-connect-menu"), rubber: board.querySelector(".workflow-wire-preview") };
 }
 
-test("management mounts quick connect, merges only on the canvas and invalidates a late preflight", async ctx => {
+const tick = () => new Promise(resolve => setImmediate(resolve));
+
+test("canvas and merged edge menus keep their targets across redraws", async ctx => {
+  const g = graph("planet");
+  connectTaskSummary(g, ...g.nodes);
+  const { draft, board, viewport, ui } = await editor(ctx, g);
+  function open(row) {
+    const event = new Event("contextmenu", { cancelable: true });
+    row.dispatchEvent(event);
+    const popup = document.querySelector(".context-menu");
+    assert.ok(event.defaultPrevented && popup.open);
+    return popup;
+  }
+  assert.match(open(viewport).textContent, /Fit canvas.*Add node.*All edges/);
+  const pair = board.querySelector("g");
+  const menu = open(pair);
+  assert.match(menu.textContent, /View edge properties.*Edit delegation.*Edit task summary/);
+  const stale = button(menu, "Edit task summary");
+  draft.changed();
+  stale.click();
+  const form = ui.fields.querySelector(".workflow-link-form");
+  assert.ok(form.hidden);
+  button(open(board.querySelector("g")), "Edit task summary").click();
+  assert.ok(!form.hidden);
+  assert.deepEqual(draft.graph, g);
+});
+
+async function editOverride(ctx, workflow, pending) {
   const { session, ack } = setup(ctx);
   const { openWorkflowManagement } = await source("workflow-management");
+  const reads = [];
+  const unexpected = window.__TAURI_INTERNALS__.invoke;
+  window.__TAURI_INTERNALS__.invoke = async (method, args) => {
+    const params = typeof args.params === "string" ? JSON.parse(args.params) : args.params;
+    if (method === "workflow_get") {
+      reads.push(params.scope);
+      return { scope: params.scope ?? "workspace", revision, workflow };
+    }
+    if (method === "workflow_preflight") {
+      reads.push(method);
+      await pending;
+      return { workflow_ref: params.workflow_ref, basis: "running", nodes: workflow.nodes.map(node =>
+        ({ node_id: node.node_id, driver: "native", state: "allowed", reason: "supported" })) };
+    }
+    return unexpected(method);
+  };
+  openWorkflowManagement({ panel: document, workspace: session.workspace, scope: "workspace", session,
+    action: "save", saved: { scope: "workspace", revision, workflow }, authorize: () => ({ ack, current: () => true }),
+    summary: () => undefined, pending: () => false });
+  await tick();
+  assert.deepEqual(reads, [undefined, "workflow_preflight"]);
+  return { dialog: document.querySelector(".workflow-management"), reads };
+}
+
+test("management mounts quick connect, merges only on the canvas and invalidates a late preflight", async ctx => {
   const workflow = graph("one", "two");
   const [star, a, b] = workflow.nodes;
   workflow.edges.push(edge("delegate", star, a), edge("delegate", star, b, "second"));
   const before = structuredClone(workflow);
   const pending = Promise.withResolvers();
-  let valid;
-  openWorkflowManagement({ panel: document, workspace: session.workspace, scope: "global", session,
-    action: "save", saved: { scope: "global", revision, workflow }, authorize: () => ({ ack, current: () => true }),
-    async check(current) { valid = current; await pending.promise; },
-  });
-  const dialog = document.querySelector(".workflow-management");
+  const { dialog, reads } = await editOverride(ctx, workflow, pending.promise);
+  assert.ok(dialog.querySelector(".workflow-inspector").hidden);
   const [sourceCard, , second] = dialog.querySelectorAll(".workflow-card");
   const repair = dialog.querySelector(".workflow-summary-repair");
-  const preflight = button(dialog, "Preflight");
-  preflight.click();
-  assert.ok(valid());
   second.click();
-  assert.equal(repair.textContent, "Add task summary · Planet #3");
+  assert.equal(dialog.querySelector(".workflow-inspector").hidden, false);
+  assert.ok(repair.title.includes(b.node_id));
   repair.click();
-  assert.equal(valid(), false);
+  const status = dialog.querySelector(".workflow-graph-problem");
+  const draftStatus = status.textContent;
   pending.resolve();
-  await Promise.resolve();
-  assert.equal(preflight.disabled, true);
+  await tick();
+  assert.equal(status.textContent, draftStatus);
+  assert.doesNotMatch(status.textContent, /Preflight passed/);
   assert.equal(dialog.querySelector(".workflow-board").querySelectorAll("g").length, 2);
   const links = dialog.querySelector(".workflow-links");
   assert.match(links.textContent, /two\.task_summary/);
   assert.doesNotMatch(links.textContent, /one\.task_summary/);
   assert.equal(links.querySelectorAll("li").length, 3);
   assert.equal(dialog.querySelector(".workflow-port-groups").querySelector("input").value, "task_summary");
+  button(dialog, "Continue editing").click();
   button(dialog, "Undo connection").click();
-  assert.equal(preflight.disabled, false);
-  assert.equal(dialog.querySelector(".workflow-port-groups").querySelector("input"), null);
+  assert.equal(dialog.querySelector(".workflow-port-groups").querySelector("input"), undefined);
   rightClick(sourceCard);
   second.click(1);
   second.click(2);
   const pair = dialog.querySelectorAll("g").find(path => path.dataset.kind === "summary");
-  assert.equal(pair.textContent, "Delegate · Task summary");
-  button(dialog, "Save").click();
+  pair.onclick();
+  const selection = links.querySelector(".workflow-edge-selection");
+  assert.equal(selection.hidden, false);
+  assert.equal(selection.querySelectorAll(".workflow-edit-actions").length, 2);
+  assert.equal(selection.querySelectorAll(".danger-outline").length, 3);
+  selection.querySelectorAll(".danger-outline").at(-1).click();
+  assert.equal(links.querySelectorAll("li").length, 1);
+  dialog.querySelector(".workflow-deletion").querySelector("button").click();
+  assert.equal(links.querySelectorAll("li").length, 3);
+  assert.equal(button(dialog, "Save"), undefined);
+  await tick();
+  assert.equal(reads.at(-1), "global");
   assert.match(dialog.textContent, /Graph structure, human gates, limits, role assignments or models changed/);
   assert.equal(dialog.querySelectorAll(".workflow-edge").length, 3);
-  assert.ok(button(dialog, "Confirm · Save"));
+  assert.ok(button(dialog, "Confirm changes"));
   assert.deepEqual(workflow, before);
 });
 
-for (const edit of ["human gate requirement", "explicit model"]) test(edit + " changes require confirmation before any IPC", async ctx => {
-  const { session, ack } = setup(ctx);
-  const { openWorkflowManagement } = await source("workflow-management");
+for (const edit of ["human gate requirement", "explicit model"]) test(edit + " changes on an override require confirmation before a write", async ctx => {
   const workflow = graph("one");
   const [star, planet] = workflow.nodes;
   const gate = { node_id: "approval", kind: "human_gate", required: true };
@@ -328,22 +325,50 @@ for (const edit of ["human gate requirement", "explicit model"]) test(edit + " c
   workflow.terminal_ids = [gate.node_id];
   star.model = "provider/model";
   const before = structuredClone(workflow);
-  openWorkflowManagement({ panel: document, workspace: session.workspace, scope: "global", session,
-    action: "save", saved: { scope: "global", revision, workflow }, authorize: () => ({ ack, current: () => true }) });
-  const dialog = document.querySelector(".workflow-management");
-  await Promise.resolve();
+  const { dialog, reads } = await editOverride(ctx, workflow);
   if (edit === "human gate requirement") {
     dialog.querySelectorAll(".workflow-card").at(-1).click();
     const field = dialog.querySelectorAll("label").find(label => label.textContent.startsWith("Stage requirement")).querySelector("select");
     field.value = "false";
     field.oninput();
   } else {
+    dialog.querySelector(".workflow-card").click();
+    await tick();
     button(dialog.querySelector(".workflow-model"), "Automatic").click();
   }
-  button(dialog, "Save").click();
-  assert.ok(button(dialog, "Confirm · Save"));
+  assert.equal(button(dialog, "Save"), undefined);
+  await tick();
+  assert.equal(reads.at(-1), "global");
+  assert.ok(button(dialog, "Confirm changes"));
   assert.match(dialog.textContent, /Graph structure, human gates, limits, role assignments or models changed/);
   assert.deepEqual(workflow, before);
+});
+
+test("the inspector opens on selection, offers both shared role actions only with access and accepts a numeric budget", async ctx => {
+  const { ui, draft, cards, ack } = await editor(ctx, graph("one"));
+  const inspector = ui.fields.querySelector(".workflow-inspector");
+  assert.ok(inspector.hidden);
+  cards[0].click();
+  assert.equal(inspector.hidden, false);
+  assert.equal(inspector.querySelector(".workflow-shared-note"), undefined);
+  assert.equal(ui.escape(), true);
+  assert.ok(inspector.hidden);
+  ack.capabilities.push("profiles");
+  cards[1].click();
+  const note = inspector.querySelector(".workflow-shared-note");
+  assert.ok(note.textContent.includes("revision"));
+  const actions = note.parentElement.querySelectorAll(".workflow-edit-actions").find(row =>
+    row.children.some(action => action.textContent === "Edit shared role"));
+  assert.deepEqual(actions.children.map(action => action.textContent), ["Edit shared role", "Duplicate and bind a new role"]);
+  ack.capabilities.pop();
+  const more = ui.fields.querySelector(".workflow-graph-toolbar").querySelectorAll(".context-trigger").at(-1);
+  menuItems(more)[0].click();
+  const total = inspector.querySelector(".workflow-settings").querySelectorAll("input").find(field => field.inputMode === "numeric");
+  assert.equal(total.min, "1");
+  assert.equal(total.max, "1024");
+  total.value = "137";
+  total.oninput();
+  assert.equal(draft.graph.limits.max_total_attempts, 137);
 });
 
 test("scroll, cancellation, keyboard selection and stale frames do not move or misconnect cards", async ctx => {
@@ -359,14 +384,12 @@ test("scroll, cancellation, keyboard selection and stale frames do not move or m
   paint();
   assert.match(rubber.attrs.d, / C .* 250 220$/);
   assert.ok(planet.classList.contains("link-hover"));
-  ui.fields.onkeydown({ key: "Escape", target: star, preventDefault() {}, stopPropagation() {} });
+  assert.equal(ui.escape(), true);
   assert.equal(rubber.attrs.d, undefined);
   assert.equal(document.activeElement, star);
   rightClick(star);
   const stale = frames.values().next().value;
-  const cancel = new Event("cancel", { cancelable: true });
-  dialog.dispatchEvent(cancel);
-  assert.ok(cancel.defaultPrevented);
+  assert.equal(ui.escape(), true);
   assert.equal(draft.generation(), 0);
   star.onkeydown({ key: "F10", shiftKey: true, preventDefault() {} });
   stale();
@@ -398,7 +421,8 @@ test("a conflicting source stays unchanged and is located even when another node
   assert.equal(planet.classList.contains("link-target"), false);
   planet.click();
   assert.equal(document.activeElement.value, "");
-  assert.equal(document.activeElement, ui.fields.querySelector(".workflow-edit-properties").querySelector("input"));
+  assert.ok(ui.fields.querySelector(".workflow-edit-properties").contains(document.activeElement));
+  assert.equal(document.activeElement.tag, "input");
   assert.deepEqual(draft.graph, g);
   assert.equal(draft.generation(), 0);
 });
@@ -421,13 +445,13 @@ test("drag uses the scroll delta, Esc cancels a drag, and the edge form keeps it
   assert.deepEqual(draft.graph.nodes[0].layout, { x: 40, y: 20 });
   star.onkeydown({ key: "ArrowUp", shiftKey: true, preventDefault() {} });
   assert.deepEqual(draft.graph.nodes[0].layout, { x: 40, y: 19 });
-  button(ui.fields, "Add edge").click();
+  button(ui.fields, "Connect").click();
   rightClick(star);
   assert.equal(viewport.classList.contains("connecting"), false);
   star.click();
   planet.click();
   assert.equal(draft.graph.edges.length, 0);
-  button(ui.fields, "Confirm addition").click();
+  button(ui.fields, "Add edge").click();
   assert.deepEqual(draft.graph.edges.map(e => e.kind), ["delegate"]);
 });
 

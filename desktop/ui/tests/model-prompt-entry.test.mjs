@@ -1,0 +1,389 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { source, starsDOM, StarsElement } from "./test-bundle.mjs";
+
+const tick = () => new Promise(resolve => setImmediate(resolve));
+const extras = [
+  'export { createModelPicker } from "./model-picker";',
+  'export { createHandoff } from "./handoff";',
+  'export { profileModels } from "./profile-models";',
+  'export { workflowModelChoice } from "./workflow-model-choice";',
+].join("\n");
+// Keep the real picker, menu, Settings navigation, prompt editor and save queue.
+const otherPages = {
+  about: "export const createAbout = () => () => {};",
+  appearance: "export const createAppearance = () => ({});",
+  diagnostics: "export const createDiagnostics = () => ({ trigger: {}, connectionChanged() {} });",
+  output: "export const loadedTurns = () => [];",
+  "mcp-settings": "export const createMCPSettings = () => ({ writing: () => false });",
+  "session-actions": "export const createSessionActions = () => ({ archived: { entry: document.createElement('button'), page: document.createElement('section') } });",
+  settings: "export const createSettings = () => ({ update() {}, closed() {}, workspaceChanged() {}, writing: () => false });",
+};
+const a = "alpha/vendor/Chat", b = "beta/vendor/Chat";
+const row = model => ({ model, provider_id: model.split("/")[0], driver: "native", manual: true,
+  efforts: ["high"], name: "Chat", capabilities: Object.fromEntries(["root", "resume", "plan", "child", "host_tasks", "handoff"]
+    .map(key => [key, { state: "allowed", reason: "supported" }])) });
+const button = (root, label) => root.querySelectorAll("button").find(item => item.textContent === label);
+
+async function setup({ workspace = "C:/payments", data = new Map(), language = "en" } = {}) {
+  const { get } = starsDOM();
+  globalThis.MouseEvent = class extends Event {
+    constructor() { super("contextmenu", { cancelable: true }); this.button = 2; this.clientX = 55; this.clientY = 100; }
+  };
+  globalThis.window = Object.assign(new EventTarget(), { __STARSCODE_SYSTEM_LANGUAGE__: language, setTimeout, clearTimeout, getSelection() {} });
+  globalThis.localStorage = { get length() { return data.size; }, key: i => [...data.keys()][i],
+    getItem: key => data.get(key) ?? null, setItem: (key, value) => data.set(key, value), removeItem: key => data.delete(key) };
+  const panel = get("settings-panel"), nav = get("settings-home"), page = get("prompts-page");
+  nav.append(get("settings-prompts"), get("settings-permissions"));
+  get("settings-content").append(page);
+  panel.append(get("settings-close"), nav, get("settings-title"), get("settings-save-status"), get("settings-content"));
+  document.body.append(panel);
+  const ui = await source("control-center", extras, otherPages);
+  const ack = { major: 2, minor: 0, mode: "persistent", capabilities: ["core", "profiles", "workflows"], instance_id: "a".repeat(32) };
+  const session = { connection: { status: "connected", negotiated: ack }, workspace, generation: 1, selectedTree: "tree",
+    caughtUp: true, root: { run_id: "run", effort_locked: false, selection: { provider: "alpha", driver: "native", model: a, backend_ref: "source" } } };
+  const draft = { edits: { input: { value: "unfinished" }, model: { value: a }, role: { value: "general" } }, revision: 2,
+    effort: { driver: "native", model: a, value: "high" }, attachment: [{ name: "draft.png" }] };
+  const calls = [], state = { items: [row(a), row(b)], revision: "r1" };
+  window.__TAURI_INTERNALS__ = { async invoke(method, args) {
+    const call = args.__TAURI_TO_IPC_KEY__?.() ?? args;
+    if (call.prepare) return "b".repeat(32);
+    const params = typeof call.params === "string" ? JSON.parse(call.params) : call.params;
+    calls.push({ method, params });
+    if (method === "config_get") return { state: "editable", saved_revision: state.revision, runtime_revision: state.revision,
+      main: a, ...(params.provider_id && { provider: state.provider }) };
+    if (method === "config_catalog") {
+      if (params.view === "saved" && state.lookup) await state.lookup;
+      return { view: params.view, basis: params.view, main: a,
+        items: structuredClone(params.view === "saved" ? state.saved ?? state.items : state.items) };
+    }
+    if (method === "profiles_list") return { profiles: [] };
+    if (method === "model_rule_get") {
+      const reply = { ...params, driver: "native", text: params.scope + " " + params.model, revision: "c".repeat(64), ...state.savedPrompt };
+      if (state.wait) await state.wait;
+      return reply;
+    }
+    if (method === "model_rule_preview") return { expected_revision: params.expected_revision, role: "general", bytes: 12,
+      sources: [], overrides: [], preview_revision: "d".repeat(64) };
+    if (method === "model_rule_save") {
+      if (state.error) throw { code: state.error, request_id: call.ticket };
+      await state.writing;
+      state.savedPrompt = { text: params.draft.text, revision: "e".repeat(64) };
+      return { preview_revision: params.preview_revision, revision: state.savedPrompt.revision };
+    }
+    if (method === "get_command_receipt") return { command_receipt: state.receipt ?? { state: "unknown" } };
+    assert.fail(method);
+  } };
+  const picker = ui.createModelPicker(session, () => draft, new Set(), new StarsElement("textarea"),
+    assert.fail, assert.fail, () => undefined, assert.fail, assert.fail, () => false);
+  document.body.append(picker.trigger, picker.menu);
+  const handoff = ui.createHandoff(session, new StarsElement("textarea"), assert.fail, assert.fail, assert.fail);
+  const update = ui.createControlCenter(session, { modelLinks: picker.links, update: () => handoff.update(false, false), refreshModels: assert.fail }, assert.fail);
+  update();
+  const menu = async (field = picker) => { field.menu.showPopover(); await tick(); return field.menu; };
+  const action = (menu, model = b, keyboard = false) => {
+    const target = menu.querySelectorAll(".choice-model").find(node => node.dataset.model === model);
+    const event = keyboard ? Object.assign(new Event("keydown", { cancelable: true }), { shiftKey: true, key: "F10" }) : new MouseEvent();
+    target.parentElement.dispatchEvent(event);
+    assert.ok(event.defaultPrevented);
+    return button(menu.querySelector(".context-menu"), language === "en" ? "Edit prompt" : "编辑提示词");
+  };
+  const open = async (field, model) => { action(await menu(field), model).click(); await tick(); };
+  const close = () => get("settings-close").click();
+  const body = page.querySelector(".mp-edit").querySelector("textarea");
+  return { ...ui, session, draft, state, calls, panel, page, nav, ack, picker, handoff, body, data, menu, action, open, close, update };
+}
+
+test("a different instance's favorite and recent row load just that prompt without selecting, sending or editing", async () => {
+  const data = new Map(["favorites", "recent"].map(key => ["starscode.models." + key, JSON.stringify([JSON.stringify(["native", b])])]));
+  const ui = await setup({ data });
+  const before = structuredClone({ data, draft: ui.draft, session: ui.session });
+  for (const section of ["★ Favorites", "Recent"]) {
+    const menu = await ui.menu();
+    button(menu, section).onclick({ isTrusted: true, detail: 1 });
+    const action = ui.action(menu, b, section === "Recent");
+    assert.ok(!ui.panel.open);
+    action.click();
+    await tick();
+    assert.ok(ui.panel.open && ui.nav.inert && !ui.page.hidden && !menu.open);
+    assert.equal(ui.body.value, "global " + b);
+    assert.equal(ui.page.querySelector(".choice-trigger").getAttribute("aria-label"),
+      "Choose configured model · StarsCode Native · " + b);
+    assert.deepEqual(ui.calls.findLast(call => call.method === "model_rule_get").params,
+      { model: b, scope: "global", workspace: ui.session.workspace });
+    ui.close();
+    assert.equal(document.activeElement, ui.picker.trigger);
+    assert.ok(!ui.panel.open && !ui.nav.inert);
+    assert.deepEqual({ data, draft: ui.draft, session: ui.session }, before);
+  }
+  assert.deepEqual(ui.calls.filter(call => call.method === "model_rule_get").map(call => call.params.model), [b, b]);
+  assert.ok(ui.calls.every(call => ["config_get", "config_catalog", "model_rule_get", "profiles_list"].includes(call.method)));
+});
+
+test("returning from the prompt editor keeps a valid handoff confirmation and its reviewed text", async () => {
+  const ui = await setup();
+  const { draft, session, handoff } = ui;
+  delete draft.attachment;
+  const { root, selectedTree: tree_id, workspace } = session;
+  Object.assign(root, { tree_id, head_seq: "9" });
+  Object.assign(root.selection, { driver: "codex", model: "work/base", provider: "work", role: "general",
+    permission_rules: { sha256: "a".repeat(64), restricted: false }, effective_permission: 15 });
+  const prepare = { tree_id, workspace, model: a, driver: "native", effort: "high" };
+  const target = { ...prepare, provider: "alpha", role: "general", permission_rules: root.selection.permission_rules };
+  handoff.preview({ input: draft.edits.input.value, prepare }, draft, { record: { target, base_seq: root.head_seq,
+    source: { selection: root.selection, seq: "1" }, body: "reviewed", bytes: 8, sha256: "c".repeat(64), confirmation_sha256: "d".repeat(64) } });
+  const card = document.body.querySelector(".handoff");
+  const confirm = card.querySelector(".primary");
+  await ui.open();
+  assert.ok(ui.panel.open);
+  ui.close();
+  assert.ok(handoff.reviewing && card.open && !confirm.disabled && card.contains(confirm));
+  assert.equal(card.querySelector("textarea").value, "reviewed");
+  assert.ok(!ui.calls.some(call => call.method === "prepare_handoff" || call.method === "start_turn"));
+});
+
+test("unconfigured manual keys, read-only connections, missing and stale saved catalogs cannot enter editing", async () => {
+  const ui = await setup();
+  const menu = await ui.menu();
+  const search = menu.querySelector(".model-center").querySelector("input");
+  search.value = "beta/not-saved";
+  search.oninput({ stopPropagation() {} });
+  assert.equal(ui.action(menu, search.value), undefined);
+  search.value = "";
+  search.oninput({ stopPropagation() {} });
+  for (const saved of [[row(a)], [{ ...row(b), driver: "claude" }], [{ ...row(b), enabled: false }], []]) {
+    ui.state.saved = saved;
+    ui.action(menu).click();
+    await tick();
+    assert.ok(!ui.panel.open && menu.open);
+  }
+  ui.state.saved = [row(b)];
+  const stale = ui.action(menu);
+  ui.state.revision = "r2";
+  stale.click();
+  await tick();
+  const revoked = ui.action(menu);
+  ui.ack.capabilities = ["core"];
+  revoked.click();
+  await tick();
+  menu.hidePopover();
+  ui.ack.capabilities.push("profiles");
+  ui.ack.mode = "ephemeral";
+  assert.equal(ui.action(await ui.menu()), undefined);
+  menu.hidePopover();
+  ui.state.items = [];
+  assert.equal((await ui.menu()).querySelectorAll(".choice-model").length, 0);
+  assert.ok(!ui.calls.some(call => call.method.startsWith("model_rule")));
+});
+
+test("leaving a selector while verifying the saved catalog cannot open Settings on a later reply", async () => {
+  const ui = await setup();
+  const delayed = Promise.withResolvers();
+  ui.state.lookup = delayed.promise;
+  const menu = await ui.menu();
+  ui.action(menu).click();
+  menu.hidePopover();
+  await ui.menu();
+  delayed.resolve();
+  await tick();
+  assert.ok(menu.open && !ui.panel.open);
+  assert.ok(!ui.calls.some(call => call.method === "model_rule_get"));
+});
+
+test("offline suggestions are not editable even when the same instance has an editable saved model", async () => {
+  const ui = await setup();
+  ui.state.provider = { id: "beta", driver: "codex", auth_mode: "local" };
+  ui.state.items[1].driver = "codex";
+  const menu = await ui.menu();
+  menu.querySelector(".model-sidebar").querySelectorAll("button").find(tab => tab.title === "Codex · beta")
+    .onclick({ isTrusted: true, detail: 1 });
+  await tick();
+  const suggested = menu.querySelectorAll(".choice-model").find(item => item.dataset.model !== b);
+  assert.ok(suggested.dataset.model.startsWith("beta/"));
+  assert.equal(ui.action(menu, suggested.dataset.model), undefined);
+  assert.ok(ui.action(menu, b));
+  assert.ok(!ui.calls.some(call => call.method.startsWith("model_rule") || call.method.endsWith("_discover")));
+});
+
+test("role and workflow dialogs keep their original fields, selection and focus, with only global scope outside a project", async () => {
+  const ui = await setup({ workspace: "", language: "zh" });
+  const dialog = new StarsElement("dialog");
+  document.body.append(dialog);
+  dialog.showModal();
+  const profile = { kind: "star", role: "general", mode: "plan", permission_ceiling: [], binding: { driver: "native", model: a, effort: "high" } };
+  const current = () => dialog.open;
+  const role = ui.profileModels(profile, { ack: ui.ack, current }, () => profile, assert.fail);
+  const workflow = ui.workflowModelChoice({ ack: ui.ack, current, view: "saved", kind: "star", label: "节点模型",
+    generation: () => 1, value: () => profile.binding, change: assert.fail });
+  dialog.append(role.root, workflow.root);
+  for (const root of [role.root, workflow.root]) {
+    const trigger = root.querySelector(".choice-trigger");
+    await ui.open({ menu: root.querySelector(".choice-menu") });
+    assert.ok(dialog.open && ui.panel.open);
+    assert.equal(ui.body.value, "global " + b);
+    assert.ok(ui.page.querySelector("select").options[1].disabled);
+    ui.panel.oncancel({ target: ui.panel, preventDefault() {} });
+    assert.equal(document.activeElement, trigger);
+    assert.ok(dialog.open && !ui.panel.open && !role.dirty());
+  }
+  assert.ok(!ui.calls.some(({ method, params }) => method === "profiles_list" || params.workspace));
+});
+
+test("the prompt page uses its own chooser in place and preserves the project scope", async () => {
+  const ui = await setup();
+  await ui.open();
+  button(ui.page, "Change target").click();
+  const scope = ui.page.querySelector("select");
+  scope.value = "project";
+  scope.onchange();
+  await tick();
+  assert.equal(ui.body.value, "project " + b);
+  button(ui.page, "Change target").click();
+  await ui.open({ menu: ui.page.querySelector(".choice-menu") }, a);
+  assert.equal(ui.body.value, "project " + a);
+  assert.equal(ui.data.size, 0);
+  ui.close();
+  assert.ok(!ui.panel.open);
+  assert.equal(document.activeElement, ui.picker.trigger);
+});
+
+test("closing, switching projects, revoking access and replacing a catalog reject late prompt reads", async () => {
+  for (const change of ["close", "move", "disconnect", "revoke", "revision", "detach"]) {
+    const ui = await setup();
+    const delayed = Promise.withResolvers();
+    ui.state.wait = delayed.promise;
+    await ui.open();
+    assert.ok(ui.panel.open && ui.page.querySelector(".mp-edit").hidden);
+    if (change === "move") ui.session.workspace = "C:/another";
+    if (change === "disconnect") ui.session.connection = { status: "closed" };
+    if (change === "revoke") ui.ack.capabilities = ["core"];
+    if (change === "detach") ui.picker.trigger.remove();
+    if (change === "revision") ui.state.revision = "r2";
+    if (change === "close") {
+      ui.close();
+      ui.state.wait = undefined;
+      await ui.open(ui.picker, a);
+    }
+    ui.update();
+    delayed.resolve();
+    await tick();
+    assert.equal(ui.body.value, change === "close" ? "global " + a : "", change);
+    assert.equal(ui.panel.open, change === "close" || change === "revision", change);
+    if (change === "revision") assert.ok(ui.page.querySelector(".mp-edit").hidden);
+  }
+});
+
+test("Back waits for the edited prompt's preview, save and verified readback before restoring the original focus", async () => {
+  const ui = await setup();
+  const delayed = Promise.withResolvers();
+  ui.state.writing = delayed.promise;
+  await ui.open();
+  ui.body.value = "Test retries after timeouts.";
+  ui.body.oninput({});
+  ui.close();
+  await tick();
+  assert.ok(ui.panel.open);
+  assert.equal(ui.calls.at(-1).method, "model_rule_save");
+  delayed.resolve();
+  await tick();
+  assert.ok(!ui.panel.open);
+  assert.equal(document.activeElement, ui.picker.trigger);
+  assert.equal(ui.data.size, 0);
+  const rules = ui.calls.filter(call => call.method.startsWith("model_rule"));
+  assert.deepEqual(rules.map(call => call.method), ["model_rule_get", "model_rule_preview", "model_rule_save", "model_rule_get"]);
+  assert.deepEqual(rules[2].params.draft.target, rules[0].params);
+  assert.equal(rules[2].params.draft.expected_revision, "c".repeat(64));
+  assert.equal(rules[2].params.preview_revision, "d".repeat(64));
+  assert.equal(ui.draft.edits.model.value, a);
+});
+
+test("a failed or unknown prompt save stays on its original model and restoring it never resubmits", async () => {
+  for (const error of ["invalid_input", "run_unresolved"]) {
+    const ui = await setup();
+    ui.state.error = error;
+    await ui.open();
+    ui.body.value = "changed instructions";
+    ui.body.oninput({});
+    ui.body.onblur({});
+    await tick();
+    ui.close();
+    const writes = ui.calls.filter(call => call.method === "model_rule_save");
+    assert.equal(writes.length, 1);
+    assert.deepEqual(writes[0].params.draft.target, { model: b, scope: "global", workspace: ui.session.workspace });
+    const next = await setup({ data: ui.data });
+    await next.open();
+    assert.equal(next.body.value, "changed instructions");
+    assert.equal(next.body.readOnly, error === "run_unresolved");
+    if (next.body.readOnly) {
+      button(next.page, "Reload").click();
+      await tick();
+      assert.equal(next.calls.at(-1).method, "get_command_receipt");
+      assert.equal(next.calls.at(-1).params.request_id, "b".repeat(32));
+    }
+    next.close();
+    assert.ok(!next.calls.some(call => call.method === "model_rule_save" || call.method === "model_rule_preview"));
+  }
+});
+
+test("a completed prompt ticket with a changed revision keeps newer text for comparison without replay", async () => {
+  const ui = await setup();
+  const waiting = Promise.withResolvers();
+  ui.state.writing = waiting.promise;
+  await ui.open();
+  ui.body.value = "submitted";
+  ui.body.oninput({});
+  ui.body.onblur({});
+  await tick();
+  ui.body.value = "newer draft";
+  ui.body.oninput({});
+  waiting.reject({ code: "run_unresolved", request_id: "b".repeat(32) });
+  await tick();
+  ui.close();
+  const next = await setup({ data: ui.data });
+  next.state.savedPrompt = { text: "external", revision: "f".repeat(64) };
+  await next.open();
+  assert.equal(next.body.value, "newer draft");
+  const reload = button(next.page, "Reload");
+  const receipt = preview_revision => ({ state: "done", reply: JSON.stringify({ kind: "result",
+    request_id: "b".repeat(32), value: { model_rule_saved: { revision: "e".repeat(64), preview_revision } } }) });
+  next.state.receipt = receipt("a".repeat(64));
+  reload.click();
+  await tick();
+  assert.equal(next.body.readOnly, true);
+  assert.equal(next.page.querySelector(".mp-compare").hidden, true);
+  next.state.receipt = receipt("d".repeat(64));
+  reload.click();
+  await tick();
+  const compare = next.page.querySelector(".mp-compare");
+  assert.equal(compare.hidden, false);
+  assert.equal(compare.querySelector("textarea").value, "external");
+  assert.match(next.page.textContent, /original request completed/i);
+  assert.equal(next.body.value, "newer draft");
+  assert.equal(next.body.readOnly, true);
+  button(compare, "Keep draft and edit against the new version").click();
+  await tick();
+  assert.equal(next.body.value, "newer draft");
+  assert.equal(next.body.readOnly, false);
+  assert.ok(!next.calls.some(call => call.method === "model_rule_save" || call.method === "model_rule_preview"));
+  next.body.value = "reviewed draft";
+  next.body.oninput({});
+  next.body.onblur({});
+  await tick();
+  const writes = next.calls.filter(call => call.method === "model_rule_save");
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].params.draft.expected_revision, "f".repeat(64));
+  assert.equal(writes[0].params.draft.text, "reviewed draft");
+});
+
+test("prompt text with a prefixed token is never written to WebView draft storage", async () => {
+  const ui = await setup();
+  await ui.open();
+  ui.body.value = '{"GITLAB_TOKEN":"example-value"}';
+  ui.body.oninput({ isComposing: true });
+  ui.close();
+  assert.doesNotMatch(JSON.stringify([...ui.data]), /example-value/);
+  const next = await setup({ data: ui.data });
+  await next.open();
+  assert.equal(next.body.value, "global " + b);
+  assert.ok(!next.calls.some(call => call.method === "model_rule_save" || call.method === "model_rule_preview"));
+});

@@ -1,25 +1,13 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
-import { build } from "vite";
-
-const entry = fileURLToPath(new URL("../src/provider-console.ts", import.meta.url));
-const bundle = await build({ root: fileURLToPath(new URL("..", import.meta.url)),
-  configFile: false, envDir: false, publicDir: false, logLevel: "silent",
-  plugins: [{ name: "test-entry", transform(code, id) {
-    if (id === entry.replaceAll("\\", "/")) return code + '\nexport { failureCapsule } from "./failure";'
-      + '\nexport { versionResult } from "./inspection-updates";'
-      + '\nexport { validProgram } from "./first-setup";';
-  } }],
-  build: { write: false, minify: false, lib: { entry, formats: ["es"] } } });
-const chunk = [bundle].flat()[0].output.find(item => item.isEntry);
-const source = "data:text/javascript;base64," + Buffer.from(chunk.code).toString("base64");
+import { source } from "./test-bundle.mjs";
 
 // Dispatch clicks even inside inert containers to exercise the handlers' own guards.
-class Element {
-  constructor(tag) { this.tag = tag; }
+class Element extends EventTarget {
+  constructor(tag) { super(); this.tag = tag; }
   children = []; attributes = new Map(); dataset = {}; className = ""; open = false;
+  classList = { add: key => { if (!this.matches("." + key)) this.className += " " + key; } };
   get firstChild() { return this.children[0]; }
   get isConnected() { return this.closest("body") === document.body; }
   get textContent() { return this.children.map(node => node.textContent ?? node).join(""); }
@@ -60,7 +48,7 @@ async function setup(ctx) {
   const targets = { "settings-manage": new Element("button"), "settings-diagnostics": new Element("button") };
   body.append(...Object.values(targets));
   const globals = {
-    document: { body, getElementById: id => targets[id], createElement(tag) {
+    document: { body, getElementById: id => targets[id], createElementNS: (_, tag) => new Element(tag), createElement(tag) {
       assert.notEqual(tag, "dialog");
       return new Element(tag);
     } },
@@ -75,7 +63,11 @@ async function setup(ctx) {
       else delete globalThis[key];
     });
   }
-  return import(source);
+  return source("provider-console", [
+    'export { failureCapsule } from "./failure";',
+    'export { versionResult } from "./inspection-updates";',
+    'export { validProgram } from "./first-setup";',
+  ].join("\n"));
 }
 
 const unknown = { category: "unclassified", code: "http_unknown", source: "http", stage: "response",
@@ -114,9 +106,12 @@ test("copy uses only receipt fields and remains usable after clipboard denial", 
   assert.equal(copy.getAttribute("aria-disabled"), "true");
   await assert.doesNotReject(pending);
   assert.equal(copy.hasAttribute("aria-disabled"), false);
-  assert.equal(copy.textContent, "复制摘要");
+  assert.equal(copy.getAttribute("aria-label"), "复制摘要");
+  assert.equal(copy.title, "复制摘要");
+  assert.equal(copy.querySelector("svg").getAttribute("aria-hidden"), "true");
   await copy.click();
-  assert.equal(copy.textContent, "已复制");
+  assert.equal(copy.getAttribute("aria-label"), "已复制");
+  assert.equal(copy.title, "已复制");
   const expected = ["来源 = 云端与协议", "类别 = unclassified", "细码 = http_unknown", "阶段 = response",
     "来源组件 = http", "可重试 = 否", "HTTP 状态 = 429", "建议等待（秒） = 12"].join("\n");
   assert.deepEqual(write.calls.map(call => call.arguments), [[expected], [expected]]);
@@ -176,13 +171,35 @@ for (const [origin, code, message] of [
   });
 }
 
-test("a verified native executable does not imply a particular verification method", async ctx => {
+test("the CLI details name the actual evidence and never treat the baseline or package as a verified image", async ctx => {
   const { versionResult } = await setup(ctx);
-  const result = versionResult({ provider_id: "test", saved_revision: "a".repeat(64), checked_at: "2026-01-01T00:00:00Z",
-    product: "codex", local: { state: "detected", version: "0.171.0", sha256: "match" },
-    verified_version: "0.171.0", compatibility: "verified", upstream: { state: "not_checked", checked_at: null }, update_available: null });
-  assert.match(result.textContent, /原生程序校验通过/);
-  assert.doesNotMatch(result.textContent, /SHA-256 匹配/);
+  const version = "0.171.0";
+  const show = (local, product = "codex") => versionResult({ provider_id: "test", saved_revision: "a".repeat(64),
+    checked_at: "2026-01-01T00:00:00Z", product, local, verified_version: version,
+    compatibility: local.sha256 === "match" ? "verified" : "unknown",
+    upstream: { state: "not_checked", checked_at: null }, update_available: null }).textContent;
+  const verified = { state: "detected", version, sha256: "match" };
+  const signed = show({ ...verified, verification: "windows_signature" });
+  assert.match(signed, /原生程序校验通过.*Windows 发布者签名.*不验证登录、账号或模型权限/);
+  assert.doesNotMatch(signed, /SHA-256|版本基准|重新选择/);
+  const digest = show({ ...verified, verification: "known_sha256" });
+  assert.match(digest, /原生程序校验通过.*已知 SHA-256/);
+  assert.doesNotMatch(digest, /发布者签名/);
+  for (const [local, message] of [
+    [{ state: "detected", version, sha256: "not_applicable" }, /包声明版本（仅供参考）.*未核实原生程序/],
+    [{ state: "unknown", sha256: "mismatch" }, /未能核实文件来源或 CLI 身份/],
+    [{ state: "unknown", sha256: "unknown", verification: "read_failed" }, /无法读取程序文件/],
+    [{ state: "unknown", sha256: "unknown" }, /未能核实程序或读取版本信息/],
+    [{ state: "missing", sha256: "unknown" }, /未找到 Codex CLI/],
+    [{ state: "unsafe", sha256: "unknown" }, /路径或文件未通过安全检查/],
+  ]) {
+    const result = show(local);
+    assert.match(result, message);
+    assert.match(result, /版本基准（仅供参考）0\.171\.0.*重选已校验的原生 CLI/);
+    assert.doesNotMatch(result, /已验证|程序校验通过|本机版本|篡改|通过版本检查/);
+  }
+  assert.match(show({ state: "unsupported", sha256: "unsupported_platform" }), /系统或架构不支持/);
+  assert.match(show({ state: "unknown", sha256: "mismatch" }, "kimi-code"), /Kimi Code 的已知 SHA-256/);
 });
 
 test("Windows official programs accept native executables and driver names but reject wrappers and unsafe paths", async ctx => {
@@ -191,7 +208,7 @@ test("Windows official programs accept native executables and driver names but r
     "C:\\tools\\..\\codex.exe", "C:\\tools\\{file:codex}.exe"]) {
     assert.equal(validProgram("codex", path), false, path);
   }
-  assert.ok(validProgram("antigravity", "C:\\Users\\Ze\\AppData\\Local\\agy\\bin\\agy.exe"));
+  assert.ok(validProgram("antigravity", "C:\\Users\\ExampleUser\\AppData\\Local\\agy\\bin\\agy.exe"));
   for (const [driver, name] of [["antigravity", "agy"], ["codex", "codex"], ["claude", "claude"]]) {
     assert.ok(validProgram(driver, name), driver);
   }
@@ -199,11 +216,12 @@ test("Windows official programs accept native executables and driver names but r
 
 test("six palettes define surfaces and panel and page changes have no slide delay", async () => {
   const tokens = await readFile(new URL("../src/tokens.css", import.meta.url), "utf8");
-  for (const name of ["obsidian", "midnight", "warm-dark", "paper", "warm-light", "mist"]) {
-    assert.match(tokens, new RegExp('\\[data-palette="' + name + '"\\]\\s*\\{[^}]*--surface:'));
-  }
+  const palettes = [...tokens.matchAll(/\[data-palette="([^"]+)"\]\s*\{([^}]*)\}/g)];
+  assert.equal(new Set(palettes.map(([, name]) => name)).size, 6);
+  for (const [, name, declarations] of palettes) assert.match(declarations, /--surface:\s*[^;]+/, name);
   const motion = await readFile(new URL("../src/motion.css", import.meta.url), "utf8");
-  assert.match(motion, /--motion-panel:\s*0ms;/);
-  assert.match(motion, /--motion-page:\s*0ms;/);
-  assert.doesNotMatch(motion, /\b(?:200|240)ms\b|translate[XY]?\(/i);
+  for (const [, properties] of motion.matchAll(/transition:\s*([^;]+)/g)) {
+    assert.doesNotMatch(properties, /\b(?:all|transform|translate|left|right|inset)\b/);
+  }
+  assert.doesNotMatch(motion, /translate[XY]?\(/i);
 });

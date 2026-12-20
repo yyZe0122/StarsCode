@@ -1,98 +1,25 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { test } from "node:test";
-import { fileURLToPath } from "node:url";
-import { build } from "vite";
-
-async function source(name) {
-  const entry = fileURLToPath(new URL("../src/" + name + ".ts", import.meta.url));
-  const result = await build({ root: fileURLToPath(new URL("..", import.meta.url)),
-    configFile: false, envDir: false, publicDir: false, logLevel: "silent",
-    build: { write: false, minify: false, lib: { entry, formats: ["es"] } } });
-  const chunk = [result].flat()[0].output.find(item => item.isEntry);
-  return import("data:text/javascript;base64," + Buffer.from(chunk.code).toString("base64"));
-}
+import { createHash } from "node:crypto";
+import { beforeEach, test } from "node:test";
+import { source, markup, starsDOM, StarsElement as Element, menuItems, enterKey } from "./test-bundle.mjs";
 
 globalThis.window = Object.assign(new EventTarget(), { __STARSCODE_SYSTEM_LANGUAGE__: "en", setTimeout, clearTimeout });
-const { createWorkflows } = await source("workflows");
-const { allows, supports } = (await source("session")).ThreadSession.prototype;
-const { createWorkflowRuns } = await source("workflow-runs");
+starsDOM();
+let createWorkflows, createWorkflowStart, retainedEdits, checkpoint, editConnection;
+async function freshWindow() {
+  ({ createWorkflows, createWorkflowStart, retainedEdits, checkpoint, editConnection } = await source("workflows",
+    'export { createWorkflowStart } from "./workflow-start"; export { retainedEdits, checkpoint, editConnection } from "./edit-queue";'));
+}
+beforeEach(freshWindow);
+const { ThreadSession } = await source("session");
+const { allows, supports } = ThreadSession.prototype;
 const { createWorkflowHome } = await source("workflow-home");
-const { createWorkflowStart } = await source("workflow-start");
 const { createWorkflowDraft } = await source("workflow-draft");
 const { createWorkflowGraphEditor } = await source("workflow-graph-editor");
 const { createWorkflowControls } = await source("workflow-controls");
 const { budgetRecovery } = await source("workflow-decision");
-const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const button = (box, label) => box.querySelectorAll("button").find(node => node.textContent === label);
-
-class Element extends EventTarget {
-  constructor(tag) { super(); this.tag = tag; }
-  children = []; className = ""; dataset = {}; style = {}; attrs = {}; text = "";
-  get value() { return this.currentValue ?? ""; }
-  set value(value) {
-    this.currentValue = this.tag === "select" && this.querySelector("optgroup")
-      && !this.querySelectorAll("option").some(option => option.value === value) ? "" : value;
-  }
-  selectedIndex = -1; hidden = false; disabled = false; isConnected = true;
-  get options() { return this.children; }
-  get length() { return this.children.length; }
-  set length(n) { this.children.length = n; }
-  get textContent() { return this.text + this.children.map(n => n.textContent).join(""); }
-  set textContent(text) { this.replaceChildren(); this.text = text; }
-  classList = {
-    contains: key => this.className.split(" ").includes(key),
-    add: key => { this.className += " " + key; },
-    remove: key => { this.className = this.className.split(" ").filter(item => item !== key).join(" "); },
-    toggle: (key, on) => on ? this.classList.add(key) : this.classList.remove(key),
-  };
-  setAttribute(key, value) { this.attrs[key] = value; }
-  getAttribute(key) { return this.attrs[key]; }
-  removeAttribute(key) { delete this.attrs[key]; }
-  setCustomValidity() {}
-  focus() { document.activeElement = this; }
-  scrollIntoView() {}
-  show() { this.open = true; }
-  showModal() { this.show(); }
-  close() {
-    if (!this.open) return;
-    this.open = false;
-    this.dispatchEvent(new Event("close"));
-    this.onclose?.();
-  }
-  click() { if (!this.disabled) this.onclick({ detail: 1, target: this, currentTarget: this }); }
-  matches(key) {
-    if (key === '[role="tab"]') return this.attrs.role === "tab";
-    if (key === "[hidden]") return this.hidden;
-    if (key === ":disabled") return this.disabled;
-    if (key === '#catalog[data-view="chains"]') return this.id === "catalog" && this.dataset.view === "chains";
-    return key === this.tag || key === "#" + this.id || key.startsWith(".") && this.classList.contains(key.slice(1));
-  }
-  closest(key) { return this.matches(key) ? this : this.parentElement?.closest(key); }
-  contains(node) { return node === this || !!node?.parentElement && this.contains(node.parentElement); }
-  querySelectorAll(key) { return this.children.flatMap(n => [...(n.matches(key) ? [n] : []), ...n.querySelectorAll(key)]); }
-  querySelector(key) { return this.querySelectorAll(key)[0]; }
-  before(...items) { this.parentElement.append(...items); }
-  after(...items) { this.parentElement.append(...items); }
-  remove() { if (this.parentElement) this.parentElement.children = this.parentElement.children.filter(item => item !== this); }
-  add(item) { this.append(item); }
-  prepend(...items) { this.replaceChildren(...items, ...this.children); }
-  append(...items) {
-    for (const item of items) {
-      const node = typeof item === "string" ? Object.assign(new Element("text"), { text: item }) : item;
-      node.parentElement = this;
-      this.children.push(node);
-    }
-  }
-  replaceChildren(...items) { this.children = []; this.text = ""; this.append(...items); }
-}
-globalThis.HTMLElement = Element;
-globalThis.HTMLButtonElement = Element;
-globalThis.Option = class extends Element {
-  constructor(text, value) { super("option"); this.text = text; this.value = value; }
-};
-globalThis.MutationObserver = class { observe() {} disconnect() {} };
 
 const revision = "a".repeat(64);
 const globalPath = "C:\\Local\\StarsCode\\Workspaces\\" + "8".repeat(64);
@@ -107,30 +34,19 @@ function graph() {
 }
 
 function setup(workspace = "A", capabilities = ["core", "workflows"], createWorkbench) {
-  const ids = new Map();
-  function get(id) {
-    if (!ids.has(id)) {
-      const tag = html.match(new RegExp('<(\\w+)[^>]* id="' + id + '"'))?.[1];
-      assert.ok(tag, id);
-      ids.set(id, Object.assign(new Element(tag), { id }));
-    }
-    return ids.get(id);
-  }
-  globalThis.document = { body: new Element("body"), getElementById: get, querySelector: key => get(key.slice(1)),
-    createElement: tag => new Element(tag), createElementNS: (_, tag) => new Element(tag) };
-  const panel = get("workflows-panel");
-  panel.hidden = true;
-  panel.append(get("workflows-context"), get("workflows-mine"), get("workflow-presets-host"));
-  get("workflows-mine").append(get("workflows-list"), get("workflow-detail"));
+  const { get, panel, catalog, directory, host } = starsDOM();
   const ack = { major: 2, minor: 0, mode: "persistent", instance_id: "b".repeat(32), capabilities };
-  const session = { allows, supports, generation: 1, workspace, selectedTree: "", connection: { status: "connected", negotiated: ack },
+  const directories = new ThreadSession(assert.fail, assert.fail);
+  const session = { allows, supports, projectFor() {}, generation: 1, workspace, selectedTree: "", connection: { status: "connected", negotiated: ack },
+    directoryKey: path => directories.directoryKey(path), indexedKey: path => directories.indexedKey(path),
     isRemoved: () => false, markWorkflowTree: id => env.marked.push(id), refreshRoots() {}, loadProjects() {} };
   const calls = [], writes = [];
   const env = { page: () => empty, saved: () => ({ scope: ref.scope, revision, workflow: graph() }),
     preflight: ({ workflow_ref }) => ({ workflow_ref, basis: "running",
       nodes: ["star", "planet"].map(node_id => ({ node_id, state: "allowed", driver: "native", reason: "supported" })) }),
-    runs: () => ({ runs: [], partial: false }),
+    runs: () => ({ workflow_sessions: [], partial: false }),
     exists: false, opened: [], marked: [], followed: [], pick: () => null,
+    projects: () => ({ workspaces: [], partial: false, truncated: false }),
     folder(action) {
       if (action === "prepare") env.exists = true;
       return { path: globalPath, exists: env.exists };
@@ -141,8 +57,10 @@ function setup(workspace = "A", capabilities = ["core", "workflows"], createWork
     calls.push({ method, params: method === "workflow_global_workspace" ? data : params });
     if (method === "workflow_global_workspace") return env.folder(data.action);
     if (method === "pick_workspace") return env.pick();
-    if (method === "list_workflow_runs") return env.runs(params);
+    if (method === "list_workspaces") return env.projects(params);
+    if (method === "list_workflow_sessions") return env.runs(params);
     if (method === "workflow_preflight") return env.preflight(params);
+    if (method === "media_upload") return data.prepare ? "d".repeat(32) : env.upload(params);
     if (method === "media_stat") return env.stat(params);
     if (method === "workflow_decide") {
       if (data.prepare) return env.prepare ? env.prepare() : "c".repeat(32);
@@ -154,92 +72,133 @@ function setup(workspace = "A", capabilities = ["core", "workflows"], createWork
       writes.push({ method, params: params.params, ticket: data.ticket });
       return env.submit(params.params);
     }
-    if (method === "workflows_list") return env.page(params);
-    if (method === "workflow_get") return env.saved(params);
+    if (method === "workflows_list") {
+      const page = await env.page(params);
+      return params.scope && page.workflows ? { ...page, workflows: page.workflows.filter(row => row.scope === params.scope) } : page;
+    }
+    if (method === "get_command_receipt") return { command_receipt: await env.receipt(params) };
+    if (method === "workflow_get") {
+      const item = env.applied;
+      if (item && item.workflow_id === params.workflow_id && item.scope === params.scope) {
+        if (!item.workflow) throw { code: "not_found" };
+        return item;
+      }
+      return env.saved(params);
+    }
+    if (method === "config_catalog") return {
+      view: "running", basis: "running", main: "a/default",
+      items: [{ model: "a/default", provider_id: "a", driver: "native", capabilities: { host_tasks: { state: "allowed" } } }],
+    };
     if (method === "profiles_list") return env.roles(params);
-    if (method === "profile_get") throw { code: "not_found" };
+    if (method === "profile_get") {
+      if (env.profile) return env.profile(params);
+      throw { code: "not_found" };
+    }
     if (method === "profile_save") {
       if (data.prepare) return "d".repeat(32);
       writes.push({ method, params });
       return env.save(data.ticket);
     }
-    if (method === "workflow_save" || method === "workflow_archive") {
+    if (["workflow_save", "workflow_archive", "workflow_delete"].includes(method)) {
       if (data.prepare) return env.prepare ? env.prepare() : "c".repeat(32);
       writes.push({ method, params });
       if (env.conflict && writes.length === 1) throw { code: "workflow_conflict", request_id: data.ticket };
-      return { ...ref, revision: "d".repeat(64), state: method === "workflow_save" ? "active" : "archived" };
+      const saved = { workflow_id: params.workflow_id, scope: params.scope };
+      const next = "d".repeat(64);
+      const workflow = method === "workflow_save" ? params.workflow
+        : method === "workflow_archive" ? { ...graph(), state: "archived" } : undefined;
+      env.applied = { ...saved, revision: next, workflow };
+      const result = !workflow ? { ...saved, revision: "absent" } : { ...saved, revision: next, state: workflow.state };
+      return env.reply ? env.reply(result) : result;
     }
     assert.fail(method);
   } };
-  const starts = createWorkflowStart(session, id => env.followed.push(id), path => {
+  const starts = createWorkflowStart(session, (id, path) => {
     env.opened.push(path);
-    session.generation++;
-    session.workspace = path;
-    starts.update();
-    ui.update();
-    env.changed?.();
+    env.followed.push(id);
   });
-  const catalog = get("catalog");
-  catalog.dataset.view = "chains";
-  catalog.append(panel);
+  const history = { unfinished: () => env.unfinished ?? [], get loading() { return !!env.loadingRuns; } };
   get("workflow-history").append(get("runs-notice"), get("runs-list"));
+  if (!createWorkbench) document.body.append(get("workflow-history"));
   if (createWorkbench) {
     const main = new Element("main");
-    document.querySelector = key => key === "main" ? main : get(key.slice(1));
+    document.body.append(main);
     main.append(get("workflow-home"), get("thread"), get("compose-stage"));
     get("workflow-home").append(get("workflow-desk"), catalog);
-    get("workflow-desk").append(get("workflow-launch"), get("workflow-live"));
+    get("workflow-desk").append(get("workflow-overview"), get("workflow-launch"), get("workflow-live"));
+    get("workflow-overview").append(get("tasks-heading"), get("tasks-filter"), get("tasks-notice"), get("tasks-list"));
     get("workflow-live").append(get("workflow-feed"));
-    get("workflow-history").hidden = true;
+    get("stars-navigation").hidden = true;
     document.hidden = true;
     const usage = get("usage-home");
     usage.hidden = get("profiles-panel").hidden = get("workflow-home").hidden = true;
-    const tabs = html.split('id="usage-home"')[1].split("</div>")[0];
-    for (const [, tab, view] of tabs.matchAll(/role="tab" id="([\w-]+)" aria-controls="([\w-]+)"/g)) {
-      get(tab).setAttribute("role", "tab");
-      get(tab).setAttribute("aria-controls", view);
-      get(view).hidden = true;
-      usage.append(get(tab), get(view));
+    for (const id of ["quota-tab", "models-tab", "roles-tab"]) {
+      const tab = get(id);
+      const view = get(tab.getAttribute("aria-controls"));
+      view.hidden = true;
+      usage.append(tab, view);
     }
-    get("profiles-panel").append(new Element("header"), Object.assign(new Element("div"), { className: "profiles-layout" }), get("profiles-refresh"));
+    get("profiles-panel").append(get("profile-detail"), get("profile-library"));
+    catalog.append(get("profiles-panel"));
+    document.body.append(usage, get("stars-navigation"));
+    get("stars-navigation").append(directory, get("profiles-directory"), get("workflow-history"));
     get("open-agent").append(new Element("span"));
     get("panel-heading").append(new Element("h2"));
     get("open-workflows").append(new Element("span"));
   }
   const ui = createWorkbench ? createWorkbench(session, assert.fail, starts, id => env.followed.push(id), assert.fail,
-    () => { get("workflow-history").hidden = !ui.workflow; }, undefined, () => {}, assert.fail, () => {})
-    : createWorkflows(session, starts, assert.fail);
+    () => {}, undefined, { workspace, restore: assert.fail }, { workflowActions: assert.fail, onWorkflowRefresh() {} }, () => {})
+    : createWorkflows(session, starts, assert.fail, history, id => env.followed.push(id));
   ui.update();
-  return { env, ui, starts, panel, session, ack, get, calls, writes, list: get("workflows-list"), mine: get("workflows-tab-mine"),
-    presets: get("workflows-tab-presets"), host: get("workflow-presets-host"), create: get("workflows-create") };
+  const list = directory.querySelector(".stars-list"), create = directory.querySelector(".stars-new");
+  return { env, ui, starts, panel, session, ack, get, calls, writes, list, host, create, directory };
 }
 
-test("Stars opens the console, with no project required for presets or global chain management", async () => {
+test("Stars opens current tasks with permanent conversation and keyboard-accessible catalog controls", async () => {
   const { createWorkbench } = await source("workbench");
-  const { get, host, calls, panel, create, ui } = setup("", readRun, createWorkbench);
+  const { get, host, calls, panel, ui, env } = setup("", ["core", "workflows", "profiles"], createWorkbench);
+  env.roles = () => ({ profiles: [], truncated: false });
   get("open-workflows").click();
   await tick();
   assert.ok(ui.workflow);
-  assert.equal(get("show-runs").attrs["aria-selected"], "true");
+  assert.equal(markup.has("stars-tabs"), false);
+  assert.equal(markup.has("workflows-tab-presets"), false);
+  assert.equal(markup.has("show-runs"), false);
+  const tabs = ["manage-workflows", "manage-profiles"].map(get);
+  assert.equal(get("workflow-overview").hidden, false);
+  assert.equal(get("tasks-filter").hidden, true);
+  assert.match(get("tasks-list").textContent, /Choose a workflow/);
+  assert.deepEqual(calls.filter(c => c.method === "list_workflow_sessions").map(c => c.params), [{ view: "active" }, { view: "ended" }]);
+  assert.equal(tabs[0].getAttribute("aria-expanded"), "true");
+  assert.equal(get("workflows-directory").hidden, false);
+  button(get("tasks-list"), "Choose a workflow").click();
+  assert.equal(document.activeElement, get("workflows-directory").querySelector("input"));
+  assert.equal(get("workflow-overview").hidden, false);
+  tabs[0].click();
+  assert.equal(tabs[0].getAttribute("aria-expanded"), "false");
+  assert.ok(get("workflows-directory").hidden && !get("new-workflow").hidden);
+  assert.equal(get("workflow-overview").hidden, false);
+  const choices = menuItems(get("new-workflow"));
+  await tick();
+  assert.equal(tabs[0].getAttribute("aria-expanded"), "true");
+  assert.equal(get("workflows-directory").hidden, false);
   assert.equal(get("workflow-desk").hidden, false);
-  assert.equal(get("catalog").hidden, true);
-  assert.match(get("workflow-launch").textContent, /Choose a project or use the global folder/);
-  get("manage-workflows").click();
+  assert.equal(host.hidden, true);
+  assert.deepEqual(calls.filter(c => c.method === "workflows_list").map(c => c.params), [{ scope: "global" }]);
+  assert.equal(choices.length, 8);
+  choices[0].click();
+  assert.equal(get("workflow-desk").hidden, true);
+  const editor = panel.querySelector(".workflow-management");
+  assert.ok(editor.open && editor.querySelector(".workflow-title").querySelector("select").hidden);
+  tabs[0].onkeydown({ key: "End", preventDefault() {} });
   await tick();
-  assert.equal(get("catalog").dataset.view, "chains");
-  get("workflows-tab-presets").click();
-  assert.equal(host.hidden, false);
-  assert.equal(host.querySelector(".preset-list").querySelectorAll("button").length, 6);
-  assert.equal(host.querySelector(".scope-choice"), undefined);
-  assert.deepEqual(calls.splice(0), [{ method: "workflow_global_workspace", params: { action: "preview" } },
-    { method: "workflows_list", params: { scope: "global" } }]);
-  get("workflows-tab-mine").click();
-  await tick();
-  assert.deepEqual(calls, [{ method: "workflows_list", params: { scope: "global" } }]);
-  assert.equal(get("workflows-advanced").hidden, true);
-  create.click();
-  assert.match(panel.querySelector("dialog").textContent, /Global/);
-  assert.doesNotMatch(panel.querySelector("dialog").textContent, /Save in/);
+  assert.equal(tabs[1].getAttribute("aria-pressed"), "true");
+  assert.equal(get("workflow-history").hidden, false);
+  get("stars-back").click();
+  assert.equal(get("workflow-desk").hidden, false);
+  assert.equal(get("workflow-overview").hidden, false);
+  assert.equal(get("workflow-launch").hidden, true);
+  assert.ok(!calls.some(call => call.method.endsWith("_save")));
 });
 
 const globalRef = { ...ref, scope: "global" };
@@ -247,6 +206,65 @@ const enabled = { ...row, ...globalRef };
 const project = "D:\\Projects\\目录 A";
 const receipt = { tree_id: "6".repeat(32), run_id: "7".repeat(32) };
 const readRun = ["core", "workflows"];
+test("Stars prepares from the initial directory, keeps editing explicit and guards the suspended draft", async () => {
+  const { createWorkbench } = await source("workbench");
+  const { env, get, list, panel, calls, writes } = setup(project, readRun, createWorkbench);
+  env.page = () => ({ workflows: [enabled], truncated: false });
+  env.saved = () => ({ scope: "global", revision, workflow: graph() });
+  get("open-workflows").click();
+  await tick();
+  const row = list.querySelector(".stars-row");
+  assert.equal(row.title, enabled.display_name);
+  assert.ok(!get("workflow-overview").hidden && !get("workflows-directory").hidden);
+  assert.ok(!calls.some(call => call.method === "workflow_get"));
+  row.click();
+  await tick();
+  assert.ok(!get("workflow-launch").hidden && get("catalog").hidden && !get("workflows-directory").hidden);
+  assert.equal(calls.filter(call => call.method === "workflow_get").length, 1);
+  task("Draft saved in the original workspace");
+  get("stars-back").click();
+  assert.ok(!get("workflow-overview").hidden && !get("workflows-directory").hidden);
+  menuItems(list.querySelector(".context-trigger")).find(item => item.textContent === "Edit").click();
+  await tick();
+  const editor = panel.querySelector(".workflow-management");
+  assert.ok(!get("catalog").hidden && editor.open);
+  editor.querySelector(".workflow-name").click();
+  const name = editor.querySelector(".workflow-rename");
+  name.value = "  ";
+  name.oninput();
+  get("stars-back").click();
+  assert.ok(!get("resume-workflow").hidden && get("catalog").hidden);
+  row.click();
+  assert.equal(editor.open, false);
+  await tick();
+  assert.ok(!get("workflow-launch").hidden && get("catalog").hidden);
+  assert.equal(inline().querySelector("textarea").value, "Draft saved in the original workspace");
+  get("stars-back").click();
+  menuItems(list.querySelector(".context-trigger")).find(item => item.textContent === "Edit").click();
+  await tick();
+  const restored = panel.querySelector(".workflow-management");
+  restored.querySelector(".workflow-name").click();
+  assert.equal(restored.querySelector(".workflow-rename").value, "  ");
+  assert.match(restored.textContent, /Enter a display name/);
+  assert.deepEqual(writes, []);
+});
+
+test("a global workflow can enter preparation straight from Stars without selecting any project", async () => {
+  const { createWorkbench } = await source("workbench");
+  const { env, get, list, calls, writes } = setup("", readRun, createWorkbench);
+  env.page = () => ({ workflows: [enabled], truncated: false });
+  get("open-workflows").click();
+  await tick();
+  list.querySelector(".stars-row").click();
+  await tick();
+  assert.ok(!get("workflow-launch").hidden && !get("workflows-directory").hidden && get("catalog").hidden);
+  assert.ok(get("workflow-launch").querySelector("select"));
+  assert.ok(!calls.some(call => call.method === "workflow_get"));
+  get("stars-back").click();
+  assert.ok(!get("workflow-overview").hidden && !get("workflows-directory").hidden);
+  assert.deepEqual(writes, []);
+});
+
 const trusted = { detail: 1, isTrusted: true };
 const dialog = () => document.body.querySelector("dialog");
 const inline = () => document.getElementById("workflow-launch").querySelector(".inline-start");
@@ -261,84 +279,177 @@ async function overview(workspace = "", grants = readRun) {
   const context = setup(workspace, [...grants]);
   const { env, session, starts, get } = context;
   const home = createWorkflowHome(session, starts, () => { session.selectedTree = ""; });
-  const runs = createWorkflowRuns(session, id => env.followed.push(id), () => {});
-  env.changed = () => home.update(true);
+  const started = [];
+  starts.onStarted((workspace, treeId, ref) => started.push({ workspace, treeId, ref }));
   env.page = () => ({ workflows: [enabled], truncated: false });
   env.saved = () => ({ scope: "global", revision, workflow: graph() });
   env.submit = () => receipt;
   const screen = get("workflow-launch");
-  home.update(true);
+  home.use(globalRef, workspace, enabled.display_name);
   await tick();
   const run = async () => {
     await home.reload();
     await tick();
     return inline();
   };
-  return { ...context, home, runs, run, screen, selector: screen.querySelector("select") };
+  return { ...context, home, started, run, screen };
 }
 
-test("global chain selector skips archived pages, keeps raw IDs and preflights only the selected chain", async () => {
-  const { env, home, screen, calls, writes, selector } = await overview(globalPath);
-  calls.length = 0;
-  const broken = { ...enabled, workflow_id: "🪐", diagnostic: { field: "profile_ref", reason: "profile_conflict" } };
-  env.page = ({ after_id }) => after_id === " !"
-    ? { workflows: [enabled], truncated: true, next_after_id: enabled.workflow_id }
-    : after_id ? { workflows: [broken], truncated: false }
-      : { workflows: [{ ...enabled, workflow_id: " !", state: "archived" }], truncated: true, next_after_id: " !" };
-  await home.reload();
+const folderChoice = screen => screen.querySelector(".workflow-workspace").querySelector("select");
+async function selectFolder(screen, path) {
+  const input = folderChoice(screen);
+  assert.ok(input.options.some(option => option.value === path), "Expected a listed folder " + path);
+  input.value = path;
+  input.onchange();
   await tick();
-  assert.ok(screen.textContent.includes(globalPath));
-  const [saved, presets] = selector.querySelectorAll("optgroup");
-  assert.deepEqual(saved.children.map(n => n.value), [enabled, broken].map(row => "global/" + row.workflow_id));
-  assert.equal(presets.children.length, 6);
-  assert.equal(selector.value, saved.children[0].value);
-  assert.match(screen.textContent, /Local preflight/);
-  selector.value = saved.children[1].value;
-  selector.onchange();
-  assert.match(screen.textContent, /invalid or overridden/);
-  assert.equal(button(screen, start), undefined);
-  assert.deepEqual(calls.filter(c => c.method === "workflows_list"), [undefined, " !", enabled.workflow_id].map(id => ({
-    method: "workflows_list", params: id ? { scope: "global", after_id: id } : { scope: "global" },
-  })));
-  assert.deepEqual(calls.filter(c => c.method === "workflow_get").map(c => c.params.workflow_id), [enabled.workflow_id]);
+}
+
+test("an active row prepares once by its full reference without a second chain selector, while Edit guards its unsaved canvas", async () => {
+  const { ui, env, panel, list, screen, calls, writes, home } = await overview(project);
+  home.clear();
+  ui.open();
+  await tick();
+  calls.length = 0;
+  list.querySelector(".stars-row").click();
+  await tick();
+  assert.equal(home.preparing, true);
+  assert.equal(screen.querySelectorAll("h2").filter(node => node.textContent === enabled.display_name).length, 1);
+  assert.equal(screen.querySelector("optgroup"), undefined);
+  assert.equal(button(screen, "Refresh"), undefined);
+  assert.equal(inline().querySelector("details").open, false);
+  assert.equal(panel.querySelector(".workflow-management"), undefined);
+  assert.deepEqual(calls.filter(c => c.method === "workflow_get").map(c => c.params),
+    [{ workspace: project, workflow_id: globalRef.workflow_id }]);
+  assert.equal(calls.filter(c => c.method === "workflow_preflight").length, 1);
   assert.deepEqual(writes, []);
+  assert.deepEqual(env.opened, []);
+  home.clear();
+  menuItems(list.querySelector(".context-trigger")).find(item => item.textContent === "Edit").click();
+  await tick();
+  const editor = panel.querySelector(".workflow-management");
+  editor.querySelector(".workflow-name").click();
+  const name = editor.querySelector(".workflow-rename");
+  name.value = "  ";
+  name.oninput();
+  list.querySelector(".stars-row").click();
+  assert.equal(editor.open, false);
+  assert.equal(home.preparing, true);
+  assert.deepEqual(writes, []);
+});
+
+test("workflow pins follow physical source across revisions, with no persistent reads or writes in ephemeral mode", async t => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, "localStorage", original);
+    else delete globalThis.localStorage;
+  });
+  const data = new Map(), io = [];
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+    getItem(key) { io.push("read"); return data.get(key); },
+    setItem(key, value) { io.push("write"); data.set(key, value); },
+  } });
+  const { env, ui, session, ack, list, directory, create } = setup(project);
+  const local = { ...row, workflow_id: "b", display_name: "Shared" };
+  const global = { ...enabled, workflow_id: "c", display_name: "Shared" };
+  env.page = () => ({ workflows: [{ ...row, workflow_id: "a" }, local, global], truncated: false });
+  ui.open();
+  await tick();
+  assert.equal(create.title, create.getAttribute("aria-label"));
+  assert.equal(create.textContent, "");
+  const rows = () => list.querySelectorAll(".stars-row");
+  const ids = () => rows().map(button => JSON.parse(button.value)[1]);
+  const pin = id => {
+    const item = rows()[ids().indexOf(id)].closest(".stars-item");
+    menuItems(item.querySelector(".context-trigger")).find(entry => entry.textContent === "Pin").click();
+  };
+  assert.deepEqual(ids(), ["a", "b", "c"]);
+  assert.deepEqual(rows().map(row => !!row.querySelector("small")), [false, true, true]);
+  const search = directory.querySelector("input");
+  search.value = "shared";
+  search.oninput();
+  assert.deepEqual(ids(), ["b", "c"]);
+  search.value = "b";
+  search.oninput();
+  assert.deepEqual(ids(), ["b"]);
+  assert.equal(rows()[0].querySelector("small"), undefined);
+  search.value = "";
+  search.oninput();
+  pin("b");
+  pin("c");
+  assert.deepEqual(ids(), ["b", "c", "a"]);
+  local.revision = "b".repeat(64);
+  session.workspace = project.replaceAll("\\", "/");
+  ui.update();
+  await tick();
+  assert.deepEqual(ids(), ["b", "c", "a"]);
+  session.workspace = "B";
+  ui.update();
+  await tick();
+  assert.deepEqual(ids(), ["c", "a", "b"]);
+  assert.deepEqual(io, ["read", "write", "read", "write", "read"]);
+  ack.mode = "ephemeral";
+  ui.update();
+  await tick();
+  assert.deepEqual(ids(), ["a", "b", "c"]);
+  pin("b");
+  assert.deepEqual(ids(), ["b", "a", "c"]);
+  assert.deepEqual(io, ["read", "write", "read", "write", "read"]);
+});
+
+test("paginated run folders include main directories and active checkouts, skipping cleaned history and flagging partial lists", async () => {
+  const { env, calls, home, screen, session, writes } = await overview(project);
+  const main = "D:\\Other\\App", tree = "D:\\Trees\\App", old = "D:\\Cleaned";
+  env.projects = ({ after_key }) => after_key
+    ? { workspaces: [{ workspace: tree, workspace_key: "3", worktree_state: "active", worktree_id: "t", branch: "dev" }],
+      truncated: false, partial: false }
+    : { workspaces: [{ workspace: main, workspace_key: "1" },
+        { workspace: old, workspace_key: "2", worktree_state: "cleaned", worktree_id: "old" }],
+      truncated: true, next_after_key: "2", partial: true };
+  calls.length = 0;
+  home.reload();
+  await tick();
+  assert.deepEqual(calls.filter(c => c.method === "list_workspaces").map(c => c.params), [{}, { after_key: "2" }]);
+  assert.deepEqual(folderChoice(screen).options.map(o => o.value), [project, main, tree]);
+  assert.match(screen.textContent, /dev.*Folder list incomplete/);
+  await selectFolder(screen, tree);
+  assert.equal(session.workspace, project);
+  assert.equal(session.generation, 1);
+  assert.equal(calls.filter(c => c.method === "workflow_preflight").at(-1).params.workspace, tree);
+  assert.deepEqual(writes, []);
+  env.projects = () => ({ truncated: true, workspaces: [], next_after_key: "2" });
+  home.reload();
+  await tick();
+  assert.match(screen.textContent, /Folder list incomplete/);
+  env.projects = () => Promise.reject({ code: "storage_error" });
+  home.reload();
+  await tick();
+  assert.match(screen.textContent, /Folder list incomplete/);
+  assert.ok(button(screen, "Import folder…"));
   assert.deepEqual(env.opened, []);
 });
 
-test("an inaccessible, failed, stalled or empty catalog stays separate from the runs list", async () => {
-  const { ack, env, calls, home, runs, screen, selector, get } = await overview(project, ["core"]);
-  const history = get("workflow-history");
-  await runs.reload();
-  assert.match(screen.textContent, /cannot start an automation/);
-  assert.match(history.textContent, /Workflow progress unavailable/);
-  assert.ok(!calls.some(c => c.method === "workflows_list"));
+test("a revoked launch grant and late folder pages cannot expose a stale form", async () => {
+  const { env, ack, calls, home, screen, writes } = await overview(project, ["core"]);
+  assert.match(screen.textContent, /cannot start workflows/);
+  assert.ok(!calls.some(c => c.method === "workflow_get"));
+  const late = Promise.withResolvers();
+  env.projects = () => late.promise;
   ack.capabilities.push("workflows");
-  for (const page of [() => Promise.reject({ code: "storage_error" }),
-    () => ({ workflows: [enabled], truncated: true, next_after_id: enabled.workflow_id })]) {
-    env.page = page;
-    await Promise.all([home.reload(), runs.reload()]);
-    assert.match(screen.textContent, /Could not load chains/);
-    assert.ok(selector.disabled);
-    assert.match(history.textContent, /No automations yet/);
-  }
-  env.page = () => empty;
-  await home.reload();
-  assert.equal(selector.querySelectorAll("optgroup")[0].children.length, 0);
-  assert.equal(selector.querySelectorAll("optgroup")[1].children.length, 6);
-  assert.match(history.textContent, /No automations yet/);
-  env.runs = () => Promise.reject({ code: "storage_error" });
-  env.page = () => ({ workflows: [enabled], truncated: false });
-  await Promise.all([home.reload(), runs.reload()]);
-  assert.ok(!selector.disabled);
-  assert.match(history.textContent, /Could not read runs/);
-  assert.ok(calls.filter(c => c.method === "workflows_list" || c.method === "list_workflow_runs")
-    .every(c => c.params.workspace === project && !c.params.scope));
+  home.update(true);
+  assert.ok(screen.querySelector("textarea"));
+  ack.capabilities = ["core"];
+  home.update(true);
+  late.resolve({ workspaces: [{ workspace: "private-folder", workspace_key: "1" }], truncated: false });
+  await tick();
+  assert.equal(screen.querySelector("textarea"), undefined);
+  assert.ok(!screen.textContent.includes("private-folder"));
+  assert.deepEqual(writes, []);
 });
 
 test("opening a global task is read-only until the explicit create action, then uses one manual launch and one ticket", async () => {
-  const { env, calls, writes, starts, session, screen, selector } = await overview();
+  const { env, calls, writes, starts, session, screen } = await overview();
   assert.ok(screen.textContent.includes(globalPath));
-  assert.ok(selector.disabled);
+  assert.ok(folderChoice(screen).disabled);
   assert.equal(button(screen, start), undefined);
   assert.ok(!calls.some(c => c.method === "workflow_get"));
   const create = button(screen, "Create and use this folder");
@@ -347,27 +458,30 @@ test("opening a global task is read-only until the explicit create action, then 
   create.onclick(trusted);
   create.onclick(trusted);
   await tick();
-  assert.equal(session.workspace, globalPath);
-  assert.deepEqual(env.opened, [globalPath]);
+  assert.equal(session.workspace, "");
+  assert.deepEqual(env.opened, []);
   assert.equal(calls.filter(c => c.params?.action === "prepare").length, 1);
   assert.deepEqual(calls.filter(c => c.method === "workflow_get").map(c => c.params),
     [{ workspace: globalPath, workflow_id: enabled.workflow_id }]);
-  assert.ok(calls.filter(c => c.method === "workflows_list").every(c => c.params.scope === "global" && !c.params.workspace));
+  assert.ok(!calls.some(c => c.method === "workflows_list"));
   const form = inline();
-  assert.match(form.textContent, /Local preflight/);
+  assert.match(form.textContent, /Node preflight/);
   assert.deepEqual(calls.filter(c => c.method === "workflow_preflight").map(c => c.params.workflow_ref), [globalRef]);
   const input = task("Run this");
-  const key = { target: input, key: "Enter", ctrlKey: true, preventDefault() {} };
-  form.onkeydown({ ...key, isComposing: true });
-  form.onkeydown({ ...key, repeat: true });
+  assert.equal(input.getAttribute("aria-keyshortcuts"), "Enter");
+  for (const modifiers of [{ shiftKey: true }, { ctrlKey: true }, { isComposing: true }, { keyCode: 229 }]) {
+    assert.equal(enterKey(input, modifiers), false);
+  }
+  enterKey(input, { repeat: true });
   assert.ok(!calls.some(c => c.method === "workflow_start"));
-  form.onkeydown(key);
+  assert.equal(enterKey(input), true);
   button(form, start).onclick(trusted);
   await tick();
   assert.equal(calls.filter(c => c.method === "workflow_start").length, 2);
   assert.equal(writes.length, 1);
   assert.deepEqual(writes[0].params, { workspace: globalPath, workflow_ref: globalRef, input: "Run this", prompt_language: "en" });
   assert.deepEqual(env.followed, [receipt.tree_id]);
+  assert.deepEqual(env.opened, [globalPath]);
   const original = starts.direct.draftFor(globalPath, globalRef);
   assert.equal(original.input, "");
   assert.equal(original.receipts[0].run_id, receipt.run_id);
@@ -375,7 +489,7 @@ test("opening a global task is read-only until the explicit create action, then 
 
 test("project selection requires a trusted click, ignores cancellation and late A-B-A results, and never reopens the same target", async () => {
   const { env, screen, session, calls, home } = await overview(project);
-  const pick = () => button(screen, "Choose project…");
+  const pick = () => button(screen, "Import folder…");
   pick().click();
   assert.ok(!calls.some(c => c.method === "pick_workspace"));
   pick().onclick(trusted);
@@ -399,7 +513,7 @@ test("project selection requires a trusted click, ignores cancellation and late 
   await tick();
   assert.equal(calls.filter(c => c.method === "pick_workspace").length, 4);
   assert.deepEqual(env.opened, []);
-  button(screen, "Switch to global").onclick(trusted);
+  button(screen, "Use global folder").click();
   button(screen, "Cancel").click();
   assert.equal(env.exists, false);
   assert.equal(session.workspace, project);
@@ -413,7 +527,7 @@ test("an alternate spelling of the global folder stays global without reopening 
   assert.equal(button(screen, "Create and use this folder"), undefined);
   assert.deepEqual(env.opened, []);
   assert.equal(session.workspace, path);
-  assert.deepEqual(calls.filter(c => c.method === "workflows_list").map(c => c.params), [{ scope: "global" }, { scope: "global" }]);
+  assert.ok(!calls.some(c => c.method === "workflows_list"));
   const form = inline();
   task("Run here");
   button(form, start).click();
@@ -432,32 +546,31 @@ test("a missing or refused global directory never falls back to a project or sub
   assert.deepEqual(env.opened, []);
   env.exists = true;
   await home.reload();
-  button(screen, "Use this folder").onclick(trusted);
   await tick();
+  await selectFolder(screen, globalPath);
   const form = inline();
   task("Preserve");
   env.exists = false;
   button(form, start).click();
   await tick();
   assert.match(form.textContent, /invalid_workspace/);
-  assert.deepEqual(env.opened, [globalPath]);
+  assert.deepEqual(env.opened, []);
   assert.equal(starts.direct.draftFor(globalPath, globalRef).input, "Preserve");
   assert.ok(!calls.some(c => c.method === "workflow_start"));
 });
 
 test("folder changes recheck the remembered chain and preserve separate project and global drafts", async () => {
-  const { env, home, screen, selector, calls, starts, writes } = await overview(project);
+  const { env, home, screen, calls, starts, writes } = await overview(project);
   env.exists = true;
   await home.reload();
   await tick();
   calls.length = 0;
   task("Keep A");
-  button(screen, "Switch to global").onclick(trusted);
-  await tick();
+  await selectFolder(screen, globalPath);
   assert.equal(inline().querySelector("textarea").value, "");
   task("Global task");
   env.pick = () => project;
-  button(screen, "Choose project…").onclick(trusted);
+  button(screen, "Import folder…").onclick(trusted);
   await tick();
   assert.equal(inline().querySelector("textarea").value, "Keep A");
   assert.equal(starts.direct.draftFor(globalPath, globalRef).input, "Global task");
@@ -466,23 +579,25 @@ test("folder changes recheck the remembered chain and preserve separate project 
   env.page = ({ scope }) => ({ workflows: [scope === "global" ? enabled : row], truncated: false });
   env.saved = ({ workspace }) => ({ scope: workspace === globalPath ? "global" : row.scope, revision, workflow: graph() });
   await home.reload();
-  assert.match(screen.textContent, /Chain unavailable/);
-  assert.equal(selector.value, "");
-  assert.equal(button(screen, start), undefined);
-  selector.value = "workspace/" + row.workflow_id;
-  selector.onchange();
   await tick();
+  assert.match(screen.textContent, /workflow_conflict/);
+  assert.ok(button(screen, start).disabled);
+  home.use(ref, project);
+  await tick();
+  assert.equal(inline().querySelector("textarea").value, "");
   const scoped = task("Workspace");
   env.pick = () => project.replaceAll("\\", "/") + "\\";
-  button(screen, "Choose project…").onclick(trusted);
+  button(screen, "Import folder…").onclick(trusted);
   await tick();
   assert.ok(inline().querySelector("textarea") === scoped);
-  button(screen, "Switch to global").onclick(trusted);
+  await selectFolder(screen, globalPath);
+  assert.ok(button(screen, start).disabled);
+  assert.equal(inline().querySelector("textarea").value, "");
+  home.use(globalRef, globalPath);
   await tick();
-  assert.equal(selector.value, "global/" + globalRef.workflow_id);
   assert.equal(inline().querySelector("textarea").value, "Global task");
   assert.equal(starts.direct.draftFor(project, ref).input, "Workspace");
-  assert.equal(calls.filter(c => c.method === "workflow_get").length, 4);
+  assert.equal(calls.filter(c => c.method === "workflow_get").length, 6);
 });
 
 test("drafts and preset writes share UNC separator rules without merging directory names, IDs or scopes", async () => {
@@ -491,6 +606,7 @@ test("drafts and preset writes share UNC separator rules without merging directo
   const first = "//server/share/Project", same = "\\\\server\\share\\Project\\", other = "//server/share/project";
   const draft = direct.draftFor(first, ref);
   assert.equal(direct.draftFor(same, ref), draft);
+  assert.notEqual(direct.draftFor(same, ref, "ephemeral"), draft);
   assert.notEqual(direct.draftFor(other, ref), draft);
   assert.notEqual(direct.draftFor(same, globalRef), draft);
   assert.notEqual(direct.draftFor(same, { ...ref, workflow_id: ref.workflow_id.trim() }), draft);
@@ -505,23 +621,63 @@ test("drafts and preset writes share UNC separator rules without merging directo
   }
 });
 
+test("the folder picker blocks stale submission and a receipt from A never follows or edits the task in B", async () => {
+  const { env, starts, screen, writes, session, calls, home } = await overview(project);
+  const launch = Promise.withResolvers();
+  const other = "D:\\Second";
+  const picker = () => button(screen, "Import folder…").onclick(trusted);
+  const first = task("A");
+  const selection = Promise.withResolvers();
+  env.pick = () => selection.promise;
+  picker();
+  enterKey(first);
+  await tick();
+  assert.ok(!calls.some(c => c.method === "workflow_start"));
+  selection.resolve(null);
+  await tick();
+  env.submit = () => launch.promise;
+  enterKey(first);
+  await tick();
+  assert.equal(writes.length, 1);
+  env.pick = () => other;
+  picker();
+  await tick();
+  const second = task("B");
+  second.focus();
+  home.update(true);
+  launch.resolve(receipt);
+  await tick();
+  assert.equal(document.activeElement, second);
+  assert.equal(second.value, "B");
+  assert.equal(session.workspace, project);
+  assert.deepEqual(env.opened, []);
+  const draft = starts.direct.draftFor(project, globalRef);
+  assert.equal(draft.input, "");
+  assert.equal(draft.receipts[0].tree_id, receipt.tree_id);
+  starts.records.click();
+  button(dialog(), "Open this tree").click();
+  assert.deepEqual(env.opened, [project]);
+  assert.deepEqual(env.followed, [receipt.tree_id]);
+});
+
 test("a late home receipt survives drive letter and separator changes without following a new view", async () => {
   const first = "d:/Projects/A", reopened = "D:\\Projects\\A\\", other = "D:\\Projects\\B";
-  const { env, starts, run, writes } = await overview(first);
+  const { env, starts, run, writes, home } = await overview(first);
   const pending = Promise.withResolvers();
   env.submit = () => pending.promise;
   const form = await run();
   task("Original");
   button(form, start).click();
   await tick();
-  starts.targets.use(other);
+  home.use(globalRef, other);
   await tick();
-  assert.ok(starts.records.hidden);
+  assert.ok(starts.updateBlockers().some(({ reason, location }) => reason.includes("launch receipt") && location.includes(first)));
+  assert.equal(starts.records.hidden, false);
   const second = await run();
   assert.equal(second.querySelector("textarea").value, "");
   task("Another project");
   assert.ok(!button(second, start).disabled);
-  starts.targets.use(reopened);
+  home.use(globalRef, reopened);
   await tick();
   const resumed = await run();
   assert.equal(resumed.querySelector("textarea").value, "Original");
@@ -529,6 +685,7 @@ test("a late home receipt survives drive letter and separator changes without fo
   task("Later edit");
   pending.resolve(receipt);
   await tick();
+  assert.ok(!starts.updateBlockers().some(({ reason }) => reason.includes("launch receipt")));
   assert.deepEqual(env.followed, []);
   assert.ok(inline() === resumed);
   assert.equal(resumed.querySelector("textarea").value, "Later edit");
@@ -547,45 +704,113 @@ test("a late home receipt survives drive letter and separator changes without fo
   assert.equal(writes[1].params.input, "Later edit");
 });
 
-test("returning from Chains refreshes the console and losing access invalidates a pending open", async () => {
+test("reopening Workflows refreshes the directory and revoking access invalidates a pending preparation", async () => {
   const { createWorkbench } = await source("workbench");
-  const { get, env, writes, ack, calls } = setup(project, [...readRun], createWorkbench);
+  const { get, env, writes, ack, calls, list, ui } = setup(project, [...readRun], createWorkbench);
   get("open-workflows").click();
   await tick();
   const home = get("workflow-launch");
-  const selector = home.querySelector("select");
-  const saved = () => selector.querySelectorAll("optgroup")[0].children;
-  assert.equal(saved().length, 0);
+  assert.equal(list.querySelectorAll(".stars-row").length, 0);
   get("manage-workflows").click();
-  await tick();
   assert.ok(home.hidden);
+  assert.equal(get("workflow-overview").hidden, false);
   env.page = () => ({ workflows: [enabled], truncated: false });
   env.saved = () => ({ scope: "global", revision, workflow: graph() });
-  get("show-runs").click();
-  await tick();
-  assert.equal(saved().length, 1);
-  selector.value = "global/" + enabled.workflow_id;
-  selector.onchange();
-  await tick();
-  assert.match(home.textContent, /Local preflight/);
-  const folder = Promise.withResolvers();
-  const original = env.folder;
-  env.folder = () => folder.promise;
-  button(home, "Refresh").click();
-  ack.capabilities = ["core"];
-  folder.resolve(original("preview"));
-  await tick();
-  assert.ok(selector.disabled);
-  assert.equal(button(home, start), undefined);
-  assert.equal(calls.filter(c => c.method === "workflow_get").length, 1);
-  env.folder = original;
-  ack.capabilities = [...readRun];
   get("manage-workflows").click();
-  env.page = () => empty;
-  get("show-runs").click();
   await tick();
-  assert.equal(saved().length, 0);
+  assert.equal(list.querySelectorAll(".stars-row").length, 1);
+  list.querySelector(".stars-row").click();
+  await tick();
+  assert.match(home.textContent, /Passed 2 · Conditional 0 · Blocked 0/);
+  assert.equal(get("workflows-directory").hidden, false);
+  const input = task("Keep this draft");
+  get("manage-workflows").click();
+  assert.ok(get("workflows-directory").hidden && !home.hidden);
+  get("manage-workflows").click();
+  await tick();
+  assert.equal(inline().querySelector("textarea"), input);
+  assert.equal(input.value, "Keep this draft");
+  const saved = Promise.withResolvers();
+  env.saved = () => saved.promise;
+  list.querySelector(".stars-row").click();
+  await tick();
+  ack.capabilities = ["core"];
+  ui.update();
+  saved.resolve({ scope: "global", revision, workflow: graph() });
+  await tick();
+  assert.match(home.textContent, /cannot start workflows/);
   assert.equal(button(home, start), undefined);
+  assert.equal(calls.filter(c => c.method === "workflow_get").length, 2);
+  assert.equal(calls.filter(c => c.method === "workflow_preflight").length, 1);
+  get("stars-back").click();
+  ack.capabilities = [...readRun];
+  env.page = () => empty;
+  ui.update();
+  await tick();
+  assert.equal(list.querySelectorAll(".stars-row").length, 0);
+  assert.equal(button(home, start), undefined);
+  assert.equal(writes.length, 0);
+});
+
+test("roles, preflight, seed upload, verification, launch and the opened tree all use the selected target", async () => {
+  const { env, home, ack, calls, starts, screen, started, writes, session } = await overview(project, [...readRun, "profiles", "media"]);
+  const other = "D:\\Other";
+  const bytes = Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0);
+  const media = { media_id: "1".repeat(32), bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex"), mime: "image/png" };
+  env.upload = () => media;
+  env.stat = () => ({ ...media, workspace_key: revision, state: "staged" });
+  env.profile = ({ profile_id }) => ({ scope: "global", revision, profile: { kind: "star", profile_id, state: "active", binding: { slot: "default" } } });
+  const saved = env.saved();
+  saved.workflow.nodes[0].outputs = [{ port_id: "picture", modality: "image", type_id: "seed" }];
+  env.saved = () => saved;
+  const first = starts.direct.draftFor(project, globalRef);
+  const second = starts.direct.draftFor(other, globalRef);
+  first.attachment = { instance: ack.instance_id, file: new File([bytes], "first.png", { type: media.mime }) };
+  second.attachment = { instance: ack.instance_id, file: new File([bytes], "second.png", { type: media.mime }) };
+  assert.equal(starts.updateBlockers().filter(({ reason }) => reason.includes("seed attachment")).length, 2);
+  home.reload();
+  await tick();
+  task("First task");
+  calls.length = 0;
+  env.pick = () => other;
+  button(screen, "Import folder…").onclick(trusted);
+  await tick();
+  assert.equal(inline().querySelector("textarea").value, "");
+  const launched = Promise.withResolvers();
+  env.submit = () => { launched.resolve(); return receipt; };
+  assert.equal(enterKey(task("Second task")), true);
+  await launched.promise;
+  await tick();
+  for (const method of ["workflow_get", "profile_get", "workflow_preflight", "media_upload", "media_stat"]) {
+    const targets = calls.filter(c => c.method === method && c.params).map(c => c.params.workspace);
+    assert.ok(targets.length && targets.every(path => path === other), method);
+  }
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].params.workspace, other);
+  assert.equal(writes[0].params.input, "Second task");
+  assert.deepEqual(writes[0].params.seed_attachment, { port_id: "picture", media_id: media.media_id });
+  assert.deepEqual(env.opened, [other]);
+  assert.deepEqual(started, [{ workspace: other, treeId: receipt.tree_id, ref: globalRef }]);
+  assert.equal(session.workspace, project);
+  assert.equal(second.attachment, undefined);
+  assert.equal(first.attachment.file.name, "first.png");
+  assert.equal(first.input, "First task");
+  assert.ok(starts.updateBlockers().some(({ reason, location }) => reason.includes("seed attachment") && location.includes(project)));
+  assert.doesNotMatch(JSON.stringify(starts.updateBlockers()), /First task|first\.png/);
+  assert.equal(first.attachment.staged, undefined);
+});
+
+test("a failed effective read before dispatch does not create a launch lock or reuse a stale preflight", async () => {
+  const { env, starts, calls, screen, writes } = await overview(project);
+  env.saved = () => Promise.reject({ code: "storage_error" });
+  task("Keep this draft");
+  button(screen, start).click();
+  await tick();
+  const draft = starts.direct.draftFor(project, globalRef);
+  assert.equal(draft.failure.code, "write_not_submitted");
+  assert.equal(starts.direct.locked(draft), false);
+  assert.equal(draft.input, "Keep this draft");
+  assert.ok(!calls.some(c => c.method === "workflow_start"));
   assert.equal(writes.length, 0);
 });
 
@@ -632,11 +857,12 @@ test("a seed change while reserving a ticket invalidates the original task witho
 test("overrides, role conflicts, changed revisions, preset write locks and incomplete preflights cannot launch from home", async () => {
   const { env, screen, starts, home, calls, run } = await overview(project, readRun);
   const diagnostic = { node_id: "star", field: "profile_ref", reason: "profile_conflict" };
-  env.page = () => ({ workflows: [{ ...enabled, diagnostic }], truncated: false });
+  env.saved = () => ({ scope: "global", revision, workflow: graph(), diagnostic });
   await home.reload();
-  assert.equal(button(screen, start), undefined);
+  await tick();
+  assert.ok(button(screen, start).disabled);
   assert.match(screen.textContent, /invalid or overridden/);
-  env.page = () => ({ workflows: [enabled], truncated: false });
+  env.saved = () => ({ scope: "global", revision, workflow: graph() });
   calls.length = 0;
   const saved = env.saved();
   for (const extra of [{ scope: "project" }, { revision: "2".repeat(64) }, { diagnostic },
@@ -714,65 +940,70 @@ test("a lost ticket response, editing back, a changed ACK and a deleted tree can
     assert.equal(starts.records.textContent, "Verify workflow launch");
     starts.mount({ ref: globalRef, saved: env.saved(), workspace: session.workspace, current: () => true, effective: env.saved },
       panel, () => 0, () => {});
-    button(panel, "Use this chain →").click();
+    panel.querySelector(".primary").click();
     await tick();
     assert.ok(button(screen, start).disabled);
     assert.equal(panel.querySelector("dialog"), undefined);
     starts.records.click();
     assert.ok(dialog().textContent.includes(draft.failure.request_id));
-    button(dialog(), "I checked the original project or another client · Unlock launch").click();
+    const original = draft.local.read().receipt;
+    assert.deepEqual(original, { request_id: "c".repeat(32), origin_instance: ack.instance_id, method: "workflow_start" });
+    for (const response of [{ state: "pending" }, { state: "unknown" },
+      { state: "done", reply: JSON.stringify({ kind: "result", request_id: "a".repeat(32), value: receipt }) }]) {
+      env.receipt = params => { assert.deepEqual(params, original); return response; };
+      button(dialog(), "Check original receipt").click();
+      await tick();
+      assert.equal(starts.direct.locked(draft), true);
+      assert.equal(writes.length, 1);
+    }
+    env.receipt = params => ({ state: "done", reply: JSON.stringify({ kind: "error", request_id: params.request_id, code: "workflow_conflict" }) });
+    button(dialog(), "Check original receipt").click();
+    await tick();
     assert.equal(starts.direct.locked(draft), false);
     assert.equal(draft.input, "Keep me");
     assert.equal(writes.length, 1);
   }
 });
 
-test("only a confirmed empty first effective page selects presets, keyboard can stay on the empty catalog", async () => {
-  const { ui, host, mine, presets, get, env } = setup();
-  ui.open();
-  await tick();
-  assert.equal(presets.attrs["aria-selected"], "true");
-  assert.equal(document.activeElement, presets);
-  presets.onkeydown({ key: "ArrowRight", preventDefault() {} });
-  await tick();
-  assert.equal(mine.tabIndex, 0);
-  assert.equal(host.hidden, true);
-  assert.match(get("workflows-list").textContent, /No workflows/);
-  for (const page of [() => Promise.reject({ code: "storage_error" }), () => ({ workflows: [] }),
+test("empty, invalid or failed catalogs never create a preset or write a file", async () => {
+  for (const page of [() => empty, () => Promise.reject({ code: "storage_error" }), () => ({ workflows: [] }),
     () => ({ workflows: [], truncated: true, next_after_id: "a" })]) {
-    ui.dismiss();
+    const { ui, env, directory, host, writes } = setup();
     env.page = page;
     ui.open();
     await tick();
     assert.equal(host.hidden, true);
-    assert.match(get("workflows-page").textContent, /Could not load|Page 1/);
+    assert.equal(directory.querySelectorAll(".stars-row").length, 0);
+    assert.equal(document.activeElement.type, "search");
+    assert.deepEqual(writes, []);
   }
 });
 
-test("leaving a dirty preset asks the same owner before switching tabs, creating or closing", async () => {
-  const { env, ui, host, mine, create, panel, writes } = setup("A", ["core", "workflows", "profiles"]);
+test("closing or replacing a preset preserves its input without a save or discard prompt", async () => {
+  const { env, ui, host, create, panel, writes } = setup("A", ["core", "workflows", "profiles"]);
   env.roles = () => ({ profiles: [], truncated: false });
-  ui.open("presets");
+  ui.open();
+  await tick();
+  menuItems(create)[2].click();
   await tick();
   const task = host.querySelector("textarea");
   task.value = "Keep this draft";
   task.oninput();
-  for (const leave of [() => mine.click(), () => create.click(), () => assert.equal(ui.dismiss(), false)]) {
+  for (const leave of [() => host.querySelector(".preset-close").click(), () => menuItems(create)[0].click()]) {
     leave();
-    assert.equal(panel.hidden, false);
-    assert.equal(host.hidden, false);
-    assert.equal(panel.querySelector("dialog"), undefined);
-    button(host, "Keep editing").click();
+    assert.equal(host.hidden, true);
+    assert.equal(host.querySelector(".preset-discard"), undefined);
+    menuItems(create)[2].click();
+    await tick();
+    assert.equal(panel.querySelector(".workflow-management"), undefined);
     assert.equal(host.querySelector("textarea").value, task.value);
   }
-  mine.click();
-  button(host, "Discard draft").click();
-  await tick();
+  host.querySelector(".preset-close").click();
   assert.equal(host.hidden, true);
   assert.deepEqual(writes, []);
 });
 
-test("a suspended preset survives switching Stars tabs and reconnecting without resubmitting", async () => {
+test("a suspended preset survives returning to current tasks and reconnecting without resubmitting", async () => {
   const { createWorkbench } = await source("workbench");
   const { ui, get, panel, host, env, ack, session, writes, calls } = setup("A",
     ["core", "workflows", "profiles"], createWorkbench);
@@ -782,70 +1013,80 @@ test("a suspended preset survives switching Stars tabs and reconnecting without 
   env.saved = () => { throw { code: "not_found" }; };
   env.save = ticket => receipt.promise.then(() => { throw { code: "run_unresolved", request_id: ticket }; });
   get("open-workflows").click();
-  get("manage-workflows").click();
   await tick();
+  assert.ok(catalog.hidden);
+  menuItems(get("workflows-directory").querySelector(".stars-new"))[2].click();
   assert.equal(catalog.dataset.view, "chains");
+  await tick();
   const task = host.querySelector("textarea");
   task.value = "Only for project A";
   task.oninput();
-  button(host, "Enable only").click();
+  button(host, "Create chain").click();
   await tick();
   assert.equal(writes.length, 1);
   session.connection = { status: "disconnected" };
   ui.update();
-  get("show-runs").click();
+  get("stars-back").click();
   assert.equal(catalog.hidden, true);
   assert.equal(host.querySelector("textarea"), undefined);
   receipt.resolve();
   await tick();
-  get("manage-workflows").click();
+  assert.equal(get("resume-workflow").hidden, false);
+  get("resume-workflow").click();
   assert.match(host.textContent, /Reconnect/);
   assert.equal(button(host, "Discard draft"), undefined);
   button(host, "Hide for now").click();
-  assert.ok(document.activeElement === button(panel, "View action"));
+  assert.equal(host.querySelector("textarea"), undefined);
   assert.equal(host.hidden, true);
-  get("show-runs").click();
+  get("stars-back").click();
   assert.equal(catalog.hidden, true);
   session.connection = { status: "connected", negotiated: { ...ack, instance_id: "e".repeat(32) } };
   const before = calls.length;
   ui.update();
   await tick();
-  get("manage-workflows").click();
+  menuItems(get("workflows-directory").querySelector(".stars-new"))[2].click();
   await tick();
   assert.equal(catalog.hidden, false);
-  assert.equal(host.hidden, true);
-  assert.match(panel.textContent, /pending verification/);
-  button(panel, "View action").click();
+  assert.equal(host.hidden, false);
   assert.equal(host.querySelector("textarea").value, task.value);
   assert.ok(host.textContent.includes("d".repeat(32)));
-  get("show-runs").click();
-  get("manage-workflows").click();
+  get("stars-back").click();
+  get("resume-workflow").click();
   assert.equal(host.querySelector("textarea").value, task.value);
-  assert.ok(calls.slice(before).some(call => call.method === "list_workflow_runs"));
+  assert.ok(calls.slice(before).some(call => call.method === "workflows_list"));
   assert.ok(!calls.slice(before).some(call => call.method.endsWith("_save") || call.method === "workflow_start"));
-  button(host, "Reload original target").click();
+  env.receipt = () => ({ state: "unknown" });
+  button(host, "Check original receipt").click();
   await tick();
-  assert.match(host.textContent, /Outcome unknown.*Original scope.*Absent.*Effective now.*Absent/);
-  button(host, "Verified current files").click();
-  button(host, "Keep draft and review").click();
+  assert.match(host.textContent, /Outcome unknown/);
+  assert.equal(button(host, "Review again"), undefined);
+  assert.deepEqual(calls.findLast(c => c.method === "get_command_receipt"), { method: "get_command_receipt",
+    params: { method: "profile_save", origin_instance: ack.instance_id, request_id: "d".repeat(32) } });
+  env.receipt = params => ({ state: "done", reply: JSON.stringify({ kind: "error", request_id: params.request_id, code: "profile_conflict" }) });
+  button(host, "Check original receipt").click();
+  await tick();
+  button(host, "Review again").click();
   await tick();
   assert.equal(host.querySelector("textarea").value, task.value);
-  assert.equal(button(host, "Enable only").disabled, false);
+  assert.equal(button(host, "Create chain").disabled, false);
   assert.equal(writes.length, 1);
 });
 
 test("a late empty page cannot displace an explicit selection or a new project generation", async () => {
-  const { env, ui, host, session, list, mine } = setup();
+  const { env, ui, host, session, list, create } = setup("A", ["core", "workflows", "profiles"]);
+  env.roles = () => ({ profiles: [], truncated: false });
   const first = Promise.withResolvers(), second = Promise.withResolvers();
   env.page = () => first.promise;
   ui.open();
-  mine.click();
+  menuItems(create)[2].click();
   first.resolve(empty);
   await tick();
+  assert.equal(host.hidden, false);
+  assert.ok(host.querySelector("textarea"));
+  host.querySelector(".preset-close").click();
   assert.equal(host.hidden, true);
-  ui.dismiss();
   env.page = () => second.promise;
-  ui.open();
+  ui.refresh();
   env.page = () => ({ workflows: [row], truncated: false });
   for (const workspace of ["B", "A"]) {
     session.workspace = workspace;
@@ -867,55 +1108,56 @@ for (const edit of ["rename", "layout"]) test(edit + " without a lower-scope wor
   };
   ui.open();
   await tick();
-  list.querySelector("button").click();
+  menuItems(list.querySelector(".context-trigger")).find(item => item.textContent === "Edit").click();
   await tick();
-  assert.equal(ui.scope, undefined);
-  button(panel, "Edit").click();
-  const editor = panel.querySelector("dialog");
-  assert.doesNotMatch(editor.textContent, /Save in/);
+  const editor = panel.querySelector(".workflow-management");
+  assert.ok(editor.open);
+  assert.equal(editor.querySelector(".workflow-inspector").hidden, true);
+  assert.equal(editor.querySelector(".workflow-title").querySelector("select").hidden, true);
   const expected = { ...graph(), workflow_preset: "review" };
   if (edit === "rename") {
-    const name = editor.querySelector("textarea");
+    editor.querySelector(".workflow-name").click();
+    const name = editor.querySelector(".workflow-rename");
     name.value = expected.display_name = "Renamed";
     name.oninput();
   } else {
     editor.querySelector(".workflow-card").onkeydown({ key: "ArrowRight", shiftKey: true, preventDefault() {} });
     expected.nodes[0].layout = { x: 1, y: 0 };
   }
-  const save = button(editor, "Save");
-  save.click();
-  save.click();
+  assert.equal(button(editor, "Save"), undefined);
+  editor.dispatchEvent(new Event("focusout"));
   await tick();
-  assert.equal(button(editor, "Confirm · Save"), undefined);
+  assert.equal(button(editor, "Confirm changes"), undefined);
   assert.deepEqual(writes, [{ method: "workflow_save", params: { workspace: "A", scope: ref.scope, workflow_id: ref.workflow_id,
     expected_revision: revision, workflow: expected } }]);
-  assert.deepEqual(calls.filter(x => x.method === "workflow_get").map(x => x.params.scope), [undefined, undefined, "global", "workspace", undefined]);
+  const reads = calls.filter(x => x.method === "workflow_get").map(x => x.params.scope);
+  assert.equal(reads[0], ref.scope);
+  assert.ok(reads.includes("global") && reads.includes(undefined));
+  assert.equal(editor.querySelector(".workflow-title").querySelector(".workflow-muted").title, "d".repeat(64));
 });
 
 test("physical archive recovery keeps the selected revision and stops at a revoked ticket", async () => {
   const { ui, list, panel, env, writes, get, session, ack } = setup();
   env.page = ({ scope }) => scope ? { workflows: [{ ...row, state: "archived" }], truncated: false } : Promise.reject({ code: "workflow_invalid" });
-  env.saved = () => ({ scope: ref.scope, revision, workflow: { ...graph(), state: "archived" } });
+  env.saved = ({ scope }) => {
+    if (scope === "global") throw { code: "not_found" };
+    return { scope: ref.scope, revision, workflow: { ...graph(), state: "archived" } };
+  };
   ui.open();
   await tick();
-  const filter = get("workflows-filter");
-  filter.value = "workspace";
-  filter.onchange();
-  await tick();
-  list.querySelector("button").click();
-  await tick();
-  button(panel, "Restore…").click();
-  const editor = panel.querySelector("dialog");
-  assert.ok(editor.textContent.includes(revision));
   const ticket = Promise.withResolvers();
-  env.prepare = () => ticket.promise;
-  button(editor, "Confirm · Restore").click();
+  let reserved = false;
+  env.prepare = () => { reserved = true; return ticket.promise; };
+  list.querySelector(".stars-archive").open = true;
+  menuItems(list.querySelector(".context-trigger"))[0].click();
+  await tick();
+  assert.ok(reserved);
   session.connection = { status: "connected", negotiated: { ...ack, capabilities: ["core"] } };
   ui.update();
   ticket.resolve("c".repeat(32));
   await tick();
   assert.deepEqual(writes, []);
-  assert.equal(get("workflows-create").hidden, true);
+  assert.equal(get("manage-workflows").disabled, true);
   assert.equal(ui.selected, undefined);
 });
 
@@ -925,24 +1167,24 @@ test("retaining a conflicted edit takes only the updated physical revision and s
     const { ui, env, list, panel, writes } = setup();
     const latest = "e".repeat(64);
     env.page = () => ({ workflows: [row], truncated: false });
-    env.saved = ({ scope }) => scope
-      ? { scope, revision: latest, workflow: { ...graph(), ...after, display_name: "External" } }
+    env.saved = ({ scope }) => scope === "global" || writes.length
+      ? { scope: scope ?? ref.scope, revision: latest, workflow: { ...graph(), ...after, display_name: "External" } }
       : { scope: ref.scope, revision, workflow: { ...graph(), ...before } };
     env.conflict = true;
     ui.open();
     await tick();
-    list.querySelector("button").click();
+    menuItems(list.querySelector(".context-trigger")).find(item => item.textContent === "Edit").click();
     await tick();
-    button(panel, "Edit").click();
     const editor = panel.querySelector("dialog");
-    const name = editor.querySelector("textarea");
+    editor.querySelector(".workflow-name").click();
+    const name = editor.querySelector(".workflow-rename");
     name.value = "My changes";
     name.oninput();
-    button(editor, "Save").click();
+    name.onblur();
     await tick();
     assert.equal(writes.length, 0);
     assert.match(editor.textContent, /may override a lower-scope workflow/);
-    const confirm = button(editor, "Confirm · Save");
+    const confirm = button(editor, "Confirm changes");
     confirm.click();
     confirm.click();
     await tick();
@@ -951,9 +1193,15 @@ test("retaining a conflicted edit takes only the updated physical revision and s
     await tick();
     button(editor, "Keep draft and edit this version").click();
     assert.equal(writes.length, 1);
-    button(editor, "Save").click();
+    editor.querySelector(".workflow-name").click();
+    name.value = "My changes ";
+    name.oninput();
+    name.value = "My changes";
+    name.oninput();
+    name.onblur();
+    await tick();
     assert.equal(writes.length, 1);
-    button(editor, "Confirm · Save").click();
+    button(editor, "Confirm changes").click();
     await tick();
     assert.equal(writes.length, 2);
     assert.deepEqual(writes[1].params, { workspace: "A", scope: ref.scope, workflow_id: ref.workflow_id,
@@ -961,29 +1209,70 @@ test("retaining a conflicted edit takes only the updated physical revision and s
   }
 });
 
-test("archived and overridden versions remain reachable from the advanced filter", async () => {
-  for (const state of ["archived", "active"]) {
-    const { ui, env, list, panel, writes, get } = setup();
-    env.page = ({ scope }) => scope ? { workflows: [{ ...row, state, ...(state === "active" && { shadowed_by: "project" }) }],
-      truncated: false } : empty;
-    env.saved = () => ({ scope: ref.scope, revision, workflow: { ...graph(), state } });
+test("the physical filter exposes shadowed workflows, and an archive undo uses the new revision", async () => {
+  const { ui, env, list, directory, panel, writes } = setup();
+  const archived = "d".repeat(64);
+  env.page = () => ({ workflows: [{ ...row, shadowed_by: "project" }], truncated: false });
+  ui.open();
+  await tick();
+  assert.equal(list.querySelector(".stars-row"), undefined);
+  menuItems(directory.querySelector(".stars-tools").querySelector("button"))[2].click();
+  const owner = list.querySelector(".stars-row");
+  assert.ok(owner.getAttribute("aria-keyshortcuts").includes("Delete"));
+  owner.parentElement.onkeydown({ target: owner, key: "Delete", preventDefault() {} });
+  await tick();
+  assert.deepEqual(writes, [{ method: "workflow_archive", params: { workspace: "A", scope: ref.scope,
+    workflow_id: ref.workflow_id, expected_revision: revision } }]);
+  env.saved = () => ({ scope: ref.scope, revision: archived, workflow: { ...graph(), state: "archived" } });
+  panel.querySelector(".stars-feedback").querySelector("button").click();
+  await tick();
+  assert.deepEqual(writes[1], { method: "workflow_save", params: { workspace: "A", scope: ref.scope,
+    workflow_id: ref.workflow_id, expected_revision: archived, workflow: graph() } });
+});
+
+test("global archives restore without a project and never borrow a workspace", async () => {
+  const { ui, env, list, calls, writes } = setup("");
+  env.page = () => ({ workflows: [{ ...enabled, state: "archived" }], truncated: false });
+  env.saved = () => ({ scope: "global", revision, workflow: { ...graph(), state: "archived" } });
+  ui.open();
+  await tick();
+  list.querySelector(".stars-archive").open = true;
+  menuItems(list.querySelector(".context-trigger"))[0].click();
+  await tick();
+  assert.deepEqual(writes, [{ method: "workflow_save", params: { scope: "global", workflow_id: ref.workflow_id,
+    expected_revision: revision, workflow: graph() } }]);
+  assert.ok(calls.filter(call => call.method === "workflow_get").every(call => !("workspace" in call.params)));
+});
+
+test("permanent deletion requires confirmation and rechecks unfinished runs before dispatch", async () => {
+  for (const outcome of ["active", "checking", "cancel", "started", "delete"]) {
+    const { ui, env, list, writes } = setup("A");
+    env.page = () => ({ workflows: [enabled], truncated: false });
+    env.unfinished = outcome === "active" ? [receipt.tree_id] : [];
+    env.loadingRuns = outcome === "checking";
     ui.open();
     await tick();
-    get("workflows-tab-mine").click();
-    const filter = get("workflows-filter");
-    filter.value = ref.scope;
-    filter.onchange();
+    const actions = menuItems(list.querySelector(".context-trigger"));
+    const remove = actions.find(item => item.classList.contains("danger"));
+    if (outcome === "active" || outcome === "checking") {
+      assert.ok(remove.disabled && remove.getAttribute("aria-description"));
+      if (outcome === "active") {
+        actions.at(-1).click();
+        assert.deepEqual(env.followed, [receipt.tree_id]);
+      }
+      assert.deepEqual(writes, []);
+      continue;
+    }
+    remove.click();
     await tick();
-    list.querySelector("button").click();
+    const confirm = document.body.querySelector(".stars-confirm");
+    assert.ok(confirm.open && confirm.textContent.includes(revision.slice(0, 12)));
+    assert.deepEqual(writes, []);
+    if (outcome === "started") env.unfinished = [receipt.tree_id];
+    confirm.querySelector(outcome === "cancel" ? "button" : ".danger").click();
     await tick();
-    const action = state === "active" ? "Archive" : "Restore";
-    assert.equal(button(panel, "Use this chain →"), undefined);
-    button(panel, action + "…").click();
-    button(panel.querySelector("dialog"), "Confirm · " + action).click();
-    await tick();
-    assert.deepEqual(writes, [{ method: state === "active" ? "workflow_archive" : "workflow_save",
-      params: { workspace: "A", scope: ref.scope, workflow_id: ref.workflow_id, expected_revision: revision,
-        ...(state === "archived" && { workflow: graph() }) } }]);
+    assert.deepEqual(writes, outcome === "delete" ? [{ method: "workflow_delete", params: {
+      workspace: "A", scope: "global", workflow_id: ref.workflow_id, expected_revision: revision } }] : []);
   }
 });
 
@@ -991,13 +1280,12 @@ test("changing a blank draft's scope preserves fields, rechecks role winners and
   const { session, env, ui, panel, create, get } = setup("A", ["core", "workflows", "profiles"]);
   env.page = () => ({ workflows: [row], truncated: false });
   ui.open();
-  get("workflows-filter").value = "workspace";
-  get("workflows-filter").onchange();
-  create.click();
-  const dialog = panel.querySelector("dialog");
-  const choice = dialog.querySelectorAll("label").find(n => n.textContent.startsWith("Save in")).querySelector("select");
+  await tick();
+  menuItems(create)[0].click();
+  const dialog = panel.querySelector(".workflow-management");
+  const choice = dialog.querySelector(".workflow-title").querySelector("select");
   assert.equal(choice.value, "global");
-  const name = dialog.querySelector("textarea");
+  const name = dialog.querySelector(".workflow-rename");
   name.value = "Keep";
   name.oninput();
   choice.value = "project";
@@ -1007,7 +1295,10 @@ test("changing a blank draft's scope preserves fields, rechecks role winners and
   assert.match(dialog.querySelector("header").textContent, /Project/);
   const draft = createWorkflowDraft("global");
   assert.deepEqual(draft.graph.limits, { default_node_retries: 2, max_reworks_per_edge: 4, max_total_attempts: 128 });
-  const editor = createWorkflowGraphEditor(draft, session, () => true);
+  const editor = createWorkflowGraphEditor(draft, session, () => true, { edgeState() {} });
+  const attempts = editor.fields.querySelector(".workflow-settings").querySelectorAll("input").find(field => field.inputMode === "numeric");
+  assert.deepEqual([attempts.min, attempts.max, attempts.step, attempts.value], ["1", "1024", "1", "128"]);
+  assert.equal(attempts.getAttribute("list"), editor.fields.querySelector("datalist").id);
   dialog.append(editor.fields);
   Object.assign(draft.graph, graph());
   const first = Promise.withResolvers();
@@ -1031,6 +1322,7 @@ function blocked() {
   const ctx = setup();
   const { session, ack } = ctx;
   session.selectedTree = "d".repeat(32);
+  session.isArchived = () => false;
   const pending = { kind: "needs_decision", reason: "node_retries_exhausted", node_id: "planet",
     pending_id: "a".repeat(32), run_id: "e".repeat(32), actions: ["amend", "terminate"] };
   const view = { workspace: session.workspace, tree_id: session.selectedTree, instance_id: ack.instance_id,
@@ -1079,6 +1371,7 @@ test("retry shortcuts reject stale tickets, refresh conflicts and never resend u
     ctx.controls.shortcuts.querySelector("button").click();
     await tick();
     assert.equal(ctx.refreshed(), code === "workflow_decision_conflict" ? 1 : 0);
+    assert.equal(ctx.controls.updateBlockers().length, code === "run_unresolved" ? 1 : 0);
     assert.equal(ctx.controls.shortcuts.disabled, true);
     ctx.controls.shortcuts.querySelector("button").click();
     assert.equal(ctx.writes.length, 1);
@@ -1116,23 +1409,311 @@ test("recovery respects frozen rework limits, hard caps and allowed actions", ()
   assert.equal(recover().args, undefined);
 });
 
-test("a selected planet can raise limits without sending an empty input or model override", async t => {
-  const { controls, view, writes } = blocked();
-  view.state.remaining_attempts = 3;
+function amending(t) {
+  const context = blocked();
+  const { controls } = context;
+  document.body.append(controls.element);
   globalThis.HTMLSelectElement = class extends Element {};
   t.after(() => { delete globalThis.HTMLSelectElement; });
   document.createElement = tag => Object.assign(tag === "select" ? new HTMLSelectElement(tag) : new Element(tag),
     { validity: { badInput: false } });
-  button(controls.shortcuts, "Adjust parameters").click();
-  const field = text => controls.element.querySelectorAll("label").find(n => n.textContent.startsWith(text)).querySelector("select");
+  const form = controls.element.querySelector("fieldset");
+  const field = text => form.querySelectorAll("label").find(n => n.textContent.startsWith(text)).querySelector("select");
+  const editor = () => form.querySelector("textarea");
+  const adjust = () => button(controls.shortcuts, "Adjust parameters").click();
+  function select(node) {
+    const target = field("Next attempt");
+    target.value = node;
+    target.onchange();
+    form.onchange();
+  }
+  function type(text) {
+    editor().value = text;
+    editor().oninput();
+    form.oninput();
+  }
+  return { ...context, form, field, editor, adjust, select, type,
+    apply: () => button(form, "Apply changes and continue").click() };
+}
+
+test("a selected planet can raise limits without sending an empty input or model override", async t => {
+  const { view, writes, adjust, select, field, apply } = amending(t);
+  view.state.remaining_attempts = 3;
+  adjust();
   field("Planet retries").value = "3";
-  const target = field("Next attempt");
-  target.value = "planet";
-  target.onchange();
-  controls.element.querySelector("fieldset").onchange();
-  button(controls.element, "Apply changes and continue").click();
+  select("planet");
+  apply();
   await tick();
   assert.deepEqual(writes[0].params.args, { max_retries: { planet: 3 } });
+});
+
+test("next input follows the verified decision and node across projects, actions and physical head changes without choosing a decision", t => {
+  const { controls, view, session, form, field, adjust, select, type, editor, calls, sync } = amending(t);
+  const original = "  private planet\ntext  ";
+  const invalid = "星".repeat(43691);
+  adjust();
+  select("planet");
+  type(original);
+  select("star");
+  assert.equal(editor().value, "");
+  type(invalid);
+  assert.ok(button(form, "Apply changes and continue").disabled);
+  select("planet");
+  assert.equal(editor().value, original);
+  const stale = editor();
+  const action = field("Handle pending decision");
+  action.value = "terminate";
+  action.onchange();
+  form.onchange();
+  stale.value = "detached";
+  stale.oninput();
+  adjust();
+  assert.equal(editor().value, invalid);
+  field("Planet retries").value = "3";
+  const other = { ...view, tree_id: "f".repeat(32), workspace: "B" };
+  session.workspace = other.workspace;
+  session.selectedTree = other.tree_id;
+  controls.update(other, assert.fail);
+  adjust();
+  select("planet");
+  assert.equal(editor().value, "");
+  type("B only");
+  controls.update(undefined, assert.fail);
+  const blockers = controls.updateBlockers();
+  assert.equal(blockers.length, 2);
+  assert.ok(blockers.some(b => b.location.includes(view.tree_id) && b.location.includes("planet") && b.location.includes("star")));
+  assert.doesNotMatch(JSON.stringify(blockers), /private planet|星|B only/);
+  session.workspace = view.workspace;
+  session.selectedTree = view.tree_id;
+  const origin = new Element("button");
+  origin.focus();
+  view.head_seq = "54";
+  sync();
+  assert.equal(field("Handle pending decision").value, "");
+  assert.equal(editor(), undefined);
+  assert.match(controls.element.textContent, /Next input/);
+  adjust();
+  assert.equal(document.activeElement, origin);
+  assert.equal(field("Planet retries").value, "");
+  assert.equal(field("Next attempt").value, "star");
+  assert.equal(editor().value, invalid);
+  assert.ok(button(form, "Apply changes and continue").disabled);
+  type("");
+  select("planet");
+  assert.equal(editor().value, original);
+  type("");
+  sync();
+  adjust();
+  assert.equal(field("Next attempt").value, "");
+  assert.equal(controls.updateBlockers().length, 1);
+  session.isRemoved = tree => tree === other.tree_id;
+  controls.updateReceipt();
+  assert.deepEqual(controls.updateBlockers(), []);
+  assert.deepEqual(calls, []);
+});
+
+test("next input uses the indexed worktree owner even after a late alias registration and never recovers the chosen model", t => {
+  const { controls, view, session, form, adjust, select, type, editor, sync, calls } = amending(t);
+  const index = new ThreadSession(assert.fail, assert.fail);
+  session.directoryKey = path => index.directoryKey(path);
+  const alias = "E:\\Checkout", workspace = "D:\\Worktree";
+  const branch = { project_id: "a".repeat(64), worktree_id: "b".repeat(32), worktree_state: "active" };
+  index.rememberProject(alias, branch);
+  view.graph.profiles = [{ default_slot: true, ref: view.graph.nodes[1].profile_ref }];
+  session.workspace = view.workspace = alias;
+  sync();
+  adjust();
+  select("planet");
+  type("private branch");
+  const menu = form.querySelector(".model-menu");
+  menu.dispatchEvent(Object.assign(new Event("beforetoggle"), { newState: "open" }));
+  menu.showPopover();
+  const model = menu.querySelector("input");
+  model.value = "provider/other";
+  model.oninput();
+  button(menu, "Use manual entry").click();
+  assert.match(form.textContent, /provider\/other/);
+  controls.update(undefined, assert.fail);
+  session.workspace = view.workspace = workspace;
+  sync();
+  adjust();
+  select("planet");
+  assert.equal(editor().value, "");
+  index.indexWorkspace({ ...branch, workspace, workspace_key: "d".repeat(64) });
+  sync();
+  adjust();
+  assert.equal(editor().value, "private branch");
+  assert.doesNotMatch(form.textContent, /provider\/other/);
+  type("");
+  assert.deepEqual(controls.updateBlockers(), []);
+  assert.deepEqual(calls, []);
+});
+
+test("next input survives a permission gap and same-instance reconnect, and expires with the original decision or instance", t => {
+  const { controls, view, session, ack, adjust, select, type, editor, sync, calls } = amending(t);
+  adjust();
+  select("planet");
+  type("  \n ");
+  session.connection = { status: "disconnected" };
+  controls.update(undefined, assert.fail);
+  session.connection = { status: "connected", negotiated: { ...ack, capabilities: ["core"] } };
+  sync();
+  assert.equal(editor(), undefined);
+  assert.equal(controls.updateBlockers().length, 1);
+  session.connection = { status: "connected", negotiated: { ...ack } };
+  sync();
+  adjust();
+  assert.equal(editor().value, "  \n ");
+  for (const replacement of [
+    { state_seq: "51" },
+    { pending: { ...view.pending, pending_id: "1".repeat(32) } },
+    { pending: { ...view.pending, pending_id: "1".repeat(32), run_id: "2".repeat(32) } },
+  ]) {
+    type("private");
+    Object.assign(view, replacement);
+    sync();
+    assert.deepEqual(controls.updateBlockers(), []);
+    adjust();
+    select("planet");
+    assert.equal(editor().value, "");
+  }
+  type("consumed elsewhere");
+  controls.update({ ...view, state_seq: "52", pending: undefined }, assert.fail);
+  assert.deepEqual(controls.updateBlockers(), []);
+  view.state_seq = "53";
+  sync();
+  adjust();
+  select("planet");
+  type("original instance");
+  controls.update(undefined, assert.fail);
+  session.connection = { status: "connected", negotiated: { ...ack, instance_id: "5".repeat(32) } };
+  controls.updateReceipt();
+  assert.deepEqual(controls.updateBlockers(), []);
+  assert.deepEqual(calls, []);
+});
+
+test("a terminal summary releases only its own hidden next input and detaches an expired editor", t => {
+  const { controls, session, view, adjust, select, type, editor, calls } = amending(t);
+  adjust();
+  select("star");
+  type("original");
+  const other = { ...view, tree_id: "f".repeat(32), workspace: "B" };
+  session.workspace = other.workspace;
+  session.selectedTree = other.tree_id;
+  controls.update(other, assert.fail);
+  adjust();
+  select("planet");
+  type("other");
+  const field = editor();
+  controls.workflowFinished(view.tree_id);
+  assert.equal(editor(), field);
+  assert.equal(editor().value, "other");
+  assert.deepEqual(controls.updateBlockers().map(b => b.location), ["B · " + other.tree_id + " · planet"]);
+  controls.workflowFinished(other.tree_id);
+  field.value = "stale";
+  field.oninput();
+  assert.equal(editor(), undefined);
+  assert.deepEqual(controls.updateBlockers(), []);
+  assert.deepEqual(calls, []);
+});
+
+test("a terminal decision drops next input but keeps the in-flight and unknown receipt until verified", async t => {
+  const { controls, view, env, adjust, select, type, apply, writes } = amending(t);
+  const result = Promise.withResolvers();
+  env.decide = () => result.promise;
+  adjust();
+  select("planet");
+  type("private");
+  apply();
+  await tick();
+  controls.workflowFinished(view.tree_id);
+  const checkLock = () => assert.deepEqual(controls.updateBlockers().map(b => b.location), [view.workspace + " · " + view.tree_id]);
+  checkLock();
+  result.reject({ code: "run_unresolved", request_id: "a".repeat(32) });
+  await tick();
+  controls.workflowFinished(view.tree_id);
+  checkLock();
+  controls.update({ ...view, state_seq: "51", pending: undefined, state: { completed: true } }, assert.fail);
+  assert.match(controls.element.textContent, /Outcome unknown/);
+  assert.doesNotMatch(controls.element.textContent, /private/);
+  button(controls.element, "I verified the original request · Unlock").click();
+  assert.deepEqual(controls.updateBlockers(), []);
+  assert.equal(writes.length, 1);
+});
+
+test("a decision keeps only next input across non-send, refusal and verification, then clears all nodes on success", async t => {
+  const { controls, env, view, writes, form, adjust, select, type, editor, apply, sync, get } = amending(t);
+  const original = "  private planet\ntext  ";
+  adjust();
+  select("star");
+  type("not selected");
+  select("planet");
+  type(original);
+  env.prepare = () => { throw { code: "not_connected" }; };
+  apply();
+  await tick();
+  assert.deepEqual(writes, []);
+  assert.equal(editor().value, original);
+  delete env.prepare;
+  env.decide = request_id => { throw { code: "invalid_input", request_id }; };
+  apply();
+  await tick();
+  assert.equal(form.disabled, false);
+  sync();
+  adjust();
+  assert.equal(editor().value, original);
+  env.decide = request_id => { throw { code: "run_unresolved", request_id }; };
+  apply();
+  await tick();
+  assert.ok(form.disabled);
+  assert.doesNotMatch(get("interaction-receipts").textContent + JSON.stringify(controls.updateBlockers()), /private planet|not selected/);
+  controls.update(undefined, assert.fail);
+  let refreshed = 0;
+  controls.update({ ...view }, () => refreshed++);
+  assert.ok(form.disabled);
+  adjust();
+  assert.equal(editor(), undefined);
+  assert.equal(writes.length, 2);
+  button(controls.element, "I verified the original request · Unlock").click();
+  adjust();
+  assert.equal(editor().value, original);
+  delete env.decide;
+  apply();
+  await tick();
+  assert.equal(writes.length, 3);
+  for (const { params } of writes) assert.deepEqual(params.args, { node_id: "planet", input: original });
+  assert.equal(refreshed, 1);
+  assert.deepEqual(controls.updateBlockers(), []);
+  assert.ok(form.disabled);
+});
+
+test("an older decision graph or a late receipt cannot replace a newer input", async t => {
+  const { controls, env, view, form, adjust, select, type, editor, apply, writes } = amending(t);
+  const response = Promise.withResolvers();
+  env.decide = () => response.promise;
+  adjust();
+  select("planet");
+  type("original");
+  const stale = editor();
+  apply();
+  await tick();
+  const next = { ...view, state_seq: "51", pending: { ...view.pending, pending_id: "3".repeat(32) } };
+  controls.update(next, assert.fail);
+  assert.ok(form.disabled);
+  response.resolve(null);
+  await tick();
+  adjust();
+  select("planet");
+  assert.equal(editor().value, "");
+  type("newer");
+  stale.value = "obsolete";
+  stale.oninput();
+  controls.update(view, assert.fail);
+  assert.equal(editor().value, "newer");
+  controls.update({ ...next }, assert.fail);
+  adjust();
+  assert.equal(editor().value, "newer");
+  assert.equal(writes.length, 1);
 });
 
 test("workflow recovery only repeats reads, up to three reconnects and two gap rebuilds", async () => {
@@ -1160,4 +1741,458 @@ test("workflow recovery only repeats reads, up to three reconnects and two gap r
   assert.equal(failure, code);
   assert.deepEqual(calls, Array(3).fill("workflow_view"));
   stream.close();
+});
+
+function memoryStore(ctx) {
+  const data = new Map();
+  const before = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  ctx.after(() => {
+    if (before) Object.defineProperty(globalThis, "localStorage", before);
+    else delete globalThis.localStorage;
+  });
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+    get length() { return data.size; }, key: i => [...data.keys()][i],
+    getItem: key => data.get(key) ?? null,
+    setItem: (key, value) => data.set(key, value), removeItem: key => data.delete(key),
+  } });
+  return data;
+}
+
+test("a single-use launch ticket is recorded before dispatch and survives a restart without replay or automatic follow", async ctx => {
+  const data = memoryStore(ctx);
+  const { session, starts, env, writes, calls, ack, run } = await overview(project, readRun);
+  const form = await run();
+  task("Original task");
+  const draft = starts.direct.draftFor(project, globalRef);
+  const ticket = { method: "workflow_start", request_id: "c".repeat(32), origin_instance: ack.instance_id };
+  let atDispatch;
+  env.submit = () => {
+    atDispatch = [...data.values()].map(value => JSON.parse(value)).find(item => item.receipt);
+    throw Error("lost");
+  };
+  button(form, start).click();
+  await tick();
+  assert.deepEqual(atDispatch.receipt, ticket);
+  assert.equal(atDispatch.receiptGeneration, atDispatch.generation);
+  assert.equal(starts.direct.locked(draft), true);
+  assert.equal(writes.length, 1);
+  const prior = calls.length;
+  const fresh = await source("workflow-start", 'export { editConnection, checkpoint } from "./edit-queue";');
+  session.connection = { status: "connected", negotiated: { ...ack, instance_id: "e".repeat(32) } };
+  fresh.editConnection("persistent");
+  const restarted = fresh.createWorkflowStart(session, assert.fail);
+  restarted.update();
+  assert.equal(restarted.records.hidden, false);
+  assert.equal(calls.length, prior);
+  assert.equal(restarted.direct.draftFor(project, { ...globalRef, revision: "2".repeat(64) }).input, "");
+  assert.equal(restarted.direct.draftFor("D:/B", globalRef).input, "");
+  const original = restarted.direct.draftFor(project, globalRef);
+  assert.equal(original.input, "Original task");
+  assert.ok(restarted.direct.locked(original));
+  env.receipt = value => ({ state: "done", reply: JSON.stringify({ kind: "result", request_id: value.request_id, value: receipt }) });
+  restarted.records.click();
+  button(dialog(), "Check original receipt").click();
+  await tick();
+  assert.deepEqual(calls.slice(prior), [{ method: "get_command_receipt", params: ticket }]);
+  assert.equal(original.input, "");
+  assert.equal(original.receipts[0].tree_id, receipt.tree_id);
+  assert.equal(original.receipts[0].request_id, ticket.request_id);
+  assert.equal(fresh.checkpoint().blockers.length, 0);
+  assert.deepEqual(env.followed, []);
+  assert.equal(writes.length, 1);
+});
+
+test("a launch cancelled during reservation has no receipt and cannot be confused with a lost dispatch", async () => {
+  const { starts, env, writes, run, session } = await overview(project, readRun);
+  const form = await run();
+  task("Do not dispatch");
+  env.prepare = () => { session.generation++; return "c".repeat(32); };
+  button(form, start).click();
+  await tick();
+  const draft = starts.direct.draftFor(project, globalRef);
+  assert.equal(draft.failure.code, "write_not_submitted");
+  assert.equal(draft.local.read().receipt, undefined);
+  assert.equal(draft.input, "Do not dispatch");
+  assert.equal(starts.direct.locked(draft), false);
+  assert.equal(writes.length, 0);
+});
+
+test("Settings and launch history discard the same input, model and seed without erasing receipts or another project", async ctx => {
+  memoryStore(ctx);
+  editConnection("persistent");
+  const { starts, writes, run, ack } = await overview(project);
+  await run();
+  const draft = starts.direct.draftFor(project, globalRef);
+  const other = starts.direct.draftFor("D:/Other", globalRef);
+  draft.receipts.push({ ...receipt, request_id: "c".repeat(32), workspace: project, conditions: [] });
+  for (const fromSettings of [true, false]) {
+    const field = task("Discard me");
+    draft.mainModel = { model: "a/other", driver: "native" };
+    draft.attachment = { instance: ack.instance_id, file: new File(["x"], "seed.png", { type: "image/png" }) };
+    starts.direct.changed(draft);
+    const [discard] = retainedEdits().filter(item => item.location.includes(project));
+    other.input = "Keep me";
+    starts.direct.changed(other);
+    assert.equal(starts.updateBlockers().length, 1);
+    if (fromSettings) assert.equal(discard.discard(), true);
+    else {
+      starts.records.click();
+      button(dialog(), "Discard this draft").click();
+      assert.match(dialog().textContent, new RegExp(receipt.tree_id));
+      dialog().close();
+    }
+    assert.equal(draft.mainModel, undefined);
+    assert.equal(draft.attachment, undefined);
+    assert.equal(draft.input, "");
+    assert.equal(field.value, "");
+    assert.equal(draft.receipts.length, 1);
+    assert.equal(draft.local.read(), undefined);
+    assert.equal(other.input, "Keep me");
+    assert.deepEqual(starts.updateBlockers(), []);
+    assert.equal(checkpoint().blockers.length, 1);
+  }
+  assert.equal(retainedEdits()[0].discard(), true);
+  assert.equal(checkpoint().blockers.length, 0);
+  assert.deepEqual(writes, []);
+});
+
+test("a stale Settings discard cannot remove a reserved, unresolved or newer launch", async ctx => {
+  memoryStore(ctx);
+  editConnection("persistent");
+  const { starts, env, run, writes } = await overview(project);
+  const form = await run();
+  task("Original");
+  const stale = retainedEdits()[0];
+  task("Latest");
+  assert.equal(stale.discard(), false);
+  const before = retainedEdits()[0];
+  const pending = Promise.withResolvers();
+  env.prepare = () => pending.promise;
+  env.submit = () => { throw Error("lost"); };
+  button(form, start).click();
+  await tick();
+  const draft = starts.direct.draftFor(project, globalRef);
+  assert.ok(draft.pending);
+  assert.equal(draft.local.read().receipt, undefined);
+  assert.equal(before.discard(), false);
+  assert.equal(retainedEdits()[0].locked, true);
+  pending.resolve("c".repeat(32));
+  await tick();
+  assert.equal(retainedEdits()[0].discard(), false);
+  assert.equal(draft.input, "Latest");
+  assert.equal(draft.local.read().receipt.request_id, "c".repeat(32));
+  assert.equal(writes.length, 1);
+  const reply = Promise.withResolvers();
+  env.receipt = () => reply.promise;
+  starts.records.click();
+  button(dialog(), "Check original receipt").click();
+  await tick();
+  assert.equal(retainedEdits()[0].discard(), false);
+  draft.input = "Newer shared input";
+  draft.edit++;
+  starts.direct.changed(draft);
+  reply.resolve({ state: "done", reply: JSON.stringify({ kind: "result", request_id: "c".repeat(32), value: receipt }) });
+  await tick();
+  assert.equal(draft.input, "Newer shared input");
+  assert.equal(draft.local.read().raw.input, "Newer shared input");
+  assert.equal(draft.local.read().receipt, undefined);
+  assert.equal(draft.receipts.length, 1);
+  assert.equal(before.discard(), false);
+  assert.equal(retainedEdits()[0].discard(), true);
+  assert.equal(draft.receipts[0].tree_id, receipt.tree_id);
+  assert.equal(writes.length, 1);
+});
+
+test("clearing input internally keeps the seed, while an explicit Settings discard also clears the live picker", async ctx => {
+  const data = memoryStore(ctx);
+  editConnection("persistent");
+  const { starts, env, ack, run, writes } = await overview(project, [...readRun, "media"]);
+  const saved = env.saved();
+  saved.workflow.nodes[0].outputs = [{ port_id: "picture", modality: "image", type_id: "seed" }];
+  env.saved = () => saved;
+  const draft = starts.direct.draftFor(project, globalRef);
+  draft.attachment = { instance: ack.instance_id, file: new File(["x"], "private.png", { type: "image/png" }) };
+  const form = await run();
+  task("Inspect");
+  assert.ok(form.querySelector(".image-remove"));
+  task("");
+  assert.equal(retainedEdits().length, 0);
+  assert.equal(draft.attachment.file.name, "private.png");
+  assert.equal(starts.updateBlockers().length, 1);
+  task("Inspect again");
+  assert.ok(![...data.values()].some(value => value.includes("private.png")));
+  assert.equal(retainedEdits()[0].discard(), true);
+  assert.equal(form.querySelector(".image-remove"), undefined);
+  assert.equal(draft.attachment, undefined);
+  assert.deepEqual(starts.updateBlockers(), []);
+  assert.equal(checkpoint().blockers.length, 0);
+  assert.deepEqual(writes, []);
+});
+
+test("a completed delete with a recreated object is a conflict, not an unresolved ticket", async ctx => {
+  memoryStore(ctx);
+  const { ui, env, list, writes, panel } = setup(project);
+  env.page = () => ({ workflows: [enabled], truncated: false });
+  env.reply = () => {
+    env.applied = { ...env.applied, revision: "e".repeat(64), workflow: graph() };
+    throw Error("lost");
+  };
+  ui.open();
+  await tick();
+  menuItems(list.querySelector(".context-trigger")).find(item => item.classList.contains("danger")).click();
+  await tick();
+  document.body.querySelector(".stars-confirm").querySelector(".danger").click();
+  await tick();
+  const bar = panel.querySelector(".stars-feedback");
+  env.receipt = ({ request_id }) => ({ state: "done", reply: JSON.stringify({ kind: "result", request_id,
+    value: { workflow_write: { scope: "global", workflow_id: globalRef.workflow_id, revision: "absent" } } }) });
+  button(bar, "Check original receipt").click();
+  await tick();
+  assert.match(bar.textContent, /original request completed/i);
+  assert.equal(retainedEdits()[0].locked, false);
+  assert.equal(retainedEdits()[0].discard(), true);
+  assert.deepEqual(writes.map(item => item.method), ["workflow_delete"]);
+});
+
+test("Chinese port type search cannot flush a restored chain without a graph edit", async ctx => {
+  const data = memoryStore(ctx);
+  async function open() {
+    const setupWindow = setup(project);
+    const { ui, env, list, panel } = setupWindow;
+    env.page = () => ({ workflows: [enabled], truncated: false });
+    const workflow = graph();
+    workflow.nodes[0].outputs = [{ port_id: "output", type_id: "report", modality: "text" }];
+    env.saved = () => ({ scope: "global", revision, workflow });
+    ui.open();
+    await tick();
+    menuItems(list.querySelector(".context-trigger")).find(item => item.textContent === "Edit").click();
+    await tick();
+    return { ...setupWindow, editor: panel.querySelector(".workflow-management") };
+  }
+  const first = await open();
+  first.editor.querySelector(".workflow-name").click();
+  const name = first.editor.querySelector(".workflow-rename");
+  first.editor.dispatchEvent(new Event("compositionstart"));
+  name.value = "保留的改动";
+  name.oninput();
+  await freshWindow();
+  const { editor, writes } = await open();
+  const previous = [...data];
+  assert.match(editor.querySelector(".workflow-name").textContent, /保留的改动/);
+  editor.querySelector(".workflow-card").click();
+  const menu = editor.querySelector(".workflow-port-type").querySelector(".choice-menu");
+  menu.showPopover();
+  const search = menu.querySelector("input");
+  editor.dispatchEvent(new Event("compositionstart"));
+  search.value = "报告";
+  search.oninput();
+  editor.dispatchEvent(new Event("compositionend"));
+  menu.hidePopover();
+  editor.dispatchEvent(new Event("focusout"));
+  await tick();
+  assert.deepEqual(writes, []);
+  assert.deepEqual([...data], previous);
+});
+
+test("a copied chain has independent editable identity before creation and after retaining a later conflict", async ctx => {
+  const data = memoryStore(ctx);
+  const { ui, panel, env, list, writes } = setup(project);
+  const sourceID = "z".repeat(59) + " copy";
+  env.page = () => ({ workflows: [{ ...enabled, workflow_id: sourceID, display_name: "Sample" },
+    { ...enabled, workflow_id: "z".repeat(57) + " copy 2", display_name: "Sample copy 2" }]
+    .sort((a, b) => a.workflow_id < b.workflow_id ? -1 : 1), truncated: false });
+  env.saved = params => {
+    if (params.workflow_id !== sourceID) throw { code: "not_found" };
+    return { scope: "global", revision, workflow: { ...graph(), workflow_id: sourceID, display_name: "Sample", workflow_preset: "quick" } };
+  };
+  ui.open();
+  await tick();
+  const duplicate = () => {
+    const menu = list.querySelectorAll(".context-trigger").at(-1);
+    menuItems(menu).find(item => item.textContent === "Duplicate chain").click();
+  };
+  duplicate();
+  await tick();
+  const editor = panel.querySelector(".workflow-management");
+  const id = editor.querySelector(".workflow-settings").querySelector("input");
+  assert.equal(id.value, "z".repeat(57) + " copy 3");
+  assert.equal(id.readOnly, false);
+  const name = editor.querySelector(".workflow-rename");
+  assert.equal(name.value, "Sample copy 3");
+  id.value = sourceID;
+  id.oninput();
+  button(editor, "Create chain").click();
+  await tick();
+  assert.equal(writes.length, 0);
+  assert.match(editor.textContent, /different chain ID/);
+  id.value = "new-copy";
+  id.oninput();
+  name.value = "Separate";
+  name.oninput();
+  name.onblur();
+  await tick();
+  assert.equal(writes.length, 0);
+  const create = button(editor, "Create chain");
+  create.click();
+  create.click();
+  await tick();
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].params.expected_revision, "absent");
+  assert.equal(writes[0].params.workflow_id, "new-copy");
+  assert.equal(writes[0].params.workflow.display_name, "Separate");
+  assert.equal(writes[0].params.workflow.workflow_preset, undefined);
+  assert.equal(id.readOnly, true);
+  const current = "e".repeat(64);
+  env.reply = () => {
+    env.applied = { ...env.applied, revision: current, workflow: { ...env.applied.workflow, display_name: "External" } };
+    throw Error("lost");
+  };
+  editor.querySelector(".workflow-name").click();
+  name.value = "My second edit";
+  name.oninput();
+  name.onblur();
+  await tick();
+  assert.equal(writes.length, 2);
+  env.receipt = ({ request_id }) => ({ state: "done", reply: JSON.stringify({ kind: "result", request_id,
+    value: { workflow_write: { scope: "global", workflow_id: "new-copy", revision: "d".repeat(64), state: "active" } } }) });
+  button(editor, "Check original receipt").click();
+  await tick();
+  assert.equal(button(editor, "Check original receipt"), undefined);
+  button(editor, "Reload original target").click();
+  await tick();
+  assert.match(editor.textContent, /External/);
+  button(editor, "Keep draft and edit this version").click();
+  await tick();
+  assert.equal(writes.length, 2);
+  const [[key, value]] = [...data].filter(([key]) => key.startsWith("starscode.edit."));
+  assert.deepEqual(JSON.parse(key.slice("starscode.edit.v1.".length)), [true, project, "global", "workflow", "new-copy", ""]);
+  assert.equal(JSON.parse(value).base, current);
+  assert.equal(JSON.parse(value).safe.graph.display_name, name.value);
+  delete env.reply;
+  editor.querySelector(".workflow-name").click();
+  name.value = "Third edit";
+  name.oninput();
+  name.onblur();
+  await tick();
+  assert.equal(writes[2].params.workflow_id, "new-copy");
+  assert.equal(writes[2].params.expected_revision, current);
+});
+
+test("multiple missing F2 saves have independent receipt checks after a restart with no catalog rows", async ctx => {
+  memoryStore(ctx);
+  const first = setup(project);
+  const ids = [globalRef.workflow_id, "second"];
+  first.env.page = () => ({ workflows: ids.map(workflow_id => ({ ...enabled, workflow_id })), truncated: false });
+  first.env.saved = ({ workflow_id }) => ({ scope: "global", revision, workflow: { ...graph(), workflow_id } });
+  first.env.prepare = () => (first.writes.length ? "d" : "c").repeat(32);
+  first.env.reply = () => null;
+  first.ui.open();
+  await tick();
+  for (const row of first.list.querySelectorAll(".stars-row")) {
+    row.parentElement.onkeydown({ key: "F2", target: row, preventDefault() {} });
+    const field = first.list.querySelector(".stars-rename");
+    field.value = "Keep the new name";
+    field.oninput({ isComposing: false });
+    field.onblur();
+    await tick();
+  }
+  assert.equal(first.writes.length, 2);
+  await freshWindow();
+  editConnection("persistent");
+  const current = setup(project);
+  current.env.saved = () => { throw { code: "not_found" }; };
+  current.env.receipt = ({ request_id }) => {
+    const workflow_id = first.writes[Number(request_id.startsWith("d"))].params.workflow_id;
+    return { state: "done", reply: JSON.stringify({ kind: "result", request_id,
+      value: { workflow_write: { scope: "global", workflow_id, state: "active", revision: "d".repeat(64) } } }) };
+  };
+  current.ui.open();
+  await tick();
+  const bar = current.panel.querySelector(".stars-feedback");
+  assert.equal(current.list.querySelector(".stars-row"), undefined);
+  assert.ok(!current.calls.some(call => call.method === "get_command_receipt"));
+  button(bar, "Next receipt").click();
+  button(bar, "Check original receipt").click();
+  await tick();
+  assert.equal(retainedEdits().filter(item => item.locked).length, 1);
+  button(bar, "Check original receipt").click();
+  await tick();
+  assert.match(bar.textContent, /original request completed/i);
+  assert.deepEqual(current.calls.filter(row => row.method === "workflow_get").map(row => row.params),
+    first.writes.toReversed().map(({ params: { workflow_id } }) => ({ workspace: project, scope: "global", workflow_id })));
+  assert.equal(retainedEdits().filter(item => !item.locked && !item.ticket).length, 2);
+  assert.equal(current.writes.length, 0);
+});
+
+test("directory F2 retains invalid composition and only autosaves the corrected physical declaration", async () => {
+  const { ui, list, env, writes } = setup(project);
+  env.page = () => ({ workflows: [{ ...enabled }], truncated: false });
+  env.saved = () => ({ scope: "global", revision, workflow: graph() });
+  ui.open();
+  await tick();
+  const rename = () => {
+    const target = list.querySelector(".stars-row");
+    target.parentElement.onkeydown({ key: "F2", target, preventDefault() {} });
+    return list.querySelector(".stars-rename");
+  };
+  const field = rename();
+  field.dispatchEvent(new Event("compositionstart"));
+  field.value = "  ";
+  field.oninput({ isComposing: true });
+  field.onblur();
+  await tick();
+  assert.equal(writes.length, 0);
+  const restored = rename();
+  assert.equal(restored.value, "  ");
+  restored.value = "New title";
+  restored.oninput({ isComposing: false });
+  restored.onblur();
+  await tick();
+  assert.deepEqual(writes, [{ method: "workflow_save", params: { workspace: project, scope: "global",
+    workflow_id: ref.workflow_id, expected_revision: revision, workflow: { ...graph(), display_name: "New title" } } }]);
+});
+
+test("invalid budget text and an unfinished edge survive restart without publishing a partial graph", async ctx => {
+  const data = memoryStore(ctx);
+  async function open() {
+    const env = setup(project);
+    env.env.page = () => ({ workflows: [enabled], truncated: false });
+    env.env.saved = () => ({ scope: "global", revision, workflow: graph() });
+    env.ui.open();
+    await tick();
+    menuItems(env.list.querySelector(".context-trigger")).find(item => item.textContent === "Edit").click();
+    await tick();
+    const editor = env.panel.querySelector(".workflow-management");
+    const total = editor.querySelector(".workflow-settings").querySelectorAll("input").find(field => field.inputMode === "numeric");
+    return { ...env, editor, total };
+  }
+  const first = await open();
+  first.total.value = "1e-";
+  first.total.oninput();
+  button(first.editor, "Connect").click();
+  const pending = first.editor.querySelector(".workflow-link-form").querySelector("input");
+  pending.value = "My unfinished edge";
+  pending.oninput();
+  first.editor.querySelector(".workflow-inspector-header").querySelector("button").click();
+  assert.ok(button(first.editor, "Resume edge"));
+  first.editor.dispatchEvent(new Event("focusout"));
+  await tick();
+  assert.deepEqual(first.writes, []);
+  assert.ok([...data.values()].some(value => value.includes("My unfinished edge") && value.includes("1e-")));
+  await freshWindow();
+  const second = await open();
+  assert.equal(second.total.value, "1e-");
+  button(second.editor, "Resume edge").click();
+  assert.equal(second.editor.querySelector(".workflow-link-form").querySelector("input").value, "My unfinished edge");
+  button(second.editor, "Cancel addition").click();
+  await tick();
+  assert.equal(second.writes.length, 0);
+  assert.match(second.editor.textContent, /1 to 1,024/);
+  second.total.value = "129";
+  second.total.oninput();
+  second.editor.dispatchEvent(new Event("focusout"));
+  await tick();
+  assert.equal(second.writes.length, 1);
+  assert.equal(second.writes[0].params.workflow.limits.max_total_attempts, 129);
+  assert.deepEqual(second.writes[0].params.workflow.edges, graph().edges);
 });

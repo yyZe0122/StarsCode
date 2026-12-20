@@ -1,32 +1,24 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
-import { build } from "vite";
+import { source, productionOutput, markup, menuItems } from "./test-bundle.mjs";
 
-// Bundle the same controllers together so the sidebar, stream and actions share one session.
-const entry = fileURLToPath(new URL("../src/inspector.ts", import.meta.url));
-const bundle = await build({ root: fileURLToPath(new URL("..", import.meta.url)),
-  configFile: false, envDir: false, publicDir: false, logLevel: "silent",
-  plugins: [{ name: "test-entry", transform(code, id) {
-    if (id === entry.replaceAll("\\", "/")) return code + "\n" + [
-      'export { ThreadSession } from "./session";',
-      'export { createNavigation } from "./navigation";',
-      'export { createSessionActions } from "./session-actions";',
-      'export { createWorkspaceStatus } from "./workspace-status";',
-      'export { createWorkspacePicker } from "./workspace-picker";',
-      'export { createWorkflowProgress } from "./workflow-progress";',
-      'export { createMCPSettings } from "./mcp-settings";',
-      'export { createHttpModels } from "./provider-inspection";',
-      'export { httpCredentialsReady } from "./discovery-cache";',
-      'export { validMainConnection, supportsMethod } from "./protocol-helpers";',
-      'export { capabilityGroups } from "./types";',
-    ].join("\n");
-  } }],
-  build: { write: false, minify: false, lib: { entry, formats: ["es"] } } });
-const chunk = [bundle].flat()[0].output.find(item => item.isEntry);
-const source = "data:text/javascript;base64," + Buffer.from(chunk.code).toString("base64");
-const html = await readFile(new URL("../index.html", import.meta.url), "utf8");
+// Keep controllers that share session state in one module instance.
+const controllers = [
+  'export { ThreadSession } from "./session";',
+  'export { createNavigation } from "./navigation";',
+  'export { createCommandPalette } from "./command-palette";',
+  'export { createSessionActions } from "./session-actions";',
+  'export { createWorkspaceStatus } from "./workspace-status";',
+  'export { createWorkspacePicker } from "./workspace-picker";',
+  'export { createWorkflowProgress } from "./workflow-progress";',
+  'export { createWorkflowRuns } from "./workflow-runs";',
+  'export { createMCPSettings } from "./mcp-settings";',
+  'export { createHttpModels } from "./provider-inspection";',
+  'export { httpCredentialsReady, inspectionSlot } from "./discovery-cache";',
+  'export { createSessionQuota, mountQuotas } from "./official-quotas";',
+  'export { validMainConnection, supportsMethod } from "./protocol-helpers";',
+  'export { capabilityGroups } from "./types";',
+].join("\n");
 const settle = () => new Promise(resolve => setImmediate(resolve));
 const workspace = "C:\\project", tree_id = "1".repeat(32), run_id = "2".repeat(32), instance_id = "a".repeat(32);
 const at = "2026-01-01T00:00:00Z";
@@ -45,6 +37,8 @@ class Element {
   get firstElementChild() { return this.children[0]; }
   get nextElementSibling() { return this.parentElement.children[this.parentElement.children.indexOf(this) + 1]; }
   get selectedIndex() { return this.children.findIndex(option => option.value === this.value); }
+  get options() { return this.children; }
+  get validity() { return { badInput: false }; }
   get textContent() { return this.children.map(n => n.textContent ?? n).join(""); }
   set textContent(text) { this.replaceChildren(...(text ? [text] : [])); }
   classList = {
@@ -57,14 +51,17 @@ class Element {
   getAttribute(key) { return this.attributes[key]; }
   removeAttribute(key) { delete this.attributes[key]; }
   hasAttribute(key) { return key in this.attributes; }
-  getBoundingClientRect() { return { top: 0, bottom: 100 }; }
+  getBoundingClientRect() { return { top: 0, bottom: 100, left: 0, right: 100, width: 100, height: 100 }; }
   getClientRects() { return this.hidden ? [] : [{}]; }
   setCustomValidity(message) { this.validationMessage = message; }
   focus() { document.activeElement = this; }
+  select() { this.focus(); }
+  show() { this.open = true; }
+  scrollIntoView() {}
   addEventListener(name, listener) { this.events[name] = listener; }
   click() {
     if (this.disabled) return;
-    const event = { target: this, detail: 1 };
+    const event = { target: this, detail: 1, preventDefault() {} };
     for (let node = this; node; node = node.parentElement) {
       node.onclick?.(event);
       node.events.click?.(event);
@@ -72,13 +69,18 @@ class Element {
   }
   showModal() { this.open = true; }
   showPopover() { this.onbeforetoggle?.({ newState: "open" }); this.open = true; }
-  hidePopover() { this.open = false; }
+  hidePopover() { this.open = false; this.onbeforetoggle?.({ newState: "closed" }); }
   close() { this.open = false; this.onclose?.(); }
   contains(node) { return !!node && (node === this || this.contains(node.parentElement)); }
   matches(key) {
+    if (key.includes(", ")) return key.split(", ").some(selector => this.matches(selector));
+    if (key === "[hidden]") return this.hidden;
+    if (key === "[inert]") return !!this.inert;
+    if (key === "button:enabled") return this.tag === "button" && !this.disabled;
     if (key === "*") return true;
     if (key === ".session-quick button") return this.tag === "button" && this.parentElement.matches(".session-quick");
     if (key === "dialog:modal") return this.tag === "dialog" && this.open;
+    if (key === "dialog:modal:not(#settings-panel)") return this.matches("dialog:modal") && this.id !== "settings-panel";
     if (key === ":popover-open") return this.open;
     if (key === ":disabled") return this.disabled;
     return key.startsWith(".") ? this.classList.contains(key.slice(1)) : key.startsWith("#") ? this.id === key.slice(1) : this.tag === key;
@@ -140,15 +142,18 @@ function environment(ctx, capabilities, language) {
   };
   const globals = {
     Element, HTMLElement: Element, HTMLButtonElement: Element, isTauri: true,
+    HTMLSelectElement: class { static [Symbol.hasInstance](node) { return node.tag === "select"; } },
     Option: class extends Element { constructor(text, value) { super("option"); this.textContent = text; this.value = value; } },
-    MutationObserver: class { observe() {} }, matchMedia: () => ({ matches: true }),
-    document: { body, getElementById: get, createElement: tag => new Element(tag),
+    innerWidth: 1280, innerHeight: 720, MouseEvent: class extends Event {},
+    MutationObserver: class { observe() {} disconnect() {} }, ResizeObserver: class { observe() {} disconnect() {} },
+    matchMedia: () => ({ matches: true }),
+    document: { body, addEventListener() {}, removeEventListener() {}, getElementById: get, createElement: tag => new Element(tag),
       createElementNS: (_, tag) => new Element(tag), createDocumentFragment: () => new Element("fragment"),
       querySelector: key => key === "main" ? main : key === "#compose-stage > .composer" ? get("compose-stage").querySelector(".composer")
         : key.startsWith("#") ? get(key.slice(1)) : body.querySelector(key),
       querySelectorAll: key => body.querySelectorAll(key) },
-    window: { __STARSCODE_SYSTEM_LANGUAGE__: language, setTimeout(fn) { timers.add(fn); return fn; },
-      setInterval(fn) { timers.add(fn); return fn; }, clearInterval(fn) { timers.delete(fn); },
+    window: { addEventListener() {}, removeEventListener() {}, getSelection() {}, __STARSCODE_SYSTEM_LANGUAGE__: language, setTimeout(fn) { timers.add(fn); return fn; },
+      clearTimeout(fn) { timers.delete(fn); }, setInterval(fn) { timers.add(fn); return fn; }, clearInterval(fn) { timers.delete(fn); },
       __TAURI_INTERNALS__: { transformCallback: () => ++instance, async invoke(method, args) {
         const data = args.__TAURI_TO_IPC_KEY__?.() ?? args;
         if (data.prepare) return (++instance).toString(16).padStart(32, "0");
@@ -164,7 +169,7 @@ function environment(ctx, capabilities, language) {
 
 async function setup(ctx, capabilities = ["core"], language = "zh") {
   const env = environment(ctx, capabilities, language);
-  const ui = await import(source + "#" + ++instance);
+  const ui = await source("inspector", controllers);
   const session = new ui.ThreadSession(event => env.handlers.render?.(event), () => {});
   await session.connect();
   await settle(); // Let the initial project index finish before choosing a workspace.
@@ -173,26 +178,489 @@ async function setup(ctx, capabilities = ["core"], language = "zh") {
 }
 
 function sidebarMarkup({ get, body }) {
-  const scroll = new Element("div", "nav-scroll");
+  const scroll = get("project-tree", "div");
+  scroll.className = "nav-scroll";
   body.append(scroll);
-  scroll.append(get("project-children"), get("projects"));
-  get("project-children").append(get("sessions"));
-  for (const [section, list, more] of [["sessions", "roots", "session-more"], ["projects", "project-list", "project-more"]]) {
-    get(more, "button").className = "more";
-    get(section).append(new Element("p"), get(list, "ul"), get(more));
-  }
+  const tools = get("current-project-actions", "div");
+  tools.className = "project-actions";
+  tools.append(get("open-editor", "button"), get("create-worktree", "button"), get("new-thread", "button"));
+  scroll.before(get("session-search", "input"), get("session-search-info", "p"));
+  scroll.append(tools, get("project-info", "p"), get("project-list", "ul"), get("project-more", "button"));
   get("compose-stage").append(new Element("form", "composer"));
 }
 
 function sidebar(env) {
   const { ui, session, handlers } = env;
   sidebarMarkup(env);
-  const nav = ui.createNavigation(session, () => {}, () => {}, id => session.openTree(id));
   const actions = ui.createSessionActions(session);
-  handlers.render = () => { nav.render(); actions(); };
+  const materials = new Element("button");
+  materials.hidden = true;
+  actions.addSharedContext(materials);
+  const nav = ui.createNavigation(session, path => session.openWorkspace(path), path => session.openWorkspace(path),
+    (id, { workspace: path }) => path === session.workspace ? session.openTree(id) : session.openWorkspace(path, id), actions.bindRow, assert.fail);
+  handlers.render = () => { nav.render(false); actions(); };
   handlers.render();
   return actions;
 }
+
+const otherWorkspace = "D:\\source\\project";
+const branchPath = "D:\\checkouts\\topic";
+const otherTree = "3".repeat(32);
+const branchTree = "4".repeat(32);
+const starsTree = "5".repeat(32);
+const directory = (workspace, key, extra = {}) => ({
+  workspace, workspace_key: key.repeat(64), project_id: key.repeat(64), project_root: workspace,
+  tree_count: 6, updated_at: at, ...extra,
+});
+const firstProject = directory(workspace, "1");
+const secondProject = directory(otherWorkspace, "2", { branch: "main" });
+const branchProject = directory(branchPath, "3", {
+  project_id: secondProject.project_id, project_root: otherWorkspace, branch: "topic", worktree_id: "a".repeat(32), worktree_state: "active",
+});
+const otherRow = { ...row, tree_id: otherTree, title: "Research" };
+const branchRow = { ...row, tree_id: branchTree, title: "Topic note", pinned_at: at };
+const workflowRow = { ...secondProject, tree_id: starsTree, head_seq: "18", title: "Review", workflow_name: "Review flow", status: "completed" };
+const index = (...workspaces) => ({ workspaces, truncated: false });
+const page = (...sessions) => ({ sessions, truncated: false });
+const findProject = (env, path) => env.get("project-list").querySelectorAll(".project-row").find(button => button.value === path);
+const findChat = (env, id) => env.get("project-list").querySelectorAll(".session-row").find(button => button.value === id);
+
+test("independent project expansion, paged worktrees, loaded-only search and direct cross-directory open", async ctx => {
+  const env = await setup(ctx);
+  const { session, handlers, get, requests } = env;
+  const pending = Promise.withResolvers();
+  handlers.list_workspaces = ({ after_key }) => after_key ? index(branchProject)
+    : { workspaces: [firstProject, secondProject], truncated: true, next_after_key: secondProject.workspace_key };
+  handlers.list_sessions = params => params.workspace === workspace ? page(row)
+    : params.workspace === otherWorkspace ? pending.promise : page(branchRow);
+  await session.loadProjects();
+  await session.loadSessions();
+  await session.openTree(tree_id);
+  const generation = session.generation;
+  const original = session.sessions;
+  sidebar(env);
+  assert.equal(get("project-list").querySelectorAll(".project-row").length, 2);
+  assert.equal(findProject(env, otherWorkspace).querySelector(".nav-name").textContent, otherWorkspace);
+  findProject(env, otherWorkspace).click();
+  await settle();
+  assert.equal(session.sessionsFor(otherWorkspace).busy, true);
+  get("project-more").click();
+  await settle();
+  assert.equal(get("project-list").querySelectorAll(".project-row").length, 2);
+  assert.equal(findChat(env, branchTree).getAttribute("aria-current"), "false");
+  pending.resolve(page(otherRow, { ...row, tree_id: starsTree, title: "Stars only", tree_kind: "workflow" }));
+  await settle();
+  assert.deepEqual(get("project-list").querySelectorAll(".session-row").map(button => button.value), [tree_id, branchTree, otherTree]);
+  assert.equal(findChat(env, tree_id).getAttribute("aria-current"), "true");
+  findProject(env, otherWorkspace).click();
+  const search = get("session-search");
+  for (const query of ["research", otherTree, "TOPIC", "D:\\source"]) {
+    search.value = query;
+    search.oninput();
+    assert.equal(findProject(env, otherWorkspace).getAttribute("aria-expanded"), "true");
+    assert.equal(findProject(env, workspace).closest("li").hidden, true);
+    assert.ok(findChat(env, query === "TOPIC" ? branchTree : otherTree));
+  }
+  search.value = "";
+  search.oninput();
+  assert.equal(findProject(env, otherWorkspace).getAttribute("aria-expanded"), "false");
+  assert.equal(findProject(env, workspace).getAttribute("aria-expanded"), "true");
+  assert.equal(session.generation, generation);
+  assert.equal(session.sessions, original);
+  assert.equal(session.selectedTree, tree_id);
+  assert.equal(requests("root_view").length, 1);
+  assert.equal(requests("subscribe_open").length, 1);
+  assert.equal(requests("unsubscribe").length, 0);
+  assert.deepEqual(requests("list_sessions").map(p => p.workspace), [workspace, otherWorkspace, branchPath]);
+  findProject(env, otherWorkspace).click();
+  handlers.root_view = params => ({ ...params, run_id, head_seq: "9", start_seq: "1", state: "completed",
+    selection: { driver: "native" }, tree_state: [], pending: [] });
+  findChat(env, branchTree).click();
+  await settle();
+  assert.equal(session.workspace, branchPath);
+  assert.equal(session.sessions, session.sessionsFor(branchPath));
+  assert.equal(session.selectedTree, branchTree);
+  assert.deepEqual(requests("root_view").at(-1), { workspace: branchPath, tree_id: branchTree });
+  assert.equal(requests("subscribe_open").length, 2);
+  assert.equal(requests("unsubscribe").length, 1);
+  assert.equal(findChat(env, branchTree).getAttribute("aria-current"), "true");
+});
+
+test("a workflow-only page keeps its directory cursor and recent fallback never changes the selected list", async ctx => {
+  const env = await setup(ctx, ["core"], "en");
+  const { session, handlers, get, requests } = env;
+  handlers.list_workspaces = () => index(firstProject, secondProject, branchProject);
+  handlers.list_sessions = ({ workspace: path, after_id }) => {
+    if (path === workspace) return page(row);
+    if (path === branchPath) throw { code: "storage_error" };
+    return after_id ? page({ ...otherRow, tree_id: "6".repeat(32) })
+      : { sessions: [{ ...row, tree_id: starsTree, tree_kind: "workflow" }], truncated: true, next_after_id: starsTree };
+  };
+  handlers.list_roots = () => ({ roots: [{ root_id: branchTree, updated_at: at }], truncated: false });
+  await session.loadProjects();
+  await session.loadSessions();
+  sidebar(env);
+  const group = findProject(env, otherWorkspace).closest("li");
+  findProject(env, otherWorkspace).click();
+  await settle();
+  assert.equal(group.querySelector(".session-row"), undefined);
+  assert.equal(session.sessionsFor(otherWorkspace).next, starsTree);
+  assert.match(group.textContent, /Partial list/);
+  const source = group.querySelectorAll(".session-source").find(button => !button.hidden);
+  source.click();
+  await settle();
+  assert.deepEqual(requests("list_roots"), [{ workspace: branchPath }]);
+  assert.equal(session.sessions.recent, false);
+  assert.equal(session.sessionsFor(branchPath).recent, true);
+  assert.equal(session.sessionsFor(otherWorkspace).next, starsTree);
+  group.querySelectorAll(".more").find(button => !button.hidden).click();
+  await settle();
+  assert.deepEqual(requests("list_sessions").at(-1), { workspace: otherWorkspace, after_id: starsTree });
+  assert.equal(group.querySelectorAll(".session-row").length, 2);
+  assert.equal(get("session-search").hidden, false);
+  assert.equal(session.workspace, workspace);
+  assert.equal(requests("root_view").length, 0);
+});
+
+test("compact rows label state and controls in English and command results retain the real directory", async ctx => {
+  const env = await setup(ctx, ["core"], "en");
+  const { session, ui, handlers, get, body } = env;
+  handlers.list_workspaces = () => index(firstProject, secondProject);
+  handlers.list_sessions = ({ workspace: path }) => path === workspace ? page(row)
+    : page({ ...otherRow, state: "running", pinned_at: at });
+  await session.loadProjects();
+  await session.loadSessions();
+  await session.loadDirectory(otherWorkspace);
+  sidebar(env);
+  findProject(env, otherWorkspace).click();
+  const chat = findChat(env, otherTree);
+  assert.match(chat.title, /Research.*Pinned.*Running/);
+  assert.ok(chat.getAttribute("aria-label").includes(otherWorkspace));
+  assert.equal(chat.textContent.includes("Running"), false);
+  const [archive, pin, more] = chat.closest("li").querySelectorAll(".session-quick button");
+  assert.ok(archive.disabled && pin.disabled);
+  assert.equal(pin.getAttribute("aria-pressed"), "true");
+  for (const button of [archive, pin, more]) {
+    assert.ok(button.title && button.getAttribute("aria-label").includes("Research"));
+  }
+  const calls = [];
+  document.documentElement = new Element("html");
+  ui.createCommandPalette(session, { workflow: false }, { canNavigate: () => true, toWorkbench: fn => fn() },
+    { canChooseModel: () => false }, { canReadTurn: false }, {}, { openTree: (...args) => calls.push(args) });
+  assert.match(get("command-trigger").getAttribute("aria-label"), /Search commands.*Ctrl\+K/);
+  assert.ok(get("command-trigger").querySelector("svg"));
+  for (const query of ["Research", otherTree]) {
+    if (query === otherTree) session.workspace = "";
+    get("command-trigger").click();
+    const overlay = body.querySelector("#command-palette");
+    const search = overlay.querySelector("input");
+    search.value = query;
+    search.oninput({ stopPropagation() {} });
+    const result = overlay.querySelector("li");
+    assert.ok(result.textContent.includes(otherWorkspace));
+    result.click();
+  }
+  assert.deepEqual(calls, Array(2).fill([otherTree, { workspace: otherWorkspace }]));
+});
+
+test("unselected row writes use its own project, reject stale menus and undo only the original +1 archive", async ctx => {
+  const env = await setup(ctx);
+  const { session, handlers, body, requests } = env;
+  const other = { ...otherRow, head_seq: "9007199254740993" };
+  handlers.list_workspaces = () => index(firstProject, secondProject);
+  handlers.list_sessions = ({ workspace: path }) => path === workspace ? page(row) : page({ ...other });
+  await session.loadProjects();
+  await session.loadSessions();
+  await session.openTree(tree_id);
+  const selected = session.root;
+  session.markWorktreeCleaned();
+  session.rememberProject(workspace, { ...firstProject, worktree_state: "cleaned" });
+  sidebar(env);
+  findProject(env, otherWorkspace).click();
+  await settle();
+  const rowButton = findChat(env, otherTree);
+  const trigger = rowButton.closest("li").querySelector(".context-trigger");
+  const pin = () => menuItems(trigger).find(item => item.textContent === "置顶");
+  const stale = pin();
+  other.head_seq = "9007199254740994";
+  await session.loadDirectory(otherWorkspace);
+  stale.click();
+  await settle();
+  assert.deepEqual(requests("set_root_pinned"), []);
+  pin().click();
+  await settle();
+  const params = { workspace: otherWorkspace, tree_id: otherTree, base_head_seq: other.head_seq };
+  assert.deepEqual(requests("set_root_pinned"), [{ ...params, pinned: true }]);
+  rowButton.closest("li").querySelector(".session-quick").querySelector("button").click();
+  await settle();
+  assert.deepEqual(requests("set_root_archived"), [{ ...params, archived: true }]);
+  assert.equal(findChat(env, otherTree), undefined);
+  assert.equal(session.root, selected);
+  assert.equal(session.workspace, workspace);
+  assert.equal(requests("subscribe_open").length, 1);
+  handlers.root_view = () => ({ tree_id: otherTree, archived_at: at, head_seq: "9007199254740997" });
+  body.querySelector(".session-flash").querySelector("button").click();
+  await settle();
+  assert.equal(requests("set_root_archived").length, 1);
+  assert.deepEqual(requests("root_view").at(-1), { workspace: otherWorkspace, tree_id: otherTree });
+  assert.equal(session.root, selected);
+});
+
+test("a changed query never overwrites a newer page, restored pin or confirmed removal", async ctx => {
+  const { session, handlers } = await setup(ctx);
+  const delayed = Promise.withResolvers();
+  handlers.list_sessions = () => delayed.promise;
+  const retired = session.loadDirectory(otherWorkspace);
+  handlers.list_sessions = () => page({ ...otherRow, head_seq: "100", title: "Newer", pinned_at: at });
+  await session.loadDirectory(otherWorkspace);
+  delayed.resolve(page({ ...otherRow, head_seq: "99" }));
+  await retired;
+  const list = session.sessionsFor(otherWorkspace);
+  assert.equal(list.items.get(otherTree).title, "Newer");
+  handlers.list_sessions = () => page({ ...otherRow, head_seq: "99" });
+  await session.loadDirectory(otherWorkspace);
+  assert.equal(list.items.get(otherTree).pinned_at, at);
+  assert.equal(list.items.get(otherTree).head_seq, "100");
+  session.removeTree({ workspace: otherWorkspace, tree_id: otherTree, base_head_seq: "100" });
+  await settle();
+  assert.equal(list.items.has(otherTree), false);
+  assert.equal(session.sessions, null);
+});
+
+test("cross-project F2 keeps the actual row focused and renames only the opened tree", async ctx => {
+  const env = await setup(ctx);
+  const { session, handlers, requests, body } = env;
+  handlers.list_workspaces = () => index(firstProject, secondProject);
+  handlers.list_sessions = ({ workspace: path }) => path === workspace ? page(row) : page(otherRow);
+  await session.loadProjects();
+  await session.loadSessions();
+  await session.openTree(tree_id);
+  sidebar(env);
+  findProject(env, otherWorkspace).click();
+  await settle();
+  handlers.root_view = () => ({ tree_id: otherTree, run_id, head_seq: otherRow.head_seq, start_seq: "1", state: "completed",
+    selection: { driver: "native" }, tree_state: [], pending: [] });
+  const chat = findChat(env, otherTree);
+  chat.focus();
+  chat.onkeydown({ key: "F2", preventDefault() {} });
+  await settle();
+  assert.equal(session.workspace, otherWorkspace);
+  assert.equal(session.selectedTree, otherTree);
+  assert.equal(findChat(env, otherTree), chat);
+  const title = chat.closest("li").querySelector("textarea");
+  assert.equal(title.value, otherRow.title);
+  assert.equal(document.activeElement, title);
+  title.value = "x".repeat(100);
+  title.oninput();
+  const rename = title.closest(".session-rename");
+  rename.onkeydown({ key: "Escape", preventDefault() {}, stopPropagation() {} });
+  chat.onkeydown({ key: "F2", preventDefault() {} });
+  await settle();
+  assert.equal(title.value, "x".repeat(100));
+  assert.equal(title.getAttribute("aria-invalid"), "true");
+  assert.match(rename.textContent, /标题最多 64 个 Unicode 码点、256 个 UTF-8 字节/);
+  assert.equal(requests("rename_root").length, 0);
+  title.value = "Changed in B";
+  title.oninput({ isComposing: true });
+  title.onkeydown({ key: "Enter", isComposing: true });
+  assert.equal(requests("rename_root").length, 0);
+  assert.equal(body.querySelector(".session-rename").querySelector(".primary"), undefined);
+  title.oninput();
+  title.onkeydown({ key: "Enter", preventDefault() {} });
+  await settle();
+  assert.deepEqual(requests("rename_root"), [{ workspace: otherWorkspace, tree_id: otherTree, base_head_seq: "9", title: "Changed in B" }]);
+  assert.equal(document.activeElement, chat);
+});
+
+test("toolbar archive keeps the selected root and subscription, even before the archive event", async ctx => {
+  const env = await setup(ctx);
+  const { session, requests, body } = env;
+  await session.loadSessions();
+  await session.openTree(tree_id);
+  sidebar(env);
+  const generation = session.generation;
+  const selected = session.root;
+  menuItems(body.querySelector(".session-trigger")).find(button => button.textContent === "归档").click();
+  await settle();
+  assert.deepEqual(requests("set_root_archived"), [{ ...target, archived: true }]);
+  assert.equal(session.selectedTree, tree_id);
+  assert.equal(session.generation, generation);
+  assert.equal(session.root, selected);
+  assert.equal(requests("unsubscribe").length, 0);
+  assert.equal(findChat(env, tree_id), undefined);
+  assert.equal(env.get("compose-stage").querySelector(".composer").inert, true);
+  assert.match(env.get("compose-stage").querySelector(".session-banner").textContent, /归档 · 当前只读 · 正在同步/);
+});
+
+test("Stars uses the row directory and the shared locks for pin, archive, undo and restored open", async ctx => {
+  const env = await setup(ctx, ["core", "workflows"]);
+  const { session, handlers, requests, body } = env;
+  handlers.list_workspaces = () => index(firstProject, secondProject);
+  await session.loadProjects();
+  await session.openTree(tree_id);
+  const actions = sidebar(env);
+  const updates = [];
+  actions.onWorkflowRefresh(target => updates.push(target));
+  const target = { workspace: otherWorkspace, tree_id: starsTree, base_head_seq: workflowRow.head_seq };
+  const actionsFor = (extra = {}) => actions.workflowActions({ ...workflowRow, ...extra }, () => true);
+  assert.equal(actionsFor({ status: "running" }).archive, undefined);
+  assert.equal(actionsFor({ status: "needs_decision" }).archive, undefined);
+  assert.equal(actionsFor({ status: "waiting" }).items.some(item => item.label === "置顶"), false);
+  const pin = actionsFor().items.find(item => item.label === "置顶");
+  pin.run();
+  await settle();
+  assert.deepEqual(requests("set_root_pinned"), [{ ...target, pinned: true }]);
+  const latest = { head_seq: "19", pinned_at: at, status: "terminated" };
+  const archive = actionsFor(latest).archive;
+  archive();
+  archive();
+  await settle();
+  assert.deepEqual(requests("set_root_archived"), [{ ...target, base_head_seq: "19", archived: true }]);
+  assert.equal(session.selectedTree, tree_id);
+  assert.equal(session.workspace, workspace);
+  assert.equal(updates.length, 2);
+  handlers.root_view = () => ({ tree_id: starsTree, head_seq: "20", archived_at: at, tree_kind: "workflow" });
+  body.querySelector(".session-flash").querySelector("button").click();
+  await settle();
+  assert.deepEqual(requests("set_root_archived").at(-1), { ...target, base_head_seq: "20", archived: false });
+  assert.equal(actionsFor(latest).current(), false);
+  assert.equal(session.selectedTree, tree_id);
+  body.querySelector(".session-flash").querySelector("button").click();
+  assert.equal(session.selectedTree, starsTree);
+  assert.equal(session.workspace, otherWorkspace);
+  assert.equal(session.workflowTree, true);
+  assert.deepEqual(requests("root_view").at(-1), { workspace: otherWorkspace, tree_id: starsTree });
+  await settle();
+});
+
+test("a cleaned directory and a lost query can never submit a Stars row mutation", async ctx => {
+  const env = await setup(ctx, ["core", "workflows"]);
+  const { session, requests } = env;
+  const actions = sidebar(env);
+  let visible = true;
+  const live = actions.workflowActions(workflowRow, () => visible);
+  live.archive();
+  visible = false;
+  await settle();
+  assert.deepEqual(requests("set_root_archived"), []);
+  const clean = actions.workflowActions({ ...workflowRow, worktree_state: "cleaned" }, () => true);
+  assert.equal(clean.archive, undefined);
+  assert.equal(clean.items.some(item => item.label === "置顶"), false);
+  assert.equal(session.canManage(), true);
+  assert.equal(session.canManage(otherWorkspace), false);
+  assert.equal(clean.current(), true);
+  const newer = actions.workflowActions({ ...workflowRow, head_seq: "19", worktree_state: "cleaned" }, () => true);
+  assert.equal(clean.current(), false);
+  assert.equal(newer.current(), true);
+  session.observe({ status: "connected", negotiated: { ...session.connection.negotiated, capabilities: ["core"] } });
+  await settle();
+  assert.equal(newer.current(), false);
+  assert.deepEqual(actions.workflowActions(workflowRow, () => true).items, []);
+});
+
+test("an unknown Stars delete stays locked across Settings and can continue only the verified original cleanup", async ctx => {
+  const env = await setup(ctx, ["core", "workflows"]);
+  const { session, body, handlers, requests } = env;
+  const archivedRow = { ...workflowRow, archived_at: at };
+  handlers.list_workspaces = () => index(firstProject, secondProject);
+  handlers.list_sessions = params => params.archived && params.workspace === otherWorkspace
+    ? page({ ...row, tree_id: starsTree, tree_kind: "workflow", head_seq: archivedRow.head_seq, archived_at: at }) : page();
+  await session.loadProjects();
+  await session.openTree(tree_id);
+  const actions = sidebar(env);
+  const workflowMenu = () => actions.workflowActions(archivedRow, () => true);
+  const deleteItem = () => workflowMenu().items.find(item => item.danger);
+  let request_id;
+  handlers.delete_root = (_, data) => {
+    request_id = data.ticket;
+    throw { code: "run_unresolved", request_id };
+  };
+  deleteItem().run();
+  const dialog = body.querySelector("dialog:modal");
+  assert.match(dialog.textContent, /永久删除/);
+  assert.ok(dialog.textContent.includes(otherWorkspace) && dialog.textContent.includes(starsTree));
+  assert.equal(dialog.querySelector("label").hidden, true);
+  dialog.querySelector(".danger").click();
+  await settle();
+  const original = { workspace: otherWorkspace, tree_id: starsTree, base_head_seq: "18" };
+  assert.deepEqual(requests("delete_root"), [original]);
+  assert.ok(session.deletingTree(starsTree));
+  assert.ok(deleteItem().disabled);
+  assert.equal(session.selectedTree, tree_id);
+  assert.equal(session.deleteBlocked, false);
+  const { archived } = actions;
+  body.append(archived.page);
+  archived.page.hidden = false;
+  archived.open();
+  await settle();
+  const project = archived.page.querySelector("select");
+  project.value = otherWorkspace;
+  project.onchange();
+  await settle();
+  assert.equal(archived.page.querySelector(".primary").disabled, true);
+  assert.ok(menuItems(archived.page.querySelector(".context-trigger")).every(item => item.disabled));
+  const verify = archived.receipts.querySelector(".session-receipt").querySelector("button");
+  for (const result of [{ state: "pending" }, { state: "unknown" },
+    { state: "done", reply: JSON.stringify({ kind: "result", request_id: "stale", value: {} }) }]) {
+    handlers.get_command_receipt = () => ({ command_receipt: result });
+    verify.click();
+    await settle();
+    assert.ok(session.deletingTree(starsTree));
+    assert.equal(session.isRemoved(starsTree), false);
+    assert.deepEqual(requests("get_command_receipt").at(-1), { method: "delete_root", request_id, origin_instance: instance_id });
+    assert.deepEqual(requests("delete_root"), [original]);
+  }
+  handlers.get_command_receipt = () => ({ command_receipt: { state: "done",
+    reply: JSON.stringify({ kind: "error", request_id, code: "delete_incomplete" }) } });
+  verify.click();
+  await settle();
+  assert.ok(session.isRemoved(starsTree));
+  assert.equal(workflowMenu().current(), false);
+  assert.equal(archived.page.querySelector("li"), undefined);
+  project.value = workspace;
+  project.onchange();
+  await settle();
+  session.rememberProject(otherWorkspace, { ...secondProject, worktree_state: "cleaned" });
+  handlers.delete_root = () => null;
+  verify.click();
+  const cleanup = body.querySelector("dialog:modal");
+  assert.match(cleanup.textContent, /继续清理已移出/);
+  assert.ok(cleanup.textContent.includes(otherWorkspace) && cleanup.textContent.includes(starsTree));
+  const check = cleanup.querySelector("input");
+  assert.ok(cleanup.querySelector(".danger").disabled);
+  check.checked = true;
+  check.onchange();
+  cleanup.querySelector(".danger").click();
+  await settle();
+  assert.deepEqual(requests("delete_root"), [original, original]);
+  assert.equal(session.workspace, workspace);
+  assert.equal(session.selectedTree, tree_id);
+  assert.equal(requests("subscribe_open").length, 1);
+});
+
+test("an open archive confirmation expires when the original workspace becomes read-only or the head advances", async ctx => {
+  const env = await setup(ctx, ["core", "workflows"]);
+  const { session, body, handlers, requests } = env;
+  handlers.list_workspaces = () => index(firstProject, secondProject);
+  await session.loadProjects();
+  const actions = sidebar(env);
+  const remove = () => actions.workflowActions({ ...workflowRow, archived_at: at }, () => true).items.find(item => item.danger);
+  remove().run();
+  const dialog = body.querySelector("dialog:modal");
+  session.rememberHead({ ...workflowRow, head_seq: "19" });
+  actions();
+  assert.equal(dialog.open, false);
+  assert.equal(remove(), undefined);
+  const next = { ...workflowRow, head_seq: "20", archived_at: at };
+  actions.workflowActions(next, () => true).items.find(item => item.danger).run();
+  assert.equal(dialog.open, true);
+  session.rememberProject(otherWorkspace, { ...secondProject, worktree_state: "cleaned" });
+  dialog.querySelector(".danger").click();
+  actions();
+  assert.equal(dialog.open, false);
+  await settle();
+  assert.deepEqual(requests("delete_root"), []);
+});
 
 test("initial load and refresh sort pins across pages while Load more keeps its own cursor", async ctx => {
   const env = await setup(ctx);
@@ -213,25 +681,61 @@ test("initial load and refresh sort pins across pages while Load more keeps its 
   assert.deepEqual(ids(), [pinned.tree_id, newest.tree_id, tree_id]);
   assert.equal(session.sessions.next, tree_id);
   sidebar(env);
-  const roots = get("roots");
-  const css = await readFile(new URL("../src/session-actions.css", import.meta.url), "utf8");
-  assert.match(css, /#roots li:is\([^)]*:hover[^)]*\) \.session-quick\s*\{[^}]*opacity:\s*1/);
+  const roots = get("project-list").querySelector(".session-rows");
   assert.deepEqual(roots.querySelectorAll(".session-row").map(b => b.value), ids());
   for (const item of roots.children) {
     const buttons = item.querySelectorAll("button");
-    assert.deepEqual(buttons.map(b => b.dataset.action), [undefined, "pin", "archive"]);
+    assert.equal(item.querySelector(".context-trigger").getAttribute("aria-haspopup"), "menu");
+    assert.equal(item.querySelector(".session-row").getAttribute("aria-keyshortcuts"), "F2");
     assert.ok(!item.querySelector(".session-quick").hidden && buttons.every(b => !b.hidden));
     for (const node of [item, ...item.querySelectorAll("*")]) assert.doesNotMatch(node.title ?? node.attributes.title ?? "", /[\r\n]/);
   }
-  assert.equal(roots.querySelector(".session-quick").querySelector("button").title, "取消置顶");
-  get("session-more").click();
+  assert.equal(roots.querySelector(".pinned-mark").hidden, false);
+  get("project-list").querySelector(".more").click();
   await settle();
   assert.deepEqual(requests("list_sessions").map(p => p.after_id), [undefined, tree_id, pinned.tree_id, undefined, tree_id, pinned.tree_id, tree_id]);
   assert.equal(session.sessions.next, pinned.tree_id);
   assert.deepEqual(ids(), [pinned.tree_id, newest.tree_id, tree_id, later.tree_id]);
-  roots.querySelector(".session-quick").querySelector("button").click();
+  const trigger = roots.querySelector(".context-trigger");
+  trigger.click();
+  assert.equal(trigger.getAttribute("aria-expanded"), "true");
+  const menu = env.body.querySelector(".context-menu");
+  assert.equal(menu.getAttribute("role"), "menu");
+  const items = menu.querySelectorAll("button");
+  assert.ok(items.every(item => item.getAttribute("role") === "menuitem"));
+  menu.onkeydown({ key: "ArrowDown", preventDefault() {}, stopPropagation() {} });
+  assert.equal(document.activeElement, items[1]);
+  items[1].click();
+  assert.equal(trigger.getAttribute("aria-expanded"), "false");
   await settle();
+  assert.equal(env.body.querySelector(".session-flash"), undefined);
   assert.deepEqual(requests("set_root_pinned"), [{ ...target, tree_id: pinned.tree_id, pinned: false }]);
+});
+
+test("shared context is reachable from both conversation menus and stale menu actions are ignored", async ctx => {
+  const env = await setup(ctx);
+  const { body, get, session } = env;
+  await session.loadSessions();
+  await session.openTree(tree_id);
+  const actions = sidebar(env);
+  const shared = new Element("button");
+  shared.textContent = "shared-action";
+  shared.onclick = ctx.mock.fn();
+  actions.addSharedContext(shared);
+  const row = get("project-list").querySelector(".session-row");
+  const menuAction = () => body.querySelector(".context-menu").querySelectorAll("button")
+    .find(button => button.textContent === shared.textContent);
+  body.querySelector(".session-trigger").click();
+  menuAction().click();
+  assert.equal(shared.onclick.mock.callCount(), 1);
+  row.parentElement.events.contextmenu({ target: row, preventDefault() {} });
+  menuAction().click();
+  assert.equal(shared.onclick.mock.callCount(), 2);
+  row.parentElement.events.contextmenu({ target: row, preventDefault() {} });
+  const stale = menuAction();
+  session.newThread();
+  stale.click();
+  assert.equal(shared.onclick.mock.callCount(), 2);
 });
 
 test("sidebar archive is immediate and Undo restores the newly archived head", async ctx => {
@@ -241,8 +745,8 @@ test("sidebar archive is immediate and Undo restores the newly archived head", a
   sidebar(env);
   handlers.list_sessions = () => ({ sessions: [], truncated: false });
   handlers.root_view = () => ({ tree_id, head_seq: "10", archived_at: at });
-  const archive = get("roots").querySelector(".session-quick").querySelectorAll("button")[1];
-  assert.equal(archive.title, "归档");
+  const archive = get("project-list").querySelector(".session-quick").querySelector("button");
+  assert.ok(archive.getAttribute("aria-label").includes(row.title));
   archive.click();
   await settle();
   assert.equal(body.querySelector("dialog:modal"), undefined);
@@ -285,16 +789,23 @@ test("archived conversations filter by project, restore and require a separate c
   await settle();
   assert.deepEqual(requests("set_root_archived"), [{ ...target, workspace: other, archived: false }]);
   assert.deepEqual(page.querySelectorAll("strong").map(n => n.textContent), [second.title]);
-  const remove = page.querySelector(".danger-outline");
-  remove.click();
+  const archivedRow = page.querySelector("li");
+  assert.deepEqual(archivedRow.querySelectorAll("button").map(button => button.textContent), ["恢复", ""]);
+  assert.match(archivedRow.querySelector(".context-trigger").getAttribute("aria-label"), /^归档会话操作 · /);
+  assert.ok(archivedRow.querySelector(".context-trigger").querySelector("svg"));
+  const actions = menuItems(archivedRow.querySelector(".context-trigger"));
+  assert.deepEqual(actions.map(button => button.textContent), ["恢复", "永久删除…"]);
+  assert.ok(actions[1].classList.contains("danger"));
+  actions[1].click();
   const dialog = body.querySelector("dialog:modal");
   assert.match(dialog.textContent, /永久删除此会话/);
   assert.ok(dialog.textContent.includes(other) && dialog.textContent.includes(second.tree_id));
   dialog.querySelector("button").click();
   await settle();
   assert.deepEqual(requests("delete_root"), []);
-  remove.click();
-  dialog.querySelector(".danger").click();
+  archivedRow.events.contextmenu({ target: archivedRow, preventDefault() {} });
+  body.querySelector(".context-menu").querySelector(".danger").click();
+  body.querySelector("dialog:modal").querySelector(".danger").click();
   await settle();
   assert.deepEqual(requests("delete_root"), [{ ...target, workspace: other, tree_id: second.tree_id }]);
   assert.ok(session.isRemoved(second.tree_id));
@@ -348,7 +859,8 @@ for (const state of ["failed", "cancelled"]) {
     await session.loadSessions();
     await session.openTree(tree_id);
     sidebar(env);
-    const resolve = get("compose-stage").querySelectorAll("button").find(b => b.textContent.includes("人工裁决"));
+    const resolve = get("compose-stage").querySelector(".session-banner").querySelectorAll(".primary")
+      .find(button => button.getAttribute("aria-haspopup") === "dialog");
     assert.ok(!resolve.hidden && !resolve.disabled);
     resolve.click();
     const dialog = body.querySelector("dialog:modal");
@@ -367,7 +879,7 @@ for (const state of ["failed", "cancelled"]) {
     assert.ok(!dialog.open && resolve.disabled);
     assert.match(body.querySelector(".session-flashes").textContent, /结果未知.*勿重复提交/);
     resolve.click();
-    get("roots").querySelector(".session-quick").querySelectorAll("button")[1].click();
+    get("project-list").querySelector(".session-quick").querySelector("button").click();
     await settle();
     assert.equal(body.querySelector("dialog:modal"), undefined);
     assert.deepEqual(requests("resolve_root_run"), [{ ...target, state, confirmed: true }]);
@@ -391,6 +903,10 @@ function quotaResponses(handlers) {
 }
 
 test("docked overview shows current project, tools, tasks, workflow, quota and context, with per-repository diffs", async ctx => {
+  const prefs = new Map();
+  globalThis.localStorage = { getItem: key => prefs.get(key) ?? null, setItem: (key, value) => prefs.set(key, value),
+    removeItem: key => prefs.delete(key) };
+  ctx.after(() => { delete globalThis.localStorage; });
   const { ui, session, get, handlers, requests } = await setup(ctx,
     [...quotaAccess, "workflows"]);
   const stats = { head_state: "branch", branch: "main", short_sha: "abc1234", additions: 5, deletions: 2,
@@ -407,11 +923,10 @@ test("docked overview shows current project, tools, tasks, workflow, quota and c
   session.markWorkflowTree(tree_id);
 
   const drawer = get("drawer"), overview = get("status-card"), back = get("drawer-back");
-  assert.match(html, /id="drawer-back"[^>]*>← 概览<\/button>/);
-  const card = html.slice(html.indexOf('id="status-card"'), html.indexOf('id="diff-panel"'));
+  assert.equal(markup.get("drawer-back").tag, "button");
   for (const id of ["status-project", "status-path", "open-folder", "status-editor", "git-summary", "status-tasks",
     "inspect-workflow", "status-quota", "status-context"]) {
-    assert.ok(card.includes('id="' + id + '"'), id);
+    assert.ok(markup.get(id).index > markup.get("status-card").index && markup.get(id).index < markup.get("diff-panel").index, id);
     overview.append(get(id));
   }
   drawer.hidden = overview.hidden = true;
@@ -443,10 +958,29 @@ test("docked overview shows current project, tools, tasks, workflow, quota and c
   await settle();
   assert.deepEqual(requests("open_workspace_folder"), [{ workspace }]);
   assert.deepEqual(requests("open_in_external_editor"), [{ workspace, tree_id, expected_instance: instance_id, editor_id: "vscode" }]);
+  const path = get("status-editor").querySelector("input");
+  assert.equal(get("status-editor").querySelectorAll("button").length, 1);
+  select.value = "custom";
+  select.onchange();
+  const storage = "starscode.editor.executable";
+  for (const [value, expected] of [["D:/Tools/Test.exe", "D:/Tools/Test.exe"], ["not a path", "D:/Tools/Test.exe"],
+    ["D:/Tools/*.exe", "D:/Tools/Test.exe"], ["D:/Tools/../Test.exe", "D:/Tools/Test.exe"], ["", undefined]]) {
+    path.value = value;
+    path.oninput({});
+    path.onblur();
+    await settle();
+    assert.equal(prefs.get(storage), expected);
+    assert.equal(requests("open_in_external_editor").length, 1);
+  }
   assert.match(get("status-tasks").textContent, /子任务 3 · 运行中 1 · 等待 1.*失败 1/);
   assert.equal(get("inspect-workflow").hidden, false);
   assert.equal(get("inspect-workflow").textContent, "群星进度 ›");
+  assert.equal(get("workflow-progress").hidden, true);
+  get("workflow-toggle").click();
   assert.equal(get("workflow-progress").hidden, false);
+  assert.equal(get("workflow-toggle").getAttribute("aria-expanded"), "true");
+  get("workflow-toggle").click();
+  assert.equal(get("workflow-progress").hidden, true);
   assert.deepEqual(requests("workflow_view"), [{}, { workspace, tree_id }]);
   assert.match(get("status-quota").textContent, /70% 剩余/);
   assert.equal(get("status-context").querySelector(".context-meter").attributes["aria-valuenow"], "25");
@@ -454,7 +988,11 @@ test("docked overview shows current project, tools, tasks, workflow, quota and c
   const [root, child] = get("git-summary").querySelectorAll(".git-row");
   assert.match(root.textContent, /main\+5−2/);
   assert.match(child.textContent, /child · feature/);
-  child.click();
+  child.events.contextmenu({ target: child, preventDefault() {} });
+  assert.deepEqual(requests("workspace_diff"), []);
+  const menu = document.body.querySelector(".context-menu");
+  assert.match(menu.textContent, /复制路径.*复制分支名/);
+  menu.querySelector("button").click();
   await settle();
   assert.equal(get("drawer-title").textContent, "child · 只读 Diff");
   assert.ok(overview.hidden && !back.hidden && !get("diff-panel").hidden);
@@ -470,7 +1008,7 @@ test("docked overview shows current project, tools, tasks, workflow, quota and c
   assert.equal(document.activeElement, root);
 });
 
-test("quota reads once per authorized provider, timers only age the display and manual refresh rechecks access", async ctx => {
+test("quota refreshes only when due, clears former targets and rechecks saved access on manual refresh", async ctx => {
   const { ui, session, get, handlers, requests, timers } = await setup(ctx, quotaAccess);
   const allowed = quotaResponses(handlers);
   const normal = handlers.root_view;
@@ -515,7 +1053,7 @@ test("quota reads once per authorized provider, timers only age the display and 
   assert.match(quota.textContent, /25% 剩余/);
   await sync("alpha");
   assert.doesNotMatch(quota.textContent, /25%/);
-  assert.deepEqual(reads(), [["alpha", false], ["beta", false]]);
+  assert.deepEqual(reads(), [["alpha", false], ["beta", false], ["alpha", false]]);
   refresh.click();
   await settle();
   assert.match(quota.textContent, /70% 剩余/);
@@ -525,18 +1063,113 @@ test("quota reads once per authorized provider, timers only age the display and 
   assert.doesNotMatch(quota.textContent, /70%/);
   refresh.click();
   await settle();
-  assert.deepEqual(reads(), [["alpha", false], ["beta", false], ["alpha", true]]);
+  assert.deepEqual(reads(), [["alpha", false], ["beta", false], ["alpha", false], ["alpha", true]]);
 });
 
+
+test("quota page reads only the synced provider, shares its overview request and offers an explicit authorized batch", async ctx => {
+  const { ui, session, body, get, handlers, requests, timers } = await setup(ctx, quotaAccess);
+  const normal = handlers.root_view;
+  handlers.root_view = () => ({ ...normal(), selection: { driver: "codex", provider: "alpha", model: "alpha/model" } });
+  quotaResponses(handlers);
+  const rows = [
+    { provider_id: "alpha", driver: "codex" }, { provider_id: "beta", driver: "antigravity" },
+    { provider_id: "remote", driver: "codex" }, { provider_id: "off", driver: "codex", enabled: false },
+    { provider_id: "blocked", driver: "codex", usage_access: false }, { provider_id: "editor", driver: "claude" },
+    { provider_id: "command", driver: "acp" },
+  ];
+  handlers.config_catalog = () => ({ view: "saved", basis: "saved", main: "alpha/model", items: rows });
+  handlers.config_get = ({ provider_id: id }) => ({ state: "editable", saved_revision, runtime_revision: saved_revision,
+    provider: { ...rows.find(row => row.provider_id === id), id, auth_mode: id === "remote" ? "isolated" : "local" } });
+  const base = handlers.official_quota_read;
+  const delayed = Promise.withResolvers();
+  handlers.official_quota_read = ({ provider_id: id }) => id === "alpha" ? delayed.promise :
+    { provider_id: id, saved_revision, product: "antigravity", state: "ok", checked_at: at, groups: [] };
+  const reads = () => requests("official_quota_read").map(q => [q.provider_id, q.refresh]);
+  const list = new Element("div");
+  body.append(list);
+  const overview = ui.createSessionQuota(session, new Element("span"));
+  const mount = (refresh = false) => ui.mountQuotas(session, list, () => true, { refresh }, overview.snapshot);
+  let close = mount();
+  await settle();
+  assert.deepEqual(reads(), []);
+  close();
+  await session.openTree(tree_id);
+  overview.update();
+  close = mount();
+  await settle();
+  assert.deepEqual(reads(), [["alpha", false]]);
+  assert.equal(list.children.length, 3);
+  delayed.resolve(base({ provider_id: "alpha" }));
+  await settle();
+  assert.match(list.textContent, /70%/);
+  assert.match(get("status-quota").textContent, /70%/);
+  const manual = list.children[1].querySelector("button");
+  manual.click();
+  await settle();
+  assert.deepEqual(reads(), [["alpha", false], ["beta", true]]);
+  close();
+  close = mount(true);
+  await settle();
+  assert.deepEqual(reads(), [["alpha", false], ["beta", true], ["alpha", true], ["beta", true]]);
+  const now = Date.now();
+  ctx.mock.method(Date, "now", () => now + 300001);
+  for (const tick of [...timers]) tick();
+  await settle();
+  assert.equal(reads().length, 5);
+  assert.deepEqual(reads().at(-1), ["alpha", false]);
+  close();
+  session.root.handoff_state = "pending";
+  overview.update();
+  close = mount();
+  await settle();
+  assert.equal(reads().length, 5);
+  assert.doesNotMatch(list.textContent + get("status-quota").textContent, /70%/);
+  close();
+});
+
+test("quota revocation while queued or in flight cannot publish a stale account or trigger a late read", async ctx => {
+  const { ui, session, get, handlers, requests, timers } = await setup(ctx, quotaAccess);
+  const normal = handlers.root_view;
+  handlers.root_view = () => ({ ...normal(), selection: { driver: "codex", provider: "alpha" } });
+  const granted = quotaResponses(handlers);
+  const blocked = Promise.withResolvers();
+  void ui.inspectionSlot("alpha", () => blocked.promise);
+  await session.openTree(tree_id);
+  const overview = ui.createSessionQuota(session, new Element("span"));
+  overview.update();
+  await settle();
+  granted.delete("alpha");
+  blocked.resolve();
+  await settle();
+  assert.deepEqual(requests("official_quota_read"), []);
+  granted.add("alpha");
+  const base = handlers.official_quota_read;
+  const reply = Promise.withResolvers();
+  handlers.official_quota_read = () => reply.promise;
+  get("quota-refresh").click();
+  await settle();
+  granted.delete("alpha");
+  reply.resolve(base({ provider_id: "alpha" }));
+  await settle();
+  assert.doesNotMatch(get("status-quota").textContent, /70%/);
+  for (const tick of [...timers]) tick();
+  await settle();
+  assert.equal(requests("official_quota_read").length, 1);
+  assert.match(get("status-quota").textContent, /允许用量访问/);
+  session.connection = { status: "disconnected", error: null };
+  overview.update();
+  assert.ok(get("quota-refresh").disabled);
+});
 
 test("English Archive action keeps conversations indefinitely and permanent deletion separate", async ctx => {
   const env = await setup(ctx, ["core"], "en");
   await env.session.loadSessions();
   const { archived } = sidebar(env);
-  const actions = env.get("roots").querySelector(".session-quick").querySelectorAll("button");
-  assert.deepEqual(actions.map(b => b.dataset.action), ["pin", "archive"]);
-  assert.equal(actions[1].title, "Archive");
-  assert.match(actions[1].attributes["aria-label"], /Archive.*First/);
+  const actions = env.get("project-list").querySelector(".session-quick").querySelectorAll("button");
+  const archive = actions.find(button => !button.hasAttribute("aria-haspopup"));
+  assert.equal(archive.title, "Archive");
+  assert.match(archive.attributes["aria-label"], /Archive.*First/);
   assert.match(archived.page.textContent, /kept indefinitely.*confirm permanent deletion/);
   assert.doesNotMatch(archived.page.textContent, /14 days|Trash/);
 });
@@ -556,20 +1189,28 @@ test("the sidebar groups worktrees under their project and cleanup survives a st
   session.openWorkspace(dir);
   await session.openTree(tree_id);
   sidebar(env);
-  assert.equal(get("project-toggle").title, workspace);
-  const children = get("project-children");
+  assert.equal(get("project-list").querySelector(".project-row").title, workspace);
+  const children = get("project-list").querySelector(".project-children");
   assert.match(children.querySelector(".workspace-branches").textContent, /Worktree · feature/);
   assert.match(children.querySelector(".branch-siblings").textContent, /主目录 · main/);
-  const tools = children.querySelector(".branch-tools");
-  assert.ok(!tools.hidden && session.canManage());
-  tools.querySelectorAll("button")[1].click();
+  const create = get("create-worktree"), chat = get("new-thread");
+  assert.equal(create.parentElement, chat.parentElement);
+  assert.ok(!chat.hidden && !create.hidden && create.getAttribute("aria-label"));
+  assert.ok(session.canManage());
+  const more = children.querySelector(".workspace-branches").querySelector(".context-trigger");
+  more.click();
+  assert.match(body.querySelector(".context-menu").textContent, /复制路径.*复制分支名/);
+  body.querySelector(".context-menu").querySelector(".danger").click();
   const dialog = body.querySelector(".worktree-dialog");
   assert.ok(dialog.open && dialog.textContent.includes(dir));
+  assert.match(dialog.textContent, /未被忽略的未跟踪文件会阻止清理.*被忽略的文件不阻止清理.*先移走/);
   assert.deepEqual(requests("root_worktree_clean"), []);
   dialog.querySelector(".danger").click();
   await settle();
   assert.deepEqual(requests("root_worktree_clean"), [{ worktree_id }]);
-  assert.ok(!dialog.open && tools.hidden && session.worktreeCleaned);
+  assert.ok(!dialog.open && session.worktreeCleaned);
+  more.click();
+  assert.equal(body.querySelector(".context-menu").querySelector(".danger"), undefined);
   assert.equal(session.canManage(), false);
   assert.match(children.querySelector(".workspace-branches").textContent, /已清理/);
   assert.equal(session.selectedTree, tree_id);
@@ -581,8 +1222,10 @@ test("the sidebar groups worktrees under their project and cleanup survives a st
   session.openWorkspace("C:\\another");
   await settle();
   const rows = get("project-list").querySelectorAll(".project-row");
-  assert.deepEqual(rows.map(b => b.value), [workspace]);
-  assert.equal(rows[0].querySelector(".tree-count").textContent, "5");
+  assert.deepEqual(rows.map(b => b.value), ["C:\\another", workspace]);
+  // The index total includes archived and workflow trees. Only loaded,
+  // distinct Agent conversations contribute to the displayed chat count.
+  assert.equal(rows[1].querySelector(".tree-count").textContent, "1");
 });
 
 test("slow_consumer replaces only the affected stream, acknowledging the snapshot before covered batches", async ctx => {
@@ -679,12 +1322,18 @@ test("MCP adds a stdio server, checking JSON arguments before saving both tool f
   allow.value = "read_*\nlist_*";
   deny.value = "*_private";
   editor.oninput();
-  assert.equal(panel.close(), false);
-  button("Save changes").click();
-  assert.equal(document.activeElement, args);
+  assert.match(root.querySelector(".mcp-status").textContent, /JSON array/);
+  assert.equal(panel.close(), true);
+  panel.open();
+  await settle();
+  button("Add server").click();
+  assert.equal(root.querySelector("textarea").value, args.value);
   assert.equal(requests("config_apply").length, 0);
-  args.value = '["--mode", "read"]';
-  button("Save changes").click();
+  root.querySelector("textarea").value = '["--mode", "read"]';
+  root.querySelector(".mcp-editor").oninput();
+  assert.equal(requests("config_apply").length, 0);
+  button("Confirm and create server").click();
+  button("Confirm and create server").click();
   await settle();
   assert.deepEqual(requests("config_apply"), [{ expected_revision: savedRevision, ops: [{
     op: "put_mcp_server", server_id: "reader", fields: { type: "stdio", enabled: true, command: "node",
@@ -699,10 +1348,10 @@ test("MCP adds a stdio server, checking JSON arguments before saving both tool f
 test("MCP toggles keep hidden credentials and arguments, and global changes use the reloaded revision", async ctx => {
   const { root, button, requests } = await mcpPanel(ctx);
   const editor = root.querySelector(".mcp-editor");
-  editor.querySelector(".mcp-toggle").querySelector("input").checked = false;
-  editor.onchange();
+  const enabled = editor.querySelector(".mcp-toggle").querySelector("input");
+  enabled.checked = false;
+  editor.oninput({ target: enabled });
   assert.equal(button("Disable MCP").disabled, true);
-  button("Save changes").click();
   await settle();
   assert.equal(button("Probe tools").disabled, true);
   assert.ok(root.querySelector(".mcp-binding"));
@@ -714,8 +1363,35 @@ test("MCP toggles keep hidden credentials and arguments, and global changes use 
       fields: { type: "stdio", command: "old", enabled: false, allow_tools: [], deny_tools: [] } }] },
     { expected_revision: "f".repeat(64), ops: [{ op: "set_mcp", fields: { enabled: false } }] },
   ]);
-  assert.ok(button("Enable MCP"));
+  assert.ok(button("Confirm enabling MCP"));
   assert.equal(button("Probe tools").disabled, true);
+});
+
+test("MCP unlocks a completed superseded ticket while retaining its unsent draft for comparison", async ctx => {
+  const { root, button, requests, handlers } = await mcpPanel(ctx);
+  let ticket;
+  handlers.config_apply = (_, data) => {
+    ticket = data.ticket;
+    throw { code: "run_unresolved", request_id: ticket };
+  };
+  handlers.get_command_receipt = () => ({ command_receipt: { state: "done", reply: JSON.stringify({
+    kind: "result", request_id: ticket, value: { config_write: { saved_revision: "a".repeat(64), restart_required: false } },
+  }) } });
+  const editor = root.querySelector(".mcp-editor");
+  const enabled = editor.querySelector(".mcp-toggle").querySelector("input");
+  enabled.checked = false;
+  editor.oninput({ target: enabled });
+  await settle();
+  assert.equal(root.querySelector(".mcp-body").disabled, true);
+  button("Reload to verify").click();
+  await settle();
+  assert.equal(root.querySelector(".mcp-body").disabled, false);
+  assert.match(root.querySelector(".mcp-status").textContent, /original request completed/i);
+  assert.equal(root.querySelector(".mcp-editor").querySelector(".mcp-toggle").querySelector("input").checked, false);
+  button("Discard changes").click();
+  await settle();
+  assert.equal(root.querySelector(".mcp-editor").querySelector(".mcp-toggle").querySelector("input").checked, true);
+  assert.equal(requests("config_apply").length, 1);
 });
 
 test("MCP changing the program clears hidden arguments and environment references before dispatch", async ctx => {
@@ -731,7 +1407,8 @@ test("MCP changing the program clears hidden arguments and environment reference
   assert.equal(args.closest("label").hidden, false);
   assert.equal(editor.querySelector(".mcp-warning").hidden, false);
   assert.ok(!editor.querySelector(".mcp-binding"));
-  button("Save changes").click();
+  assert.equal(requests("config_apply").length, 0);
+  button("Confirm changes").click();
   await settle();
   assert.deepEqual(requests("config_apply"), [{ expected_revision: savedRevision, ops: [{
     op: "put_mcp_server", server_id: "reader", fields: { type: "stdio", command: "new", enabled: true,
@@ -740,6 +1417,29 @@ test("MCP changing the program clears hidden arguments and environment reference
   assert.equal(input("npx").value, "new");
   assert.ok(!root.querySelector(".mcp-binding"));
   assert.equal(root.querySelector("textarea").closest("label").hidden, false);
+});
+
+test("MCP rejects broken globs and waits for confirmation before clearing an allowlist", async ctx => {
+  const { root, button, requests } = await mcpPanel(ctx, { reader: { ...reader, allow_tools: ["read_*"] } });
+  const editor = root.querySelector(".mcp-editor"), allow = editor.querySelectorAll("textarea")[1];
+  for (const pattern of ["[", "[]", "[a-]"]) {
+    allow.value = pattern;
+    editor.oninput({ target: allow });
+    editor.events.focusout({});
+    await settle();
+    assert.match(root.querySelector(".mcp-status").textContent, /glob/);
+    assert.equal(requests("config_apply").length, 0);
+  }
+  allow.value = "";
+  editor.oninput({ target: allow });
+  editor.events.focusout({});
+  await settle();
+  assert.equal(requests("config_apply").length, 0);
+  assert.equal(button("Confirm changes").hidden, false);
+  button("Confirm changes").click();
+  await settle();
+  assert.deepEqual(requests("config_apply")[0].ops[0].fields.allow_tools, []);
+  assert.deepEqual(requests("mcp_probe"), []);
 });
 
 test("MCP previews the saved directory in its workspace and drops late or dirty probe results", async ctx => {
@@ -764,6 +1464,7 @@ test("MCP previews the saved directory in its workspace and drops late or dirty 
   await settle();
   assert.ok(root.textContent.includes(session.workspace));
   assert.ok(!root.querySelector(".mcp-directory"));
+  root.querySelector(".mcp-editor").querySelectorAll("textarea")[1].value = "safe_*";
   root.querySelector(".mcp-editor").oninput();
   assert.equal(button("Probe tools").disabled, true);
   assert.equal(requests("mcp_probe").length, 2);
@@ -802,6 +1503,57 @@ test("HTTP inline first model creation previews all five assignments and merges 
   http.dispose();
 });
 
+test("HTTP details auto-read only exact presets with ready credentials and keep manual custom discovery", async ctx => {
+  const { ui, session, body, handlers, requests, timers } = await setup(ctx, quotaAccess);
+  const active = { id: "direct", protocol: "openai-chat", options: {
+    baseURL: "https://api.openai.com", url_redacted: false, apiKey: { source: "env", key: "KEY", local_set: true },
+  } };
+  let provider;
+  let state = "complete";
+  handlers.config_get = () => ({ state: "editable", provider, saved_revision, runtime_revision: saved_revision });
+  handlers.provider_models_discover = () => ({ state, provider_id: provider.id, saved_revision, checked_at: at,
+    ids: state === "complete" ? ["vendor/foo"] : [] });
+  const reads = () => requests("provider_models_discover");
+  async function mount(next) {
+    provider = next;
+    const panel = ui.createHttpModels({ ack: session.connection.negotiated, provider_id: "direct", provider,
+      expected_revision: saved_revision, current: () => true, view: handlers.config_get(), onApply: assert.fail,
+      catalog: { read: async () => ({ ...handlers.config_get(), main: "direct/default", models: {},
+        items: [{ provider_id: "direct", driver: "native", manual: true, model: "direct/default" }] }) } });
+    body.append(panel.element);
+    await settle();
+    return { ...panel, refresh: panel.element.querySelector(".icon") };
+  }
+  for (const options of [{ apiKey: { source: "none" } }, { apiKey: { source: "env", key: "KEY" } },
+    { url_redacted: true }, { baseURL: "https://api.openai.com/" }, { completionPath: "/alternate" },
+    { headers: { "X-Custom": { source: "literal" } } }]) {
+    const panel = await mount({ ...active, options: { ...active.options, ...options } });
+    assert.deepEqual(reads(), []);
+    panel.dispose();
+  }
+  const disabled = await mount({ ...active, enabled: false });
+  disabled.dispose();
+  const custom = await mount({ ...active, options: { ...active.options, baseURL: "https://example.invalid" } });
+  assert.deepEqual(reads(), []);
+  custom.refresh.onclick({ detail: 1, isTrusted: true });
+  await settle();
+  assert.deepEqual(reads(), [{ provider_id: "direct", expected_revision: saved_revision }]);
+  assert.match(custom.element.textContent, /vendor\/foo/);
+  assert.equal(timers.size, 0);
+  custom.dispose();
+  const preset = await mount(active);
+  assert.equal(reads().length, 2);
+  assert.match(preset.element.textContent, /vendor\/foo/);
+  state = "unsupported";
+  preset.refresh.onclick({ detail: 1, isTrusted: true });
+  await settle();
+  assert.equal(reads().length, 3);
+  assert.doesNotMatch(preset.element.textContent, /vendor\/foo/);
+  assert.equal(timers.size, 0);
+  assert.deepEqual(requests("config_apply"), []);
+  preset.dispose();
+});
+
 test("HTTP discovery accepts a ready custom authentication header, but metadata and missing references cannot authorize it", async ctx => {
   const { ui } = await setup(ctx);
   const ready = (headers, enabled = true) => ui.httpCredentialsReady({ enabled, options: { apiKey: { source: "none" }, headers } });
@@ -837,10 +1589,7 @@ test("IPC 2.0 grants method groups by mode and keeps diagnostics off the main co
 });
 
 test("the desktop ships all six controllers in one Vite entry chunk alongside one stylesheet", async () => {
-  const root = fileURLToPath(new URL("..", import.meta.url));
-  const result = await build({ root, configFile: false, envDir: false, publicDir: false, logLevel: "silent",
-    base: "./", build: { write: false } });
-  const output = [result].flat()[0].output;
+  const output = await productionOutput();
   const chunks = output.filter(file => file.type === "chunk");
   assert.equal(chunks.length, 1);
   assert.ok(chunks[0].isEntry);
@@ -848,13 +1597,13 @@ test("the desktop ships all six controllers in one Vite entry chunk alongside on
   assert.equal(output.filter(file => file.fileName.endsWith(".css")).length, 1);
   const modules = Object.entries(chunks[0].modules).filter(([, info]) => info.renderedLength > 0)
     .map(([id]) => id.replaceAll("\\", "/"));
-  for (const name of ["composer", "control-center", "workbench", "inspector", "workflow-start", "interactions"]) {
+  for (const name of ["composer", "control-center", "workbench", "inspector", "workflow-start", "interactions", "context-menu", "draft-store", "stars-directory"]) {
     assert.ok(modules.some(id => id.endsWith("/src/" + name + ".ts")), name);
   }
 });
 
 test("sidebar add-project button opens the native folder picker directly and falls back to manual input on error", async ctx => {
-  assert.doesNotMatch(html, /id="project"[^>]*popovertarget=/);
+  assert.ok(!("popovertarget" in markup.get("project").attrs));
   const { ui, session, get, handlers } = await setup(ctx);
   const input = get("workspace", "input");
   const error = get("workspace-picker-error", "p");
@@ -878,79 +1627,180 @@ test("sidebar add-project button opens the native folder picker directly and fal
 // Run the actual entry, connection renderer, workbench, navigation and picker.
 // Unrelated views only need to accept the initial render and panel changes.
 const otherViews = {
-  "command-palette": "createCommandPalette", output: "RootOutput", "media-view": "MediaViewer",
-  "session-actions": "createSessionActions", "task-cancel": "createTaskCancel", "task-history": "createTaskHistory",
+  output: "RootOutput", "media-view": "MediaViewer",
+  "task-cancel": "createTaskCancel", "task-history": "createTaskHistory",
   "workflow-controls": "createWorkflowControls", "workflow-progress": "createWorkflowProgress",
   "workspace-status": "createWorkspaceStatus", composer: "createComposer", "control-center": "createControlCenter",
   inspector: "createInspector", "workflow-start": "createWorkflowStart", interactions: "createInteractions",
   "profile-usage": "createProfileUsage", "usage-center": "createUsageCenter", profiles: "createProfiles",
   "workflow-home": "createWorkflowHome", workflows: "createWorkflows",
 };
-const desktopEntry = fileURLToPath(new URL("../src/main.ts", import.meta.url));
-const desktopBundle = await build({ root: fileURLToPath(new URL("..", import.meta.url)),
-  configFile: false, envDir: false, publicDir: false, logLevel: "silent",
-  plugins: [{ name: "unrelated-views", load(id) {
-    const view = otherViews[id.match(/\/([^/]+)\.ts$/)?.[1]];
-    if (view === "createProfiles") return "export const createProfiles = window.inactiveView, layers = {};";
-    if (view === "createWorkflowStart") return "export const createWorkflowStart = window.workflowStart;";
-    if (view) return `export const ${view} = window.inactiveView;`;
-  } }],
-  build: { write: false, minify: false, lib: { entry: desktopEntry, formats: ["es"] },
-    rolldownOptions: { output: { codeSplitting: false } } } });
-const desktopCode = [desktopBundle].flat()[0].output.find(item => item.isEntry).code;
+const stubs = Object.fromEntries(Object.entries(otherViews).map(([name, view]) => [
+  name, view === "createProfiles" ? "export const createProfiles = window.inactiveView, layers = {};"
+    : view === "createWorkflowStart" ? "export const createWorkflowStart = window.workflowStart;"
+    : 'export const ' + view + ' = window.inactiveView;',
+]));
+stubs["shared-context"] = "export const sharedUpdateBlockers = () => [];";
+stubs.output += " export const loadedTurns = () => [];";
 
-async function desktop(ctx, language = "zh", error) {
+async function desktop(ctx, language = "zh", error, withPending = false) {
   const env = environment(ctx, ["core", "workflows"], language);
   const { get, handlers } = env;
   document.documentElement = new Element("html");
   document.addEventListener = window.addEventListener = () => {};
   window.inactiveView = function () {
-    return Object.assign(() => {}, { update() {}, render() {}, reset() {}, leaveView() {}, select() {}, hide() {},
-      open() {}, rememberPosition() {}, direct: { use() {} }, targets: { globalTarget: () => false } });
+    return Object.assign(() => {}, { update() {}, render() {}, reset() {}, clear() {}, leaveView() {}, select() {}, hide() {},
+      canNavigate: () => true, toWorkbench: run => run(), canChooseModel: () => false,
+      updateCheckpoint: () => ({ generation: 0, blockers: [] }), updateBlockers: () => [],
+      open() {}, refresh() {}, onStarted() {}, rememberPosition() {}, workflowTasks() {}, workflowFinished() {},
+      direct: { use() {} }, targets: { globalTarget: () => false } });
   };
   window.workflowStart = (_, started) => {
     env.started = started;
     return window.inactiveView();
   };
   sidebarMarkup(env);
-  get("workflow-history").append(get("runs-list"), get("runs-notice"));
+  get("workflow-history").append(get("runs-search", "input"), get("runs-list"), get("runs-notice"));
   get("workflow-home").append(get("workflow-desk"), get("catalog"));
-  get("workflow-desk").append(get("workflow-live"));
+  get("workflow-desk").append(get("workflow-overview"), get("workflow-live"));
+  get("workflow-overview").append(get("tasks-filter", "button"), get("tasks-list"), get("tasks-notice"));
   get("workflow-live").append(get("workflow-feed"));
   get("output-scroll").append(get("transcript"));
   get("activity-panel").append(new Element("div", "all-clear"), get("problem"));
   get("panel-heading").append(new Element("h2"), get("panel-project", "button"));
-  get("open-usage").append(new Element("span"));
+  get("open-usage", "button");
+  get("open-settings", "button").append(get("settings-badge", "span"));
   get("open-workflows").append(new Element("span"));
   get("open-agent").append(new Element("span"));
   get("open-agent").setAttribute("aria-current", "page");
-  get("navigation").append(get("open-agent"), get("open-workflows"), get("project-links"));
+  get("navigation").append(get("open-agent"), get("open-workflows"), get("project-links"), get("stars-navigation"));
+  get("stars-navigation").append(get("manage-workflows"), get("manage-profiles"), get("workflow-history"));
+  get("stars-navigation").hidden = get("workflows-panel").hidden = true;
   get("project-links").append(get("project", "button"), get("workspace-form", "form"));
   get("workspace-form").append(get("workspace", "input"), get("workspace-picker-error", "p"));
   get("workspace-picker-error").hidden = get("expand", "button").hidden = true;
   if (error) handlers.connection_state = () => ({ status: "disconnected", error });
-  await import("data:text/javascript;base64," + Buffer.from(desktopCode).toString("base64") + "#" + ++instance);
+  if (withPending) {
+    const views = { ...stubs };
+    delete views.interactions;
+    delete views["workflow-progress"];
+    views.inspector = "export const createInspector = window.inspector;";
+    window.inspector = () => ({ ...window.inactiveView(), reviewButton() {},
+      setPending(state) { get("pending-view").hidden = state !== "open"; } });
+    delete views["workflow-controls"];
+    get("pending-view").append(get("pending-summary"), get("collapse-pending", "button"), get("items"));
+    get("thread").append(get("pending-view"), get("inspect-pending", "button"), get("output-scroll"));
+    get("workflow-gate").append(new Element("p"), new Element("button"));
+    get("workflow-identity").append(new Element("div"));
+    env.events = {};
+    window.addEventListener = (name, listener) => { env.events[name] = listener; };
+    Object.assign(env, await source("main", "export { session, interactions, workflowControls, updateControlCenter };", views));
+  } else await source("main", "", stubs);
   await settle();
   return env;
 }
 
-test("Agent and Stars split history, and launches and history clicks both stay in the Stars console", async ctx => {
+test("a late handshake echo does not replace the update watch but a physical reconnect on the same Core does", async ctx => {
+  const { handlers, requests } = await desktop(ctx);
+  const changes = requests("connection_state")[0].connection_changed.onmessage;
+  for (let index = 1; index <= 2; index++) {
+    changes({ status: "connecting" });
+    changes(handlers.connection_state());
+    await settle();
+    assert.equal(requests("desktop_update").length, index);
+  }
+});
+
+for (const [language, settings, usage, notices] of [
+  ["zh", "设置", "用量与配额", "通知与回执"], ["en", "Settings", "Usage & Quotas", "Notifications and receipts"],
+]) test("toolbar and footer icons preserve localized names, current page and settings badge · " + language, async ctx => {
+  const { get, requests } = await desktop(ctx, language);
+  const watches = requests("desktop_update");
+  assert.equal(watches.length, 1);
+  assert.equal(watches[0].action, "watch");
+  assert.equal(watches[0].language, language);
+  assert.equal(get("open-update").hidden, true);
+  watches[0].events.onmessage({ kind: "available", ticket: "a".repeat(32), current: "2.9.0", latest: "2.10.0", summary: "" });
+  assert.equal(get("open-update").hidden, false);
+  assert.equal(get("open-update").getAttribute("aria-label"), get("open-update").title);
+  assert.match(get("open-update").title, language === "zh" ? /新版/ : /Update/);
+  for (const [id, label] of [["open-settings", settings], ["open-usage", usage], ["activity-trigger", notices]]) {
+    const button = get(id);
+    assert.ok(button.title.startsWith(label));
+    assert.equal(button.getAttribute("aria-label"), button.title);
+    assert.equal(button.querySelector("svg").getAttribute("aria-hidden"), "true");
+    assert.equal(button.textContent, "");
+  }
+  get("settings-badge").textContent = "1";
+  assert.equal(get("open-settings").textContent, "1");
+  assert.equal(markup.get("open-settings").attrs["aria-describedby"], "settings-badge");
+  get("open-usage").click();
+  assert.equal(get("open-usage").getAttribute("aria-current"), "page");
+  assert.equal(get("panel-heading").querySelector("h2").textContent, usage);
+  get("open-agent").click();
+  assert.ok(!get("open-usage").hasAttribute("aria-current"));
+});
+
+test("the desktop opens a row directly and restores each project's own tree or empty draft", async ctx => {
+  const env = await desktop(ctx);
+  const { get, handlers, requests } = env;
+  handlers.list_workspaces = () => index(firstProject, secondProject);
+  handlers.list_sessions = ({ workspace: path }) => path === workspace ? page(row) : page(otherRow);
+  handlers.root_view = () => new Promise(() => {});
+  get("project-refresh").click();
+  await settle();
+  for (const path of [workspace, otherWorkspace]) findProject(env, path).click();
+  await settle();
+  assert.deepEqual(requests("root_view"), []);
+  for (const id of [tree_id, otherTree]) {
+    findChat(env, id).click();
+    await settle();
+    assert.equal(findChat(env, id).getAttribute("aria-current"), "true");
+  }
+  async function switchTo(path) {
+    const trigger = findProject(env, path).closest("li").querySelector(".context-trigger");
+    menuItems(trigger).find(item => item.textContent === "切换到此项目").click();
+    await settle();
+  }
+  await switchTo(workspace);
+  get("new-thread").click();
+  await switchTo(otherWorkspace);
+  await switchTo(workspace);
+  assert.equal(findChat(env, tree_id).getAttribute("aria-current"), "false");
+  assert.equal(findProject(env, workspace).getAttribute("aria-current"), "true");
+  assert.deepEqual(requests("root_view").map(({ workspace, tree_id }) => [workspace, tree_id]),
+    [[workspace, tree_id], [otherWorkspace, otherTree], [workspace, tree_id], [otherWorkspace, otherTree]]);
+});
+
+test("Agent and Stars split history, and launches and history clicks both open the original Stars messages", async ctx => {
   const { get, handlers, requests, started } = await desktop(ctx);
-  assert.deepEqual([...html.matchAll(/class="quiet panel-link" id="([^"]+)"/g)].map(m => m[1]), ["open-agent", "open-workflows"]);
+  assert.equal(markup.get("open-agent").attrs["aria-controls"], "compose-stage");
+  assert.equal(markup.get("open-workflows").attrs["aria-controls"], "workflow-home");
+  assert.equal(markup.has("open-diagnostics"), false);
+  assert.equal(markup.get("settings-diagnostics").tag, "button");
+  assert.equal(get("status").dataset.state, "connected");
+  assert.equal(get("connection").getAttribute("aria-label"), get("connection").title);
   const run = { ...row, tree_id: "4".repeat(32), tree_kind: "workflow", title: "Automation" };
   const launched = "5".repeat(32);
   const read = Promise.withResolvers();
   handlers.list_sessions = () => ({ sessions: [row, run], truncated: false });
-  handlers.list_workflow_runs = () => ({ runs: [], partial: false });
+  handlers.list_workflow_sessions = ({ view }) => ({
+    workflow_sessions: view === "active" ? [{ ...workflowRow, ...firstProject, tree_id: run.tree_id, title: run.title, status: "running" }] : [],
+    partial: false,
+  });
   handlers.root_view = () => read.promise;
   get("workspace").value = workspace;
   get("workspace-form").onsubmit({ preventDefault() {} });
   await settle();
-  assert.match(get("roots").textContent, /First/);
-  assert.doesNotMatch(get("roots").textContent, /Automation/);
+  assert.match(get("project-list").textContent, /First/);
+  assert.doesNotMatch(get("project-list").textContent, /Automation/);
+  get("expand").click();
   get("open-workflows").click();
   await settle();
-  const runs = get("runs-list").querySelectorAll("button");
+  assert.equal(get("workflow-overview").hidden, false);
+  assert.equal(get("compose-stage").inert, true);
+  assert.deepEqual(requests("root_view"), []);
+  const runs = get("runs-list").querySelectorAll(".run-link");
   assert.deepEqual(runs.map(b => b.value), [run.tree_id]);
   runs[0].click();
   for (const id of [run.tree_id, launched]) {
@@ -958,16 +1808,989 @@ test("Agent and Stars split history, and launches and history clicks both stay i
     await settle();
     assert.equal(requests("root_view").at(-1).tree_id, id);
     assert.equal(get("open-workflows").getAttribute("aria-current"), "page");
-    assert.equal(get("show-runs").getAttribute("aria-selected"), "true");
+    assert.equal(get("workflow-overview").hidden, true);
     assert.equal(get("workflow-live").hidden, false);
+    assert.ok(get("thread").parentElement === get("workflow-feed"));
+    get("expand").click();
+    get("manage-workflows").click();
+    assert.ok(get("workflows-directory").hidden && !get("workflow-live").hidden);
+    get("manage-workflows").click();
+    assert.ok(!get("workflows-directory").hidden && !get("workflow-live").hidden);
     assert.ok(get("thread").parentElement === get("workflow-feed"));
   }
   get("open-agent").click();
   read.resolve(null);
   await settle();
   assert.equal(get("open-agent").getAttribute("aria-current"), "page");
-  assert.equal(get("workflow-history").hidden, true);
+  assert.equal(get("compose-stage").inert, false);
+  assert.equal(get("stars-navigation").hidden, true);
   assert.ok(get("thread").parentElement === document.querySelector("main"));
+});
+
+const workflowsPage = (...workflow_sessions) => ({ workflow_sessions, partial: false });
+const starSummary = (project, key, status, extra = {}) => ({ ...workflowRow, ...project,
+  tree_id: key.repeat(32), title: "Task " + key, workflow_name: "Chain " + key, status, ...extra });
+const starRows = box => box.querySelectorAll(".run-link").filter(button => !button.closest("[hidden]"));
+
+function commandsFor({ get, body }, query) {
+  get("command-trigger").click();
+  const overlay = body.querySelector("#command-palette");
+  const search = overlay.querySelector("input");
+  search.value = query;
+  search.oninput({ stopPropagation() {} });
+  return overlay.querySelectorAll("li");
+}
+
+function pendingRoot(id, ...items) {
+  const pending = items.map(([kind, key, task_id = id]) => ({ task_id, kind, id: key }));
+  return { tree_id: id, run_id, head_seq: "19", start_seq: "1", state: "running",
+    selection: { driver: "native", provider: "alpha", model: "local", permission_rules: { sha256: saved_revision } },
+    tree_state: [{ task_id: id, parent_task_id: "", state: pending.length ? "waiting" : "running" },
+      ...pending.filter(item => item.task_id !== id).map(({ task_id }) => ({ task_id, parent_task_id: id, state: "waiting" }))],
+    pending };
+}
+
+function pendingDetail(item) {
+  const lineage = [{ task_id: item.tree_id, admission_seq: "1" }];
+  if (item.task_id !== item.tree_id) lineage.push({ task_id: item.task_id, admission_seq: String(Number(item.id) - 3) });
+  return { ...item, run_id, lineage,
+    ...(item.kind === "approval" ? { effects: 1, summary: "Allow?" }
+      : item.id === "5" ? { questions: [{ key: "a", question: "First page" }, { key: "b", question: "Second page" }] }
+      : { question: "Separate request" }) };
+}
+
+test("pending command unfolds, steps by request and wraps without submitting or replacing drafts", async ctx => {
+  const env = await desktop(ctx, "zh", undefined, true);
+  const { session, handlers, requests, get, events, interactions } = env;
+  assert.deepEqual(commandsFor(env, "pending"), []);
+  get("command-trigger").click();
+  handlers.root_view = () => pendingRoot(tree_id, ["question", "5", otherTree], ["approval", "6", branchTree], ["question", "7", starsTree]);
+  handlers.get_interaction = pendingDetail;
+  session.openWorkspace(workspace, tree_id);
+  await settle();
+  const active = () => get("items").children.find(item => !item.hidden);
+  const editor = () => active().querySelector("textarea");
+  const panel = get("pending-view");
+  const jump = () => commandsFor(env, "待处理")[0].click();
+  get("draft").value = "composer";
+  active().querySelector(".primary").click();
+  editor().value = "  keep this answer  ";
+  editor().oninput();
+  get("collapse-pending").click();
+  assert.ok(panel.hidden);
+  const options = commandsFor(env, "");
+  assert.ok(options[0].textContent.startsWith("打开项目"));
+  assert.equal(options[1].textContent, "跳到下一项待处理当前会话");
+  options[1].click();
+  assert.equal(document.activeElement, panel);
+  assert.match(active().textContent, /Second page/);
+  jump();
+  assert.match(active().textContent, /Separate request/);
+  commandsFor(env, "pending");
+  const enter = Object.assign(new Event("keydown", { cancelable: true }), { key: "Enter" });
+  events.keydown(enter);
+  assert.ok(enter.defaultPrevented);
+  assert.equal(document.activeElement, panel);
+  assert.match(active().textContent, /Allow\?/);
+  jump();
+  assert.equal(editor().value, "  keep this answer  ");
+  assert.equal(get("draft").value, "composer");
+  get("draft").focus();
+  const stale = commandsFor(env, "pending")[0];
+  session.root.pending = session.root.pending.slice(0, 1);
+  interactions.update();
+  stale.click();
+  assert.equal(document.activeElement, get("draft"));
+  assert.match(active().textContent, /Second page/);
+  jump();
+  assert.equal(document.activeElement, panel);
+  assert.equal(editor().value, "  keep this answer  ");
+  session.root.pending = [];
+  interactions.update();
+  assert.deepEqual(commandsFor(env, "待处理"), []);
+  assert.equal(requests("root_view").length, 1);
+  assert.equal(requests("get_interaction").length, 3);
+  for (const method of ["answer_question", "answer_approval", "workflow_gate_answer", "cancel_run"]) assert.deepEqual(requests(method), []);
+});
+
+test("pending command cycles loaded projects, lost Agent turns and protected Stars summaries without retrying progress", async ctx => {
+  const env = await desktop(ctx, "en", undefined, true);
+  const { session, handlers, requests, get, body } = env;
+  const stars = ["needs_decision", "lost_run", "unknown", "running", "between_turns"].map((status, i) =>
+    starSummary(secondProject, String(5 + i), status));
+  handlers.list_workspaces = () => index(firstProject, secondProject);
+  handlers.list_sessions = params => params.workspace === workspace ? page({ ...row, state: "waiting" })
+    : page({ ...otherRow, state: "unresolved" }, { ...row, tree_id: starsTree, state: "waiting", tree_kind: "workflow" });
+  handlers.list_workflow_sessions = ({ view }) => view === "active" ? workflowsPage(...stars) : workflowsPage();
+  handlers.root_view = ({ tree_id: id }) => {
+    if (id === otherTree) throw { code: "run_unresolved" };
+    return id === tree_id ? pendingRoot(id, ["question", "7"]) : { ...pendingRoot(id), tree_kind: "workflow" };
+  };
+  handlers.workflow_view = () => { throw { code: "not_found" }; };
+  handlers.get_interaction = pendingDetail;
+  await session.loadProjects();
+  await session.loadDirectory(workspace);
+  await session.loadDirectory(otherWorkspace);
+  get("open-workflows").click();
+  await settle();
+  const jump = async (id, path) => {
+    const [option] = commandsFor(env, "待处理");
+    assert.ok(option.textContent.startsWith("Jump to next pending item"));
+    option.click();
+    await settle();
+    assert.deepEqual(requests("root_view").at(-1), { workspace: path, tree_id: id });
+  };
+  await jump(tree_id, workspace);
+  assert.equal(document.activeElement, get("pending-view"));
+  const next = commandsFor(env, "pending")[0];
+  assert.match(next.textContent, /project · main · Research$/);
+  next.click();
+  await settle();
+  assert.equal(session.selectedTree, otherTree);
+  assert.equal(document.activeElement, body.querySelector(".session-banner").querySelector("p"));
+  assert.equal(body.querySelector("dialog:modal"), undefined);
+  for (const row of stars.slice(0, 3)) {
+    await jump(row.tree_id, otherWorkspace);
+    assert.equal(get("workflow-live").hidden, false);
+    assert.equal(get("workflow-progress").hidden, false);
+    assert.equal(document.activeElement, get("workflow-toggle"));
+  }
+  const checks = requests("workflow_view").length;
+  get("workflow-toggle").click();
+  commandsFor(env, "pending")[0].click();
+  assert.equal(get("workflow-progress").hidden, false);
+  assert.equal(requests("workflow_view").length, checks);
+  await jump(tree_id, workspace);
+  assert.equal(requests("root_view").length, 6);
+  for (const method of ["resolve_root_run", "workflow_decide", "workflow_resolve_run", "answer_question"]) assert.deepEqual(requests(method), []);
+});
+
+test("pending command rechecks the row, modal, archive and connection, and cancels late focus on input", async ctx => {
+  const env = await desktop(ctx, "zh", undefined, true);
+  const { session, handlers, requests, events, get } = env;
+  const read = Promise.withResolvers();
+  handlers.root_view = () => read.promise;
+  handlers.get_interaction = pendingDetail;
+  handlers.list_sessions = () => page({ ...otherRow, state: "waiting" });
+  await session.loadDirectory(otherWorkspace);
+  const option = () => commandsFor(env, "pending")[0];
+  const stale = option();
+  await session.loadDirectory(otherWorkspace);
+  stale.click();
+  const reindexed = option();
+  session.indexWorkspace(secondProject);
+  reindexed.click();
+  const deleting = option();
+  session.blockForDelete(otherTree, true);
+  deleting.click();
+  session.blockForDelete(otherTree, false);
+  const covered = option();
+  const dialog = get("confirm", "dialog");
+  dialog.showModal();
+  covered.click();
+  assert.deepEqual(commandsFor(env, "pending"), []);
+  get("command-trigger").click();
+  dialog.close();
+  const archived = option();
+  session.rememberHead({ tree_id: otherTree, head_seq: "10", archived_at: at });
+  archived.click();
+  assert.deepEqual(requests("root_view"), []);
+  assert.equal(option(), undefined);
+  get("command-trigger").click();
+  handlers.list_sessions = () => page({ ...row, state: "waiting" });
+  await session.loadDirectory(workspace);
+  option().click();
+  assert.equal(document.activeElement, get("output-scroll"));
+  events.pointerdown();
+  read.resolve(pendingRoot(tree_id, ["approval", "6"]));
+  await settle();
+  assert.equal(document.activeElement, get("output-scroll"));
+  assert.equal(get("pending-view").hidden, false);
+  const offline = option();
+  requests("connection_state")[0].connection_changed.onmessage({ status: "disconnected", error: null });
+  offline.click();
+  assert.equal(option(), undefined);
+  assert.equal(requests("root_view").length, 1);
+  assert.deepEqual(requests("answer_approval"), []);
+});
+
+test("pending command ignores a superseded Settings continuation and an item retired before the tree catches up", async ctx => {
+  const env = await desktop(ctx, "zh", undefined, true);
+  const { session, handlers, requests, get, events, updateControlCenter } = env;
+  handlers.list_sessions = () => page({ ...row, state: "waiting" });
+  await session.loadDirectory(workspace);
+  let resume;
+  updateControlCenter.toWorkbench = run => { resume = run; };
+  commandsFor(env, "pending")[0].click();
+  events.input();
+  resume();
+  assert.deepEqual(requests("root_view"), []);
+  updateControlCenter.toWorkbench = run => run();
+  const detail = Promise.withResolvers();
+  handlers.get_interaction = () => detail.promise;
+  handlers.root_view = () => pendingRoot(tree_id, ["question", "7"]);
+  session.openWorkspace(workspace, tree_id);
+  await settle();
+  get("draft").focus();
+  const pending = commandsFor(env, "pending")[0];
+  detail.reject({ code: "interaction_not_pending" });
+  await settle();
+  pending.click();
+  assert.equal(document.activeElement, get("draft"));
+  assert.deepEqual(commandsFor(env, "pending"), []);
+  assert.equal(requests("get_interaction").length, 1);
+  assert.equal(requests("root_view").length, 1);
+});
+
+function starsProgress(handlers, head_seq, decision) {
+  const star = { node_id: "star", task_id: starsTree, run_id, admission_seq: "1", attempt_no: 1,
+    status: decision ? "completed" : "running" };
+  const state = { total_attempts: 1, remaining_attempts: 2 };
+  handlers.workflow_view = params => !params.tree_id ? "page" : { tree_id: starsTree, head_seq, state_seq: head_seq, items: [
+    { key: "graph", graph: { profiles: [], nodes: [{ node_id: "star", kind: "star" }],
+      limits: { max_total_attempts: 3 }, terminal_ids: ["star"], edges: [] } },
+    { key: "node/star", node: star },
+    ...(decision ? [{ key: "pending", pending: { kind: "needs_decision", pending_id: primary,
+      reason: "no_progress", run_id, actions: ["continue", "amend"] } }] : []),
+    { key: "state", state: decision ? state : { ...state, run_id } },
+  ] };
+  handlers.workflow_subscribe = (_, { frames }) => {
+    const subscription_id = "d".repeat(32);
+    frames.onmessage({ subscription_id, tree_id: starsTree, kind: "boundary", after_state_seq: head_seq });
+    return subscription_id;
+  };
+}
+
+async function openStarsDecision(ctx, root) {
+  const env = await desktop(ctx, "zh", undefined, true);
+  const { handlers, get } = env;
+  const summary = starSummary(secondProject, "5", "needs_decision", { head_seq: "20" });
+  handlers.list_workflow_sessions = ({ view }) => view === "active" ? workflowsPage(summary) : workflowsPage();
+  handlers.list_sessions = () => page();
+  handlers.root_view = () => root ?? { ...pendingRoot(starsTree), tree_kind: "workflow", head_seq: "20", state: "completed", tree_state: [] };
+  starsProgress(handlers, "20", true);
+  get("open-workflows").click();
+  await settle();
+  commandsFor(env, "pending")[0].click();
+  await settle();
+  assert.equal(get("workflow-follow").dataset.phase, "following");
+  return env;
+}
+
+test("a completed workflow in loaded history releases its hidden next input without reopening the tree", async ctx => {
+  const { handlers, requests, get, workflowControls: controls } = await openStarsDecision(ctx);
+  controls.shortcuts.querySelectorAll("button").find(button => button.textContent === "调整参数").click();
+  const node = controls.element.querySelectorAll("select").at(-1);
+  node.value = "star";
+  node.onchange();
+  const input = controls.element.querySelector("textarea");
+  input.value = "Wait for my review";
+  input.oninput();
+  assert.equal(controls.updateBlockers().length, 1);
+  handlers.list_workflow_sessions = () => workflowsPage();
+  get("open-workflows").click();
+  await settle();
+  assert.equal(controls.updateBlockers().length, 1);
+  handlers.list_workflow_sessions = ({ view }) => view === "ended"
+    ? workflowsPage({ ...workflowRow, head_seq: "21", status: "completed" }) : workflowsPage();
+  get("tasks-refresh").click();
+  await settle();
+  assert.deepEqual(controls.updateBlockers(), []);
+  assert.equal(requests("root_view").length, 1);
+  assert.equal(requests("workflow_subscribe").length, 1);
+  assert.deepEqual(requests("workflow_decide"), []);
+});
+
+for (const status of ["terminated", "running", "needs_decision"]) test("pending command drops a displayed decision on a newer " + status + " summary", async ctx => {
+  const env = await openStarsDecision(ctx);
+  const { handlers, requests, get } = env;
+  get("workflow-toggle").click();
+  get("runs-title").focus();
+  const old = commandsFor(env, "pending")[0];
+  handlers.list_workflow_sessions = ({ view }) => view === (status === "terminated" ? "ended" : "active")
+    ? workflowsPage({ ...workflowRow, head_seq: "21", status }) : workflowsPage();
+  get("tasks-refresh").click();
+  await settle();
+  old.click();
+  assert.equal(get("workflow-progress").hidden, true);
+  assert.equal(document.activeElement, get("runs-title"));
+  assert.equal(commandsFor(env, "pending").length, status === "needs_decision" ? 1 : 0);
+  get("command-trigger").click();
+  handlers.list_workflow_sessions = () => workflowsPage();
+  get("tasks-refresh").click();
+  await settle();
+  assert.equal(commandsFor(env, "pending").length, 0, "a page gap cannot revive the superseded graph");
+  assert.equal(requests("root_view").length, 1);
+  assert.equal(requests("workflow_subscribe").length, 1);
+});
+
+test("pending command drops a displayed decision when the root has started the next turn", async ctx => {
+  const read = Promise.withResolvers();
+  const env = await openStarsDecision(ctx, read.promise);
+  const { get, session } = env;
+  get("workflow-toggle").click();
+  const old = commandsFor(env, "pending")[0];
+  read.resolve({ ...pendingRoot(starsTree), tree_kind: "workflow", head_seq: "21", start_seq: "21", run_id: otherTree });
+  await settle();
+  assert.equal(session.caughtUp, true);
+  old.click();
+  assert.equal(get("workflow-progress").hidden, true);
+  assert.equal(commandsFor(env, "pending").length, 0);
+});
+
+test("pending command returns from node history to a live decision even without a list row", async ctx => {
+  const env = await openStarsDecision(ctx);
+  const { handlers, requests, get } = env;
+  get("workflow-execution").querySelector("button").click();
+  handlers.list_workflow_sessions = () => workflowsPage();
+  get("tasks-refresh").click();
+  await settle();
+  get("inspect-workflow").click();
+  assert.equal(get("workflow-progress-body").hidden, true);
+  assert.ok(get("workflow-progress").querySelector(".progress-history"));
+  commandsFor(env, "pending")[0].click();
+  assert.equal(get("workflow-progress-body").hidden, false);
+  assert.equal(get("workflow-progress").querySelector(".progress-history"), undefined);
+  assert.equal(document.activeElement, get("workflow-toggle"));
+  assert.equal(requests("workflow_subscribe").length, 1);
+  assert.equal(requests("task_history").length, 1);
+  assert.deepEqual(requests("workflow_decide"), []);
+});
+
+for (const change of ["new decision", "ended summary", "revoked access", "missing row"]) test("pending command checks the first Stars card against " + change, async ctx => {
+  const env = await desktop(ctx, "zh", undefined, true);
+  const { handlers, requests, get, session } = env;
+  const read = Promise.withResolvers();
+  handlers.root_view = () => read.promise;
+  handlers.get_interaction = pendingDetail;
+  handlers.list_sessions = () => page();
+  handlers.list_workflow_sessions = ({ view }) => view === "active" ? workflowsPage(starSummary(secondProject, "5", "waiting")) : workflowsPage();
+  const decision = change === "new decision";
+  starsProgress(handlers, decision ? "20" : "18", decision);
+  get("open-workflows").click();
+  await settle();
+  commandsFor(env, "pending")[0].click();
+  await settle();
+  assert.equal(get("workflow-follow").dataset.phase, "following");
+  assert.equal(document.activeElement, get("workflow-toggle"));
+  handlers.list_workflow_sessions = ({ view }) => change === "ended summary" && view === "ended"
+    ? workflowsPage({ ...workflowRow, head_seq: "20" }) : workflowsPage();
+  get("tasks-refresh").click();
+  await settle();
+  if (change === "revoked access") session.connection.negotiated.capabilities = ["core"];
+  read.resolve({ ...pendingRoot(starsTree, ["question", "7"]), tree_kind: "workflow" });
+  await settle();
+  assert.equal(session.caughtUp, true);
+  assert.equal(document.activeElement.id, change === "missing row" ? "pending-view" : "workflow-toggle");
+  assert.equal(requests("root_view").length, 1);
+  assert.equal(requests("workflow_subscribe").length, 1);
+  assert.deepEqual(requests("answer_question"), []);
+});
+
+test("pending command does not focus a delayed Agent question after a newer completed session row", async ctx => {
+  const env = await desktop(ctx, "zh", undefined, true);
+  const { handlers, session, requests } = env;
+  const read = Promise.withResolvers();
+  handlers.root_view = () => read.promise;
+  handlers.get_interaction = pendingDetail;
+  handlers.list_sessions = () => page({ ...row, state: "waiting" });
+  await session.loadDirectory(workspace);
+  commandsFor(env, "pending")[0].click();
+  handlers.list_sessions = () => page({ ...row, head_seq: "20", state: "completed" });
+  await session.loadDirectory(workspace);
+  read.resolve(pendingRoot(tree_id, ["question", "7"]));
+  await settle();
+  assert.equal(document.activeElement.id, "output-scroll");
+  assert.equal(commandsFor(env, "pending").length, 0);
+  assert.equal(requests("root_view").length, 1);
+});
+
+for (const finishElsewhere of [false, true]) test(finishElsewhere
+  ? "a verified terminal summary releases hidden gate feedback without touching the current question"
+  : "pending command checks Stars ownership and follows a live gate through decision and completion", async ctx => {
+  const env = await desktop(ctx, "zh", undefined, true);
+  const { session, handlers, requests, get } = env;
+  const row = starSummary(secondProject, "5", "waiting");
+  handlers.list_workflow_sessions = ({ view }) => view === "active" ? workflowsPage(row) : workflowsPage();
+  handlers.list_sessions = () => page();
+  handlers.root_view = () => ({ ...pendingRoot(starsTree, ["approval", "6"]), tree_kind: "workflow" });
+  handlers.get_interaction = pendingDetail;
+  const star = { node_id: "star", task_id: starsTree, run_id, admission_seq: "1", attempt_no: 1, status: "running" };
+  const gate = { ...star, node_id: "gate", attempt_no: 0, status: "waiting", interaction_id: "6", valid: false };
+  const state = { total_attempts: 1, remaining_attempts: 2 };
+  handlers.workflow_view = params => !params.tree_id ? "page" : { tree_id: starsTree, head_seq: "19", state_seq: "19", items: [
+    { key: "graph", graph: { nodes: [{ node_id: "star", kind: "star" }, { node_id: "gate", kind: "human_gate" }],
+      limits: { max_total_attempts: 3 }, terminal_ids: ["gate"], edges: [] } },
+    { key: "node/gate", node: gate }, { key: "node/star", node: star },
+    { key: "state", state: { ...state, run_id, in_flight: "gate" } },
+  ] };
+  let push;
+  const stream = { subscription_id: "d".repeat(32), tree_id: starsTree };
+  handlers.workflow_subscribe = (_, { frames }) => {
+    push = frame => frames.onmessage({ ...stream, ...frame });
+    push({ kind: "boundary", after_state_seq: "19" });
+    return stream.subscription_id;
+  };
+  get("open-workflows").click();
+  await settle();
+  const option = () => commandsFor(env, "pending")[0];
+  const expired = option();
+  get("tasks-refresh").click();
+  await settle();
+  expired.click();
+  const revoked = option();
+  session.connection.negotiated.capabilities = ["core"];
+  revoked.click();
+  assert.equal(option(), undefined);
+  get("command-trigger").click();
+  assert.deepEqual(requests("root_view"), []);
+  session.connection.negotiated.capabilities.push("workflows");
+  option().click();
+  await settle();
+  assert.equal(document.activeElement, get("pending-view"));
+  assert.match(get("pending-summary").textContent, /人工门/);
+  const feedback = get("items").querySelector("textarea");
+  feedback.value = "Keep this review";
+  feedback.oninput();
+  get("collapse-pending").click();
+  option().click();
+  assert.equal(feedback.value, "Keep this review");
+  const gateRoot = handlers.root_view;
+  handlers.root_view = params => params.tree_id === tree_id ? pendingRoot(tree_id, ["question", "7"]) : gateRoot();
+  handlers.list_sessions = ({ workspace: path }) => path === workspace
+    ? page({ ...otherRow, tree_id, state: "waiting", head_seq: "19" }) : page();
+  await session.loadDirectory(workspace);
+  const jump = async () => {
+    env.events.keydown(Object.assign(new Event("keydown"), { ctrlKey: true, key: "k" }));
+    const search = document.activeElement;
+    search.value = "待处理";
+    search.oninput({ stopPropagation() {} });
+    env.events.keydown(Object.assign(new Event("keydown"), { key: "Enter" }));
+    await settle();
+  };
+  feedback.focus();
+  await jump();
+  assert.equal(session.selectedTree, tree_id);
+  assert.equal(get("items").querySelector("textarea").value, "");
+  if (finishElsewhere) {
+    const blocked = tree => env.interactions.updateBlockers().some(b => b.location.includes(tree));
+    assert.ok(blocked(starsTree) && blocked(tree_id));
+    handlers.list_workflow_sessions = () => workflowsPage();
+    get("open-workflows").click();
+    await settle();
+    const homeSelection = session.selectedTree;
+    assert.notEqual(homeSelection, starsTree);
+    assert.ok(blocked(starsTree), "a page gap is not evidence of completion");
+    handlers.list_workflow_sessions = ({ view }) => view === "active"
+      ? workflowsPage({ ...row, status: "between_turns", head_seq: "20" }) : workflowsPage();
+    get("tasks-refresh").click();
+    await settle();
+    assert.ok(blocked(starsTree), "the end of a turn is not a terminal workflow");
+    handlers.list_workflow_sessions = ({ view }) => view === "ended"
+      ? workflowsPage({ ...row, status: "completed", head_seq: "19" }) : workflowsPage();
+    get("tasks-refresh").click();
+    await settle();
+    assert.ok(blocked(starsTree), "an older summary cannot retire a draft");
+    handlers.list_workflow_sessions = ({ view }) => view === "ended"
+      ? workflowsPage({ ...row, status: "terminated", head_seq: "21" }) : workflowsPage();
+    get("tasks-refresh").click();
+    await settle();
+    assert.equal(blocked(starsTree), false);
+    assert.ok(blocked(tree_id));
+    assert.equal(session.selectedTree, homeSelection);
+    assert.deepEqual(requests("root_view").map(p => p.tree_id), [starsTree, tree_id]);
+    for (const method of ["workflow_gate_answer", "answer_approval", "answer_question", "workflow_decide"]) assert.deepEqual(requests(method), []);
+    return;
+  }
+  await jump();
+  assert.equal(session.selectedTree, starsTree);
+  assert.equal(document.activeElement, get("pending-view"));
+  const restored = get("items").querySelector("textarea");
+  assert.notEqual(restored, feedback);
+  assert.equal(restored.value, "Keep this review");
+  handlers.list_sessions = () => page();
+  await session.loadDirectory(workspace);
+  get("workflow-toggle").click();
+  const oldGate = option();
+  push({ kind: "delta", prev_state_seq: "19", state_seq: "20", changes: [
+    { key: "node/gate", node: { ...gate, status: "approved", valid: true } },
+    { key: "node/star", node: { ...star, status: "completed" } },
+    { key: "pending", pending: { kind: "needs_decision", reason: "no_progress", run_id, actions: ["continue"] } },
+    { key: "state", state },
+  ] });
+  oldGate.click();
+  assert.equal(get("workflow-progress").hidden, true);
+  option().click();
+  assert.equal(document.activeElement, get("workflow-toggle"));
+  push({ kind: "delta", prev_state_seq: "20", state_seq: "21", changes: [
+    { key: "pending", deleted: true }, { key: "state", state: { ...state, completed: true } },
+  ] });
+  await settle();
+  assert.equal(option(), undefined);
+  assert.deepEqual(requests("root_view").map(p => p.tree_id), [starsTree, tree_id, starsTree]);
+  for (const method of ["workflow_gate_answer", "answer_approval", "answer_question", "workflow_decide"]) assert.deepEqual(requests(method), []);
+});
+
+for (const original of [true, false]) test("the palette opens a Stars-only row and creates the advertised Agent draft with "
+  + (original ? "an existing Agent tree" : "no original project in temporary mode"), async ctx => {
+  const env = await desktop(ctx);
+  const { handlers, requests, get } = env;
+  const remote = starSummary(directory("D:\\Build", "7"), "6", "running", { title: "Nightly build" });
+  const { workspace: path, tree_id: id } = remote;
+  if (!original) {
+    delete remote.project_id;
+    delete remote.project_root;
+    delete remote.branch;
+    const temp = handlers.connection_state();
+    temp.negotiated.mode = "ephemeral";
+    temp.negotiated.instance_id = "d".repeat(32);
+    requests("connection_state")[0].connection_changed.onmessage(temp);
+    await settle();
+  }
+  handlers.list_workspaces = () => original ? index(firstProject, remote) : index(remote);
+  handlers.list_sessions = p => p.workspace === workspace ? page(row) : page({ ...row, tree_id: id, tree_kind: "workflow", title: remote.title });
+  handlers.root_view = () => new Promise(() => {});
+  handlers.list_workflow_sessions = ({ view }) => view === "active" ? workflowsPage(remote) : workflowsPage();
+  get("project-refresh").click();
+  if (original) {
+    get("workspace").value = workspace;
+    get("workspace-form").onsubmit({ preventDefault() {} });
+    await settle();
+    findChat(env, tree_id).click();
+  }
+  get("open-workflows").click();
+  await settle();
+  assert.ok(!requests("list_sessions").some(p => p.workspace === path));
+  const before = requests("root_view").length;
+  const stale = commandsFor(env, remote.title)[0];
+  assert.ok(stale.textContent.includes(path));
+  get("tasks-refresh").click();
+  await settle();
+  stale.click();
+  assert.equal(requests("root_view").length, before);
+  const options = commandsFor(env, original ? remote.title : id);
+  assert.equal(options.length, 1);
+  assert.ok(options[0].textContent.includes(path));
+  options[0].click();
+  await settle();
+  assert.deepEqual(requests("root_view").at(-1), { workspace: path, tree_id: id });
+  assert.equal(get("workflow-live").hidden, false);
+  const duplicate = commandsFor(env, original ? id : remote.title);
+  assert.equal(duplicate.length, 1, "a loaded ordinary directory must not duplicate the Stars result");
+  duplicate[0].click();
+  const create = commandsFor(env, "新对话")[0];
+  assert.equal(create.textContent, "新对话Build");
+  create.click();
+  await settle();
+  assert.equal(get("open-agent").getAttribute("aria-current"), "page");
+  assert.equal(get("thread").hidden, true);
+  assert.equal(get("workspace").value, path);
+  assert.equal(requests("root_view").length, before + 1, "new chat never reopens the return tree");
+  if (original) {
+    const trigger = findProject(env, workspace).closest("li").querySelector(".context-trigger");
+    menuItems(trigger).find(item => item.textContent === "切换到此项目").click();
+    await settle();
+    assert.deepEqual(requests("root_view").at(-1), { workspace, tree_id });
+  }
+});
+
+test("a loaded Stars palette route expires on access loss and a cleaned worktree has no new-chat action", async ctx => {
+  const env = await desktop(ctx);
+  const { handlers, requests, get } = env;
+  const cleaned = starSummary({ ...branchProject, worktree_state: "cleaned" }, "5", "terminated");
+  handlers.list_sessions = () => page();
+  handlers.root_view = () => new Promise(() => {});
+  handlers.list_workflow_sessions = ({ view }) => view === "ended" ? workflowsPage(cleaned) : workflowsPage();
+  get("open-workflows").click();
+  await settle();
+  commandsFor(env, cleaned.title)[0].click();
+  await settle();
+  assert.equal(get("new-thread").disabled, true);
+  assert.deepEqual(commandsFor(env, "新对话"), []);
+  get("command-trigger").click();
+  const stale = commandsFor(env, cleaned.tree_id)[0];
+  const ack = handlers.connection_state();
+  ack.negotiated.capabilities = ["core"];
+  requests("connection_state")[0].connection_changed.onmessage(ack);
+  await settle();
+  const before = requests("root_view").length;
+  stale.click();
+  assert.equal(requests("root_view").length, before);
+  assert.deepEqual(commandsFor(env, cleaned.title), []);
+});
+
+test("Stars reads every active page, keeps loaded history separate and filters by the original Agent project including branches", async ctx => {
+  const { get, handlers, requests } = await desktop(ctx);
+  const tail = Promise.withResolvers();
+  const first = starSummary(firstProject, "1", "running");
+  const next = starSummary(secondProject, "2", "between_turns");
+  const decision = starSummary(branchProject, "3", "needs_decision");
+  const waiting = starSummary(branchProject, "4", "waiting", { pinned_at: at });
+  const lost = starSummary(secondProject, "5", "lost_run", { updated_at: "2026-01-01T00:00:00.000000001Z" });
+  const unknown = starSummary(firstProject, "6", "unknown");
+  const complete = starSummary(firstProject, "7", "completed");
+  const terminated = starSummary(secondProject, "8", "terminated");
+  const archived = starSummary(secondProject, "9", "completed", { archived_at: at });
+  handlers.list_workspaces = () => index(firstProject, secondProject, branchProject);
+  handlers.list_sessions = () => page();
+  get("project-refresh").click();
+  get("workspace").value = otherWorkspace;
+  get("workspace-form").onsubmit({ preventDefault() {} });
+  await settle();
+  handlers.list_workflow_sessions = ({ view, after_id }) => view === "active" ? after_id
+    ? tail.promise : { ...workflowsPage(first), next_after_id: first.tree_id, partial: true }
+    : view === "ended" ? after_id ? workflowsPage(terminated) : { ...workflowsPage(complete), next_after_id: complete.tree_id }
+    : workflowsPage(archived);
+  get("expand").click();
+  get("open-workflows").click();
+  await settle();
+  assert.deepEqual(requests("list_workflow_sessions").filter(p => p.view === "active"),
+    [{ view: "active" }, { view: "active", after_id: first.tree_id }]);
+  assert.match(get("tasks-notice").textContent, /读取中/);
+  assert.match(get("tasks-notice").textContent, /部分记录/);
+  assert.deepEqual(starRows(get("tasks-list")).map(button => button.value), [first.tree_id]);
+  tail.resolve(workflowsPage(next, decision, waiting, lost, unknown));
+  await settle();
+  const tasks = get("tasks-list"), list = get("runs-list");
+  const ids = box => starRows(box).map(button => button.value);
+  assert.deepEqual(ids(tasks), [lost, decision, waiting, unknown, first, next].map(row => row.tree_id));
+  assert.match(get("tasks-notice").textContent, /部分记录/);
+  assert.match(get("runs-notice").textContent, /尚未列全/);
+  assert.equal(get("workflow-pending").textContent, "4");
+  assert.ok(starRows(tasks)[1].textContent.includes("Task 3Chain 3"));
+  assert.ok(starRows(tasks)[1].textContent.includes(otherWorkspace));
+  assert.ok(starRows(tasks)[1].textContent.includes("topic"));
+  get("tasks-filter").click();
+  assert.deepEqual(ids(tasks), [lost, decision, waiting, next].map(row => row.tree_id));
+  assert.equal(ids(list)[0], waiting.tree_id);
+  const headings = list.querySelectorAll(".run-group");
+  assert.equal(headings.length, 3);
+  headings[0].click();
+  headings[1].click();
+  assert.equal(headings[0].querySelector(".run-attention").textContent, "3");
+  assert.deepEqual(ids(list), []);
+  const search = get("runs-search");
+  for (const term of [waiting.tree_id, "chain 4", "topic", "Task 4", otherWorkspace]) {
+    search.value = term;
+    search.oninput();
+    assert.ok(ids(list).includes(waiting.tree_id));
+  }
+  search.value = "";
+  search.oninput();
+  assert.deepEqual(ids(list), []);
+  list.querySelector(".more").click();
+  await settle();
+  assert.deepEqual(requests("list_workflow_sessions").at(-1), { view: "ended", after_id: complete.tree_id });
+  assert.ok(!requests("list_workflow_sessions").some(p => p.view === "archived"));
+  const groups = list.querySelectorAll(".run-group");
+  groups[0].click();
+  assert.match(starRows(list).find(button => button.value === terminated.tree_id).title, /已终止/);
+  groups.at(-1).click();
+  await settle();
+  assert.deepEqual(requests("list_workflow_sessions").at(-1), { view: "archived" });
+  const entry = starRows(list).find(button => button.value === archived.tree_id);
+  const menu = menuItems(entry.closest("li").querySelector(".context-trigger"));
+  assert.ok(menu.some(item => item.textContent === "恢复"));
+  assert.ok(menu.some(item => item.textContent === "永久删除…"));
+  assert.deepEqual(requests("root_view"), []);
+  assert.deepEqual(requests("workflow_view"), []);
+  assert.deepEqual(requests("subscribe_open"), []);
+});
+
+for (const origin of ["tree", "draft", "none"]) test("Stars returns to the original Agent " + origin + " across a launch, history and usage", async ctx => {
+  const env = await desktop(ctx);
+  const { get, started, handlers, requests } = env;
+  const launched = starSummary(secondProject, "6", "running");
+  const history = starSummary(branchProject, "7", "completed");
+  handlers.root_view = () => new Promise(() => {});
+  handlers.list_sessions = ({ workspace: path }) => path === workspace ? page(row) : page();
+  handlers.list_workflow_sessions = ({ view }) => view === "active" ? workflowsPage(launched) : workflowsPage(history);
+  if (origin !== "none") {
+    get("workspace").value = workspace;
+    get("workspace-form").onsubmit({ preventDefault() {} });
+    await settle();
+    if (origin === "tree") findChat(env, tree_id).click();
+  }
+  get("expand").click();
+  get("open-workflows").click();
+  await settle();
+  started(launched.tree_id, otherWorkspace);
+  await settle();
+  get("expand").click();
+  starRows(get("runs-list")).find(button => button.value === history.tree_id).click();
+  await settle();
+  get("open-usage").click();
+  get("open-workflows").click();
+  get("open-usage").click();
+  get("open-agent").click();
+  await settle();
+  const original = origin === "tree" ? [{ workspace, tree_id }] : [];
+  assert.deepEqual(requests("root_view"), [...original, { workspace: otherWorkspace, tree_id: launched.tree_id },
+    { workspace: branchPath, tree_id: history.tree_id }, ...original]);
+  assert.equal(get("workspace").value, origin === "none" ? "" : workspace);
+  assert.equal(get("thread").hidden, origin !== "tree");
+  assert.equal(get("compose-stage").inert, false);
+  assert.equal(get("open-agent").getAttribute("aria-current"), "page");
+});
+
+test("definition protection follows Core directory identity, scope and ID across aliases, launches and revisions", async ctx => {
+  const env = await setup(ctx, ["core", "workflows"]);
+  const { ui, handlers, session, get } = env;
+  get("stars-navigation").hidden = true;
+  const runs = ui.createWorkflowRuns(session, () => {}, sidebar(env).workflowActions, assert.fail);
+  const local = { scope: "workspace", workflow_id: "Build", revision: "a".repeat(64) };
+  const project = { ...local, scope: "project" }, global = { ...local, scope: "global" };
+  const repo = directory("D:\\Repo", "a");
+  const alias = "d:/Repo/.";
+  session.workspace = alias;
+  runs.recordStarted(repo.workspace, tree_id, local, session.connection.negotiated);
+  const revised = { ...local, revision: "b".repeat(64) };
+  assert.deepEqual(runs.unfinished(revised), [tree_id], "launch protected before any index read");
+  const opened = starSummary(repo, "1", "running", { workflow_ref: local });
+  const scoped = starSummary(repo, "2", "waiting", { workflow_ref: project });
+  const shared = starSummary(repo, "3", "running", { workflow_ref: global });
+  handlers.list_workflow_sessions = ({ view }) => view === "active" ? workflowsPage(opened, scoped, shared) : workflowsPage();
+  runs.reload();
+  await settle();
+  assert.equal(session.directoryKey(alias), repo.workspace_key);
+  assert.deepEqual(runs.unfinished(revised), [tree_id]);
+  assert.deepEqual(runs.unfinished(project), [scoped.tree_id]);
+  assert.deepEqual(runs.unfinished({ ...project, workflow_id: "build" }), []);
+  const link = "E:\\Link";
+  handlers.list_sessions = () => page({ ...row, project_root: repo.workspace, project_id: repo.project_id, tree_kind: "workflow" });
+  await session.loadDirectory(link);
+  session.workspace = link;
+  assert.deepEqual(runs.unfinished(revised), [tree_id]);
+  assert.deepEqual(runs.unfinished(project), [scoped.tree_id]);
+  for (const distinct of [directory("D:\\repo", "b"), directory("E:\\Repo", "c")]) {
+    session.indexWorkspace(distinct);
+    session.workspace = distinct.workspace;
+    for (const ref of [project, local]) assert.deepEqual(runs.unfinished(ref), []);
+    assert.deepEqual(runs.unfinished(global), [shared.tree_id]);
+  }
+  session.workspace = alias;
+  runs.recordStarted("E:\\Repo", tree_id, local, session.connection.negotiated);
+  assert.deepEqual(runs.unfinished(local), [tree_id], "a late receipt cannot change an indexed owner");
+});
+
+for (const aliasFirst of [true, false]) test("a worktree-only project groups under its empty main checkout and binds the "
+  + (aliasFirst ? "earlier" : "later") + " verified branch alias", async ctx => {
+  const env = await setup(ctx, ["core", "workflows"]);
+  const { ui, session, get, handlers } = env;
+  const alias = "E:\\Checkout";
+  const ref = { scope: "project", workflow_id: "Build", revision: "a".repeat(64) };
+  const task = starSummary(branchProject, "5", "running", { workflow_ref: ref });
+  const other = starSummary(firstProject, "6", "running");
+  const { project_root, project_id, worktree_id, worktree_state, branch } = branchProject;
+  const sessionRow = { ...row, tree_id: task.tree_id, project_root, project_id, worktree_id, worktree_state, branch, tree_kind: "workflow" };
+  handlers.list_workspaces = () => index(branchProject);
+  handlers.list_sessions = p => p.workspace === otherWorkspace ? page() : page(sessionRow);
+  handlers.list_workflow_sessions = ({ view }) => view === "active" ? workflowsPage(task, other) : workflowsPage();
+  session.workspace = otherWorkspace;
+  await session.loadSessions();
+  if (aliasFirst) await session.loadDirectory(alias);
+  await session.loadProjects();
+  const runs = ui.createWorkflowRuns(session, () => {}, sidebar(env).workflowActions, assert.fail);
+  runs.enter(otherWorkspace);
+  await settle();
+  assert.deepEqual(get("project-list").querySelectorAll(".project-row").map(button => button.value), [otherWorkspace]);
+  get("tasks-filter").click();
+  assert.deepEqual(starRows(get("tasks-list")).map(button => button.value), [task.tree_id]);
+  assert.deepEqual(runs.unfinished(ref), [], "the main checkout owns different project files");
+  if (!aliasFirst) await session.loadDirectory(alias);
+  assert.equal(session.directoryKey(alias), branchProject.workspace_key);
+  assert.notEqual(session.directoryKey(alias), session.directoryKey(otherWorkspace));
+  assert.notEqual(session.sessionsFor(alias), session.sessionsFor(otherWorkspace));
+  session.workspace = alias;
+  assert.deepEqual(runs.unfinished(ref), [task.tree_id]);
+  session.indexWorkspace({ ...branchProject, workspace_key: "d".repeat(64), workspace: "E:\\Other",
+    worktree_id: "f".repeat(32) });
+  session.workspace = "E:\\Other";
+  assert.deepEqual(runs.unfinished(ref), []);
+  session.indexWorkspace({ ...branchProject, worktree_state: "cleaned", workspace_key: "e".repeat(64) });
+  session.indexWorkspace(branchProject);
+  assert.equal(session.canManage(alias), false);
+  assert.equal(session.canManage(branchPath), false);
+  assert.equal(session.canManage(otherWorkspace), true);
+  assert.equal(session.canManage("E:\\Other"), true);
+});
+
+for (const kind of ["question", "approval"]) test("same-head Stars waiting survives the graph before root " + kind, async ctx => {
+  const env = await setup(ctx, ["core", "workflows"]);
+  const { ui, session, get, handlers } = env;
+  const runs = ui.createWorkflowRuns(session, () => {}, sidebar(env).workflowActions, assert.fail);
+  const read = Promise.withResolvers();
+  let summary = starSummary(firstProject, "5", "running", { head_seq: "9" });
+  handlers.list_workflow_sessions = ({ view }) => view === "active" ? workflowsPage(summary) : workflowsPage();
+  handlers.root_view = () => read.promise;
+  runs.enter(workspace);
+  await settle();
+  const opening = session.openTree(summary.tree_id);
+  const graph = { workspace, instance_id, tree_id: summary.tree_id, head_seq: "9", state: { run_id }, nodes: new Map() };
+  runs.follow(graph);
+  summary = { ...summary, status: "waiting" };
+  runs.reload();
+  await settle();
+  assert.equal(runs.summary(summary.tree_id).status, "waiting");
+  assert.equal(get("workflow-pending").textContent, "1");
+  assert.equal(session.caughtUp, false);
+  summary = { ...summary, status: "running" };
+  runs.reload();
+  await settle();
+  assert.equal(runs.summary(summary.tree_id).status, "waiting", "a repeated same-head read cannot clear a verified interaction");
+  read.resolve({ tree_id: summary.tree_id, tree_kind: "workflow", run_id, start_seq: "1", head_seq: "9",
+    state: "running", pending: [{ kind }], tree_state: [], selection: { driver: "native" } });
+  await opening;
+  assert.equal(session.caughtUp, true);
+  runs.waiting(session.selectedTree, session.root.head_seq);
+  runs.reload();
+  await settle();
+  assert.equal(runs.summary(summary.tree_id).status, "waiting");
+  runs.follow({ ...graph, head_seq: "10" });
+  await settle();
+  assert.equal(runs.summary(summary.tree_id).status, "running", "an older pending root does not bind a new graph head");
+  runs.follow({ ...graph, head_seq: "11", state: { completed: true } });
+  runs.follow(graph);
+  await settle();
+  assert.equal(runs.summary(summary.tree_id).status, "completed");
+  assert.equal(get("workflow-pending").hidden, true);
+});
+
+test("Stars summaries reject outdated pages, preserve active definition locks and clear on either permission loss", async ctx => {
+  const env = await setup(ctx, ["core", "workflows"]);
+  const { get, ui, session, handlers, requests } = env;
+  const ref = { scope: "global", workflow_id: "Build", revision: "a".repeat(64) };
+  const ref2 = { ...ref, revision: "b".repeat(64) };
+  const local = { ...ref, scope: "project" };
+  const running = starSummary(secondProject, "5", "running", { workflow_ref: ref, head_seq: "9007199254740993" });
+  const older = { ...running, title: "Obsolete", head_seq: "9007199254740992" };
+  const held = Promise.withResolvers();
+  const actions = sidebar(env);
+  const runs = ui.createWorkflowRuns(session, () => {}, actions.workflowActions, assert.fail);
+  handlers.list_workflow_sessions = ({ view }) => view === "active" ? held.promise : workflowsPage();
+  runs.enter(workspace);
+  await settle();
+  assert.equal(runs.loading, true);
+  handlers.list_workflow_sessions = ({ view }) => view === "active" ? workflowsPage(running) : workflowsPage();
+  runs.reload();
+  runs.reload();
+  await settle();
+  assert.equal(runs.loading, false);
+  assert.deepEqual(runs.unfinished(ref2), [running.tree_id]);
+  assert.equal(runs.workspace(running.tree_id), otherWorkspace);
+  held.resolve(workflowsPage({ ...running, head_seq: "9007199254740994", status: "lost_run", title: "Stale query" }));
+  await settle();
+  assert.equal(requests("list_workflow_sessions").filter(p => p.view === "active").length, 2);
+  assert.equal(runs.summary(running.tree_id).status, "running");
+  handlers.list_workflow_sessions = ({ view }) => view === "active" ? workflowsPage(older) : workflowsPage();
+  runs.reload();
+  await settle();
+  assert.equal(runs.summary(running.tree_id).head_seq, running.head_seq);
+  const list = get("tasks-list");
+  assert.equal(list.querySelectorAll("h3").length, 1);
+  assert.doesNotMatch(list.textContent, /待处理|Stale query|Obsolete/);
+  runs.recordStarted(otherWorkspace, "7".repeat(32), local);
+  assert.deepEqual(runs.unfinished(local), []);
+  session.workspace = otherWorkspace;
+  assert.deepEqual(runs.unfinished(local), ["7".repeat(32)]);
+  handlers.list_workflow_sessions = () => workflowsPage();
+  await settle();
+  assert.deepEqual(runs.unfinished(ref), [running.tree_id], "missing rows do not prove completion");
+  session.markWorkflowTree(running.tree_id);
+  handlers.root_view = () => new Promise(() => {});
+  void session.openTree(running.tree_id);
+  handlers.list_workflow_sessions = ({ view }) => view === "active" ? workflowsPage(running) : workflowsPage();
+  const graph = { workspace: otherWorkspace, instance_id, tree_id: running.tree_id, head_seq: "9007199254740995",
+    state: {}, pending: { kind: "needs_decision" } };
+  runs.follow(graph);
+  await settle();
+  assert.equal(runs.summary(running.tree_id).status, "needs_decision");
+  // A live graph can be ahead of the last directory page. Reading the same
+  // conversation is safe, but writes must still use a verified directory head.
+  const currentRow = starRows(get("runs-list")).find(button => button.value === running.tree_id);
+  const reading = menuItems(currentRow.closest("li").querySelector(".context-trigger"));
+  assert.ok(reading.some(button => button.textContent === "查看消息"));
+  assert.ok(reading.some(button => button.textContent === "复制标题"));
+  assert.ok(!reading.some(button => /置顶|归档|删除/.test(button.textContent)));
+  runs.follow({ ...graph, head_seq: "9007199254740996", pending: undefined, state: { terminated: true } });
+  runs.follow(graph);
+  await settle();
+  assert.deepEqual(runs.unfinished(ref), []);
+  assert.equal(runs.summary(running.tree_id).status, "terminated");
+  assert.equal(starRows(list).length, 0);
+  const late = Promise.withResolvers();
+  handlers.list_workflow_sessions = () => late.promise;
+  runs.reload();
+  await settle();
+  const before = requests("list_workflow_sessions").length;
+  for (const single of ["workflows", "core"]) {
+    session.connection.negotiated.capabilities = [single];
+    runs.reset();
+    runs.reload();
+    await settle();
+    assert.equal(runs.summary(running.tree_id), undefined);
+    assert.deepEqual(runs.unfinished(local), []);
+    assert.equal(requests("list_workflow_sessions").length, before);
+    assert.match(get("runs-notice").textContent, /权限/);
+  }
+  late.resolve(workflowsPage(running));
+  await settle();
+  assert.equal(starRows(get("runs-list")).length, 0);
+});
+
+test("Stars row menus and archive use the visible terminal head, while the current Agent stays selected", async ctx => {
+  const env = await setup(ctx, ["core", "workflows"]);
+  const { get, ui, session, handlers, requests } = env;
+  const ref = { scope: "workspace", workflow_id: "Review", revision: "f".repeat(64) };
+  const prepared = [];
+  const actions = sidebar(env);
+  const runs = ui.createWorkflowRuns(session, () => {}, actions.workflowActions, (...args) => prepared.push(args));
+  actions.onWorkflowRefresh(runs.reload);
+  await session.openTree(tree_id);
+  const selected = session.root;
+  const cleaned = starSummary(branchProject, "4", "completed", { worktree_state: "cleaned", workflow_ref: ref });
+  const ended = { ...workflowRow, workflow_ref: ref };
+  handlers.list_workflow_sessions = ({ view }) => view === "ended" ? workflowsPage(cleaned, { ...ended }) : workflowsPage();
+  runs.enter(workspace);
+  await settle();
+  const line = id => starRows(get("runs-list")).find(button => button.value === id).closest("li");
+  const menu = id => menuItems(line(id).querySelector(".context-trigger"));
+  assert.match(line(cleaned.tree_id).textContent, /已清理/);
+  const readOnly = line(cleaned.tree_id).querySelector(".run-quick").querySelector("button");
+  assert.ok(readOnly.disabled && readOnly.title.includes("已清理"));
+  assert.ok(!line(starsTree).querySelector(".run-link").title.includes(starsTree));
+  assert.ok(!menu(cleaned.tree_id).some(item => /归档|置顶|准备同类|删除/.test(item.textContent)));
+  menu(starsTree).find(item => item.textContent === "准备同类任务").click();
+  assert.deepEqual(prepared, [[ref, otherWorkspace, workflowRow.workflow_name]]);
+  assert.equal(requests("workflow_start").length, 0);
+  const stale = menu(starsTree).find(item => item.textContent === "归档");
+  ended.head_seq = "19";
+  runs.reload();
+  stale.click();
+  await settle();
+  assert.deepEqual(requests("set_root_archived"), []);
+  const delayed = Promise.withResolvers();
+  handlers.list_workflow_sessions = ({ view }) => view === "ended" ? delayed.promise : workflowsPage();
+  runs.reload();
+  await settle();
+  const old = line(starsTree);
+  old.events.focusin();
+  assert.ok(old.querySelector(".run-quick").querySelector("button").disabled);
+  old.querySelector(".run-quick").querySelector("button").click();
+  assert.deepEqual(requests("set_root_archived"), [], "another page cannot reactivate the previous query's row");
+  delayed.resolve(workflowsPage(cleaned, { ...ended }));
+  await settle();
+  const quick = line(starsTree).querySelector(".run-quick").querySelector("button");
+  quick.click();
+  assert.ok(quick.disabled && quick.title.includes("回执"));
+  await settle();
+  assert.deepEqual(requests("set_root_archived"), [
+    { workspace: otherWorkspace, tree_id: starsTree, base_head_seq: "19", archived: true },
+  ]);
+  assert.equal(runs.summary(starsTree), undefined);
+  assert.equal(session.root, selected);
+  assert.equal(session.workspace, workspace);
+  assert.equal(requests("root_view").length, 1);
 });
 
 test("picker failure reopens shared navigation before showing the path form and error", async ctx => {

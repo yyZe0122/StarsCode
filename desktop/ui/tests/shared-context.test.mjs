@@ -1,17 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
-import { build } from "vite";
-
-// Run with node --test tests/shared-context.test.mjs. Keep the UI bundle in memory.
-async function source(name) {
-  const entry = fileURLToPath(new URL(`../src/${name}.ts`, import.meta.url));
-  const bundle = await build({ root: fileURLToPath(new URL("..", import.meta.url)),
-    configFile: false, logLevel: "silent",
-    build: { write: false, minify: false, lib: { entry, formats: ["es"] } } });
-  const chunk = [bundle].flat()[0].output.find(item => item.type === "chunk" && item.isEntry);
-  return import("data:text/javascript;base64," + Buffer.from(chunk.code).toString("base64"));
-}
+import { source } from "./test-bundle.mjs";
 
 const wire = await source("shared-wire");
 const bridge = await source("bridge");
@@ -47,6 +36,47 @@ delete replacement.target.backend_ref;
 const product = { mode: "model", attempted: true, bytes: 11, sha256: "c".repeat(64) };
 const imported = { ...metadata, state: "applied", effective_binding: { seq: "12", selection: target },
   import: { ...route, result: product } };
+
+test("delivered Codex history failures keep the receipt and require an explicit new thread", async () => {
+  const reason = "handoff_history_unverified";
+  const applied = { ...metadata, state: "applied", effective_binding: imported.effective_binding, reason };
+  const active = { ...root, selection: target, handoff_state: "applied" };
+  assert.ok(wire.validReceipt(applied, ack));
+  assert.ok(matchesReceipt(active, applied));
+  assert.equal(confirmedFailure(active, applied), undefined);
+  assert.equal(wire.validReceipt({ ...receipt, reason }, ack), false);
+  assert.equal(wire.validReceipt({ ...imported, reason }, ack), false);
+  const other = { ...target, driver: "native" };
+  assert.equal(wire.validReceipt({ ...applied, target: other, effective_binding: { seq: "12", selection: other } }, ack), false);
+  const params = { session_id: tree_id, workspace: scope.workspace, input };
+  assert.deepEqual(afterRefusal(reason, active, params), { prepare, input, expected: reason });
+  assert.equal(afterRefusal(reason, active, { ...params, handoff: confirmation(prepared, false) }), undefined);
+  assert.equal(afterRefusal(reason, root, params), undefined);
+  const renewed = { ...replacement, source: applied.effective_binding, base_seq: "12", plan: { ...replacement.plan, reason } };
+  const probe = { ...prepare, context, body: renewed.body };
+  assert.ok(wire.validPreview(renewed, probe));
+  assert.equal(wire.validPreview(renewed, { ...probe, context: { ...context, fresh: true } }), false);
+  assert.equal(wire.validPreview({ ...renewed, target }, probe), false);
+  assert.throws(() => confirmation({ record: renewed, context }, false));
+  assert.equal(confirmation({ record: renewed, context }, true).confirm_new, true);
+
+  const { elements, node, session, draft } = handoffCard();
+  session.root = active;
+  try {
+    const { createHandoff } = await source("handoff");
+    const submissions = [];
+    const ui = createHandoff(session, node("textarea"), params => submissions.push(params), () => undefined);
+    ui.preview(afterRefusal(reason, active, params), draft, { record: renewed, context });
+    assert.ok(elements.some(e => /已送达 Codex|Codex received the handoff/.test(e.textContent)));
+    assert.equal(submissions.length, 0);
+    elements.find(e => e.tag === "button" && e.className === "warning").onclick({ detail: 1 });
+    assert.equal(submissions.length, 1);
+    assert.equal(submissions[0].input, input);
+    assert.equal(submissions[0].handoff.confirm_new, true);
+  } finally {
+    delete globalThis.document;
+  }
+});
 
 test("a grant change or a stale draft invalidates the original start and guidance tickets", async () => {
   for (const change of ["rights", "instance"]) for (const method of ["start_turn", "steer_turn"]) {
@@ -257,6 +287,32 @@ test("a failure after delivery keeps the target binding", () => {
   assert.deepEqual(projection.view.selection, target);
 });
 
+test("Native model changes keep direct turns separate from confirmed replacement previews", async () => {
+  const { nextTurn } = await source("turn");
+  const session = { root, selectedTree: tree_id, workspace: scope.workspace, caughtUp: true,
+    connection: { status: "connected", negotiated: ack } };
+  const draft = { edits: { input: { value: input }, model: { value: target.model } } };
+  assert.deepEqual(nextTurn(session, draft, false), { workspace: scope.workspace, session_id: tree_id, input, model: target.model });
+  const request = nextTurn(session, { ...draft, takeover: true }, false);
+  const probe = { ...request.prepare, context, body: replacement.body };
+  const v = { ...replacement, target: { ...replacement.target, driver: "native" } };
+  assert.ok(wire.validPreview(v, probe));
+  const reason = code => ({ ...v, plan: { ...v.plan, reason: code } });
+  assert.ok(wire.validPreview(reason("context_withdrawn"), probe));
+  const fresh = { ...probe, context: { ...context, fresh: true } };
+  assert.ok(wire.validPreview(reason("handoff_resume_unverified"), fresh));
+  assert.equal(wire.validPreview(reason("handoff_resume_unverified"), probe), false);
+  for (const code of ["resume_unsupported", "handoff_history_unverified"]) assert.equal(wire.validPreview(reason(code), probe), false);
+  assert.equal(wire.validPreview(v, { ...probe, model: "p/stale" }), false);
+  assert.equal(wire.validPreview({ ...v, source: { ...v.source, selection: v.target } }, probe), false);
+  for (const change of [{ role: "review" }, { backend_ref: "old" }]) {
+    assert.equal(wire.validPreview({ ...v, target: { ...v.target, ...change } }, probe), false);
+  }
+  assert.equal(wire.validPreview({ ...v, plan: { ...v.plan, import: { ...route, refs: plan.skipped } } }, probe), false);
+  assert.throws(() => confirmation({ record: v, context }, false));
+  assert.ok(wire.validConfirmation(confirmation({ record: v, context }, true), ack));
+});
+
 test("replace alone has an import manifest, with disjoint selections and at most 2048 references", () => {
   const probe = { ...prepare, context, body: replacement.body };
   const valid = changes => wire.validPreview({ ...replacement, plan: { ...replacement.plan, ...changes } }, probe);
@@ -421,9 +477,15 @@ function handoffCard() {
   // A handoff is a modal. Its open state and connection both gate submission.
   const elements = [];
   function node(tag) {
-    const el = { tag, isConnected: true, value: "", append() {}, prepend() {}, replaceChildren() {}, setAttribute() {}, querySelector() {},
+    const el = { tag, isConnected: true, value: "", attrs: {}, children: [],
+      append(...items) { this.children.push(...items); }, prepend(...items) { this.children.unshift(...items); },
+      replaceChildren(...items) { this.children = items; }, setAttribute(name, value) { this.attrs[name] = value; },
+      addEventListener() {}, querySelector() {},
       querySelectorAll() { return []; },
-      classList: { remove(name) { el.className = el.className.split(" ").filter(value => value !== name).join(" "); } },
+      classList: {
+        add(name) { el.className += " " + name; },
+        remove(name) { el.className = el.className.split(" ").filter(value => value !== name).join(" "); },
+      },
       showModal() { this.open = true; }, close() { this.open = false; },
       focus() {}, contains() { return false; }, scrollIntoView() {}, remove() { this.isConnected = false; } };
     elements.push(el);
@@ -464,11 +526,16 @@ test("the context browser pages with the preview's requested mode and omits the 
       await new Promise(setImmediate);
       const params = { ...scope, head_seq: "9", target: { ...binding, action: "resume", mode }, prompt_language };
       assert.deepEqual(reads.shift(), { method: "read_shared_context", params });
-      elements.find(e => /加载更多|Load more/.test(e.textContent)).onclick();
+      const browser = elements.find(e => e.className === "shared-browser");
+      const more = browser.children.find(child => child.tag === "button" && !child.hidden);
+      more.onclick();
       await new Promise(setImmediate);
       assert.deepEqual(reads.shift(), { method: "read_shared_context", params: { ...params, cursor: "next" } });
       ui.invalidate();
     }
+    assert.equal(ui.materials.attrs["aria-haspopup"], "dialog");
+    ui.update(false, false);
+    assert.ok(!ui.materials.hidden && !ui.materials.disabled);
     ui.materials.onclick();
     await new Promise(setImmediate);
     assert.deepEqual(reads, [{ method: "read_shared_context", params: { ...scope, head_seq: "9" } }]);
