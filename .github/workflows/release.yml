@@ -12,9 +12,49 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  CGO_ENABLED: "0"
+
 jobs:
+  preflight:
+    name: Validate tag, release notes and generated files
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      stable: ${{ steps.update.outputs.stable }}
+      update-key: ${{ steps.update.outputs.update-key }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check annotated tag and origin/main history
+        run: bash scripts/publish-release.sh "$GITHUB_REF_NAME" --check
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Pin the public key for stable desktop builds
+        id: update
+        env:
+          STARSCODE_UPDATE_PUBLIC_KEY: ${{ vars.STARSCODE_UPDATE_PUBLIC_KEY }}
+        run: |
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            echo 'stable=false' >> "$GITHUB_OUTPUT"
+          else
+            GOPROXY=off go run ./cmd/desktop-sign check-key
+            echo 'stable=true' >> "$GITHUB_OUTPUT"
+            printf 'update-key=%s\n' "$STARSCODE_UPDATE_PUBLIC_KEY" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Check generated bindings and offline Wiki
+        run: |
+          go run ./cmd/ipcgen -check
+          python scripts/build_wiki_offline.py --check
+
   desktop:
     name: Build Windows x64 desktop installer
+    needs: preflight
     runs-on: windows-latest
     timeout-minutes: 60
     env:
@@ -25,6 +65,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -39,18 +80,43 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
-          package-manager-cache: false
+          cache: npm
+          cache-dependency-path: desktop/ui/package-lock.json
       - name: Install locked desktop dependencies
         run: npm --prefix desktop/ui ci
+      - name: Test desktop UI
+        run: npm --prefix desktop/ui test
       - name: Set up Rust MSVC
         run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+      - name: Cache Cargo dependencies and test builds
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            desktop/src-tauri/target/debug
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('desktop/src-tauri/Cargo.lock', 'desktop/src-tauri/Cargo.toml') }}
+      - name: Cache NSIS archive
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/nsis-3.13.zip
+          key: nsis-3.13-windows-BA63DFFC4410EE89
 
+      # package-desktop calls build-desktop.ps1, including npm --prefix desktop/ui run build.
       - name: Package and hash the tagged installer
         id: package
         shell: pwsh
+        env:
+          STARSCODE_UPDATE_PUBLIC_KEY: ${{ needs.preflight.outputs.update-key }}
         run: |
+          if (!$env:GITHUB_REF_NAME.Contains('-') -and !$env:STARSCODE_UPDATE_PUBLIC_KEY) {
+            throw 'A stable desktop release requires the verified update public key.'
+          }
           $zip = Join-Path $env:RUNNER_TEMP 'nsis-3.13.zip'
-          Invoke-WebRequest -Uri 'https://github.com/tauri-apps/binary-releases/releases/download/nsis-3.13/nsis-3.13.zip' -OutFile $zip
+          if (!(Test-Path -LiteralPath $zip -PathType Leaf)) {
+            Invoke-WebRequest -Uri 'https://github.com/tauri-apps/binary-releases/releases/download/nsis-3.13/nsis-3.13.zip' -OutFile $zip
+          }
           if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne 'BA63DFFC4410EE89193E1CB5A41989991BD77C61068DA17E3156D136B7B0B3D8') {
             throw 'NSIS 3.13 archive SHA-256 mismatch.'
           }
@@ -71,7 +137,14 @@ jobs:
           "path=$path" >> $env:GITHUB_OUTPUT
           "sha256=$sha256" >> $env:GITHUB_OUTPUT
 
-      - name: Upload the installer for the release job
+      # The integration fixture builds Go offline using the modules downloaded by packaging.
+      - name: Test desktop bridge including Go integration
+        shell: pwsh
+        run: |
+          ./.github/prepare-windows-check.ps1
+          cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml -- --include-ignored
+
+      - name: Upload the installer for signing and publishing
         id: upload
         uses: actions/upload-artifact@v7
         with:
@@ -80,19 +153,16 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
-  release:
-    name: Publish GitHub Release
-    needs: desktop
-    permissions:
-      contents: write
+  verify:
+    name: Verify Go, scripts and release configuration
+    needs: preflight
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    env:
-      CGO_ENABLED: "0"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -109,7 +179,7 @@ jobs:
         run: |
           go mod verify
           go mod tidy -diff
-          make check
+          make check GO_TEST_FLAGS=-count=1
 
       - name: Validate shell scripts
         run: |
@@ -144,16 +214,122 @@ jobs:
       - name: Validate GoReleaser config
         run: goreleaser check
 
+  sign:
+    name: Sign stable desktop update
+    needs: [preflight, desktop, verify]
+    if: needs.preflight.outputs.stable == 'true'
+    environment: desktop-update-signing
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Build the standalone signer and read the tagged notes
+        env:
+          INSTALLER_ID: ${{ needs.desktop.outputs.artifact-id }}
+        run: |
+          [[ "$INSTALLER_ID" =~ ^[1-9][0-9]*$ ]]
+          bash scripts/publish-release.sh "$GITHUB_REF_NAME" --check
+          git cat-file blob "HEAD:docs/history/changelog/$GITHUB_REF_NAME.md" > "$RUNNER_TEMP/notes.md"
+          GOPROXY=off GOWORK=off GOTOOLCHAIN=local go build -trimpath -buildvcs=false -o "$RUNNER_TEMP/desktop-sign" ./cmd/desktop-sign
+      - uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.desktop.outputs.artifact-id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/release-desktop
+      - name: Check the installer against the Windows job
+        id: inputs
+        env:
+          DESKTOP_SHA256: ${{ needs.desktop.outputs.sha256 }}
+        run: |
+          installer="$RUNNER_TEMP/release-desktop/starscode-desktop_${GITHUB_REF_NAME#v}_windows_amd64_unsigned.exe"
+          [[ "$(find "$RUNNER_TEMP/release-desktop" -mindepth 1 -print)" == "$installer" ]]
+          [[ -f "$installer" && ! -L "$installer" && "$DESKTOP_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  %s\n' "$DESKTOP_SHA256" "$installer" | sha256sum --check --strict -
+          printf 'installer=%s\n' "$installer" >> "$GITHUB_OUTPUT"
+      # No build, checkout, download or upload step receives the signing key.
+      - name: Sign and verify the update
+        shell: bash
+        env:
+          STARSCODE_UPDATE_PRIVATE_KEY: ${{ secrets.STARSCODE_UPDATE_PRIVATE_KEY }}
+          STARSCODE_UPDATE_PUBLIC_KEY: ${{ needs.preflight.outputs.update-key }}
+          DESKTOP_INSTALLER: ${{ steps.inputs.outputs.installer }}
+        run: exec "$RUNNER_TEMP/desktop-sign" sign "$GITHUB_REF_NAME" "$DESKTOP_INSTALLER" "$RUNNER_TEMP/notes.md"
+      - name: Upload only the detached signature
+        id: upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: desktop-signature-${{ github.run_attempt }}
+          path: ${{ steps.inputs.outputs.installer }}.sig
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [preflight, desktop, verify, sign]
+    if: >-
+      ${{ !cancelled() && needs.preflight.result == 'success' &&
+      needs.desktop.result == 'success' && needs.verify.result == 'success' &&
+      ((needs.preflight.outputs.stable == 'true' && needs.sign.result == 'success') ||
+      (needs.preflight.outputs.stable == 'false' && needs.sign.result == 'skipped')) }}
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: goreleaser/goreleaser-action@v7
+        with:
+          distribution: goreleaser
+          version: "v2.18.3"
+          install-only: true
+
+      - name: Require exact artifact IDs
+        env:
+          INSTALLER_ID: ${{ needs.desktop.outputs.artifact-id }}
+          SIGNATURE_ID: ${{ needs.sign.outputs.artifact-id }}
+        run: |
+          [[ "$INSTALLER_ID" =~ ^[1-9][0-9]*$ ]]
+          if [[ "$GITHUB_REF_NAME" != *-* ]]; then
+            [[ "$SIGNATURE_ID" =~ ^[1-9][0-9]*$ && "$SIGNATURE_ID" != "$INSTALLER_ID" ]]
+          fi
       - name: Download the installer outside GoReleaser's dist directory
         uses: actions/download-artifact@v8
         with:
           artifact-ids: ${{ needs.desktop.outputs.artifact-id }}
+          merge-multiple: true
+          path: .cache/release-desktop
+      - name: Download the matching signature
+        if: needs.preflight.outputs.stable == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.sign.outputs.artifact-id }}
+          merge-multiple: true
           path: .cache/release-desktop
 
       - name: Build, publish and verify release
         run: bash scripts/publish-release.sh "$GITHUB_REF_NAME" --ci-publish
         env:
           DESKTOP_SHA256: ${{ needs.desktop.outputs.sha256 }}
+          STARSCODE_UPDATE_PUBLIC_KEY: ${{ needs.preflight.outputs.update-key }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Optional; absent means GitHub assets only, without tap/bucket updates.
           PACKAGE_GITHUB_TOKEN: ${{ secrets.PACKAGE_GITHUB_TOKEN }}

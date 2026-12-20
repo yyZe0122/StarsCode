@@ -46,7 +46,7 @@ $release = Join-Path $target 'release'
 $core = Join-Path $release 'starscode.exe'
 $desktop = Join-Path $release 'starscode-desktop.exe'
 $saved = @{}
-foreach ($name in 'GOOS','GOARCH','CGO_ENABLED','GOWORK','CARGO_ENCODED_RUSTFLAGS','TAURI_CONFIG','STARSCODE_CORE_SHA256') {
+foreach ($name in 'GOOS','GOARCH','CGO_ENABLED','GOWORK','CARGO_ENCODED_RUSTFLAGS','TAURI_CONFIG','STARSCODE_CORE_SHA256','STARSCODE_UPDATE_PUBLIC_KEY') {
     $saved[$name] = [Environment]::GetEnvironmentVariable($name)
 }
 
@@ -60,6 +60,8 @@ try {
     }
     $commit = Invoke-DesktopTool git.exe rev-parse --verify HEAD
     Assert-DesktopSource
+    $updateKey = & (Join-Path $PSScriptRoot 'desktop-update-key.ps1') -Tag $Tag -Commit $commit
+    $env:STARSCODE_UPDATE_PUBLIC_KEY = $null
     $manifest = 'desktop/src-tauri/Cargo.toml'
     if ($Tag) {
         $version = $Tag.Substring(1)
@@ -103,6 +105,7 @@ for (const tool of ['tsc', 'vite']) fs.accessSync('./desktop/ui/node_modules/.bi
     Invoke-DesktopTool npm.cmd --prefix desktop/ui run build | Out-Host
     Assert-DesktopAssets
     $env:STARSCODE_CORE_SHA256 = $coreHash
+    $env:STARSCODE_UPDATE_PUBLIC_KEY = $updateKey
     $env:TAURI_CONFIG = @{ version = $version } | ConvertTo-Json -Compress
     $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
     $env:CARGO_ENCODED_RUSTFLAGS = "--remap-path-prefix=$root=.", "--remap-path-prefix=$cargoHome=/cargo" -join [char]31
@@ -115,10 +118,11 @@ for (const tool of ['tsc', 'vite']) fs.accessSync('./desktop/ui/node_modules/.bi
     Copy-Item -LiteralPath (Join-Path $target "$triple\release\starscode-desktop.exe") -Destination $desktop
 
     Assert-DesktopSource
+    $desktopImage = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($desktop))
     if ([Diagnostics.FileVersionInfo]::GetVersionInfo($desktop).ProductVersion -cne $version -or
-        ![Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($desktop)).Contains($coreHash) -or
+        !$desktopImage.Contains($coreHash) -or ($updateKey -and !$desktopImage.Contains($updateKey)) -or
         (Get-FileHash -LiteralPath $core -Algorithm SHA256).Hash -ne $coreHash) {
-        throw 'Desktop version or paired Core SHA-256 differs from this build.'
+        throw 'Desktop version, update key or paired Core SHA-256 differs from this build.'
     }
     [pscustomobject]@{
         Version = $version

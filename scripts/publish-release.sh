@@ -13,7 +13,11 @@ REMOTE="origin"
 BRANCH="main"
 TAG=""
 MODE="release"
-PARALLELISM="${GORELEASER_PARALLELISM:-1}"
+default_parallelism=1
+if [[ "${CI:-}" == true || "${CI:-}" == 1 || "${GITHUB_ACTIONS:-}" == true ]]; then
+  default_parallelism=2
+fi
+PARALLELISM="${GORELEASER_PARALLELISM:-$default_parallelism}"
 
 log() { printf '==> %s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
@@ -81,6 +85,18 @@ fi
 [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]] \
   || die "version must be vX.Y.Z or vX.Y.Z-rc.1"
 NOTES="docs/history/changelog/${TAG}.md"
+UNRELEASED="docs/history/changelog/unreleased.md"
+version="${TAG#v}"
+desktop_name="starscode-desktop_${version}_windows_amd64_unsigned.exe"
+# GoReleaser sorts checksums by filename, with starscode-desktop before starscode_.
+archives=(
+  "starscode_${version}"_{darwin,linux}_{amd64,arm64}.tar.gz
+  "starscode_${version}"_windows_{amd64,arm64}.zip
+)
+release_assets=("${archives[@]}" "$desktop_name" checksums.txt)
+if [[ "$TAG" != *-* ]]; then
+  release_assets+=("$desktop_name.sig")
+fi
 HEAD_COMMIT="$(git rev-parse HEAD)"
 CI_TAG=0
 if [[ "${GITHUB_ACTIONS:-}" == true && "${GITHUB_REF_TYPE:-}" == tag && "${GITHUB_REF_NAME:-}" == "$TAG" ]]; then
@@ -97,7 +113,9 @@ branch="$(git symbolic-ref --quiet --short HEAD || true)"
 if [[ "$CI_TAG" -ne 1 && "$branch" != "$BRANCH" ]]; then
   block "release from main (current branch: ${branch:-detached HEAD})."
 fi
-if [[ -n "$(git --no-optional-locks status --porcelain --untracked-files=all)" ]]; then
+if ! status="$(git --no-optional-locks status --porcelain --untracked-files=all)"; then
+  block "git status failed. Cannot verify the working tree."
+elif [[ -n "$status" ]]; then
   block "working tree is not clean; review and commit changes by feature first."
 fi
 ignored="$(git ls-files --cached --ignored --exclude-standard)"
@@ -111,20 +129,54 @@ else
   [[ "$(wc -c < "$NOTES")" -ge 400 ]] || block "$NOTES needs at least 400 bytes of meaningful notes."
   # Accept CRLF worktrees; the committed release file is normalized to LF.
   notes_text="$(tr -d '\r' < "$NOTES")"
-  grep -Fxq "# StarsCode $TAG" <<< "$notes_text" || block "notes title must be '# StarsCode $TAG'."
+  if [[ "$TAG" == *-* ]]; then
+    grep -Fxq "# StarsCode $TAG" <<< "$notes_text" || block "notes title must be '# StarsCode $TAG'."
+  else
+    [[ "${notes_text%%$'\n'*}" == "# StarsCode $TAG" ]] || block "stable notes must start with '# StarsCode $TAG'."
+  fi
   grep -Fxq "## Highlights" <<< "$notes_text" || block "notes need a '## Highlights' section."
   grep -Fxq "## Assets" <<< "$notes_text" || block "notes need an '## Assets' section."
-  git cat-file -e "HEAD:$NOTES" 2>/dev/null || block "$NOTES must be committed."
+  git cat-file -e "$HEAD_COMMIT:$NOTES" 2>/dev/null || block "$NOTES must be committed."
+  # Stop at Markdown delimiters and compare the entire filename, including any extra suffix.
+  asset_start='(^|[^[:alnum:]_.-])(starscode(-desktop)?_|checksums\.[[:alnum:]])'
+  download_pattern="(releases/download/|$asset_start)[^][:space:])<>|\"'\`]*"
+  downloads="$(
+    { grep -Eo "$download_pattern" <<< "$notes_text" || [[ $? == 1 ]]; } |
+      sed -E 's/^[^[:alnum:]_.-]//; s/[.,:;!?。，、：；！？]+$//' | LC_ALL=C sort -u
+  )"
+  while IFS= read -r download; do
+    [[ -n "$download" ]] || continue
+    file="${download##*/}"
+    if [[ " ${release_assets[*]} " != *" $file "* ||
+          ( "$download" != "$file" && "$download" != "releases/download/$TAG/$file" ) ]]; then
+      block "$NOTES contains a download that does not match $TAG: $download"
+    fi
+  done <<< "$downloads"
 fi
-if git log -1 --format=%B | grep -Eiq '\[(skip ci|ci skip|no ci|skip actions|actions skip)\]|skip-checks:[[:space:]]*true'; then
+if [[ ! -f "$UNRELEASED" ]] || ! git cat-file -e "$HEAD_COMMIT:$UNRELEASED" 2>/dev/null; then
+  block "$UNRELEASED must be committed."
+elif [[ "$(sed -e 's/[[:space:]]*$//' -e '/^$/d' "$UNRELEASED")" != $'# Unreleased\n## Highlights' ]]; then
+  block "reset $UNRELEASED to '# Unreleased' and an empty '## Highlights' section."
+fi
+if git log -1 --format=%B "$HEAD_COMMIT" | grep -Eiq '\[(skip ci|ci skip|no ci|skip actions|actions skip)\]|skip-checks:[[:space:]]*true'; then
   block "HEAD has a CI skip marker; its tag would not trigger the Release workflow."
 fi
-local_tag="$(git rev-parse --verify --quiet "refs/tags/${TAG}^{commit}" || true)"
-if [[ -n "$local_tag" && "$local_tag" != "$HEAD_COMMIT" ]]; then
-  block "local $TAG points at a different commit; use a new version."
+local_tag="$(git rev-parse --verify --quiet "refs/tags/$TAG" || true)"
+if [[ -n "$local_tag" ]]; then
+  if [[ "$(git cat-file -t "$local_tag")" != tag ]]; then
+    block "$TAG must be an annotated tag."
+  elif [[ "$(git rev-parse --verify "$local_tag^{commit}")" != "$HEAD_COMMIT" ]]; then
+    block "local $TAG points at a different commit. Use a new version."
+  fi
+elif [[ "$CI_TAG" -eq 1 ]]; then
+  block "the workflow checkout must contain $TAG."
 fi
-if [[ "$CI_TAG" -eq 1 && "$local_tag" != "$HEAD_COMMIT" ]]; then
-  block "the workflow checkout must match $TAG."
+if [[ "$CI_TAG" -eq 1 ]]; then
+  if ! git show-ref --verify --quiet "refs/remotes/$REMOTE/$BRANCH"; then
+    block "missing $REMOTE/$BRANCH. Check out the full branch and tag history."
+  elif ! git merge-base --is-ancestor "$HEAD_COMMIT" "refs/remotes/$REMOTE/$BRANCH"; then
+    block "$TAG must point to a commit in the history of $REMOTE/$BRANCH."
+  fi
 fi
 remote_url="$(git remote get-url --push --all "$REMOTE")"
 case "$remote_url" in
@@ -136,7 +188,7 @@ if [[ "$MODE" == dry-run ]]; then
   log "Repository: $ROOT"
   log "Version: $TAG; commit: $HEAD_COMMIT; notes: $NOTES"
   log "Plan: validate -> annotated tag -> atomic push of main + tag -> Release workflow."
-  log "Actions builds six Go archives, the Windows x64 desktop installer and checksums.txt, then verifies the release body and assets."
+  log "Actions builds six Go archives, the Windows x64 desktop installer and checksums.txt. Stable tags require a separately approved desktop signature."
   log "No local files, Git state or remote services were changed."
   exit "$BLOCKED"
 fi
@@ -153,20 +205,29 @@ if [[ "$MODE" == ci-publish ]]; then
   require sha256sum
   require cmp
   [[ -n "${GITHUB_TOKEN:-}" ]] || die "the workflow must supply GITHUB_TOKEN."
-  version="${TAG#v}"
-  export DESKTOP_INSTALLER=".cache/release-desktop/starscode-desktop_${version}_windows_amd64_unsigned.exe"
-  desktop_files="$(find .cache/release-desktop -mindepth 1 -print)"
-  [[ "$desktop_files" == "$DESKTOP_INSTALLER" && -f "$DESKTOP_INSTALLER" && ! -L "$DESKTOP_INSTALLER" && -s "$DESKTOP_INSTALLER" ]] \
-    || die "expected only a nonempty $DESKTOP_INSTALLER from the Windows job."
+  export DESKTOP_INSTALLER=".cache/release-desktop/$desktop_name"
+  export DESKTOP_SIGNATURE="" DESKTOP_SIGNATURE_SHA256=""
+  expected_files="$DESKTOP_INSTALLER"
+  if [[ "$TAG" != *-* ]]; then
+    DESKTOP_SIGNATURE="$DESKTOP_INSTALLER.sig"
+    expected_files+=$'\n'"$DESKTOP_SIGNATURE"
+  fi
+  desktop_files="$(find .cache/release-desktop -mindepth 1 -print | LC_ALL=C sort)"
+  [[ "$desktop_files" == "$expected_files" && -f "$DESKTOP_INSTALLER" && ! -L "$DESKTOP_INSTALLER" && -s "$DESKTOP_INSTALLER" ]] \
+    || die "unexpected or missing desktop release files for $TAG."
   [[ "${DESKTOP_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] || die "missing or invalid Windows installer SHA-256."
   printf '%s  %s\n' "$DESKTOP_SHA256" "$DESKTOP_INSTALLER" | sha256sum --check --strict - \
     || die "Windows installer SHA-256 mismatch."
 
-  # GoReleaser sorts checksums by filename, with starscode-desktop before starscode_.
-  archives=(
-    "starscode_${version}"_{darwin,linux}_{amd64,arm64}.tar.gz
-    "starscode_${version}"_windows_{amd64,arm64}.zip
-  )
+  git cat-file blob "$HEAD_COMMIT:$NOTES" | cmp - "$NOTES" || die "release notes differ from the tagged commit."
+  verifier=".cache/desktop-sign"
+  CGO_ENABLED=0 GOPROXY=off GOWORK=off GOTOOLCHAIN=local go build -trimpath -buildvcs=false -o "$verifier" ./cmd/desktop-sign
+  if [[ -n "$DESKTOP_SIGNATURE" ]]; then
+    "$verifier" verify "$TAG" "$DESKTOP_INSTALLER" "$NOTES"
+    signature_sum="$(sha256sum "$DESKTOP_SIGNATURE")"
+    DESKTOP_SIGNATURE_SHA256="${signature_sum%% *}"
+  fi
+
   export GO_ARCHIVES="${archives[*]}"
   export GH_TOKEN="$GITHUB_TOKEN"
   export CGO_ENABLED=0
@@ -177,17 +238,13 @@ if [[ "$MODE" == ci-publish ]]; then
     log "PACKAGE_GITHUB_TOKEN is unset; publishing GitHub assets only."
   fi
   goreleaser release --clean --parallelism "$PARALLELISM" --release-notes "$NOTES"
-  body="$(gh release view "$TAG" --repo "$REPOSITORY" --json body --jq .body)"
-  expected="$(cat "$NOTES")"
-  [[ "$body" == "$expected" ]] || die "published release body differs from $NOTES."
   gh release download "$TAG" --repo "$REPOSITORY" --pattern checksums.txt --output - | cmp - dist/checksums.txt \
     || die "published checksums.txt differs from the verified manifest."
-  assets="$(gh release view "$TAG" --repo "$REPOSITORY" --json isDraft,assets --jq '
-    select(.isDraft == false and (.assets | length) == 8) |
-    .assets | sort_by(.name)[] | select(.state == "uploaded" and .size > 0) |
-    "\(.digest)  \(.name)"')"
-  expected="$(cd dist && (sha256sum checksums.txt && cat checksums.txt) | sed 's/^/sha256:/')"
-  [[ "$assets" == "$expected" ]] || die "expected eight nonempty published assets with matching names and SHA-256 digests."
+  if [[ -n "$DESKTOP_SIGNATURE" ]]; then
+    gh release download "$TAG" --repo "$REPOSITORY" --pattern "$desktop_name.sig" --output - | cmp - "$DESKTOP_SIGNATURE" \
+      || die "published desktop signature differs from the approved signature."
+  fi
+  gh api "repos/$REPOSITORY/releases/tags/$TAG" | "$verifier" readback "$TAG" "$DESKTOP_INSTALLER" "$NOTES"
   log "Published and verified https://github.com/$REPOSITORY/releases/tag/$TAG"
   exit 0
 fi
@@ -197,9 +254,11 @@ remote_tag="$(git ls-remote --tags "$remote_url" "refs/tags/$TAG")"
 [[ -z "$remote_tag" ]] || die "remote $TAG already exists. Re-run its failed Release workflow, or use a new version for code changes."
 if [[ -z "$local_tag" ]]; then
   git var GIT_COMMITTER_IDENT >/dev/null
-  git tag -a "$TAG" -m "StarsCode $TAG"
+  git tag -a "$TAG" -m "StarsCode $TAG" "$HEAD_COMMIT"
+  local_tag="$(git rev-parse --verify "refs/tags/$TAG")"
 fi
-git push --atomic "$REMOTE" "HEAD:refs/heads/$BRANCH" "refs/tags/$TAG:refs/tags/$TAG"
+[[ "$(git rev-parse HEAD)" == "$HEAD_COMMIT" ]] || die "HEAD changed after validation. Review the release again."
+git push --atomic "$REMOTE" "$HEAD_COMMIT:refs/heads/$BRANCH" "$local_tag:refs/tags/$TAG"
 log "Tag pushed. GitHub Actions will build and upload the release."
 log "Progress: https://github.com/$REPOSITORY/actions/workflows/release.yml"
 log "Release appears after a successful workflow: https://github.com/$REPOSITORY/releases/tag/$TAG"

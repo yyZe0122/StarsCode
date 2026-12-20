@@ -68,6 +68,11 @@ if ($core -cnotmatch '^(?:[A-Za-z]:\\|\\\\)' -or [IO.Path]::GetFileName($core) -
 }
 Assert-FileHash $core $pair.CoreSHA256
 Assert-FileHash $desktop $pair.DesktopSHA256
+$updateKey = & (Join-Path $PSScriptRoot 'desktop-update-key.ps1') -Tag $Tag -Commit $pair.Commit
+$updateArgs = @()
+if ($updateKey) {
+    $updateArgs = @("/DUPDATE_DESKTOP=$($pair.DesktopSHA256)", "/DUPDATE_CORE=$($pair.CoreSHA256)")
+}
 
 $out = Join-Path $root 'desktop\src-tauri\target\installer'
 $installer = Join-Path $out "starscode-desktop_${version}_windows_amd64_unsigned.exe"
@@ -84,7 +89,7 @@ try {
     $numericVersion = ($version -split '-', 2)[0] + '.0'
     & $makensis /V2 /NOCONFIG /INPUTCHARSET UTF8 /WX "/DOUTPUT=$setup" "/DVERSION=$version" `
         "/DNUMERIC_VERSION=$numericVersion" "/DCORE=$core" "/DDESKTOP=$desktop" `
-        (Join-Path $source 'desktop.nsi') | Out-Host
+        @updateArgs (Join-Path $source 'desktop.nsi') | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "makensis failed ($LASTEXITCODE)" }
 
     # Standard Unicode NSIS uses a PE32 stub for both setup and uninstall.
@@ -116,8 +121,9 @@ try {
         throw 'Missing Core version or commit in the packaged executable.'
     }
     $desktopImage = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($packedDesktop))
-    if (!$desktopImage.Contains($pair.CoreSHA256.ToLowerInvariant())) {
-        throw 'The packaged desktop does not contain the expected Core SHA-256.'
+    if (!$desktopImage.Contains($pair.CoreSHA256.ToLowerInvariant()) -or
+        ($updateKey -and !$desktopImage.Contains($updateKey))) {
+        throw 'The packaged desktop lacks its expected Core SHA-256 or update key.'
     }
 
     [IO.File]::Move($setup, $installer)
