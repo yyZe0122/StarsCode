@@ -1,4 +1,5 @@
 import { list_workspaces, model_usage } from "./bridge";
+import { iconButton } from "./star-icons";
 import { locale, t } from "./i18n";
 import { available, metric } from "./panel-home";
 import type { ThreadSession } from "./session";
@@ -104,7 +105,7 @@ export function createModelUsage(session: ThreadSession, panel: HTMLElement) {
   const model = suggestions("actual-model-options", form);
   const purpose = element("select");
   purpose.append(new Option(t("全部用途", "All purposes"), ""), ...purposes.map(p => new Option(purposeLabels[p], p)));
-  const apply = element("button", t("刷新", "Refresh"), "primary");
+  const apply = iconButton(element("button", "", "primary"), "refresh", t("刷新模型用量", "Refresh model usage"));
   apply.type = "submit";
   const cancel = element("button", t("停止", "Stop"), "quiet");
   cancel.type = "button";

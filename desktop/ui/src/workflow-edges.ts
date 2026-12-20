@@ -1,5 +1,6 @@
 import { businessIdHint, setupBusinessIdInput, validBusinessId } from "./business-id";
 import { t, locale } from "./i18n";
+import { bindContextMenu, controlItem, copyItem } from "./context-menu";
 import { input, label, select } from "./provider-editor";
 import { element } from "./turn";
 import type {
@@ -184,7 +185,7 @@ export function offerDeletionUndo(draft: WorkflowDraft, fields: HTMLElement, cur
     draft.changed();
   });
   notice.append(element("span", message), undo);
-  (editor?.querySelector(".workflow-graph-toolbar") ?? fields).prepend(notice);
+  (editor?.querySelector(".workflow-graph-toolbar") ?? fields).append(notice);
 }
 
 function choices(field: HTMLSelectElement, rows: [string, string][], value: string, preserve = false) {
@@ -225,21 +226,83 @@ export function createWorkflowEdges(draft: WorkflowDraft, options: EdgeOptions) 
   const fields = element("section", "", "workflow-links");
   fields.setAttribute("aria-label", t("群星系统连线", "Workflow edges"));
   const list = element("ul");
-  const add = button(t("添加连线", "Add edge"), () => begin());
   const form = element("div", "", "workflow-link-form");
   const directory = element("div");
-  directory.append(add, list);
-  fields.append(directory, form);
-  let active: { pick(node: WorkflowNode): void; focus(field?: WorkflowDiagnosticField): void; cancel(): void } | undefined;
+  const selection = element("section", "", "workflow-edge-selection");
+  directory.append(element("h3", t("完整连线列表", "All edges")), list);
+  fields.append(directory, selection, form);
+  let selected: WorkflowEdge[] = [];
+  let active: { pick(node: WorkflowNode): void; focus(field?: WorkflowDiagnosticField): void; collapse(): void } | undefined;
+
+  function show(view: HTMLElement) {
+    directory.hidden = view !== directory;
+    form.hidden = view !== form;
+    selection.hidden = view !== selection;
+    if (selection.hidden) {
+      selected = [];
+      selection.replaceChildren();
+    }
+    fields.scrollTop = 0;
+  }
+
+  function inspect(edge: WorkflowEdge, summary?: WorkflowEdge) {
+    if (active || !options.current() || !graph.edges.includes(edge)) return;
+    const parts = selected = summary ? [edge, summary] : [edge];
+    selection.replaceChildren(element("h3", edge.from + " → " + edge.to));
+    for (const part of parts) {
+      const name = part === summary ? t("任务摘要", "Task summary") : edgeKinds[part.kind];
+      const block = element("section");
+      const actions = element("div", "", "workflow-edit-actions");
+      actions.append(button(t("编辑", "Edit"), () => begin(part)),
+        button(t("删除", "Delete"), () => removeParts([part]), "danger-outline"));
+      block.append(element("strong", name), element("p", description(part, graph.edges.indexOf(part)), "workflow-muted"));
+      if (summary) {
+        block.append(element("p", part === summary
+          ? t("删除后不再传递任务摘要。保留端口，需重连或移除行星输入。", "Stops summary delivery. Ports remain. Reconnect or remove the planet input.")
+          : t("删除后行星失去委派，须重新委派后才能生效。", "Restore the planet’s assignment before this change can take effect.")));
+      }
+      block.append(actions);
+      selection.append(block);
+    }
+    if (summary) selection.append(button(t("同时删除两条连线", "Delete both edges"), () => removeParts(parts), "danger-outline"));
+    show(selection);
+    options.open();
+    options.highlight(edge);
+    selection.querySelector("button")!.focus({ preventScroll: true });
+  }
+
+  function removeParts(parts: WorkflowEdge[]) {
+    if (!options.current() || !parts.every(edge => graph.edges.includes(edge))) return;
+    const previous = graph.edges;
+    graph.edges = previous.filter(edge => !parts.includes(edge));
+    active?.collapse();
+    show(directory);
+    draft.changed();
+    focusList();
+    offerDeletionUndo(draft, fields, options.current, t("已删除连线 · ", "Edge removed · ") + parts.map(p => p.edge_id).join(" + "),
+      () => { graph.edges = previous; });
+  }
+
+  function focusList() {
+    show(directory);
+    const target = list.querySelector("button") ?? directory;
+    if (target === directory) target.tabIndex = -1;
+    target.focus();
+  }
 
   function update() {
-    add.disabled = graph.edges.length >= 256;
+    if (selected.some(edge => !graph.edges.includes(edge))) show(directory);
     list.replaceChildren();
     for (const [index, edge] of graph.edges.entries()) {
       const row = element("li");
       const edit = button(description(edge, index), () => begin(edge), "quiet");
       edit.title = t("定位并编辑此连线", "Locate and edit this edge");
       edit.onfocus = () => options.highlight(edge);
+      bindContextMenu(row, () => {
+        const version = draft.generation();
+        return { current: () => options.current() && draft.current(version) && !active && graph.edges[index] === edge,
+          items: [controlItem(edit, edit.title), copyItem(t("复制连线 ID", "Copy edge ID"), edge.edge_id)] };
+      });
       row.append(edit);
       list.append(row);
     }
@@ -247,14 +310,15 @@ export function createWorkflowEdges(draft: WorkflowDraft, options: EdgeOptions) 
   }
 
   function begin(original?: WorkflowEdge, field?: WorkflowDiagnosticField) {
-    if (active || !options.current() || (!original && add.disabled)) return;
+    if (active || !options.current() || (!original && graph.edges.length >= 256)) return;
     const nodes = uniqueNodes(graph);
     const index = original ? graph.edges.indexOf(original) : -1;
     if (original && index < 0) return;
     const header = element("h3", original ? t("编辑连线 #", "Edit edge #") + (index + 1) : t("添加连线", "Add edge"));
     const kind = select(edgeKinds);
-    kind.value = original?.kind ?? "delegate";
-    const id = input(original?.edge_id ?? nextWorkflowId("edge", graph.edges.map(e => e.edge_id)));
+    const initial = original ?? draft.edge;
+    kind.value = initial?.kind ?? "delegate";
+    const id = input(initial?.edge_id ?? nextWorkflowId("edge", graph.edges.map(e => e.edge_id)));
     id.required = true;
     setupBusinessIdInput(id);
     const from = element("select");
@@ -267,15 +331,19 @@ export function createWorkflowEdges(draft: WorkflowDraft, options: EdgeOptions) 
     const ceiling = Math.min(8, graph.limits.max_reworks_per_edge);
     const limits: [string, string][] = [];
     for (let n = 1; n <= ceiling; n++) limits.push([String(n), String(n)]);
-    choices(limit, limits, String(original?.max_reworks ?? initialReworks(graph)), true);
+    choices(limit, limits, String(initial?.max_reworks ?? initialReworks(graph)), true);
     limit.options[0].disabled = true;
     const budget = label(t("返工次数 · 触发条件 changes_requested", "Rework limit · Triggered by changes_requested"), limit);
     const note = element("p", "", "workflow-muted");
     const problem = element("p", "", "workflow-link-warning");
     problem.setAttribute("role", "status");
     const actions = element("div", "", "workflow-edit-actions");
-    const accept = button(original ? t("确认修改", "Apply changes") : t("确认添加", "Confirm addition"), commit, "primary");
-    actions.append(accept, button(t("取消", "Cancel"), () => finish(original)));
+    const accept = button(original ? t("完成", "Done") : t("添加连线", "Add edge"), commit, "primary");
+    actions.append(accept);
+    if (!original) actions.append(button(t("取消添加", "Cancel addition"), () => {
+      draft.edge = undefined;
+      finish(undefined, true);
+    }));
     const controls: Partial<Record<WorkflowDiagnosticField, HTMLElement>> = {
       edge_id: id, kind, from, to, endpoints: from, delegate: from, rework: to,
       ports: output, output_port: output, input_port: into, on: limit, max_reworks: limit,
@@ -287,7 +355,7 @@ export function createWorkflowEdges(draft: WorkflowDraft, options: EdgeOptions) 
     form.replaceChildren(header);
     if (original) {
       form.append(element("p", description(original, index), "workflow-muted"));
-      actions.append(button(t("删除连线", "Delete edge"), remove, "danger-outline workflow-link-delete"));
+      actions.append(button(t("删除连线", "Delete edge"), () => removeParts([original!]), "danger-outline workflow-link-delete"));
     }
     form.append(note, line, endpoints, ports, budget, problem, actions);
     let picking = from;
@@ -317,7 +385,7 @@ export function createWorkflowEdges(draft: WorkflowDraft, options: EdgeOptions) 
     function link(control?: HTMLSelectElement) {
       // Preserve an invalid physical edge on open. Only an explicit change
       // can replace it, and a port ID is meaningful only on its owner.
-      const saved = control ? undefined : original;
+      const saved = control ? undefined : initial;
       const preserve = !!saved;
       const relation = kind.value;
       const sourceRows = rows.filter(n => {
@@ -365,22 +433,24 @@ export function createWorkflowEdges(draft: WorkflowDraft, options: EdgeOptions) 
       return edge;
     }
 
-    function preview(changed = false) {
-      // An in-progress edit invalidates a previous save confirmation even
-      // when the user types the old value back. Apply only on confirmation.
-      if (changed) draft.changed();
+    function preview(changed = false, text = false) {
       const edge = value();
+      if (changed) {
+        if (original) graph.edges[index] = original = edge;
+        else draft.edge = edge;
+        draft.changed(text ? "text" : "edit");
+      }
       ports.hidden = edge.kind !== "artifact";
       budget.hidden = edge.kind !== "rework";
       limit.disabled = budget.hidden;
       note.textContent = picking === from
-        ? t("可在画布点选起点，或使用下拉框。Esc 取消。", "Choose the source on the canvas or from the dropdown. Press Esc to cancel.")
-        : t("可在画布点选目标，或使用下拉框。Esc 取消。", "Choose the target on the canvas or from the dropdown. Press Esc to cancel.");
+        ? t("可在画布点选起点，或使用下拉框。Esc 收起。", "Choose the source on the canvas or from the dropdown. Press Esc to collapse.")
+        : t("可在画布点选目标，或使用下拉框。Esc 收起。", "Choose the target on the canvas or from the dropdown. Press Esc to collapse.");
       const issue = checkEdge(graph, nodes, edge, original);
       const noPorts = edge.kind === "artifact" && !Array.from(from.options).some(o => o.value && !o.disabled);
       problem.textContent = noPorts ? t("没有可连接的端口。请检查两端的类型 ID、模态、依赖方向及输入端口占用。",
         "No compatible ports. Check type IDs, modalities, dependency direction and whether input ports are already connected.") : issue?.message ?? "";
-      accept.disabled = !!issue;
+      accept.disabled = !original && !!issue;
       options.highlight(edge, original);
     }
 
@@ -412,40 +482,37 @@ export function createWorkflowEdges(draft: WorkflowDraft, options: EdgeOptions) 
     function finish(selected?: WorkflowEdge, changed = false) {
       active = undefined;
       if (changed) draft.changed();
+      else update();
       form.replaceChildren();
-      form.hidden = true;
-      directory.hidden = false;
-      options.highlight(selected);
+      show(directory);
       const position = selected ? graph.edges.indexOf(selected) : -1;
-      (position < 0 ? add : list.children[position].querySelector("button")!).focus();
+      options.highlight(position < 0 ? undefined : selected);
+      if (position < 0) focusList();
+      else list.children[position].querySelector("button")!.focus();
     }
 
     function commit() {
+      if (!options.current() || !form.contains(accept)) return;
+      if (original) return finish(original);
       const edge = value();
-      if (!options.current() || !form.contains(accept) || checkEdge(graph, nodes, edge, original)) return;
-      if (original ? graph.edges[index] !== original : graph.edges.length >= 256) return;
-      if (original) graph.edges[index] = edge;
-      else graph.edges.push(edge);
+      if (checkEdge(graph, nodes, edge) || graph.edges.length >= 256) return;
+      graph.edges.push(edge);
+      draft.edge = undefined;
       finish(edge, true);
     }
 
-    function remove() {
-      if (!original || !options.current() || !form.contains(accept) || graph.edges[index] !== original) return;
-      graph.edges.splice(index, 1);
-      finish(graph.edges[Math.min(index, graph.edges.length - 1)], true);
-      offerDeletionUndo(draft, fields, options.current, t("已删除连线 · ", "Edge removed · ") + original.edge_id,
-        () => graph.edges.splice(index, 0, original));
+    active = { focus, pick, collapse: () => finish(original) };
+    if (!original && !draft.edge) {
+      draft.edge = value();
+      draft.changed("preview");
     }
-
-    active = { focus, pick, cancel: () => finish(original) };
     for (const control of [kind, id, from, to, output, into, limit]) {
       control.oninput = () => {
         if (control === from || control === to || control === kind || control === output || control === into) link(control);
-        preview(true);
+        preview(true, control === id);
       };
     }
-    directory.hidden = true;
-    form.hidden = false;
+    show(form);
     options.open();
     preview();
     const source = nodes.get(from.value);
@@ -454,7 +521,7 @@ export function createWorkflowEdges(draft: WorkflowDraft, options: EdgeOptions) 
   }
 
   update();
-  form.hidden = true;
-  return { fields, update, begin, focus: () => (add.disabled ? list.querySelector("button")! : add).focus(),
+  show(directory);
+  return { fields, update, begin, inspect, focus: focusList,
     get active() { return active; } };
 }

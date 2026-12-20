@@ -30,8 +30,14 @@ export function presetOverview(template: WorkflowPreset, plan?: PresetPlan, ack?
   const risk = writes || shell || mcp;
   const badge = shell ? t("可执行命令", "Commands") : writes ? t("可写文件", "File writes")
     : mcp ? "MCP" : t("只读", "Read-only");
-  heading.append(element("h3", template.name), element("span", badge, "preset-badge " + (risk ? "warning" : "safe")));
+  heading.append(element("h3", plan?.existing?.workflow.display_name ?? template.name),
+    element("span", badge, "preset-badge " + (risk ? "warning" : "safe")));
   if (plan?.existing) heading.append(element("span", t("已启用", "Enabled"), "preset-badge safe"));
+  if (plan) {
+    const reused = plan.roles.filter(role => role.selected && role.selected !== "new").length;
+    const created = plan.roles.filter(role => role.selected === "new").length;
+    heading.append(element("span", t(`复用 ${reused} · 新建 ${created} 个角色`, `Roles · Reuse ${reused} · Create ${created}`), "workflow-muted"));
+  }
   for (const [i, spec] of template.roles.entries()) {
     const selected = plan?.roles[i].selected;
     const profile = roles?.[i];

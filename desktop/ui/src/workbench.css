@@ -43,7 +43,7 @@
 }
 .panel-switch .panel-link:has(span:not(:first-of-type):not([hidden])) svg { display: none; }
 .nav-tools button[aria-current] { color: var(--accent); background: var(--tint); }
-#workflow-pending, #agent-pending {
+#workflow-pending, #agent-pending, .run-attention {
   color: var(--warn);
   background: var(--note);
   padding-inline: 0.4375rem;
@@ -52,24 +52,15 @@
   font-size: 0.75rem;
 }
 main:not([data-panel="agent"]) :is(.toolbar > .heading, #workspace-status, #run-state, .session-trigger,
-  .session-actions, #compose-stage), main:not([data-panel="agent"]) > #thread,
+  #compose-stage), main:not([data-panel="agent"]) > #thread,
 main[data-panel="usage"] :is(#interaction-receipts, #turn-notices, #history-status, #notice, .session-receipt) { display: none; }
 #workflow-home {
   grid-row: 2 / -1;
   display: grid;
-  grid-template: auto minmax(0, 1fr) / minmax(0, 1fr);
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
   min-height: 0;
   container: stars / inline-size;
 }
-#stars-tabs {
-  gap: 0.25rem;
-  padding-block: 0.5rem;
-  overflow-x: auto;
-  border-bottom: 1px solid var(--line);
-  scrollbar-width: thin;
-}
-#stars-tabs button { flex: none; color: var(--muted); font-size: 0.875rem; }
-#stars-tabs [aria-selected="true"] { background: var(--tint); color: var(--accent); font-weight: 600; }
 #workflow-desk, #workflow-live, #workflow-feed {
   display: grid;
   min-height: 0;
@@ -78,6 +69,10 @@ main[data-panel="usage"] :is(#interaction-receipts, #turn-notices, #history-stat
 }
 #workflow-live { grid-template-rows: auto minmax(0, 1fr) auto; }
 #workflow-live > header { padding-block: 0.375rem; font-size: 0.8125rem; }
+#workflow-live > header .icon, #workflow-toggle, #stars-back { color: var(--muted); }
+#workflow-toggle[aria-expanded="true"] { color: var(--accent); background: var(--tint); }
+#workflow-toggle[aria-expanded="false"] svg { transform: rotate(-90deg); }
+#stars-back svg { transform: rotate(90deg); }
 #runs-title {
   min-width: 0;
   flex: 1;
@@ -158,11 +153,10 @@ main[data-panel="usage"] :is(#interaction-receipts, #turn-notices, #history-stat
   #workflow-progress { border: 0; border-bottom: 1px solid var(--line); }
   #workflow-follow { padding: 0.25rem 0.5rem; max-height: 3rem; overflow: auto; }
   #workflow-progress-body { padding: 0.25rem 0.5rem; }
-  #stars-tabs { padding-block: 0.25rem; }
-  #stars-tabs button, #workflow-live > header button { padding-inline: 0.5rem; }
+  #workflow-live > header { gap: 0.25rem; }
+  #workflow-live > header button { padding-inline: 0.375rem; }
 }
 @container stars (max-width: 26rem) {
-  #stars-tabs svg { display: none; }
   #workflow-live > header { flex-wrap: wrap; }
   #runs-title { flex-basis: 100%; }
 }

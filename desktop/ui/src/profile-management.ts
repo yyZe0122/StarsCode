@@ -1,8 +1,12 @@
 import { supportsMethod } from "./protocol-helpers";
-import { t, locale } from "./i18n";
-import { profile_archive, profile_delete, profile_get, profile_save, type WriteGuard } from "./bridge";
+import { t } from "./i18n";
+import { profile_get, profile_save, type WriteGuard } from "./bridge";
+import type { EditContext } from "./edit-queue";
+import { completedConflict } from "./edit-receipt";
+import { applied, conflict, interrupted, originalReceipt, overrides, pauseConflict, privateDraft, readBack, refused, resourceKey, safeFields,
+  templateEdit, unknownWrite } from "./stars-edits";
 import { verifyProfile } from "./profile-bindings";
-import { createProfileEditor, type ProfileDraft } from "./profile-editor";
+import { createProfileEditor, type ProfileDraft, type RoleInput } from "./profile-editor";
 import { automaticHint } from "./profile-models";
 import { kindNames, limits } from "./profile-presets";
 import { profileModelLabels, profileUsesAntigravity, usesProfileCandidates } from "./profile-types";
@@ -10,12 +14,13 @@ import type { ProfileDetail } from "./profiles";
 import { canManageRoles, showRoleCheck } from "./role-choice";
 import type { ThreadSession } from "./session";
 import { element } from "./turn";
+import { ownsResource } from "./workflow-workspace";
 import type {
-  BridgeError, ProfileArchiveParams, ProfileGetResult, ProfileScope, ProfileV1, ProfileWriteReceipt,
+  BridgeError, GetCommandReceiptParams, ProfileGetResult, ProfileScope, ProfileV1, ProfileWriteReceipt,
 } from "./types";
 import "./profile-management.css";
 
-const labels = { create: t("新建", "Create"), save: t("保存", "Save"), archive: t("停用并归档", "Disable and archive"), restore: t("恢复启用", "Reactivate"), delete: t("永久删除", "Delete permanently") };
+const labels = { create: t("新建", "Create"), save: t("编辑", "Edit"), restore: t("恢复启用", "Reactivate") };
 const layers = { global: t("全局", "Global"), workspace: t("工作区", "Workspace"), project: t("项目", "Project") };
 export type ProfileAction = keyof typeof labels;
 
@@ -28,6 +33,7 @@ interface Management extends WriteGuard {
   item: ProfileDetail | undefined;
   draft: ProfileDraft;
   sameDirectory: () => boolean;
+  pending: (id: string) => boolean;
   onWritten: (receipt: ProfileWriteReceipt) => void;
   describe: (item: ProfileDetail) => HTMLElement;
   problem: (error: unknown) => string;
@@ -35,46 +41,26 @@ interface Management extends WriteGuard {
   finish: (reload: boolean, focus: boolean, result?: { profile_id: string; summary: string }) => void;
 }
 
-// A failure without a matching, definite rejection must not unlock another write.
-const rejected = new Set([
-  "invalid_workspace", "not_found", "storage_error", "core_closing", "profile_invalid", "profile_unsafe",
-  "profile_io_error", "binding_mismatch", "permission_escalation", "rules_error", "protocol_error",
-  "unsupported_command", "instance_changed", "request_id_conflict", "idempotency_full", "command_failed",
-]);
-
-function target(workspace: string, scope: ProfileScope, profile_id: string, expected_revision: string): ProfileArchiveParams {
-  if (!workspace && scope === "global") return { scope, profile_id, expected_revision };
-  return { workspace, scope, profile_id, expected_revision };
+function expands(before: ProfileV1, after: ProfileV1) {
+  return after.mode === "agent" && before.mode !== "agent"
+    || before.role === "explore" && after.role !== "explore"
+    || before.worktree === "isolated" && after.worktree !== "isolated"
+    || after.permission_ceiling.some(permission => !before.permission_ceiling.includes(permission))
+    || after.input_modalities.some(type => !before.input_modalities.includes(type))
+    || after.output_modalities.some(type => !before.output_modalities.includes(type));
 }
 
-function sameAccessAndModels(a: ProfileV1, b: ProfileV1) {
-  const access = (p: ProfileV1) => [
-    p.kind, p.role, p.state, p.mode, p.worktree, [...p.permission_ceiling].sort(),
-    [...p.input_modalities].sort(), [...p.output_modalities].sort(),
-    [p.binding, ...p.fallbacks ?? []].map(m => [m.slot, m.driver, m.model, m.effort]),
-  ];
-  return JSON.stringify(access(a)) === JSON.stringify(access(b));
-}
-
-function impact(action: ProfileAction, scope: ProfileScope, archived: boolean) {
-  const lower = scope === "global" ? "" : t("下层同 ID 的活动模板可能重新生效，需重新选择。",
-    " An active template with the same ID in a lower scope may take effect again. Select it again to use it.");
+function impact(action: ProfileAction, archived: boolean) {
   switch (action) {
-    case "delete": return t("永久删除此层的模板文件，无法撤销。",
-      "This permanently deletes the template file in this scope. You cannot undo this action.") + lower;
-    case "archive": return t("仅撤下此层模板，保留文件，可稍后恢复。",
-      "This removes the template from use in this scope. The file remains available for restore.") + lower;
     case "restore": return t("将此归档版本恢复为启用状态，可能遮蔽下层同 ID 的模板。",
       "This reactivates the archived version and may override a template with the same ID in a lower scope.");
-    case "save": return archived ? t("保存后仍为归档状态。需要启用时请单独恢复。",
-      "Saving keeps this template archived. Restore it separately to activate it.") : t("将替换此层模板的全部字段。", "This replaces all fields of the template in this scope.");
+    case "save": return archived ? t("更改后仍为归档状态。需要启用时请单独恢复。",
+      "This template will stay archived. Restore it separately to activate it.") : t("将替换此层模板的全部字段。", "This replaces all fields of the template in this scope.");
     case "create": return t("仅在此层没有同 ID 文件时新建，已有模板不会被覆盖。",
       "Creates a template only if this scope has no file with the same ID. Existing templates are preserved.");
   }
 }
 
-// One owner survives dismissal while awaiting a receipt or verifying an
-// unknown outcome. A later ACK may authorize a fresh read, never the old write.
 export function openProfileManagement(options: Management) {
   const { panel, session, action, scope, workspace, ack, item, describe, problem } = options;
   const instance = ack.instance_id;
@@ -102,33 +88,38 @@ export function openProfileManagement(options: Management) {
   const available = () => !closed && dialog.open && options.current() && ack.instance_id === instance
     && session.connection.status === "connected" && session.connection.negotiated === ack
     && supportsMethod(ack, "profile_save");
-  const editor = action === "create" || action === "save" || action === "restore"
-    ? createProfileEditor(scope, item?.profile, options.draft, action === "restore", { ack, current: available }) : undefined;
-  // Disabled textareas cannot be traversed or scrolled with the keyboard.
-  // Keep the controls intact and expose their full text during comparison.
-  const texts = Array.from(editor?.fields.querySelectorAll("textarea") ?? [], field => {
+  type Raw = RoleInput | { rename: string };
+  const { draft } = options;
+  const sourceID = item?.ref.profile_id ?? "";
+  const draftId = action === "save" ? "" : action === "restore" ? "restore" :
+    JSON.stringify([draft.kind, draft.draftId ?? (draft.quick ? "quick" : "catalog"), draft.copy?.profile_id, draft.preset?.names[0]]);
+  const target = { workspace, scope, kind: "profile" as const, id: sourceID };
+  let revision = item?.ref.revision ?? "absent";
+  let base = item?.profile;
+  let edit = templateEdit<Raw>(target, ack, revision, draftId);
+  const stored = edit.read();
+  const input = stored && ("profile" in stored.raw ? stored.raw : base && {
+    profile: { ...base, display_name: stored.raw.rename }, customId: true,
+  });
+  const editor = createProfileEditor(scope, base, draft, action === "restore", { ack, current: available },
+    { workspace, objectId: JSON.stringify([scope, sourceID, draftId]), input, change });
+  const texts = Array.from(editor.fields.querySelectorAll("textarea"), field => {
     const copy = element("pre", "", "profile-prompt");
     copy.tabIndex = 0;
     copy.hidden = true;
     field.after(copy);
     return { field, copy };
   });
-  const generation = () => editor?.generation() ?? 0;
-  let revision = item?.ref.revision ?? "absent";
-  let base = item?.profile;
-  let id = item?.ref.profile_id ?? "";
-  let confirmed: { version: number; profile: ProfileV1 | undefined } | undefined;
+  let id = sourceID || input?.profile.profile_id || "";
+  if (action === "create" && id) edit.setResource(resourceKey({ ...target, id }));
   let writing = false;
   let checking = false;
-  let review: "conflict" | "unknown" | undefined;
-  let latest: ProfileGetResult | "absent" | undefined;
+  let confirmed: ProfileV1 | undefined;
+  let shadow = "";
+  let review = !!stored && (stored.base !== revision || stored.reason === completedConflict);
+  let latest: ProfileGetResult | undefined;
   let saved: { profile_id: string; summary: string } | undefined;
-  let discard = false;
-  let message = "";
-
-  body.append(identity, warning, status, roleCheck, comparison, models);
-  if (editor) body.append(editor.fields);
-  else body.append(element("p", item!.profile.display_name, "profile-name"), describe(item!));
+  body.append(identity, warning, status, roleCheck, comparison, models, editor.fields);
 
   function button(text: string, click: () => void, style = "") {
     const node = element("button", text, style);
@@ -142,30 +133,29 @@ export function openProfileManagement(options: Management) {
   dialog.onkeydown = event => {
     if (event.key === "Enter" && event.repeat && event.target instanceof HTMLButtonElement) event.preventDefault();
   };
+  editor.fields.addEventListener("focusout", () => edit.flush());
 
   function render() {
-    const name = action === "create" && confirmed?.profile?.state === "active" ? t("新建并启用", "Create and enable") : labels[action];
+    if (!dialog.open || closed) return;
+    const pending = edit.read();
     const locked = !available();
-    const pending = writing || review === "unknown" && !latest;
-    heading.textContent = discard ? t("放弃未保存的模板草稿？", "Discard the unsaved template?") : review ? t("核对模板版本", "Check template version")
-      : saved ? t("模板操作已完成", "Template update complete") : confirmed ? (locale === "zh-CN" ? `确认${name}模板？` : `Confirm template action · ${name}`) : (locale === "zh-CN"
-        ? `${action === "save" ? "编辑" : name}${kindNames[options.draft.kind]} · ${layers[scope]}`
-        : `${action === "save" ? "Edit" : name} ${kindNames[options.draft.kind]} · ${layers[scope]}`);
-    identity.hidden = !!editor && !confirmed && !review && !locked;
+    const unknown = !!pending?.receipt && !writing;
+    heading.textContent = [action === "save" ? t("编辑", "Edit") : labels[action], kindNames[draft.kind], layers[scope]].join(" · ");
+    identity.hidden = !confirmed && !review && !unknown && !locked && action === "save";
     identity.replaceChildren(element("dt", t("工作区", "Workspace")), element("dd", workspace || t("未打开项目", "No project open")),
       element("dt", t("物理层", "Storage scope")), element("dd", layers[scope]));
     if (id) identity.append(element("dt", t("模板 ID", "Template ID")), element("dd", id),
-      element("dt", t("基准版本", "Base version")), element("dd", revision));
-    warning.hidden = !confirmed || !!review || !!saved;
-    warning.textContent = impact(action, scope, item?.profile.state === "archived");
-    const profile = confirmed?.profile;
-    models.hidden = !editor || !profile || !!saved;
-    if (editor && profile) {
+      element("dt", t("基准版本", "Base version")), element("dd", pending?.base ?? revision));
+    warning.hidden = action === "save" && !confirmed;
+    warning.textContent = [impact(action, item?.profile.state === "archived"), confirmed && shadow].filter(Boolean).join("\n");
+    const profile = confirmed ?? (action !== "save" ? editor.raw(base).profile : undefined);
+    models.hidden = !profile;
+    if (profile) {
       const bindings = profile.binding.slot ? t("自动分配", "Automatic")
         : profileModelLabels(profile, ack.capabilities.includes("profiles")).join("\n");
       const active = profile.state === "active";
       const permissions = profile.permission_ceiling;
-      const original = options.draft.preset?.permissions ?? item?.profile.permission_ceiling ?? [];
+      const original = options.draft.preset?.permissions ?? options.draft.copy?.permission_ceiling ?? base?.permission_ceiling ?? [];
       const removed = original.filter(key => !permissions.includes(key));
       const readonly = profile.mode === "plan" || profile.role === "explore" || !permissions.some(key => key !== "task");
       const risks = [
@@ -185,7 +175,7 @@ export function openProfileManagement(options: Management) {
         active && risks.filter(Boolean).join(" "),
         t("预检不发送选模请求，保存不会启动任务。", "Preflight sends no selection request. Saving does not start a task."),
       ].filter(Boolean).join("\n");
-      if (profile.binding.slot && item && !item.profile.binding.slot) {
+      if (profile.binding.slot && base && !base.binding.slot) {
         warning.textContent += t(" 改为自动分配会移除原有指定模型、备用项和强度。",
           " Automatic assignment removes the explicit model, fallbacks and effort settings.");
       }
@@ -194,321 +184,276 @@ export function openProfileManagement(options: Management) {
       warning.textContent += t(" 项目模板可随 Git 分享，勿写入凭据或本机配置。",
         " Project templates can be shared via Git. Omit credentials and local settings.");
     }
-    status.textContent = writing ? (locale === "zh-CN" ? `正在等待${name}回执…` : `Waiting for confirmation · ${name}…`) : [message,
-      locked && !saved ? t("原连接或目录已变化。此处保留原目标，不能再提交，请返回目录重新打开。",
-        "The connection or directory changed. You can still view the original target here. Reopen it from the catalog before submitting.") : "",
-      review && !canCheck() ? t("请在原工作区连接支持读取模板的 Core 后核实。",
-        "Return to the original workspace and connect to a Core that can read templates to verify the result.") : "",
-    ].filter(Boolean).join(" ");
+    status.textContent = [locked ? interrupted : "", review && !unknown && pending?.reason !== completedConflict ? conflict : "",
+      unknown ? [unknownWrite, pending?.receipt?.request_id].join(" · ") :
+        writing ? t("正在写入…", "Writing…") : pending?.reason || edit.problem() || saved?.summary,
+      pending?.missing && (ack.mode === "ephemeral" ? t("仅本窗保留", "Kept in this window") : privateDraft)].filter(Boolean).join(" ");
     status.hidden = !status.textContent;
-    if (editor) {
-      editor.fields.disabled = writing || !!confirmed || !!review || discard || !!saved || locked;
-      if (editor.fields.disabled) editor.closeDirectory();
-      for (const { field, copy } of texts) {
-        field.hidden = editor.fields.disabled;
-        copy.hidden = !field.hidden;
-        copy.textContent = copy.hidden ? "" : field.value || t("（空）", "(Empty)");
-      }
+    editor.fields.disabled = locked || review || unknown || writing && action !== "save";
+    if (editor.fields.disabled) editor.closeDirectory();
+    for (const { field, copy } of texts) {
+      field.hidden = editor.fields.disabled;
+      copy.hidden = !field.hidden;
+      copy.textContent = copy.hidden ? "" : field.value || t("（空）", "(Empty)");
     }
     buttons.replaceChildren();
-    if (discard) {
-      button(t("保留草稿", "Keep draft"), cancelDiscard);
-      if (editor && !locked && !review && !saved) {
-        button(t("保存并继续", "Save and continue"), () => {
-          cancelDiscard();
-          prepare();
-        }, "primary");
-      }
-      button(t("放弃草稿并返回", "Discard draft and go back"), finish, "danger");
+    button(t("返回目录", "Back to catalog"), finish);
+    if (unknown) {
+      button(t("核实原回执", "Check original receipt"), verifyReceipt).disabled = checking || !canCheck() || !session.allows("get_command_receipt");
       return;
     }
-    if (pending) button(t("暂时收起", "Hide for now"), suspend);
-    else button(review === "unknown" ? t("已核实，返回目录", "Verified · Back to catalog") : confirmed && editor && !review && !saved && !locked
-      ? t("继续编辑", "Continue editing") : t("返回目录", "Back to catalog"), back);
-    if (writing || saved) return;
+    if (pending && !writing) button(t("放弃草稿", "Discard draft"), () => {
+      if (edit.discard()) finish();
+      else render();
+    }, "danger-outline");
+    if (writing || locked) return;
     if (review) {
-      const check = button(checking ? t("正在重读…", "Reloading…") : t("重读原目标", "Reload original target"), verify);
-      check.disabled = checking || !canCheck();
-      if (review === "conflict" && latest && editor && !locked && (action === "create"
-        || action === "save" && latest !== "absent" && latest.profile.state === item!.profile.state)) {
-        button(action === "create" ? t("保留草稿，修改 ID", "Keep draft and change ID") : t("保留草稿，改用此版本编辑", "Keep draft and edit this version"), retain);
+      button(t("重读原目标", "Reload original target"), compare).disabled = checking || !canCheck();
+      if (latest && action === "save" && latest.profile.state === editor.raw(base).profile.state) {
+        button(t("保留草稿，改用此版本编辑", "Keep draft and edit this version"), retain);
       }
-    } else if (!locked) {
-      if (!confirmed) button(action === "save" ? name : `${name}…`, prepare, "primary");
-      else {
-        if (editor && profile?.state === "active") button(t("调整权限", "Adjust permissions"), () => {
-          back();
-          editor.adjust();
-        });
-        button((locale === "zh-CN" ? `确认${name}` : `Confirm · ${name}`), submit, action === "delete" ? "danger" : action === "save" ? "warning" : "primary");
-      }
+      if (action === "create") button(t("保留草稿，另选 ID", "Keep draft and choose another ID"), () => {
+        review = false;
+        comparison.replaceChildren();
+        render();
+        editor.focus();
+      });
+    } else if (action !== "save" || confirmed) {
+      if (confirmed) button(t("调整权限", "Adjust permissions"), editor.adjust);
+      button(confirmed ? t("确认生效", "Confirm changes") : action === "restore" ? t("确认恢复", "Reactivate")
+        : profile?.state === "active" ? t("创建并启用", "Create and enable") : t("创建", "Create"),
+      () => schedule(false, false, true), "primary");
     }
-  }
-
-  function focusStart() {
-    body.scrollTop = 0;
-    buttons.querySelector("button")!.focus({ preventScroll: true });
   }
 
   function finish() {
-    const focus = dialog.open;
+    if (closed) return;
+    edit.flush();
+    const focus = dialog.open && available();
     closed = true;
-    epoch++;
-    editor?.close();
+    ++epoch;
+    editor.close();
     dialog.close();
     dialog.remove();
-    options.finish(!!review || !!saved, focus, saved);
-  }
-
-  function suspend() {
-    epoch++;
-    checking = false;
-    dialog.close();
-    notify(true);
-  }
-
-  function notify(focus: boolean) {
-    const owner = `${workspace || t("未打开项目", "No project open")} · ${layers[scope]} · ${id}`;
-    options.suspend(`${owner}　${writing ? t("正在等待模板操作回执…", "Waiting for the template update…") : message}`, focus);
-  }
-
-  function cancelDiscard() {
-    discard = false;
-    render();
-    if (editor && !editor.fields.disabled) editor.focus();
-    else focusStart();
-  }
-
-  function back() {
-    if (discard) return cancelDiscard();
-    if (writing || review === "unknown" && !latest) return suspend();
-    if (confirmed && editor && !review && !saved && available()) {
-      confirmed = undefined;
-      id = item?.ref.profile_id ?? "";
-      return cancelDiscard();
-    }
-    if (editor?.dirty() && (!saved || confirmed?.version !== generation())) {
-      discard = true;
-      render();
-      focusStart();
-      return;
-    }
-    finish();
+    options.finish(review || !!saved, focus, edit.read() ? undefined : saved);
   }
   dialog.oncancel = event => {
     event.preventDefault();
-    if (review === "unknown" && !discard) suspend();
-    else back();
+    finish();
   };
 
-  function prepare() {
-    if (!available() || writing || review || saved || discard) return;
-    const profile = editor?.read(base);
-    if (editor && !profile) return;
-    if (profile && ((usesProfileCandidates(profile) || item && usesProfileCandidates(item.profile)) && !ack.capabilities.includes("profiles")
-      || profileUsesAntigravity(profile) && !(ack?.mode === "persistent"))) {
-      message = t("本次连接缺少写入此模板模型绑定的权限。请重新连接支持相应能力的 Core。",
-        "This connection cannot write the template’s model binding. Connect to a Core that supports it.");
-      render();
-      status.focus();
+  function change(text: boolean, composing: boolean) {
+    confirmed = undefined;
+    schedule(text, composing);
+  }
+
+  function schedule(text: boolean, composing: boolean, explicit = false) {
+    if (!available() || review || writing && action !== "save" || edit.read()?.receipt && !writing) return;
+    const raw = editor.raw(base);
+    const { profile } = raw;
+    id = profile.profile_id;
+    if (action === "create") edit.setResource(resourceKey({ ...target, id }));
+    const { safe, missing } = safeFields(raw);
+    if (safe.profile.initial_prompt !== profile.initial_prompt) safe.omittedPrompt = true;
+    if (action === "save" && !composing && !writing && !edit.read()?.receipt && JSON.stringify(profile) === JSON.stringify(base)) {
+      edit.discard();
+      return render();
+    }
+    const valid = !composing && editor.read(base, explicit);
+    const reason = composing ? t("输入尚未完成。", "Composition in progress.") : !valid ? editor.problem() :
+      options.pending(id) || edit.blocked() && !writing ? unknownWrite :
+      ((usesProfileCandidates(profile) || base && usesProfileCandidates(base)) && !ack.capabilities.includes("profiles")
+         || profileUsesAntigravity(profile) && ack.mode !== "persistent")
+        ? t("无法写入当前模型绑定，请核对权限。", "Check access to the selected model binding.")
+        : !explicit && action !== "save" ? t("草稿尚未生效。", "Draft not applied.") : "";
+    const evidence = editor.evidence();
+    const reviewed = explicit && !!confirmed;
+    const authorized = explicit && (action !== "save" || reviewed);
+    const token = epoch;
+    const sessionGeneration = session.generation;
+    const generation = editor.generation();
+    edit.change(raw, safe, { missing, reason, immediate: !text,
+      ...(!reason && valid && { run: async (ctx: EditContext) => {
+        const key = { ...target, id: profile.profile_id };
+        const connection = () => session.connection.status === "connected" && session.connection.negotiated === ack
+          && ack.instance_id === instance && session.allows("profile_get");
+        const current = () => ctx.current() && connection() && supportsMethod(ack, "profile_save")
+          && !options.pending(key.id) && session.workspace === workspace && session.generation === sessionGeneration && ctx.base === revision
+          && (authorized ? available() && token === epoch && generation === editor.generation() : closed || available());
+        writing = true;
+        render();
+        let ticket: GetCommandReceiptParams | undefined;
+        try {
+          if (!current()) return ctx.fail(interrupted);
+          if (draft.copy && workspace) {
+            const taken = await profile_get({ params: { workspace, profile_id: key.id } }).then(() => true,
+              (error: BridgeError) => error.code !== "not_found");
+            if (taken) return ctx.fail(t("该 ID 已被占用或无法核实，请为副本换一个 ID。", "Choose another ID. This ID is in use or could not be verified."));
+          }
+          const problem = await verifyProfile(profile, { ack, current }, evidence)
+            .catch(() => t("无法核实本机配置或模型目录。", "Could not verify the configuration or model catalog."));
+          if (!current()) return ctx.fail(interrupted);
+          if (problem) return ctx.fail(problem);
+          if (action !== "restore") {
+            const currentShadow = profile.state === "active" ? await overrides(key) : "";
+            if (!current()) return ctx.fail(interrupted);
+            if (reviewed ? currentShadow !== shadow : currentShadow || base && expands(base, profile)) {
+              confirmed = profile;
+              shadow = currentShadow;
+              return ctx.fail(reviewed ? t("下层版本已变化，请重新核对后确认。", "Lower-scope revisions changed. Review again.")
+                : shadow ? t("可能遮蔽下层同名角色，请核对后确认。", "This may override a lower-scope role. Review to confirm.")
+                : t("角色权限扩大，请核对后确认。", "Role permissions increased. Review to confirm."));
+            }
+          }
+          const layer = !workspace && scope === "global" ? { scope } as const : { workspace, scope };
+          const receipt = await profile_save({ ack, current, remember(params) { ctx.remember(params); ticket = params; },
+            params: { ...layer, profile_id: key.id, expected_revision: ctx.base, profile } });
+          if (!connection()) return ctx.unknown(unknownWrite);
+          const file = await readBack(key, receipt);
+          if (!connection()) return ctx.unknown(unknownWrite);
+          if (file === "conflict") return changedAfterWrite(ctx);
+          if (file === "absent" || !("profile" in file)) return ctx.unknown(unknownWrite);
+          complete(ctx, file);
+        } catch (error) {
+          const failure = error as BridgeError;
+          if (!refused(ticket, failure)) return ctx.unknown(unknownWrite);
+          const clash = failure.code === "profile_conflict";
+          if (clash && action !== "create" && !closed) review = true;
+          ctx.fail(clash ? action === "create" ? t("此 ID 已存在，请换用其他 ID。", "ID in use. Choose another ID.") : conflict
+            : failure.code === "write_not_submitted" ? interrupted : problem(error));
+        } finally {
+          writing = false;
+          render();
+        }
+      } }),
+    });
+    render();
+  }
+
+  function changedAfterWrite(ctx: EditContext) {
+    pauseConflict(ctx, edit);
+    latest = confirmed = undefined;
+    review = true;
+  }
+
+  function complete(ctx: EditContext, file: ProfileGetResult) {
+    ctx.applied(file.revision);
+    revision = file.revision;
+    base = file.profile;
+    if (closed) {
+      if (!edit.read() && options.sameDirectory()) {
+        options.onWritten({ scope, revision, profile_id: base.profile_id, state: base.state });
+      }
       return;
     }
-    id = item?.ref.profile_id ?? profile!.profile_id;
-    confirmed = { version: generation(), profile };
-    message = "";
-    if (action === "save" && profile && item && item.ref.scope === scope && item.ref.revision === revision
-      && sameAccessAndModels(item.profile, profile)) return void submit(true);
-    render();
-    focusStart();
-  }
-
-  async function submit(direct = false) {
-    if (!confirmed || writing || discard || review || saved || !available()) return;
-    const draft = confirmed;
-    const token = epoch;
-    const params = target(workspace, scope, id, revision);
-    const current = () => available() && epoch === token && confirmed === draft && generation() === draft.version
-      && id === params.profile_id && revision === params.expected_revision && writing;
-    writing = true;
-    render();
-    status.focus();
-    const unavailableModel = new Error();
-    try {
-      if (direct && scope !== "global" && draft.profile?.state === "active") {
-        const lower: ProfileScope[] = scope === "project" ? ["workspace", "global"] : ["global"];
-        const overrides = await Promise.all(lower.map(layer =>
-          profile_get({ params: { workspace, scope: layer, profile_id: id } })
-            .then(file => file.scope !== layer || file.profile.profile_id !== id || file.profile.state === "active",
-              (error: BridgeError) => error.code !== "not_found")));
-        if (!current()) throw { code: "write_not_submitted" };
-        if (overrides.some(Boolean)) {
-          writing = false;
-          message = t("此角色可能遮蔽下层同名模板，请核对后保存。", "This role may override a lower-scope template with the same ID. Review before saving.");
-          render();
-          focusStart();
-          return;
-        }
-      }
-      if (editor && draft.profile) {
-        const problem = await verifyProfile(draft.profile, { ack, current }, editor.evidence())
-          .catch(() => t("无法读取本机配置或模型目录。", "Could not read the local configuration or model catalog."));
-        if (!current()) throw { code: "write_not_submitted" };
-        if (problem) {
-          unavailableModel.message = problem;
-          throw unavailableModel;
-        }
-      }
-      const receipt = action === "archive" ? await profile_archive({ params, ack, current })
-        : action === "delete" ? await profile_delete({ params, ack, current })
-        : await profile_save({ params: { ...params, profile: draft.profile! }, ack, current });
-      if (!matches(receipt, draft.profile)) throw { code: "run_unresolved" };
-      options.onWritten(receipt);
-      const summary = (locale === "zh-CN"
-        ? `${layers[scope]}模板 ${id} 已${labels[action]}。`
-        : `${layers[scope]} template ${id} · Action completed · ${labels[action]}.`)
-        + (action === "create" ? receipt.state === "active" ? t(" 已启用。", " Enabled.") : t(" 已归档。", " Archived.") : "");
-      saved = { profile_id: id, summary };
-      // Only a verified receipt can outlive the original detail selection.
-      if (options.sameDirectory() && draft.version === generation()) return finish();
-      message = summary + t(" 此回执仅对应原目标。", " This confirmation applies only to the original target.");
-    } catch (error) {
-      const failure = error as BridgeError | null;
-      const code = failure?.code;
-      const request = failure?.request_id;
-      const suffix = typeof request === "string" && /^[0-9a-f]{32}$/.test(request) ? (locale === "zh-CN" ? ` 请求 ID ${request}` : ` Request ID ${request}`) : "";
-      if (error === unavailableModel) message = t("模板未提交。", "Template not submitted. ") + unavailableModel.message;
-      else if (code === "write_not_submitted") message = t("本次操作未提交，请核对目标后重新确认。", "Nothing was submitted. Check the target and confirm again.");
-      else if (code === "profile_conflict") {
-        review = "conflict";
-        message = t("模板版本冲突，未覆盖文件。请重读此层并对照原稿。",
-          "Template version conflict. The file was left intact. Reload this scope and compare it with your draft.") + suffix;
-      } else if (code && rejected.has(code)) {
-        message = t("Core 已拒绝本次操作。", "Core rejected this request. ") + problem(error);
-      } else {
-        review = "unknown";
-        message = (locale === "zh-CN"
-          ? `${labels[action]}结果未知，请核实原目标，切勿重复提交。${suffix}`
-          : `${labels[action]} · Outcome unknown. Check the original target before taking further action. Do not resubmit.${suffix}`);
-      }
-      if (editor && !review) confirmed = undefined;
-    }
-    writing = false;
-    if (!dialog.open) return notify(false);
-    const hadButtonFocus = buttons.contains(document.activeElement);
-    render();
-    if (epoch === token || hadButtonFocus) status.focus();
-  }
-
-  // Rust also checks the canonical save digest and request ID before delivery.
-  function matches(receipt: ProfileWriteReceipt, profile: ProfileV1 | undefined) {
-    if (receipt?.scope !== scope || receipt.profile_id !== id) return false;
-    return action === "delete" ? receipt.revision === "absent" && receipt.state === undefined
-      : /^[0-9a-f]{64}$/.test(receipt.revision) && receipt.state === (action === "archive" ? "archived" : profile!.state);
+    confirmed = undefined;
+    review = false;
+    const { profile_id, state } = base;
+    options.onWritten({ scope, revision, profile_id, state });
+    saved = { profile_id, summary: [layers[scope], profile_id, applied].join(" · ") };
+    if (action !== "save" && available() && !edit.read()) finish();
   }
 
   function canCheck() {
-    return (!workspace || session.workspace === workspace) && session.allows("profile_get");
+    return ownsResource(workspace, scope, session.workspace) && session.allows("profile_get");
   }
 
-  async function verify() {
+  function verifyReceipt() {
+    const pending = edit.read();
+    const ticket = pending?.receipt;
+    if (!ticket || checking || !canCheck() || !session.allows("get_command_receipt")) return;
+    const { connection: owner, generation } = session;
+    const current = () => owner === session.connection && generation === session.generation && canCheck() && session.allows("get_command_receipt");
+    const key = { ...target, id };
+    edit.verify(async ctx => {
+      checking = true;
+      render();
+      try {
+        if (!current() || ctx.base !== pending.base || ctx.generation !== pending.generation) return ctx.unknown(unknownWrite);
+        const result = await originalReceipt(ticket, key, "rename" in pending.raw ? "active" : pending.raw.profile.state);
+        if (!current() || !result) return ctx.unknown(unknownWrite);
+        if (result.error) return ctx.fail(t("原写入已被拒绝。", "Original write rejected.") + " · " + result.error);
+        const file = await readBack(key, result.receipt!);
+        if (!current()) return ctx.unknown(unknownWrite);
+        if (file === "conflict") return changedAfterWrite(ctx);
+        if (file === "absent" || !("profile" in file)) return ctx.unknown(unknownWrite);
+        complete(ctx, file);
+      } catch {
+        ctx.unknown(unknownWrite);
+      } finally {
+        checking = false;
+        render();
+      }
+    });
+  }
+
+  async function compare() {
     if (!review || checking || !canCheck()) return;
     const token = ++epoch;
     const owner = session.connection;
-    const current = () => token === epoch && dialog.open && owner === session.connection && canCheck();
+    const current = () => token === epoch && !closed && owner === session.connection && canCheck();
     checking = true;
     latest = undefined;
     comparison.replaceChildren();
     render();
-    status.focus();
     try {
-      const params = !workspace && scope === "global" ? { scope, profile_id: id } as const : { workspace, scope, profile_id: id };
-      const result = await profile_get({ params });
+      const layer = !workspace && scope === "global" ? { scope } as const : { workspace, scope };
+      const result = await profile_get({ params: { ...layer, profile_id: id } });
       if (!current()) return;
-      if (result.scope !== scope || result.profile.profile_id !== id || !/^[0-9a-f]{64}$/.test(result.revision)) {
-        throw { code: "invalid_result" };
-      }
-      const { profile, revision } = result;
-      const state = profile.state === "archived" ? t("已归档", "Archived") : t("已启用", "Active");
-      comparison.append(element("h3", (locale === "zh-CN" ? `当前文件 · ${state}` : `Current file · ${state}`)), element("p", profile.display_name, "profile-name"),
-        describe({ ref: { scope, profile_id: id, revision }, profile }));
+      if (result.scope !== scope || result.profile.profile_id !== id || !/^[0-9a-f]{64}$/.test(result.revision)) throw { code: "invalid_result" };
       latest = result;
-      if (review === "conflict" && action === "restore") {
-        comparison.append(element("p", t("归档版本已变化，请返回目录核对最新内容后再恢复。",
-          "The archived version changed. Reopen the latest role from the catalog before restoring.")));
-      } else if (review === "conflict" && action === "save" && profile.state !== item!.profile.state) {
-        comparison.append(element("p", t("启用状态已变化，请返回目录重新选择。",
-          "The activation status changed. Go back to the catalog and select the template again.")));
-      }
+      comparison.append(element("h3", t("当前文件", "Current file")),
+        describe({ ref: { scope, profile_id: id, revision: result.revision }, profile: result.profile }),
+        element("h3", t("保留的草稿", "Retained draft")));
+      if (action !== "create" && (result.profile.state !== editor.raw(base).profile.state || action === "restore")) comparison.append(element("p",
+        t("状态已变化，请返回目录重新选择。", "Status changed. Select the role again.")));
     } catch (error) {
-      if (!current()) return;
-      if ((error as BridgeError)?.code === "not_found") {
-        latest = "absent";
-        comparison.append(element("p", t("此层当前没有同 ID 的模板。", "This scope has no template with that ID.")));
-      } else comparison.append(element("p", t("未能核实。", "Unable to verify. ") + problem(error), "profile-error"));
+      if (current()) comparison.append(element("p", problem(error), "profile-error"));
+    } finally {
+      checking = false;
+      render();
     }
-    checking = false;
-    comparison.append(element("h3", editor ? t("保留的草稿", "Retained draft") : t("原版本", "Original version")));
-    render();
-    focusStart();
   }
 
   function retain() {
-    if (!available() || !latest || review !== "conflict") return;
-    if (action === "save" && latest !== "absent") {
-      revision = latest.revision;
-      base = latest.profile;
-    }
-    id = item?.ref.profile_id ?? "";
-    latest = confirmed = review = undefined;
+    if (!latest || !available() || !review || !edit.discard()) return;
+    base = latest.profile;
+    revision = latest.revision;
+    edit = templateEdit<Raw>(target, ack, revision);
+    latest = confirmed = undefined;
+    review = false;
     comparison.replaceChildren();
-    message = action === "create" ? t("仍按新建保存，请使用未占用的 ID。", "You are still creating a template. Use an available ID.")
-      : t("已保留全部草稿字段。再次保存将整份替换刚才核对的版本。",
-        "All draft fields were kept. Saving again replaces the entire version you just reviewed.");
+    const raw = editor.raw(base);
+    const { safe, missing } = safeFields(raw);
+    if (safe.profile.initial_prompt !== raw.profile.initial_prompt) safe.omittedPrompt = true;
+    edit.change(raw, safe, { missing, reason: t("已保留草稿。继续编辑后将整份替换核对的版本。", "Draft kept. The next edit will replace the reviewed version.") });
     render();
-    editor!.focus();
-  }
-
-  // Only this read outside the disabled fieldset can use a new connection.
-  function refreshRoleCheck() {
-    roleCheck.replaceChildren();
-    const registration = options.draft.roleRegistration;
-    roleCheck.hidden = !registration || available();
-    if (!registration || roleCheck.hidden) return;
-    const owner = session.connection;
-    showRoleCheck(roleCheck, registration, () => !closed && dialog.open && !panel.hidden && owner === session.connection
-      && workspace === session.workspace && owner.status === "connected" && canManageRoles(owner.negotiated));
+    editor.focus();
   }
 
   function update() {
-    epoch++;
-    checking = false;
-    latest = undefined;
-    comparison.replaceChildren();
-    discard = false;
-    if (dialog.open) {
-      const focus = buttons.contains(document.activeElement) || editor?.fields.contains(document.activeElement);
-      render();
-      refreshRoleCheck();
-      if (focus) focusStart();
+    ++epoch;
+    confirmed = undefined;
+    if (!available()) return finish();
+    render();
+    const registration = draft.roleRegistration;
+    if (registration && canManageRoles(ack)) {
+      roleCheck.hidden = false;
+      showRoleCheck(roleCheck, registration, available);
     }
   }
-
-  function openDialog() {
-    if (action === "delete" || options.draft.quick) dialog.showModal();
-    else dialog.show();
-  }
-
   function resume() {
     if (closed || dialog.open || panel.hidden) return;
-    openDialog();
+    if (draft.quick) dialog.showModal();
+    else dialog.show();
     render();
-    refreshRoleCheck();
-    focusStart();
+    if (action === "restore") editor.adjust();
+    else editor.focus();
   }
-
   resume();
-  if (editor && action === "restore") editor.adjust();
-  else if (editor) editor.focus();
-  else prepare();
-  return { resume, update };
+  function leave(next: () => void) {
+    finish();
+    next();
+  }
+  return { resume, update, leave };
 }

@@ -1,14 +1,15 @@
 import { readRunStart, type HistoryTurn, type HistoryWindow, type RunFinish, type RunStart } from "./history";
+import { closeContextMenu, contextMenuInside } from "./context-menu";
 import { t } from "./i18n";
 import type { ThreadSession } from "./session";
 import { starIcon } from "./star-icons";
 import { toolBadge } from "./tool-activity";
-import { showState } from "./tree";
 import { element } from "./turn";
-import type { RootHistoryRecord, Sequence, TreeNode, TurnProcessSummary } from "./types";
+import { processSummary } from "./turn-process";
+import type { RootHistoryRecord, Sequence, TreeNode, TurnProcessIssue, TurnProcessSummary } from "./types";
 import "./reply-activity.css";
 
-function elapsed(ms: number) {
+export function elapsed(ms: number) {
   const seconds = Math.floor(ms / 1000);
   const pad = (value: number) => String(value).padStart(2, "0");
   const hours = Math.floor(seconds / 3600);
@@ -26,11 +27,15 @@ type Turn = {
 // One row outside the rebuilt transcript. Only the label is a live region.
 export class ReplyActivity {
   readonly row = element("details", "", "reply-activity");
-  private readonly taskList = element("ul");
-  readonly events = element("div");
-  private readonly badge = toolBadge(this.row, () => this.locateFailure?.() ?? false);
-  private prefix: TurnProcessSummary | undefined;
-  private locateFailure: (() => boolean) | undefined;
+  private readonly totals = element("span");
+  private readonly breakdown = element("div", "", "activity-breakdown");
+  private readonly badge = toolBadge(this.row, () => {
+    const issue = this.summary.issues.find(issue => issue.kind === "failed");
+    if (issue) this.locate!(issue);
+    return true;
+  });
+  private summary = processSummary(undefined, [], false);
+  private locate: ((issue: TurnProcessIssue) => void) | undefined;
   private tree?: TreeNode[];
   private taskLabel = "";
   private readonly label = element("span");
@@ -40,7 +45,8 @@ export class ReplyActivity {
   private phase = "";
   private readonly durations = new WeakMap<RunFinish, string>();
 
-  constructor(private readonly session: ThreadSession, transcript: HTMLElement, private readonly resize: (change: () => void) => void) {
+  constructor(private readonly session: ThreadSession, transcript: HTMLElement, private readonly resize: (change: () => void) => void,
+    inspect: (run: string, trigger: HTMLElement) => void) {
     this.row.hidden = true;
     this.label.setAttribute("role", "status");
     this.clock.setAttribute("role", "timer");
@@ -48,14 +54,11 @@ export class ReplyActivity {
     const summary = element("summary");
     const badge = this.badge;
     summary.append(badge.count, badge.failures, this.label, this.clock, starIcon("chevron"));
-    // A live tool fold keeps receiving rows after append(). Count the
-    // currently displayed records once per batch, including history rebuilds.
-    new MutationObserver(changes => {
-      if (!changes.some(change => change.target === this.events || change.target instanceof HTMLOListElement
-        && Array.from(change.addedNodes).some(node => node instanceof HTMLElement && node.matches(".tool-call, .tool-result")))) return;
-      this.updateBadge();
-    }).observe(this.events, { childList: true, subtree: true });
-    this.row.append(summary, this.taskList, this.events);
+    const details = element("button", t("轮次详情", "Turn details"), "quiet");
+    details.type = "button";
+    details.onclick = () => inspect(this.turn!.run_id, details);
+    this.breakdown.append(this.totals, details);
+    this.row.append(summary, this.breakdown);
     transcript.after(this.row);
   }
 
@@ -63,45 +66,42 @@ export class ReplyActivity {
     return !this.row.hidden && this.turn?.run_id === run;
   }
 
-  // Before the first disclosure use the fixed-head counts. Once loaded,
-  // the prefix nodes participate in the same badge as the live tail.
-  setPrefix(summary: TurnProcessSummary, locate: () => boolean) {
-    this.prefix = summary;
-    this.locateFailure = locate;
+  // Count the fixed-head prefix once, whether its rows are loaded or not.
+  // Only the subscribed suffix contributes incremental counts.
+  setPrefix(prefix?: TurnProcessSummary, locate?: (issue: TurnProcessIssue) => void) {
+    this.summary = processSummary(prefix, [], false);
+    this.locate = locate;
+    this.updateBadge();
+  }
+
+  appendTool(row: RootHistoryRecord) {
+    this.summary = processSummary(this.summary, [row], false);
     this.updateBadge();
   }
 
   private updateBadge() {
-    const prefix = this.prefix;
-    const failed = prefix?.issues.find(issue => issue.kind === "failed")?.count ?? 0;
-    this.row.classList.toggle("has-warning", !!prefix?.issues.length || !!this.events.querySelector(".tool-warning"));
-    this.badge.update((prefix?.tool_calls ?? 0) + this.events.querySelectorAll(".tool-call").length,
-      (prefix?.tool_results ?? 0) + this.events.querySelectorAll(".tool-result").length,
-      failed + this.events.querySelectorAll(".tool-failed").length);
-  }
-
-  resetEvents() {
-    this.events.replaceChildren();
-    this.row.ontoggle = null;
-    this.prefix = this.locateFailure = undefined;
-    this.updateBadge();
+    const { issues, tool_calls: calls, tool_progress: progress, tool_results: results } = this.summary;
+    this.row.classList.toggle("has-warning", !!issues.length);
+    this.badge.update(calls, results, issues.find(issue => issue.kind === "failed")?.count ?? 0);
+    this.totals.textContent = t(`调用 ${calls} · 进度 ${progress} · 结果 ${results}`,
+      `Calls ${calls} · Progress ${progress} · Results ${results}`);
   }
 
   clear() {
     this.hide();
     delete this.turn;
     delete this.tree;
-    this.taskList.replaceChildren();
     this.taskLabel = "";
     this.phase = "";
   }
 
   private hide() {
     if (this.row.hidden) return;
+    if (contextMenuInside(this.row)) closeContextMenu();
     window.clearInterval(this.interval);
     delete this.interval;
     this.resize(() => {
-      this.resetEvents();
+      this.setPrefix();
       this.row.hidden = true;
       this.row.open = false;
     });
@@ -164,13 +164,6 @@ export class ReplyActivity {
         .map(task => [task.task_id, task.state]));
       const active = [...children.values()].filter(state => ["admitted", "running", "waiting", "queued"].includes(state)).length;
       this.taskLabel = children.size ? t(`子任务 · 活动 ${active}/${children.size}`, `Subtasks · ${active}/${children.size} active`) : "";
-      this.resize(() => this.taskList.replaceChildren(...Array.from(children, ([id, state]) => {
-        const item = element("li");
-        const value = element("span", "", "state");
-        showState(value, state);
-        item.append(element("code", id), value);
-        return item;
-      })));
     }
     const label = root.cancelRequests?.has(root.tree_id) ? t("正在取消", "Cancelling")
       : root.pending.length ? t("等待你处理", "Waiting for you")

@@ -1,4 +1,6 @@
 import { t } from "./i18n";
+import { iconButton, iconReason, starIcon } from "./star-icons";
+import { bindContextMenu, controlItem, copyItem, copyPath } from "./context-menu";
 import { root_worktree_diff, workspace_diff } from "./bridge";
 import { worktreeError } from "./workspace-picker";
 import type { ThreadSession } from "./session";
@@ -41,16 +43,29 @@ export function visible(text: string, code = false) {
   });
 }
 
-export function previewContent(preview: DiffPreview, navigation: HTMLElement) {
+export function fileMenu(row: HTMLElement, path: string, current: () => boolean, open?: HTMLButtonElement) {
+  if (!open) row.tabIndex = 0;
+  bindContextMenu(row, () => {
+    const items = [copyPath(path)];
+    if (open) items.unshift(controlItem(open, t("查看差异", "View diff")));
+    return { current, items };
+  });
+}
+
+export function previewContent(preview: DiffPreview, navigation: HTMLElement, path: string, current: () => boolean) {
   if (preview.kind !== "text") {
-    return element("p", {
+    const message = element("p", {
       binary: t("二进制或非 UTF-8 内容，无法预览。", "Binary or non-UTF-8 content. Preview unavailable."),
       too_large: t("文件超过 8 MiB 或差异超过 64 KiB，无法预览。", "File over 8 MiB or diff over 64 KiB. Preview unavailable."),
       metadata: t("仅有元数据变化，没有文本差异块。", "Metadata changes only. No text diff."),
     }[preview.kind]);
+    fileMenu(message, path, current);
+    return message;
   }
   const patch = element("pre");
   patch.tabIndex = 0;
+  const text = visible(preview.text, true);
+  bindContextMenu(patch, () => ({ current, items: [copyItem(t("复制可见补丁", "Copy visible patch"), text), copyPath(path)] }));
   patch.setAttribute("aria-label", t("旧行号、新行号与差异，加号表示新增，减号表示删除",
     "Old line, new line and diff. Plus indicates additions and minus indicates deletions."));
   // Core supplies one file's unified hunks, starting at the first @@.
@@ -62,7 +77,7 @@ export function previewContent(preview: DiffPreview, navigation: HTMLElement) {
   let digits = 1;
   const hunks: HTMLElement[] = [];
   const body = element("span", "", "diff-lines");
-  for (const line of visible(preview.text, true).replace(/\n$/, "").split("\n")) {
+  for (const line of text.replace(/\n$/, "").split("\n")) {
     const range = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
     if (range) {
       oldLine = Number(range[1]);
@@ -88,8 +103,8 @@ export function previewContent(preview: DiffPreview, navigation: HTMLElement) {
   stats.append(element("span", "+" + added, "diff-add"), element("span", "−" + removed, "diff-remove"));
   navigation.prepend(stats);
   if (hunks.length) {
-    const prev = element("button", t("上一处", "Previous"), "quiet");
-    const next = element("button", t("下一处", "Next"), "quiet");
+    const prev = iconButton(element("button", "", "quiet"), "up", t("上一处差异", "Previous change"));
+    const next = iconButton(element("button", "", "quiet"), "down", t("下一处差异", "Next change"));
     const position = element("span");
     let index = 0;
     function mark(at: number) {
@@ -99,6 +114,8 @@ export function previewContent(preview: DiffPreview, navigation: HTMLElement) {
       position.textContent = `${index + 1} / ${hunks.length}`;
       prev.disabled = index === 0;
       next.disabled = index === hunks.length - 1;
+      iconReason(prev, prev.disabled ? t("已到首处", "First change") : "");
+      iconReason(next, next.disabled ? t("已到末处", "Last change") : "");
     }
     function jump(at: number) {
       mark(at);
@@ -123,7 +140,7 @@ export function previewContent(preview: DiffPreview, navigation: HTMLElement) {
 
 export function createWorkspaceDiff(session: ThreadSession) {
   const view = document.getElementById("diff-view")!;
-  const refresh = document.getElementById("diff-refresh")!;
+  const refresh = iconButton(document.querySelector("#diff-refresh")!, "refresh", t("刷新项目改动", "Refresh project changes"));
   const status = document.getElementById("diff-status")!;
   const explanation = view.querySelector("p")!;
   const ordinary = explanation.textContent;
@@ -219,6 +236,8 @@ export function createWorkspaceDiff(session: ThreadSession) {
   }
 
   function tracked(group: Group, entry: DiffEntry, title: string) {
+    const repo = repository, ticket = request;
+    const valid = () => current(repo) && ticket === request;
     const row = element("li");
     const label = element("span", statusNames[entry.status], "diff-label");
     label.dataset.status = entry.status;
@@ -228,6 +247,7 @@ export function createWorkspaceDiff(session: ThreadSession) {
       const item = element("div", "", "diff-file");
       item.append(label, name, element("span", t("仅状态", "Status only"), "diff-only"));
       row.append(item);
+      fileMenu(item, entry.path, valid);
       return row;
     }
     const button = element("button", "", "quiet diff-file");
@@ -235,9 +255,22 @@ export function createWorkspaceDiff(session: ThreadSession) {
     button.dataset.group = title;
     button.append(label, name);
     button.setAttribute("aria-label", [title, label.textContent, name.textContent].join(" · "));
-    button.onclick = () => { if (list.contains(button)) select({ group, path: entry.path, id }); };
+    button.onclick = () => { if (valid() && list.contains(button)) select({ group, path: entry.path, id }); };
+    fileMenu(row, entry.path, valid, button);
     row.append(button);
     return row;
+  }
+
+  function groupMenu(heading: HTMLElement, files: HTMLElement, paths: string[]) {
+    if (!paths.length) return;
+    const repo = repository, ticket = request;
+    heading.tabIndex = 0;
+    bindContextMenu(heading, () => {
+      const first = files.querySelector<HTMLButtonElement>("button[data-entry]");
+      const items = [copyItem(t("复制本组路径", "Copy paths in group"), paths.map(path => visible(path)).join("\n"))];
+      if (first) items.unshift(controlItem(first, t("查看本组首个差异", "View first diff in group")));
+      return { current: () => current(repo) && ticket === request, items };
+    });
   }
 
   function previewFile(file: DiffPreview) {
@@ -247,12 +280,11 @@ export function createWorkspaceDiff(session: ThreadSession) {
     const index = buttons.findIndex(item => item.dataset.entry === file.entry_id);
     const selected = buttons[index];
     const navigation = element("div", "", "diff-nav");
-    const step = (symbol: string, label: string, target: HTMLButtonElement | undefined) => {
-      const button = element("button", symbol, "quiet");
+    const step = (symbol: "previous" | "next", label: string, target: HTMLButtonElement | undefined) => {
+      const button = iconButton(element("button", "", "quiet"), symbol, label);
       button.type = "button";
-      button.title = label;
-      button.setAttribute("aria-label", label);
       button.disabled = !target;
+      if (!target) iconReason(button, symbol === "previous" ? t("已到首个文件", "First file") : t("已到最后一个文件", "Last file"));
       if (target) button.onclick = () => target.click();
       return button;
     };
@@ -260,7 +292,7 @@ export function createWorkspaceDiff(session: ThreadSession) {
     const name = element("bdi", selected.dataset.group + " · " + selected.querySelector("bdi")!.textContent);
     choose.title = t("切换文件", "Switch file") + " · " + name.textContent;
     choose.setAttribute("aria-label", choose.title);
-    choose.append(name, "▾");
+    choose.append(name, starIcon("chevron"));
     choose.onclick = () => {
       position = undefined;
       resetPreview();
@@ -268,9 +300,12 @@ export function createWorkspaceDiff(session: ThreadSession) {
       selected.focus({ preventScroll: true });
       selected.scrollIntoView({ block: "nearest" });
     };
-    selection.append(choose, step("‹", t("上个文件", "Previous file"), buttons[index - 1]),
-      step("›", t("下个文件", "Next file"), buttons[index + 1]));
-    const content = previewContent(file, navigation);
+    selection.append(choose, step("previous", t("上个文件", "Previous file"), buttons[index - 1]),
+      step("next", t("下个文件", "Next file"), buttons[index + 1]));
+    const repo = repository, ticket = request, target = position!;
+    const valid = () => current(repo) && request === ticket && position === target;
+    fileMenu(choose, target.path, valid);
+    const content = previewContent(file, navigation, target.path, valid);
     preview.replaceChildren(navigation, content);
     list.hidden = true;
     preview.hidden = false;
@@ -302,6 +337,7 @@ export function createWorkspaceDiff(session: ThreadSession) {
     heading.append(controls);
     const files = element("ul");
     for (const entry of page.entries) files.append(tracked("baseline", entry, label));
+    groupMenu(heading, files, page.entries.map(file => file.path));
     status.textContent = page.entries.length ? "" : t("磁盘内容与基线一致。", "No changes from the baseline.");
     list.replaceChildren(heading, files);
     if (page.preview) previewFile(page.preview);
@@ -323,11 +359,19 @@ export function createWorkspaceDiff(session: ThreadSession) {
         heading.append(element("span", scope));
         const files = element("ul");
         for (const entry of items) files.append(tracked(group, entry, title));
+        groupMenu(heading, files, items.map(file => file.path));
         contents.append(heading, files);
       }
       const files = element("ul");
-      for (const path of page.untracked) files.append(element("li", visible(path), "diff-file"));
-      contents.append(element("h3", t("未跟踪 · ", "Untracked · ") + page.untracked.length), files);
+      const repo = repository, ticket = request;
+      for (const path of page.untracked) {
+        const item = element("li", visible(path), "diff-file");
+        fileMenu(item, path, () => current(repo) && ticket === request);
+        files.append(item);
+      }
+      const heading = element("h3", t("未跟踪 · ", "Untracked · ") + page.untracked.length);
+      groupMenu(heading, files, page.untracked);
+      contents.append(heading, files);
     }
     list.replaceChildren(contents);
     if (page.preview) previewFile(page.preview);

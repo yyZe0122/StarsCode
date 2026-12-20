@@ -3,8 +3,11 @@ import { config_apply, config_get } from "./bridge";
 import { businessIdHint, setupBusinessIdInput, validBusinessId } from "./business-id";
 import { choiceButton, createChoice, type ChoiceItem } from "./choice";
 import { t } from "./i18n";
+import { configEdit, sensitiveText } from "./settings-draft";
+import { completedConflict, editReceipt, readConfigReceipt } from "./edit-receipt";
+import type { Edit } from "./edit-queue";
 import { element } from "./turn";
-import type { BridgeError, Negotiated } from "./types";
+import type { BridgeError, ConfigFile, Negotiated } from "./types";
 
 // No revision, permissions or callbacks survive a menu or connection.
 interface RoleRegistration { value: string; pending: boolean }
@@ -15,6 +18,8 @@ export interface RoleDraft {
 export interface RoleChoiceOptions {
   ack: Negotiated;
   owner: RoleDraft;
+  workspace?: string;
+  objectId?: string;
   value: string | (() => string);
   current(): boolean;
   onPick(role: string): void;
@@ -33,7 +38,7 @@ export function canManageRoles(ack: Negotiated) {
 async function readRoles() {
   const result = await config_get({ params: { roles: true } });
   if (result.state !== "editable" || !result.roles) throw new Error();
-  return { roles: result.roles, revision: result.saved_revision };
+  return { roles: result.roles, revision: result.saved_revision, view: result };
 }
 
 const unverified = t("无法核实登记结果。请先重读，勿重复提交。", "Registration unverified. Reload before submitting again.");
@@ -95,7 +100,6 @@ export function createRoleChoice(options: RoleChoiceOptions) {
   const created = element("small", "", "choice-receipt");
   const field = createChoice({
     items, value: options.value, current: options.current, label: options.label ?? t("职责", "Role"),
-    onCancel() { delete owner.roleRegistration; },
     onPick(role) {
       delete owner.roleRegistration;
       created.textContent = "";
@@ -125,16 +129,28 @@ export function createRoleChoice(options: RoleChoiceOptions) {
       const editor = element("div", "", "line");
       editor.hidden = !owner.roleRegistration;
       input.value = owner.roleRegistration?.value ?? "";
-      editor.append(input, save);
+      let handle: Edit<{ value: string }> | undefined;
+      const discard = choiceButton(t("放弃此稿", "Discard draft"));
+      discard.onclick = () => {
+        if (!live() || busy || !handle?.discard()) return;
+        delete owner.roleRegistration;
+        editor.hidden = true;
+        input.value = "";
+        status.textContent = "";
+        render();
+      };
+      editor.append(input, save, discard);
       extra.append(retry, add, editor);
       let revision = "";
+      let file: ConfigFile | null = null;
       let busy = false;
       function render() {
         retry.hidden = busy || !!revision && editor.hidden;
         add.hidden = !editor.hidden || !revision;
         input.disabled = busy || !!owner.roleRegistration?.pending;
         const value = input.value;
-        save.disabled = input.disabled || !revision || !validBusinessId(value) || value === "web" && !web();
+        discard.disabled = busy || !!handle?.read()?.receipt;
+        save.disabled = input.disabled || !!handle?.blocked() || !revision || !validBusinessId(value) || value === "web" && !web();
         save.textContent = exists(roles, value) ? t("选用已有职责", "Use existing role") : t("登记并选用", "Register and select");
       }
       async function read() {
@@ -149,14 +165,24 @@ export function createRoleChoice(options: RoleChoiceOptions) {
         try {
           const result = await readRoles();
           if (!live()) return;
+          file = result.view.active_file;
+          handle = configEdit(ack, options.workspace ?? "", result.view, "registration", options.objectId ?? "profile");
+          const draft = handle.read();
+          if (draft) {
+            input.value = draft.raw.value ?? "";
+            owner.roleRegistration = { value: input.value, pending: !!draft.receipt };
+            editor.hidden = false;
+          } else if (owner.roleRegistration) {
+            delete owner.roleRegistration;
+            input.value = "";
+            editor.hidden = true;
+          }
           revision = result.revision;
           roles = result.roles;
           refresh();
-          if (!registration) status.textContent = "";
-          else {
-            registration.pending = false;
-            status.textContent = validBusinessId(registration.value) ? roleStatus(roles, registration.value) : registrationHint;
-          }
+          if (draft?.receipt) status.textContent = unverified;
+          else if (draft?.base && draft.base !== revision) status.textContent = t("配置已变化。请核对后放弃旧稿并重新登记。", "Settings changed. Review, discard the old draft and register again.");
+          else status.textContent = draft?.reason ?? "";
         } catch {
           if (live()) status.textContent = registration?.pending ? unverified
             : t("无法读取职责。请核对本机配置。", "Could not load roles. Check local settings.");
@@ -167,12 +193,38 @@ export function createRoleChoice(options: RoleChoiceOptions) {
           }
         }
       }
-      retry.onclick = () => { if (!busy) void read(); };
+      retry.onclick = () => {
+        if (busy || !live()) return;
+        const draft = handle?.read();
+        const ticket = draft?.receipt;
+        if (!ticket) return void read();
+        handle!.verify(async ctx => {
+          const receipt = await editReceipt(ticket);
+          if (receipt?.error) ctx.fail(registrationHint);
+          else if (receipt?.config) {
+            if (!draft.config?.role || draft.config.role !== draft.raw.value) return ctx.unknown(unverified);
+            const latest = await readConfigReceipt(receipt.config, draft.config);
+            if (!latest) return ctx.unknown(unverified);
+            if (latest === "conflict") {
+              ctx.fail(completedConflict);
+              if (live()) {
+                await read();
+                if (live()) status.textContent = completedConflict;
+              }
+              return;
+            }
+            ctx.applied(latest.saved_revision);
+          } else return ctx.unknown(unverified);
+          if (live()) await read();
+        });
+      };
       setupBusinessIdInput(search);
       function edit() {
         if (!live() || input.disabled) return;
         owner.roleRegistration = { value: input.value, pending: false };
-        status.textContent = registrationHint;
+        const raw = { value: input.value };
+        handle?.change(raw, sensitiveText(input.value) ? undefined : raw, { reason: registrationHint });
+        status.textContent = handle?.read()?.reason ?? registrationHint;
         render();
       }
       add.onclick = () => {
@@ -187,7 +239,15 @@ export function createRoleChoice(options: RoleChoiceOptions) {
         if (!event.isTrusted || event.detail > 1 || !live() || busy || save.disabled || !revision) return;
         const role = input.value;
         if (!validBusinessId(role) || role === "web" && !web()) return;
-        if (exists(roles, role)) return pick(role);
+        if (!handle || handle.blocked()) return;
+        if (exists(roles, role)) {
+          if (handle.discard()) pick(role);
+          return;
+        }
+        if (handle.read()?.base !== revision) {
+          status.textContent = t("基准已变化。请核对后放弃旧稿并重新登记。", "The baseline changed. Review and discard the stale draft before registering.");
+          return;
+        }
         const expected_revision = revision;
         const registration = { value: role, pending: true };
         owner.roleRegistration = registration;
@@ -195,25 +255,44 @@ export function createRoleChoice(options: RoleChoiceOptions) {
         busy = true;
         render();
         status.textContent = t("正在登记职责…", "Registering role…");
-        try {
-          // The bridge validates the original request ID and saved revision.
-          const result = await config_apply({ ack, current: valid, params: { expected_revision, ops: [{ op: "add_role", role }] } });
-          if (!valid()) return;
-          if (result.saved_revision === expected_revision) return void read();
-          roles.push(role);
-          pick(role);
-          created.textContent = t("已登记职责 · ", "Registered role · ") + role;
-          created.title = result.saved_revision;
-        } catch (error) {
-          if (!valid()) return;
-          const code = (error as BridgeError)?.code;
-          if (code !== "write_not_submitted") return void read();
+        const raw = { value: role }, edit = handle;
+        edit.change(raw, sensitiveText(role) ? undefined : raw, { immediate: true, cancelled() {
           registration.pending = false;
-          revision = "";
-          status.textContent = t("未提交，请核对连接后重读职责。", "Not submitted. Check the connection and reload roles.");
           busy = false;
-          render();
-        }
+          if (live()) {
+            status.textContent = t("登记未提交，请核对配置版本。", "Registration not submitted. Check the settings revision.");
+            render();
+          }
+        }, run: async ctx => {
+          let success = false;
+          try {
+            const result = await config_apply({ ack, current: () => valid() && ctx.current(),
+              remember: ticket => ctx.remember(ticket, { file, role }),
+              params: { expected_revision, ops: [{ op: "add_role", role }] } });
+            const latest = await readConfigReceipt(result, { file, role });
+            if (!latest) throw { code: "run_unresolved" };
+            if (latest === "conflict") return ctx.fail(completedConflict);
+            ctx.applied(latest.saved_revision);
+            success = true;
+            if (!valid()) return;
+            roles = latest.roles!;
+            pick(role);
+            created.textContent = t("已登记职责 · ", "Registered role · ") + role;
+            created.title = result.saved_revision;
+          } catch (error) {
+            const code = (error as BridgeError)?.code;
+            if (edit.read()?.receipt && (!code || ["run_unresolved", "storage_error", "protocol_error", "invalid_result"].includes(code))) {
+              ctx.unknown(unverified);
+            } else ctx.fail(t("登记未生效，请核对名称和配置版本。", "Registration failed. Check the name and settings revision."));
+          } finally {
+            if (!success && valid()) {
+              busy = false;
+              registration.pending = !!edit.read()?.receipt;
+              status.textContent = edit.read()?.reason ?? unverified;
+              render();
+            }
+          }
+        } });
       };
       void read();
     },

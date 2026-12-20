@@ -1,5 +1,7 @@
 import { compareBusinessIds } from "./business-id";
+import { iconButton, iconReason } from "./star-icons";
 import { t, locale } from "./i18n";
+import { bindContextMenu, controlItem, copyItem } from "./context-menu";
 import { createProfileReader, profileDescription, profileProblem, sameProfile } from "./profiles";
 import { profileUsesAntigravity } from "./profile-types";
 import type { ThreadSession } from "./session";
@@ -10,7 +12,7 @@ import "./profile-picker.css";
 
 const layers = { global: t("全局", "Global"), workspace: t("工作区", "Workspace"), project: t("项目", "Project") };
 const scopes: ProfileScope[] = ["project", "workspace", "global"];
-type Declaration = Pick<ProfileV1, "kind" | "binding" | "fallbacks" | "input_modalities" | "output_modalities">;
+type Declaration = Pick<ProfileV1, "display_name" | "kind" | "binding" | "fallbacks" | "input_modalities" | "output_modalities">;
 
 function key(ref: ProfileRef) {
   return JSON.stringify([ref.scope, ref.profile_id, ref.revision]);
@@ -46,12 +48,23 @@ export async function workflowProfilePage(reader: ReturnType<typeof createProfil
 }
 
 export function createWorkflowProfilePicker(session: ThreadSession) {
-  // Retain only the declarations needed if ports change after a choice.
+  // Keep card labels and port constraints per exact physical version.
+  // Prompt text only lives in the currently selected inspector.
   const known = new Map<string, Declaration>();
   let dismiss: (() => void) | undefined;
 
+  function remember(ref: ProfileRef, profile: ProfileV1) {
+    const { display_name, kind, binding, input_modalities, output_modalities } = profile;
+    known.set(key(ref), { display_name, kind, binding, input_modalities, output_modalities,
+      ...(profile.fallbacks && { fallbacks: profile.fallbacks }) });
+  }
+
+  function lookup(node: WorkflowNode) {
+    return node.profile_ref && known.get(key(node.profile_ref));
+  }
+
   function check(node: WorkflowNode) {
-    const declaration = node.profile_ref && known.get(key(node.profile_ref));
+    const declaration = lookup(node);
     if (declaration) return mismatch(node, declaration);
   }
 
@@ -69,12 +82,12 @@ export function createWorkflowProfilePicker(session: ThreadSession) {
       ? `${layers[scope]}群星系统 · 选择${node.kind === "star" ? "恒星" : "行星"}`
       : `${layers[scope]} workflow · Choose a ${node.kind === "star" ? "star" : "planet"}`;
     dialog.setAttribute("aria-label", title);
-    const close = element("button", t("取消", "Cancel"), "quiet");
+    const close = iconButton(element("button", "", "quiet"), "close", t("取消选择", "Cancel selection"));
     header.append(element("h2", title), element("span", node.node_id), close);
     const panel = element("section", "", "role-directory");
     const nav = element("nav");
     const count = element("span");
-    const refresh = element("button", t("刷新", "Refresh"), "quiet");
+    const refresh = iconButton(element("button", "", "quiet"), "refresh", t("刷新角色目录", "Refresh role catalog"));
     nav.append(count, refresh);
     const list = element("ul");
     const pages = element("nav");
@@ -140,9 +153,7 @@ export function createWorkflowProfilePicker(session: ThreadSession) {
             if (!reader.current()) return;
             if (!page.rows.some(r => sameProfile(ref, r))) throw { code: "profile_conflict" };
             cancel();
-            const { kind, binding, input_modalities, output_modalities } = profile;
-            known.set(key(ref), { kind, binding, input_modalities, output_modalities,
-              ...(profile.fallbacks && { fallbacks: profile.fallbacks }) });
+            remember(ref, profile);
             request.choose(ref);
           } catch (error) {
             if (reader.current()) status.textContent = profileProblem(error);
@@ -182,6 +193,8 @@ export function createWorkflowProfilePicker(session: ThreadSession) {
           button.append(element("strong", row.display_name), element("code", row.profile_id),
             element("span", layers[row.scope] + (selected ? t(" · 已绑定", " · Bound") : "")), element("code", row.revision.slice(0, 12)));
           button.onclick = () => void inspect(row, button, index);
+          bindContextMenu(li, () => ({ current: valid, items: [controlItem(button, t("查看角色详情", "View role details")),
+            copyItem(t("复制角色 ID", "Copy role ID"), row.profile_id)] }));
           li.append(button);
           list.append(li);
         }
@@ -195,14 +208,15 @@ export function createWorkflowProfilePicker(session: ThreadSession) {
     }
 
     refresh.onclick = () => void load(0);
-    dialog.show();
+    dialog.showModal();
     if (ack.capabilities.includes("profiles")) void load(0);
     else {
       refresh.disabled = prev.disabled = next.disabled = choose.disabled = true;
       status.textContent = t("本次连接不能读取模板，请取消选择。", "This connection cannot read templates. Cancel the selection.");
+      iconReason(refresh, status.textContent);
       close.focus();
     }
   }
 
-  return { pick, check, close: () => dismiss?.() };
+  return { pick, check, lookup, remember, close: () => dismiss?.() };
 }

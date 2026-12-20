@@ -89,10 +89,13 @@ interface DecisionGuard {
   ack: Negotiated;
   current(): boolean;
   generation(): number;
+  inputs: ReadonlyMap<string, string>;
+  setInput(node: string, text: string): void;
 }
 
 function amendments(view: WorkflowSnapshot, native: () => boolean, guard: DecisionGuard) {
   const fields = element("div");
+  const editable = () => !!fields.parentElement && guard.current();
   const limits = element("details");
   const entries: { input: HTMLInputElement | HTMLSelectElement; name: string; old: number; max: number;
     set: (args: WorkflowLimitChanges, value: number) => void }[] = [];
@@ -137,9 +140,13 @@ function amendments(view: WorkflowSnapshot, native: () => boolean, guard: Decisi
   const target = element("label", t("下一次尝试", "Next attempt"));
   const select = element("select");
   select.add(new Option(t("只改额度", "Change limits only"), ""));
+  function caption(node: ExecutionNode) {
+    return (node.kind === "star" ? t("恒星 ", "Star ") : t("行星 ", "Planet ")) + node.node_id
+      + (guard.inputs.has(node.node_id) ? t(" · 草稿", " · Draft") : "");
+  }
   for (const node of view.graph.nodes) {
     if (node.kind !== "human_gate") {
-      select.add(new Option((node.kind === "star" ? t("恒星 ", "Star ") : t("行星 ", "Planet ")) + node.node_id, node.node_id));
+      select.add(new Option(caption(node), node.node_id));
     }
   }
   target.append(select);
@@ -158,20 +165,28 @@ function amendments(view: WorkflowSnapshot, native: () => boolean, guard: Decisi
   overrides.append(note, modelLabel, inputLabel);
   fields.append(target, overrides);
   const selected = () => view.graph.nodes.find(n => n.kind !== "human_gate" && n.node_id === select.value);
-  select.onchange = () => {
+  let shown: ExecutionNode | undefined;
+  input.oninput = () => {
+    if (!shown || selected() !== shown || !editable()) return;
+    const hadDraft = guard.inputs.has(shown.node_id);
+    guard.setInput(shown.node_id, input.value);
+    if (hadDraft !== !!input.value) select.options[select.selectedIndex].textContent = caption(shown);
+  };
+  function selectNode() {
     const node = selected();
+    shown = node;
     overrides.hidden = !node;
     picker?.close();
     picker = undefined;
     model = undefined;
     modelLabel.replaceChildren();
-    input.value = "";
+    input.value = node ? guard.inputs.get(node.node_id) ?? "" : "";
     if (!node) return;
     modelLabel.hidden = !permitsModel(view, node, native);
     if (!modelLabel.hidden) {
       const clear = choiceButton(t("清除本次指定", "Clear override"));
       clear.hidden = true;
-      const current = () => guard.current() && selected() === node && permitsModel(view, node, native);
+      const current = () => editable() && selected() === node && permitsModel(view, node, native);
       const change = (pick?: WorkflowPick) => {
         if (!current()) return;
         model = pick;
@@ -191,7 +206,15 @@ function amendments(view: WorkflowSnapshot, native: () => boolean, guard: Decisi
       : modelLabel.hidden ? t("仅自动分配模型的已核实 Native 恒星和未绑定任务的行星可以换模。",
         "Only verified Native stars and planets without a bound task can switch models. Both must use automatic assignment.")
       : node.kind === "star" ? t("恒星换模只影响新一轮。", "A new star model applies only to the next turn.") : t("行星首次绑定后将沿用该模型。", "A planet keeps its model after the first binding.");
-  };
+  }
+  select.onchange = selectNode;
+  // Entering Adjust parameters is explicit. Recover only the last edited
+  // input target, leaving limits and the model at their original defaults.
+  const last = [...guard.inputs.keys()].at(-1);
+  if (last) {
+    select.value = last;
+    selectNode();
+  }
 
   function read(): WorkflowAmendment | string {
     const args: WorkflowLimitChanges = {};
@@ -207,6 +230,7 @@ function amendments(view: WorkflowSnapshot, native: () => boolean, guard: Decisi
       entry.set(args, n);
     }
     const node = selected();
+    if (node !== shown) return t("请重新核对目标节点。", "Check the target node again.");
     if (!node) return Object.keys(args).length ? args : t("请提高额度，或选择节点修改下次输入或模型。", "Raise a limit or choose a node to change its next input or model.");
     const node_id = node.node_id;
     const text = input.value;
@@ -227,7 +251,7 @@ function amendments(view: WorkflowSnapshot, native: () => boolean, guard: Decisi
     return !model || !!node && permitsModel(view, node, native)
       && verifyWorkflowModels(guard.ack, "running", current, [{ kind: node.kind, pick: model }], true);
   }
-  return { fields, read, verifyModel };
+  return { fields, input, read, verifyModel };
 }
 
 export function decisionEditor(
@@ -290,7 +314,8 @@ export function decisionEditor(
         action.value = "amend";
         selectAction();
       }
-      (options.querySelector<HTMLElement>("input, select") ?? action).focus();
+      if (guard.inputs.size) amend!.input.scrollIntoView({ block: "nearest" });
+      else (options.querySelector<HTMLElement>("input, select") ?? action).focus();
     },
     terminating: () => action.value === "terminate",
     verifyModel: (current: () => boolean) => amend?.verifyModel(current) ?? true,

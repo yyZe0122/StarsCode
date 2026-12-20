@@ -1,18 +1,21 @@
 import { supportsMethod } from "./protocol-helpers";
 import { profile_get, profile_save, workflow_get, workflow_save, type WriteGuard } from "./bridge";
 import { businessIdHint, validBusinessId } from "./business-id";
+import { retainedTargets } from "./edit-queue";
+import { completedConflict } from "./edit-receipt";
 import { t } from "./i18n";
 import { verifyProfile } from "./profile-bindings";
 import { limits } from "./profile-presets";
-import { profileRef } from "./profiles";
+import { dispatchEdit, interrupted, originalReceipt, pendingTemplate, readBack, refused, templateEdit, unknownWrite } from "./stars-edits";
 import type { ThreadSession } from "./session";
 import type {
-  BridgeError, Negotiated, ProfileRef, ProfileScope, ProfileV1, WorkflowGetResult, WorkflowPreflightResult, WorkflowV1,
+  BridgeError, GetCommandReceiptParams, Negotiated, ProfileRef, ProfileScope, ProfileV1, WorkflowGetResult, WorkflowPreflightResult, WorkflowV1,
 } from "./types";
 import { startPreflight } from "./workflow-start";
 import { sameGraph } from "./workflow-preset-matches";
 import { presetGraph, presetLockKey, type WorkflowPreset } from "./workflow-presets";
 import { missingPermissions, roleMatch, type PresetRole } from "./workflow-preset-roles";
+import { ownsResource } from "./workflow-workspace";
 
 export interface PresetPlan {
   template: WorkflowPreset;
@@ -28,12 +31,13 @@ export interface PresetPlan {
 
 export function presetGuard(session: ThreadSession, current: () => boolean, verify?: Step["kind"]): WriteGuard | undefined {
   const { connection, workspace, generation } = session;
-  if (!workspace || connection.status !== "connected") return;
+  if (connection.status !== "connected") return;
   const ack = connection.negotiated;
   const instance = ack.instance_id;
   return { ack, current: () => current() && session.workspace === workspace && session.connection === connection
     && generation === session.generation
     && connection.status === "connected" && connection.negotiated === ack && ack.instance_id === instance
+    && (!verify || supportsMethod(ack, "get_command_receipt"))
     && (verify === "profile" || supportsMethod(ack, "workflow_get"))
     && (verify === "workflow" || supportsMethod(ack, "profile_get")) };
 }
@@ -64,7 +68,7 @@ export function presetIssue(plan: PresetPlan, ack: Negotiated) {
   }
 }
 
-type Outcome = "reused" | "created" | "rejected" | "unsubmitted" | "unknown";
+type Outcome = "reused" | "created" | "rejected" | "unsubmitted" | "unknown" | "conflict";
 export interface Step {
   kind: "profile" | "workflow";
   id: string;
@@ -74,18 +78,86 @@ export interface Step {
   request?: string;
   code?: string;
 }
-type Version = { scope: ProfileScope; revision: string; state: string };
-type Evidence = { physical: Version | null; effective: Version | null };
-type Locks = Map<string, Step>;
+export type PendingWrite = Step & { workspace: string };
+type Locks = Map<string, PendingWrite>;
 
 function lockKey(workspace: string, step: Step) {
   return presetLockKey(workspace, step.scope, step.kind, step.id);
 }
 
+function stepEdit(template: WorkflowPreset, workspace: string, step: Step, ack: Negotiated) {
+  return templateEdit<{ step: string }>({ workspace, ...step }, ack, "absent", "preset:" + template.key);
+}
+
+// The parent plan may have been discarded or failed to persist. Its children
+// still own their tickets, independently of which files are in the catalog.
+export function pendingPresetSteps(template: WorkflowPreset, workspace: string, ack: Negotiated) {
+  const steps: PendingWrite[] = [];
+  if (!supportsMethod(ack, "get_command_receipt")) return steps;
+  for (const kind of ["profile", "workflow"] as const) {
+    if (!supportsMethod(ack, kind === "profile" ? "profile_get" : "workflow_get")) continue;
+    for (const address of retainedTargets(kind, ack.mode === "persistent")) {
+      const { scope, id, draftId } = address;
+      if (draftId !== "preset:" + template.key || !validBusinessId(id)
+          || (scope !== "global" && !(address.workspace && (scope === "workspace" || scope === "project")))
+          || !ownsResource(address.workspace, scope, workspace)) continue;
+      const step: PendingWrite = { workspace: address.workspace ? workspace : "", scope, kind, id, state: "unknown" };
+      const draft = stepEdit(template, step.workspace, step, ack).read();
+      if (draft?.base === "absent" && draft.raw.step === template.key && draft.receipt?.method === kind + "_save"
+          && draft.receiptGeneration === draft.generation) {
+        steps.push({ ...step, request: draft.receipt.request_id });
+      }
+    }
+  }
+  return steps;
+}
+
+export function checkPresetStep(template: WorkflowPreset, original: PendingWrite, guard: WriteGuard, locks: Locks,
+  done: (outcome?: Step) => void) {
+  const { workspace, ...step } = original;
+  const edit = stepEdit(template, workspace, step, guard.ack);
+  const draft = edit.read();
+  const ticket = draft?.receipt;
+  if (!ticket || ticket.request_id !== step.request || draft.raw.step !== template.key || draft.base !== "absent"
+      || draft.receiptGeneration !== draft.generation || !validBusinessId(step.id)
+      || !guard.current() || !supportsMethod(guard.ack, "get_command_receipt") || edit.pending()) return;
+  edit.verify(async ctx => {
+    try {
+      if (!guard.current() || ctx.generation !== draft.generation || ctx.base !== "absent") return;
+      const target = { workspace, ...step };
+      const reply = await originalReceipt(ticket, target, "active");
+      if (!reply || !guard.current()) return;
+      if (reply.receipt) {
+        const file = await readBack(target, reply.receipt);
+        if (!guard.current()) return;
+        step.state = file === "conflict" ? "conflict" : "created";
+        step.revision = reply.receipt.revision;
+        delete step.code;
+        if (step.state === "conflict") ctx.fail(completedConflict);
+        else ctx.applied(step.revision);
+      } else {
+        step.state = "rejected";
+        step.code = reply.error;
+        ctx.fail(interrupted);
+      }
+      const key = lockKey(workspace, step);
+      if (locks.get(key)?.request === ticket.request_id) locks.delete(key);
+      // A child only stores a step key. The parent keeps its user input and
+      // original result, including the revision of a conflicted creation.
+      if (step.state !== "created") window.setTimeout(() => {
+        if (edit.read()?.generation === ctx.generation) edit.discard();
+      }, 0);
+    } finally {
+      if (step.state === "unknown") ctx.unknown(unknownWrite);
+      done(step.state === "unknown" ? undefined : step);
+    }
+  });
+}
+
 // Only not_found proves absence. In particular a failed effective read must
 // never be treated as permission to create a new shadowing declaration.
 async function readTarget(workspace: string, step: Step, layer?: ProfileScope) {
-  const target = layer ? { workspace, scope: layer } : { workspace };
+  const target = !workspace ? { scope: "global" } as const : layer ? { workspace, scope: layer } : { workspace };
   try {
     if (step.kind === "profile") {
       const { scope, revision, profile } = await profile_get({ params: { ...target, profile_id: step.id } });
@@ -103,7 +175,10 @@ async function readTarget(workspace: string, step: Step, layer?: ProfileScope) {
 
 async function observe(workspace: string, step: Step, current: () => boolean) {
   if (!current()) throw { code: "instance_changed" };
-  const [physical, effective] = await Promise.all([readTarget(workspace, step, step.scope), readTarget(workspace, step)]);
+  const [physical, winner] = await Promise.all([
+    readTarget(workspace, step, step.scope), workspace ? readTarget(workspace, step) : null,
+  ]);
+  const effective = workspace ? winner : physical?.state === "active" ? physical : null;
   if (!current()) throw { code: "instance_changed" };
   if (physical && physical.scope !== step.scope || effective && effective.state !== "active"
       || [physical, effective].some(row => row && !/^[0-9a-f]{64}$/.test(row.revision))) throw { code: "protocol_error" };
@@ -132,12 +207,12 @@ async function verifyTarget(workspace: string, step: Step, current: () => boolea
   return effective && "saved" in effective ? effective.saved : undefined;
 }
 
-const uncertain = new Set(["run_unresolved", "receipt_too_large", "invalid_result", "storage_error"]);
 
 // One confirmation owns one immutable set of writes. A subsequent attempt
 // must start from freshly read selections, never replay a failed promise.
-export function createPresetBatch(plan: PresetPlan, locks: Locks) {
+export function createPresetBatch(plan: PresetPlan, locks: Locks, progress?: () => void, previous?: Step[]) {
   const { workspace, scope, id, name, template, existing } = plan;
+  const target = !workspace && scope === "global" ? { scope } as const : { workspace, scope };
   const roles = plan.roles.map(({ selected, draft }) => structuredClone(
     selected && selected !== "new" ? selected : { profile: { ...draft, workflow_preset: template.key }, ref: undefined }));
   const steps: Step[] = roles.map(({ ref, profile }) => ({
@@ -147,41 +222,111 @@ export function createPresetBatch(plan: PresetPlan, locks: Locks) {
   const graph: Step = { kind: "workflow", scope, id,
     ...(existing ? { state: "reused", revision: existing.revision } : { state: "unsubmitted" }) };
   const stepsInOrder = [...steps, graph];
-  let started = false;
+  let started = !!previous;
   const result: {
     steps: Step[]; saved?: WorkflowGetResult; report?: WorkflowPreflightResult;
-    error?: BridgeError; unresolved?: Step; evidence?: Evidence;
+    error?: BridgeError; unresolved?: PendingWrite;
   } = { steps: stepsInOrder };
 
-  async function checkUnknown(guard: WriteGuard) {
-    if (!result.unresolved) return;
-    delete result.evidence;
-    const evidence = await observe(workspace, result.unresolved, guard.current);
-    if (guard.current()) result.evidence = evidence;
+  function lock(step: Step) {
+    result.unresolved = { ...step, workspace };
+    locks.set(lockKey(workspace, step), result.unresolved);
+  }
+  if (previous) {
+    result.steps = previous;
+    const pending = previous.find(step => step.state === "unknown");
+    if (pending) lock(pending);
   }
 
-  function acknowledge() {
-    if (!result.unresolved || !result.evidence) return;
-    locks.delete(lockKey(workspace, result.unresolved));
-    delete result.unresolved;
+  function checkUnknown(guard: WriteGuard, done: () => void) {
+    const original = result.unresolved;
+    if (!original || !guard.current()) return;
+    const index = result.steps.findIndex(item => item.request === original.request && item.state === "unknown");
+    if (index < 0) return;
+    checkPresetStep(template, original, guard, locks, outcome => {
+      if (outcome) {
+        result.steps[index] = outcome;
+        delete result.unresolved;
+        delete result.error;
+        progress?.();
+      }
+      done();
+    });
   }
 
-  async function confirm(guard: WriteGuard, mainModel?: string) {
+  async function create(step: Step, guard: WriteGuard, value: ProfileV1 | WorkflowV1,
+    readable: () => boolean) {
+    const { ack } = guard;
+    const edit = stepEdit(template, workspace, step, ack);
+    if (edit.pending() || edit.blocked()) throw { code: "run_unresolved" };
+    try {
+      await dispatchEdit(edit, { step: template.key }, async ctx => {
+        const current = () => ctx.current() && guard.current();
+        let ticket: GetCommandReceiptParams | undefined;
+        const remember = (id: GetCommandReceiptParams) => {
+          ctx.remember(id);
+          ticket = id;
+          step.request = id.request_id;
+          step.state = "unknown";
+          progress?.();
+        };
+        try {
+          await verifyTarget(workspace, step, current);
+          const write = { ack, current, remember };
+          const receipt = "profile_id" in value
+            ? await profile_save({ ...write, params: { ...target, profile_id: step.id, profile: value, expected_revision: "absent" } })
+            : await workflow_save({ ...write, params: { ...target, workflow_id: step.id, workflow: value, expected_revision: "absent" } });
+          if (!readable()) throw { code: "run_unresolved" };
+          const file = await readBack({ workspace, ...step }, receipt);
+          if (!readable()) throw { code: "run_unresolved" };
+          if (file === "conflict") {
+            step.state = "conflict";
+            step.revision = receipt.revision;
+            throw { code: step.kind + "_conflict" };
+          }
+          step.state = "created";
+          step.revision = receipt.revision;
+          ctx.applied(receipt.revision);
+        } catch (error) {
+          const failure = error as BridgeError;
+          if (step.state === "conflict") ctx.fail(completedConflict);
+          else if (refused(ticket, failure)) {
+            step.state = ticket && failure.code !== "write_not_submitted" ? "rejected" : "unsubmitted";
+            ctx.fail(interrupted);
+          } else {
+            step.state = "unknown";
+            lock(step);
+            ctx.unknown(unknownWrite);
+          }
+          step.code = failure.code;
+          throw error;
+        } finally {
+          progress?.();
+        }
+      });
+    } finally {
+      if (!edit.read()?.receipt) edit.discard();
+    }
+  }
+
+  async function confirm(guard: WriteGuard, mainModel?: string, connected: () => boolean = () => true) {
     if (started) return;
     started = true;
     const { ack } = guard;
     const creating = roles.some(item => !item.ref);
     const current = () => guard.current() && (!!existing || supportsMethod(ack, "workflow_save"))
       && (!creating || supportsMethod(ack, "profile_save"));
-    let writing: Step | undefined;
     try {
       if (!current() || presetIssue(plan, ack)) throw { code: "write_not_submitted" };
       for (const step of stepsInOrder) {
         const prior = locks.get(lockKey(workspace, step));
         if (prior) {
-          result.unresolved = prior;
+          // Global lock keys span projects. A new batch must not take over
+          // verification of a write issued from a different project.
+          if (ownsResource(prior.workspace, prior.scope, workspace)) result.unresolved = prior;
           throw { code: "run_unresolved" };
         }
+        if (pendingTemplate({ workspace, ...step })) throw { code: "run_unresolved" };
       }
       // Fail before any side effect on a known conflict or incompatible model.
       if (!existing) await verifyTarget(workspace, graph, current);
@@ -199,50 +344,28 @@ export function createPresetBatch(plan: PresetPlan, locks: Locks) {
           continue;
         }
         const step = steps[i];
-        await verifyTarget(workspace, step, current);
-        writing = step;
-        const receipt = await profile_save({ ack, current,
-          params: { workspace, scope, profile_id: step.id, profile, expected_revision: "absent" } });
-        writing = undefined;
-        step.state = "created";
-        step.revision = receipt.revision;
-        refs.push(profileRef(receipt));
+        await create(step, { ack, current }, profile, () => connected() && supportsMethod(ack, "profile_get"));
+        refs.push({ scope, profile_id: step.id, revision: step.revision! });
         await verifyTarget(workspace, step, current, profile);
       }
       const workflow = presetGraph(template, scope, id, name, refs);
       if (!existing) {
         for (const [i, step] of steps.entries()) await verifyTarget(workspace, step, current, roles[i].profile);
-        await verifyTarget(workspace, graph, current);
         workflow.workflow_preset = template.key;
-        writing = graph;
-        const receipt = await workflow_save({ ack, current,
-          params: { workspace, scope, workflow_id: id, workflow, expected_revision: "absent" } });
-        writing = undefined;
-        graph.state = "created";
-        graph.revision = receipt.revision;
+        await create(graph, { ack, current }, workflow, () => connected() && supportsMethod(ack, "workflow_get"));
       }
       const saved = await verifyTarget(workspace, graph, current, workflow);
       if (!saved) throw { code: "workflow_conflict" };
       result.saved = saved;
-      if (current() && ack.capabilities.includes("workflows")) {
+      if (workspace && current() && ack.capabilities.includes("workflows")) {
         const ref = { scope, workflow_id: id, revision: saved.revision };
         const report = await startPreflight(ack, workspace, ref, saved.workflow, mainModel);
         if (current() && ack.capabilities.includes("workflows")) result.report = report;
       }
     } catch (error) {
-      const failure = error as BridgeError;
-      result.error = failure;
-      if (writing && failure?.code !== "write_not_submitted") {
-        writing.state = !failure?.request_id || uncertain.has(failure.code) ? "unknown" : "rejected";
-        if (failure?.request_id) writing.request = failure.request_id;
-        writing.code = failure?.code ?? "run_unresolved";
-        if (writing.state === "unknown") {
-          result.unresolved = writing;
-          locks.set(lockKey(workspace, writing), writing);
-        }
-      }
-      if (result.unresolved && guard.current()) await checkUnknown(guard).catch(() => {});
+      result.error = error as BridgeError;
+      progress?.();
     }
   }
-  return { result, confirm, checkUnknown, acknowledge };
+  return { result, confirm, checkUnknown };
 }

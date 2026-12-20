@@ -1,10 +1,12 @@
 import { checkpointCall, root_turns } from "./bridge";
+import { iconButton } from "./star-icons";
 import { hasInputHistory } from "./history";
 import { t } from "./i18n";
+import { rememberOperation, unconfirmedWrite } from "./operation-receipts";
 import type { ThreadSession } from "./session";
 import { element } from "./turn";
-import type { CheckpointPage, RewindScope } from "./types";
-import { previewContent, visible } from "./workspace-diff";
+import type { BridgeError, CheckpointPage, RewindScope } from "./types";
+import { fileMenu, previewContent, visible } from "./workspace-diff";
 import "./rewind.css";
 
 const nativeWarning = t("非 Git 目录仅保护 Native Write/Edit。Shell 和外部驱动直接写盘不受保护。",
@@ -26,7 +28,7 @@ export function checkpointDiff(host: HTMLElement, load: (offset: number, entry_i
   const note = element("p");
   host.replaceChildren(note, list, preview);
   let request = 0;
-  async function read(offset: number, entry_id?: string, first?: CheckpointPage) {
+  async function read(offset: number, entry_id?: string, first?: CheckpointPage, path?: string) {
     const id = ++request;
     preview.replaceChildren(element("p", t("正在读取…", "Loading…")));
     try {
@@ -35,7 +37,8 @@ export function checkpointDiff(host: HTMLElement, load: (offset: number, entry_i
       preview.replaceChildren();
       if (page.preview) {
         const nav = element("div", "", "diff-nav");
-        const body = previewContent(page.preview, nav);
+        if (path === undefined || page.preview.entry_id !== entry_id) throw new Error();
+        const body = previewContent(page.preview, nav, path, () => current() && request === id);
         preview.append(nav, body);
         return;
       }
@@ -48,9 +51,14 @@ export function checkpointDiff(host: HTMLElement, load: (offset: number, entry_i
         const fileButton = action(file.status + "  " + visible(file.path) + "   " + stats, () => {
           list.querySelectorAll("[aria-pressed]").forEach(node => node.removeAttribute("aria-pressed"));
           fileButton.setAttribute("aria-pressed", "true");
-          void read(offset, file.entry_id);
+          void read(offset, file.entry_id, undefined, file.path);
         });
-        fileButton.disabled = !file.entry_id;
+        if (file.entry_id && !file.binary && !file.too_large) fileMenu(fileButton, file.path, current, fileButton);
+        else {
+          fileButton.setAttribute("aria-disabled", "true");
+          fileButton.onclick = null;
+          fileMenu(fileButton, file.path, current);
+        }
         list.append(fileButton);
       }
       list.querySelector(".checkpoint-more")?.remove();
@@ -65,11 +73,21 @@ export function checkpointDiff(host: HTMLElement, load: (offset: number, entry_i
 let sync: (() => void) | undefined;
 export function syncRewind() { sync?.(); }
 
+export function rewindProblem(session: ThreadSession, diffOnly = false) {
+  const { root } = session;
+  if (!root || root.tree_id !== session.selectedTree || !session.subscribed || !session.caughtUp || session.deleteBlocked
+    || session.worktreeCleaned || root.state === "running" || !diffOnly && (root.archived_at || root.pending.length || root.handoff_state === "unconfirmed")) {
+    return t("请先打开空闲会话，处理待决交互并核实未知投递。归档会话须先恢复才能回滚。",
+      "Open an idle conversation and resolve pending interactions or unknown delivery. Restore archived conversations before rewinding.");
+  }
+  return session.allows(diffOnly ? "turn_diff" : "rewind_preview") ? "" : t("当前 Core 未提供此功能。", "This Core does not support this action.");
+}
+
 export function openRewind(session: ThreadSession, run?: string, diffOnly = false) {
   const { generation, workspace, root, connection } = session;
   const dialog = element("dialog", "", "session-dialog rewind-dialog");
   const title = element("h2", diffOnly ? t("本轮 Diff", "Turn diff") : t("回滚到所选轮次之前", "Rewind to before a turn"));
-  const close = action(t("关闭", "Close"), () => dialog.close());
+  const close = iconButton(action("", () => dialog.close()), "close", t("关闭", "Close"));
   const header = element("div", "", "rewind-header");
   header.append(title, close);
   const content = element("section");
@@ -89,14 +107,9 @@ export function openRewind(session: ThreadSession, run?: string, diffOnly = fals
   const invalidate = () => { if (!writing && !done && !current()) dialog.close(); };
   dialog.oncancel = event => { if (writing) event.preventDefault(); };
   dialog.onclose = () => { if (sync === invalidate) sync = undefined; dialog.remove(); };
-  if (!root || connection.status !== "connected" || !current() || !session.caughtUp || session.worktreeCleaned
-    || root.state === "running" || !diffOnly && (root.archived_at || root.pending.length || root.handoff_state === "unconfirmed")) {
-    status.textContent = t("请先打开空闲会话，处理待决交互并核实未知投递。归档会话须先恢复才能回滚。",
-      "Open an idle conversation and resolve pending interactions or unknown delivery. Restore archived conversations before rewinding.");
-    return;
-  }
-  if (!session.allows(diffOnly ? "turn_diff" : "rewind_preview")) {
-    status.textContent = t("当前 Core 未提供此功能。", "This Core does not support this action.");
+  const problem = rewindProblem(session, diffOnly);
+  if (problem || connection.status !== "connected" || !current()) {
+    status.textContent = problem;
     return;
   }
   sync = invalidate;
@@ -173,6 +186,8 @@ export function openRewind(session: ThreadSession, run?: string, diffOnly = fals
       content.append(choices, confirm);
       async function apply() {
         if (!scope || !current() || writing) return;
+        const original = { method: "rewind_apply" as const, tree_id, run_id, head_seq, scope };
+        const location = [t("回滚", "Rewind"), scopes[scope], workspace, tree_id, run_id].join(" · ");
         writing = choices.disabled = confirm.disabled = close.disabled = true;
         status.textContent = t("正在回滚…", "Rewinding…");
         try {
@@ -182,8 +197,11 @@ export function openRewind(session: ThreadSession, run?: string, diffOnly = fals
               "Some paths were restored. Conversation unchanged. Restored paths · ") + result.applied
             : result.status === "code_applied_only" ? t("代码已还原，审计写入失败，对话未更改。", "Code restored. Audit write failed. Conversation unchanged.")
             : t("代码已还原，请核实审计记录和对话状态，勿重复提交。", "Code restored. Verify the log and conversation. Do not resubmit.");
-        } catch {
+          if (result.status === "code_applied_log_unknown") rememberOperation(location, status.textContent);
+        } catch (error) {
           status.textContent = t("回滚未确认，请核对文件与对话状态，勿重复提交。", "Rewind unconfirmed. Verify files and conversation before taking further action.");
+          if (unconfirmedWrite(error)) rememberOperation(location, status.textContent, (error as BridgeError)?.request_id,
+            { session, origin_instance: ack.instance_id, target: original });
         } finally {
           const reload = current();
           writing = close.disabled = false;

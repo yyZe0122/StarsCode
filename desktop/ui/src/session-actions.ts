@@ -1,10 +1,15 @@
 import { t } from "./i18n";
-import { rename_root, resolve_root_run, root_view, set_root_archived, set_root_pinned } from "./bridge";
+import { openEdit, unresolvedEdit, type Edit, type EditContext } from "./edit-queue";
+import { editReceipt } from "./edit-receipt";
+import { sensitiveText } from "./settings-draft";
+import { iconButton } from "./star-icons";
+import { rename_root, resolve_root_run, root_view, set_root_archived, set_root_pinned, supportsWorkflowSessions } from "./bridge";
 import { archiveError, matches, type SessionActionTarget, type SessionTarget, type ThreadSession } from "./session";
 import { createArchivedSessions, moveToTrash, retention } from "./archived-sessions";
 import { createSessionDelete } from "./session-delete";
+import { bindContextMenu, copyItem, menuButton, type MenuItem } from "./context-menu";
 import { element } from "./turn";
-import type { BridgeError, ResolveRootRunParams, Sequence } from "./types";
+import type { BridgeError, ResolveRootRunParams, RootViewParams, Sequence, WorkflowSessionSummary } from "./types";
 import "./session-actions.css";
 
 type Receipt =
@@ -61,8 +66,13 @@ function show(node: HTMLElement, text: string) {
 
 // The toolbar and Settings use the same tickets, locks and cleanup receipts.
 const controllers = new WeakMap<ThreadSession, ReturnType<typeof initSessionActions>>();
+export type OpenTreeOptions = { workspace?: string; preserveSidebar?: boolean };
+export type OpenTree = (id: string, options?: OpenTreeOptions) => void;
 
-export function createSessionActions(session: ThreadSession, openTree: (id: string) => void = id => void session.openTree(id)) {
+export function createSessionActions(session: ThreadSession, openTree: OpenTree = (id, options) => {
+  if (options?.workspace && options.workspace !== session.workspace) session.openWorkspace(options.workspace, id);
+  else void session.openTree(id);
+}) {
   let controller = controllers.get(session);
   if (!controller) {
     controller = initSessionActions(session, openTree);
@@ -72,29 +82,21 @@ export function createSessionActions(session: ThreadSession, openTree: (id: stri
 }
 
 type Change = "pin" | "unpin" | "archive" | "restore" | ResolveRootRunParams["state"];
+const pinLabels = { pin: t("置顶", "Pin"), unpin: t("取消置顶", "Unpin"), toggle_pin: t("切换置顶", "Toggle pin") };
 const waitToArchive = t("请等待本轮或工作流结束后再归档。", "Wait for this turn or workflow to finish before archiving.");
 const waitForReceipt = t("请先等待回执或核实上次操作。", "Wait for a receipt or verify the previous action first.");
 const changed = t("会话状态已变化，请刷新后重新核对。", "Conversation changed. Refresh and check again.");
 
-function initSessionActions(session: ThreadSession, openTree: (id: string) => void) {
-  const trigger = element("button", "⋯", "quiet icon session-trigger");
-  trigger.setAttribute("aria-label", t("会话操作", "Conversation actions"));
+function initSessionActions(session: ThreadSession, openTree: OpenTree) {
+  const trigger = menuButton(t("会话操作", "Conversation actions"));
+  trigger.classList.add("session-trigger");
   trigger.hidden = true;
-  const menu = element("section", "", "session-actions");
-  menu.popover = "auto";
-  menu.setAttribute("aria-label", t("会话操作", "Conversation actions"));
-  trigger.popoverTargetElement = menu;
-  const rename = element("button", t("重命名", "Rename"), "quiet");
-  rename.setAttribute("aria-haspopup", "dialog");
-  rename.autofocus = true;
-  const pin = element("button", "", "quiet");
-  const archive = element("button", moveToTrash, "quiet");
-  archive.title = moveToTrash;
-  archive.setAttribute("aria-label", moveToTrash);
-  const copy = element("button", t("复制树 ID", "Copy tree ID"), "quiet");
+  const copyLabel = t("复制树 ID", "Copy tree ID");
+  let shared: HTMLButtonElement;
   const banner = element("div", "", "session-banner");
   const summary = element("p");
   summary.setAttribute("role", "status");
+  summary.tabIndex = -1;
   const restore = element("button", t("恢复会话", "Restore conversation"), "primary");
   const remove = element("button", t("永久删除…", "Delete permanently…"), "danger-outline");
   const resolve = element("button", t("人工裁决失租轮次…", "Resolve lost turn…"), "primary");
@@ -103,10 +105,7 @@ function initSessionActions(session: ThreadSession, openTree: (id: string) => vo
   banner.append(summary, restore, remove, resolve);
   banner.hidden = true;
   document.getElementById("compose-stage")!.prepend(banner);
-  const reason = element("p");
-  reason.setAttribute("role", "status");
-  menu.append(rename, pin, archive, copy, reason);
-  document.getElementById("inspect")!.before(trigger, menu);
+  document.getElementById("inspect")!.before(trigger);
 
   const notice = element("div", "", "session-receipt");
   const message = element("p");
@@ -134,9 +133,10 @@ function initSessionActions(session: ThreadSession, openTree: (id: string) => vo
   hint.setAttribute("role", "status");
   title.setAttribute("aria-describedby", hint.id);
   const buttons = element("div", "", "line");
-  const cancel = element("button", t("取消", "Cancel"));
-  const save = element("button", t("确认改名", "Confirm rename"), "primary");
-  buttons.append(cancel, save);
+  const cancel = element("button", t("关闭", "Close"));
+  const discardTitle = element("button", t("放弃草稿", "Discard draft"), "quiet");
+  let rename: Edit<{ title: string }> | undefined;
+  buttons.append(cancel, discardTitle);
   dialog.append(element("h2", t("重命名会话", "Rename conversation")), identity, label, hint, buttons);
   document.body.append(dialog);
 
@@ -144,6 +144,12 @@ function initSessionActions(session: ThreadSession, openTree: (id: string) => vo
   // must not let the same tree bypass a pending or unresolved request.
   const receipts = new Map<string, SessionWrite>();
   const changes = new Map<string, HTMLElement>();
+  let workflowRefresh: ((target: RootViewParams) => void) | undefined;
+  function refresh({ workspace, tree_id }: RootViewParams, reloadArchive = false) {
+    if (!session.isRemoved(tree_id)) session.refreshRoots(workspace);
+    if (reloadArchive) archived.refreshTarget(workspace);
+    if (session.isWorkflow(tree_id) || session.isRemoved(tree_id)) workflowRefresh?.({ workspace, tree_id });
+  }
   const flashes = element("div", "", "session-flashes");
   document.body.append(flashes);
   const archived = createArchivedSessions(session, {
@@ -155,19 +161,18 @@ function initSessionActions(session: ThreadSession, openTree: (id: string) => vo
   const deletion = createSessionDelete(session, ({ tree_id }, message) => {
     if (message) flash(message);
     else receipts.delete(tree_id);
-  }, archived);
+  }, archived, params => refresh(params, true));
   let target: SessionTarget | undefined;
   let inline: HTMLButtonElement | undefined;
-  let requested: HTMLButtonElement | undefined;
+  let requested: { row: HTMLButtonElement; generation: number } | undefined;
   const feedback = element("p");
   feedback.setAttribute("role", "status");
   let review: { target: SessionTarget; state: "checking" | "checked" | "failed" } | undefined;
-  let menuGeneration = 0;
 
   function locked(id: string) {
     const result = receipts.get(id)?.result;
-    return changes.has(id) || session.deletingTree(id) || result?.kind === "pending" || result?.kind === "verify"
-      || target?.tree_id === id;
+    return changes.has(id) || session.deletingTree(id) || !!unresolvedEdit("rename:" + id) || result?.kind === "pending" || result?.kind === "verify"
+      || target?.tree_id === id || deletion.confirming(id) || resolution?.tree_id === id;
   }
 
   function flash(text: string, caption?: string, run?: () => void) {
@@ -184,8 +189,7 @@ function initSessionActions(session: ThreadSession, openTree: (id: string) => vo
       };
       row.append(action);
     }
-    const dismiss = element("button", "×", "quiet");
-    dismiss.setAttribute("aria-label", t("关闭", "Close"));
+    const dismiss = iconButton(element("button", "", "quiet"), "close", t("关闭", "Close"));
     dismiss.onclick = () => row.remove();
     row.append(dismiss);
     flashes.append(row);
@@ -197,20 +201,15 @@ function initSessionActions(session: ThreadSession, openTree: (id: string) => vo
     if (typeof current !== "string") return { ...current, current: () => matches(current, session.managementTarget()) };
   }
 
-  function resolutionTarget(id: string): SessionActionTarget | undefined {
-    const { connection, generation, workspace, sessions } = session;
+  function resolutionTarget(id: string, workspace = session.workspace): SessionActionTarget | undefined {
+    const sessions = session.sessionsFor(workspace);
     const row = sessions?.items.get(id);
-    if (connection.status !== "connected" || !session.canManage() || !row || !("head_seq" in row)
-        || sessions?.stale || session.isWorkflow(id) || !session.unresolvedTree(id)) return;
-    return {
-      connection, generation, workspace, tree_id: id, base_head_seq: row.head_seq,
-      current: () => {
-        const latest = session.sessions?.items.get(id);
-        return session.generation === generation && session.connection === connection && session.workspace === workspace
-          && !session.sessions?.stale && !session.isWorkflow(id) && session.unresolvedTree(id)
-          && !!latest && "head_seq" in latest && latest.head_seq === row.head_seq;
-      },
-    };
+    if (!session.canManage(workspace) || !row || !("head_seq" in row)
+        || sessions?.stale || session.isWorkflow(id) || !session.unresolvedTree(id, workspace)) return;
+    return session.actionTarget(workspace, row, () => {
+      const latest = session.sessionsFor(workspace);
+      return !latest?.stale && latest?.items.get(id) === row && !session.isWorkflow(id) && session.unresolvedTree(id, workspace);
+    });
   }
 
   const resolveDialog = element("dialog", "", "session-dialog session-delete");
@@ -236,12 +235,12 @@ function initSessionActions(session: ThreadSession, openTree: (id: string) => vo
     outcome, confirmLabel, bottom);
   document.body.append(resolveDialog);
   let resolution: SessionActionTarget | undefined;
-  async function resolveLost(id: string) {
+  async function resolveLost(id: string, workspace = session.workspace) {
     const workflowHint = t("请从群星进度裁决此工作流的失租轮次。", "Resolve this workflow's lost turn in Workflow progress.");
     if (session.isWorkflow(id)) return flash(workflowHint);
-    if (!session.canManage()) return flash(t("失租待核实。本次连接不支持人工裁决。", "Lost turn. This connection cannot resolve it."));
+    if (!session.canManage(workspace)) return flash(t("失租待核实。本次连接不支持人工裁决。", "Lost turn. This connection cannot resolve it."));
     if (locked(id)) return flash(waitForReceipt);
-    const current = resolutionTarget(id);
+    const current = resolutionTarget(id, workspace);
     if (!current) return flash(t("请先刷新会话列表，核实失租轮次的树头。", "Refresh conversations to verify the lost turn's tree head."));
     if (!current.current() || locked(id) || resolveDialog.open || document.querySelector("dialog:modal")) return;
     resolution = current;
@@ -272,12 +271,18 @@ function initSessionActions(session: ThreadSession, openTree: (id: string) => vo
   async function undoArchive(original: SessionTarget) {
     const { workspace, tree_id, connection, base_head_seq } = original;
     const generation = session.generation;
-    if (connection !== session.connection || !session.canManage()) return flash(changed);
+    if (connection !== session.connection || !session.canManage(workspace) || session.isRemoved(tree_id)
+      || original.workspaceKey !== session.directoryKey(workspace)) return flash(changed);
+    if (locked(tree_id)) return flash(waitForReceipt);
     // Never apply an old Undo to a later archive of the same tree.
     const view = await root_view({ params: { workspace, tree_id } }).catch(() => null);
-    if (view?.tree_id !== tree_id || !view.archived_at || BigInt(view.head_seq) !== BigInt(base_head_seq) + 1n) return flash(changed);
-    void change({ connection, generation, workspace, tree_id, base_head_seq: view.head_seq,
-      current: () => session.connection === connection && session.generation === generation }, "restore");
+    if (connection !== session.connection || session.generation !== generation || view?.tree_id !== tree_id
+      || !view.archived_at || BigInt(view.head_seq) !== BigInt(base_head_seq) + 1n) {
+      if (connection === session.connection) refresh(original, true);
+      return flash(changed);
+    }
+    const target = session.actionTarget(workspace, view, () => original.workspaceKey === session.directoryKey(workspace));
+    if (target) void change(target, "restore");
   }
 
   function openRestored({ workspace, tree_id, connection }: SessionTarget) {
@@ -285,17 +290,13 @@ function initSessionActions(session: ThreadSession, openTree: (id: string) => vo
     const settings = document.querySelector<HTMLDialogElement>("#settings-panel")!;
     if (!archived.page.hidden) settings.requestClose();
     if (settings.open) return;
-    if (workspace !== session.workspace) {
-      document.querySelector<HTMLInputElement>("#workspace")!.value = workspace;
-      document.querySelector<HTMLFormElement>("#workspace-form")!.requestSubmit();
-    }
-    if (session.workspace === workspace) openTree(tree_id);
+    openTree(tree_id, { workspace });
   }
 
   async function change(current: SessionActionTarget, operation: Change) {
     const { workspace, tree_id, base_head_seq, connection } = current;
     const pinning = operation === "pin" || operation === "unpin";
-    const valid = () => current.current() && session.canManage() && !session.isRemoved(tree_id);
+    const valid = () => current.archived === (operation === "restore") && current.current() && session.currentTarget(current);
     if (!valid()) return flash(changed);
     if (locked(tree_id)) return flash(waitForReceipt);
     const owner = element("div", "", "session-flash");
@@ -325,7 +326,7 @@ function initSessionActions(session: ThreadSession, openTree: (id: string) => vo
       } else {
         // A read failure or missing row cannot settle a submitted ticket.
         const operationName = operation === "archive" ? t("归档", "Archive") : operation === "restore" ? t("恢复", "Restore")
-          : operation === "pin" ? t("置顶", "Pin") : operation === "unpin" ? t("取消置顶", "Unpin")
+          : pinning ? pinLabels[operation]
           : t("人工裁决", "Resolve turn") + " · " + operation;
         const text = element("p", [operationName, t("结果未知，请在其他端核实原请求，勿重复提交。", "Outcome unknown. Check the original request in another client before trying again."),
           workspace, tree_id, "#" + base_head_seq, problem?.request_id].filter(Boolean).join(" · "));
@@ -335,46 +336,65 @@ function initSessionActions(session: ThreadSession, openTree: (id: string) => vo
           if (event.detail > 1 || changes.get(tree_id) !== owner || session.connection.status !== "connected") return;
           changes.delete(tree_id);
           owner.remove();
-          session.refreshRoots();
+          refresh(current, true);
           update();
         };
         owner.append(text, unlock);
         flashes.append(owner);
       }
-      if (session.connection === connection) session.refreshRoots();
+      if (session.connection === connection) refresh(current, !!reason && code !== "write_not_submitted");
       update();
       return;
     }
 
     changes.delete(tree_id);
-    if (operation === "archive") {
-      session.archived(current);
-      flash(t("会话已归档，将长期保留。", "Conversation archived and kept indefinitely."), t("撤销", "Undo"), () => void undoArchive(current));
-    } else {
-      if (operation === "restore") {
-        archived.retire(tree_id);
-        flash(t("会话已恢复。", "Conversation restored."), t("打开会话", "Open conversation"), () => openRestored(current));
-      }
-      if (session.connection === connection) {
-        if (!pinning && session.selectedTree === tree_id) void session.openTree(tree_id);
-        session.refreshRoots();
-      }
+    if (session.connection === connection) {
+      if (operation === "archive" || operation === "restore") {
+        if (!session.archiveChanged(current, operation === "archive")) flash(changed);
+        else if (operation === "archive") {
+          flash(t("会话已归档，将长期保留。", "Conversation archived and kept indefinitely."), t("撤销", "Undo"), () => void undoArchive(current));
+        } else {
+          archived.retire(tree_id);
+          flash(t("会话已恢复。", "Conversation restored."), t("打开会话", "Open conversation"), () => openRestored(current));
+        }
+      } else if (!pinning && session.selectedTree === tree_id && session.generation === current.generation) void session.openTree(tree_id);
+      refresh(current, operation === "archive");
     }
     update();
   }
 
   function currentReceipt() {
+    const id = session.selectedTree;
+    const receipt = id && unresolvedEdit("rename:" + id);
+    if (receipt && !receipts.has(id)) {
+      receipts.set(id, { workspace: session.workspace, result: { kind: "verify", message: waitForReceipt + " · " + receipt } });
+    }
     const owner = receipts.get(session.selectedTree);
     if (owner && (owner.workspace === session.workspace || session.root?.tree_id === session.selectedTree)) return owner.result;
   }
 
-  function listedTitle({ tree_id, base_head_seq }: SessionTarget) {
-    const entry = session.sessions?.items.get(tree_id);
+  function managementProblem(current: SessionTarget | string) {
+    if (session.root?.archived_at) return archiveError("session_archived");
+    if (typeof current === "string") return current;
+    if (changes.has(current.tree_id)) return waitForReceipt;
+    const receipt = currentReceipt();
+    if (receipt?.kind === "pending") return receipt.message;
+    if (receipt?.kind === "verify") return t("请先核实上次改名的结果。", "Verify the last rename result first.");
+    if (receipt?.kind === "saved" && BigInt(current.base_head_seq) <= BigInt(receipt.base)) {
+      return t("已改名，等待实时进度同步。", "Renamed. Waiting for live updates.");
+    }
+    return "";
+  }
+
+  function listedTitle({ workspace, tree_id, base_head_seq }: SessionTarget) {
+    const entry = session.sessionsFor(workspace)?.items.get(tree_id);
     return entry && "title" in entry && entry.head_seq === base_head_seq ? entry.title : "";
   }
 
   function close() {
     target = undefined;
+    rename?.pause(titleError(title.value) || t("改名草稿已保留。", "Rename draft retained."));
+    rename = undefined;
     title.value = "";
     const row = inline;
     const focused = dialog.contains(document.activeElement);
@@ -393,7 +413,6 @@ function initSessionActions(session: ThreadSession, openTree: (id: string) => vo
     if (flashes.parentElement !== host) host.append(flashes);
     deletion.update();
     trigger.hidden = !session.selectedTree;
-    if (menuGeneration !== session.generation && menu.matches(":popover-open")) menu.hidePopover();
     if (target && (!matches(target, current) || session.root?.archived_at || (inline && !inline.isConnected))) {
       if (target.workspace === session.workspace && target.tree_id === session.selectedTree) {
         receipts.set(target.tree_id, {
@@ -406,38 +425,32 @@ function initSessionActions(session: ThreadSession, openTree: (id: string) => vo
     const receipt = currentReceipt();
     const waiting = receipt?.kind === "saved" && (!session.root || BigInt(session.root.head_seq) <= BigInt(receipt.base));
     const at = session.root?.archived_at;
+    const readOnly = !!at || session.isArchived(session.selectedTree);
     const lost = session.unresolvedTree(session.selectedTree) && !session.loading;
-    const blocked = at ? archiveError("session_archived") : typeof current === "string" ? current
-      : changes.has(current.tree_id) ? waitForReceipt
-      : receipt?.kind === "pending" ? receipt.message
-      : receipt?.kind === "verify" ? t("请先核实上次改名的结果。", "Verify the last rename result first.")
-      : waiting ? t("已改名，等待实时进度同步。", "Renamed. Waiting for live updates.") : "";
-    rename.hidden = !!at || lost;
-    rename.disabled = !!blocked || !!inline;
-    pin.disabled = rename.disabled;
-    show(pin, at || lost || !session.canManage() || session.root?.state === "running" ? ""
-      : session.pinnedAt(session.selectedTree) ? t("取消置顶", "Unpin") : t("置顶", "Pin"));
-    archive.hidden = !!at || !session.canManage();
-    archive.disabled = !lost && session.root?.state !== "running" && rename.disabled;
-    banner.hidden = !at && !lost;
-    banner.classList.toggle("archived", !!at);
-    document.querySelector<HTMLElement>("#compose-stage > .composer")!.inert = !!at;
+    banner.hidden = !readOnly && !lost;
+    banner.classList.toggle("archived", readOnly);
+    document.querySelector<HTMLElement>("#compose-stage > .composer")!.inert = readOnly;
     restore.hidden = remove.hidden = !at || !session.canManage();
     restore.disabled = remove.disabled = typeof current === "string" || locked(session.selectedTree);
-    resolve.hidden = !lost || session.workflowTree || !session.canManage();
+    resolve.hidden = !lost || readOnly || session.workflowTree || !session.canManage();
     resolve.disabled = resolve.hidden || !resolutionTarget(session.selectedTree) || locked(session.selectedTree);
     if (at) show(summary, t("归档 · 当前只读 · ", "Archive · Read-only · ") + retention(at));
+    else if (readOnly) show(summary, t("归档 · 当前只读 · 正在同步…", "Archive · Read-only · Syncing…"));
     else if (lost) show(summary, session.workflowTree ? t("请在群星进度中裁决失租轮次。", "Resolve this lost turn in Workflow progress.")
       : resolve.hidden ? t("失租待核实。本次连接不支持人工裁决。", "Lost turn. This connection cannot resolve it.")
       : resolve.disabled ? t("失租待核实。请刷新会话列表并核实待处理回执。", "Lost turn. Refresh conversations and check pending receipts.")
       : t("失租待核实。群星系统请使用群星进度。", "Turn lease lost. For workflows, use Workflow progress."));
-    if (resolution && !resolution.current()) resolveDialog.close();
-    reason.tabIndex = blocked ? 0 : -1;
-    show(reason, at || lost ? "" : inline ? t("请先完成侧栏中的改名。", "Finish renaming in the sidebar first.") : blocked);
+    if (resolution && !resolution.current()) {
+      resolution = undefined;
+      resolveDialog.close();
+    }
     if (requested) {
-      const row = requested;
-      if (row.value !== session.selectedTree || row !== document.activeElement) requested = undefined;
-      else if (typeof current !== "string" && !blocked) {
+      const { row, generation } = requested;
+      const blocked = managementProblem(current);
+      if (generation !== session.generation || row.value !== session.selectedTree || row !== document.activeElement) {
+        requested = undefined;
+        feedback.remove();
+      } else if (typeof current !== "string" && !blocked) {
         requested = undefined;
         feedback.remove();
         edit(current, row);
@@ -464,99 +477,198 @@ function initSessionActions(session: ThreadSession, openTree: (id: string) => vo
       : checking ? t("核实中…", "Checking…") : review?.state === "checked" ? t("已核实，恢复改名", "Verified, resume renaming") : t("核实会话", "Check conversation"));
   }
 
-  menu.onbeforetoggle = (event) => {
-    if (event.newState === "open") menuGeneration = session.generation;
-  };
   function validate(pristine = false) {
     const error = titleError(title.value);
-    save.disabled = !!error;
+    discardTitle.hidden = !rename?.read();
+    discardTitle.disabled = !!rename?.read()?.receipt;
     title.setAttribute("aria-invalid", String(!pristine && !!error));
     show(hint, (!pristine && error) || t("单行，最多 64 个 Unicode 码点、256 个 UTF-8 字节。",
       "One line, up to 64 Unicode code points and 256 UTF-8 bytes."));
+    return error;
   }
-  function begin() {
-    const current = session.managementTarget();
-    if (typeof current === "string" || rename.disabled || menuGeneration !== current.generation
-      || !menu.matches(":popover-open")) return;
-    menu.hidePopover();
-    trigger.focus({ preventScroll: true });
-    return current;
-  }
-  document.getElementById("roots")!.addEventListener("keydown", event => {
-    const row = event.target;
-    if (event.repeat && event.key === "Enter" && row instanceof HTMLElement && row.closest(".session-quick")) event.preventDefault();
-    if (event.key !== "F2" || event.isComposing || event.repeat || !(row instanceof HTMLButtonElement)
-      || !row.classList.contains("session-row") || session.connection.status !== "connected"
-      || !session.connection.negotiated.capabilities.includes("core")) return;
-    event.preventDefault();
+  function requestRename(row: HTMLButtonElement, workspace: string) {
+    if (!row.isConnected || inline || !session.canManage(workspace) || locked(row.value)
+      || !session.sessionsFor(workspace)?.items.has(row.value)) return;
     // Management requires a verified, caught-up root, even for an indexed row.
-    if (session.selectedTree !== row.value) openTree(row.value);
-    requested = row;
+    if (session.selectedTree !== row.value || session.directoryKey(workspace) !== session.directoryKey(session.workspace)) {
+      openTree(row.value, { workspace, preserveSidebar: true });
+    }
+    if (session.selectedTree !== row.value || !row.isConnected || session.directoryKey(workspace) !== session.directoryKey(session.workspace)) return;
+    row.focus({ preventScroll: true });
+    requested = { row, generation: session.generation };
     row.after(feedback);
     row.addEventListener("blur", () => {
       requested = undefined;
       feedback.remove();
     }, { once: true });
     update();
-  });
-  async function quick(id: string, mode: "pin" | "archive") {
+  }
+  async function quick(id: string, mode: keyof typeof pinLabels | "archive", workspace: string) {
     if (locked(id)) return flash(waitForReceipt);
-    if (session.unresolvedTree(id)) return resolveLost(id);
-    const { connection, generation, workspace, sessions } = session;
-    if (connection.status !== "connected") return;
-    if (mode === "archive" && ["running", "waiting"].includes(session.statusFor(id)?.state ?? "")) return flash(waitToArchive);
+    if (!session.canManage(workspace)) return flash(changed);
+    if (session.unresolvedTree(id, workspace)) return resolveLost(id, workspace);
+    const { connection, generation } = session;
+    const sessions = session.sessionsFor(workspace);
+    if (["running", "waiting"].includes(session.statusFor(id, workspace)?.state ?? "")) {
+      return flash(mode === "archive" ? waitToArchive : t("请等待当前轮次结束。", "Wait for this turn to finish."));
+    }
     let current: SessionActionTarget;
-    let pinned = !!session.pinnedAt(id);
+    let pinned: boolean;
     if (session.selectedTree === id) {
       const selected = selectedTarget();
-      if (!selected || session.root?.archived_at) return flash(changed);
+      if (!selected || selected.archived || selected.workspaceKey !== session.directoryKey(workspace)) return flash(changed);
       current = selected;
+      pinned = !!session.pinnedAt(id);
     } else {
       const entry = sessions?.items.get(id);
-      if (!entry || sessions?.stale) return flash(changed);
+      if (!entry || !sessions || sessions.stale) return flash(changed);
+      const live = () => session.connection === connection && session.generation === generation
+        && session.sessionsFor(workspace)?.items.get(id) === entry && !sessions.stale;
       let head: Sequence;
       if ("head_seq" in entry && entry.state && entry.state !== "unknown") {
         head = entry.head_seq;
+        pinned = !!entry.pinned_at;
       } else {
         // Recent roots lack a head. Read only on explicit action, without
         // changing selection or subscribing to the other conversation.
         try {
           const view = await root_view({ params: { workspace, tree_id: id } });
+          if (!live()) return flash(changed);
           if (view.tree_id !== id || view.archived_at || "head_seq" in entry && view.head_seq !== entry.head_seq) {
-            if (session.connection === connection && session.workspace === workspace) void session.loadSessions();
+            void session.loadDirectory(workspace);
             return flash(changed);
           }
           if (view.state === "running") return flash(mode === "archive" ? waitToArchive : t("请等待当前轮次结束。", "Wait for this turn to finish."));
           pinned = !!view.pinned_at;
           head = view.head_seq;
         } catch (error) {
-          if ((error as BridgeError)?.code === "run_unresolved") return resolveLost(id);
+          if (live() && (error as BridgeError)?.code === "run_unresolved") return resolveLost(id, workspace);
           return flash(changed);
         }
       }
-      current = { connection, generation, workspace, tree_id: id, base_head_seq: head,
-        current: () => session.connection === connection && session.generation === generation
-          && session.sessions?.items.get(id) === entry && !session.sessions.stale };
+      const target = session.actionTarget(workspace, { tree_id: id, head_seq: head }, live);
+      if (!target) return flash(changed);
+      current = target;
     }
-    await change(current, mode === "archive" ? mode : pinned ? "unpin" : "pin");
+    if (mode === "toggle_pin") mode = pinned ? "unpin" : "pin";
+    else if (mode === "pin" && pinned || mode === "unpin" && !pinned) {
+      void session.loadDirectory(workspace);
+      return flash(changed);
+    }
+    await change(current, mode);
   }
 
-  document.getElementById("roots")!.addEventListener("click", event => {
-    if (event.detail > 1 || !(event.target instanceof Element)) return;
-    const control = event.target.closest<HTMLButtonElement>(".session-quick button");
-    const mode = control?.dataset.action;
-    if (!control || control.disabled || (mode !== "pin" && mode !== "archive")) return;
-    const row = control.closest("li")!.querySelector<HTMLButtonElement>(".session-row")!;
-    void quick(row.value, mode);
-  });
-  function fromMenu(event: MouseEvent) {
-    if (event.detail > 1 || menuGeneration !== session.generation || !menu.matches(":popover-open")) return false;
-    menu.hidePopover();
-    trigger.focus({ preventScroll: true });
-    return true;
+  function actionsFor(id: string, workspace: string, row?: HTMLButtonElement) {
+    const { connection, generation, selectedTree } = session;
+    const key = session.directoryKey(workspace);
+    const selected = id === selectedTree && key === session.directoryKey(session.workspace);
+    const list = session.sessionsFor(workspace);
+    const entry = list?.items.get(id);
+    const pinned = !!session.pinnedAt(id, workspace);
+    const pin = !selected && entry && "root_id" in entry ? "toggle_pin" : pinned ? "unpin" : "pin";
+    const archived = selected && !!session.root?.archived_at;
+    const lost = session.unresolvedTree(id, workspace);
+    const busy = ["running", "waiting"].includes(session.statusFor(id, workspace)?.state ?? "");
+    const writable = session.canManage(workspace);
+    const held = locked(id);
+    const target = selected ? session.managementTarget() : undefined;
+    function sameEntry() {
+      const latest = session.sessionsFor(workspace)?.items.get(id);
+      if (!entry || !latest || entry.workspace !== latest.workspace || entry.tree_kind !== latest.tree_kind) return false;
+      if ("root_id" in entry) return "root_id" in latest && entry.updated_at === latest.updated_at;
+      return "tree_id" in latest && latest.head_seq === entry.head_seq && latest.state === entry.state
+        && latest.title === entry.title && latest.archived_at === entry.archived_at;
+    }
+    const current = () => connection === session.connection && generation === session.generation
+      && key === session.directoryKey(workspace) && selectedTree === session.selectedTree && !session.isRemoved(id)
+      && writable === session.canManage(workspace) && held === locked(id)
+      && (!row || row.isConnected && row.value === id && sameEntry())
+      && (target === undefined || (typeof target === "string" ? session.managementTarget() === target : matches(target, session.managementTarget())))
+      && !!session.pinnedAt(id, workspace) === pinned && session.unresolvedTree(id, workspace) === lost;
+    const items: MenuItem[] = [];
+    const blocked = inline ? t("请先完成侧栏中的改名。", "Finish renaming in the sidebar first.")
+      : target !== undefined ? managementProblem(target) : locked(id) ? waitForReceipt
+      : list?.stale ? changed : "";
+    if (!archived && !lost && writable) {
+      items.push({ label: t("重命名", "Rename"), ...(row && { shortcut: "F2" }),
+        disabled: blocked || (busy ? t("请等待当前轮次结束。", "Wait for this turn to finish.") : ""),
+        run() {
+          if (row) requestRename(row, workspace);
+          else if (target && typeof target !== "string" && matches(target, session.managementTarget()) && !locked(id)) edit(target);
+        } });
+      if (!busy) items.push({ label: pinLabels[pin], disabled: blocked, run: () => void quick(id, pin, workspace) });
+    }
+    if (selected && !shared.hidden) items.push({ label: shared.textContent!, run: () => shared.click(),
+      disabled: shared.disabled ? t("请等待当前会话同步完成。", "Wait for this conversation to sync.") : "" });
+    items.push({ label: copyLabel, run: () => void copyTree(id) });
+    if (!archived && writable) items.push({ label: moveToTrash, run: () => void quick(id, "archive", workspace),
+      disabled: busy ? waitToArchive : lost ? "" : blocked, separator: true });
+    return { items, current };
   }
-  pin.onclick = event => { if (fromMenu(event)) void quick(session.selectedTree, "pin"); };
-  archive.onclick = event => { if (fromMenu(event)) void quick(session.selectedTree, "archive"); };
+  bindContextMenu(trigger, () => actionsFor(session.selectedTree, session.workspace), trigger);
+
+  // The caller owns the lifetime of its query and supplies the row currently
+  // on screen. Never borrow the selected project's path or open a root to write.
+  function workflowActions(row: WorkflowSessionSummary, visible: (writing: boolean) => boolean): {
+    items: MenuItem[]; current(): boolean; open?: () => void; archive?: () => void;
+  } {
+    const { workspace, tree_id, status, worktree_state, workspace_key } = row;
+    const { connection, generation } = session;
+    const allowed = () => connection.status === "connected" && supportsWorkflowSessions(connection.negotiated);
+    const live = (writing = false) => visible(writing) && session.connection === connection && session.generation === generation
+      && allowed() && !session.isRemoved(tree_id) && session.knownDirectory(workspace, workspace_key);
+    const items: MenuItem[] = [];
+    if (!live()) return { items, current: () => false };
+    const open = () => { if (live()) openTree(tree_id, { workspace }); };
+    items.push({ label: t("查看消息", "View messages"), run: open },
+      copyItem(t("复制标题", "Copy title"), row.title), { label: copyLabel, run: () => void copyTree(tree_id) });
+    // Live progress can outrun the directory. Keep navigation available, but
+    // never treat a progress update as a new base for a metadata write.
+    if (!live(true)) return { items, current: () => live(), open };
+    if (!session.rememberHead(row)) return { items: [], current: () => false };
+    session.indexWorkspace(row);
+    session.markWorkflowTree(tree_id);
+    const target = session.actionTarget(workspace, row, () => live(true))!;
+    const writable = worktree_state !== "cleaned" && target.current();
+    const held = locked(tree_id);
+    const current = () => live(true) && session.matchesHead(target) && held === locked(tree_id)
+      && writable === (worktree_state !== "cleaned" && target.current());
+    const blocked = held ? waitForReceipt : "";
+    if (!writable) return { items, current, open };
+    if (target.archived) {
+      items.push({ label: t("恢复", "Restore"), disabled: blocked, run: () => void change(target, "restore") },
+        { label: t("永久删除…", "Delete permanently…"), disabled: blocked, danger: true, separator: true,
+          run: () => { if (current() && !locked(tree_id)) deletion.confirm(target, row.title); } });
+      return { items, current, open };
+    }
+    if (status === "completed" || status === "terminated" || status === "between_turns" || status === "needs_decision") {
+      const mode = row.pinned_at ? "unpin" : "pin";
+      items.push({ label: pinLabels[mode], disabled: blocked, run: () => void change(target, mode) });
+    }
+    if (status !== "completed" && status !== "terminated") return { items, current, open };
+    const archive = () => { if (current() && !locked(tree_id)) void change(target, "archive"); };
+    items.push({ label: moveToTrash, disabled: blocked, separator: true, run: archive });
+    return { items, current, open, ...(!held && { archive }) };
+  }
+
+  function bindRow(row: HTMLButtonElement, more: HTMLButtonElement, archive: HTMLButtonElement, pin: HTMLButtonElement, workspace: string) {
+    const item = row.parentElement!;
+    bindContextMenu(item, () => actionsFor(row.value, workspace, row), more);
+    row.onkeydown = event => {
+      if (event.key !== "F2" || event.isComposing || event.keyCode === 229 || event.repeat) return;
+      event.preventDefault();
+      requestRename(row, workspace);
+    };
+    archive.onclick = event => {
+      if (event.detail <= 1 && row.isConnected && !row.closest("[hidden]")) void quick(row.value, "archive", workspace);
+    };
+    pin.onclick = event => {
+      if (event.detail > 1 || !row.isConnected || row.closest("[hidden]")) return;
+      const entry = session.sessionsFor(workspace)?.items.get(row.value);
+      const recent = entry && "root_id" in entry && session.selectedTree !== row.value;
+      void quick(row.value, recent ? "toggle_pin" : pin.getAttribute("aria-pressed") === "true" ? "unpin" : "pin", workspace);
+    };
+  }
   restore.onclick = event => {
     const current = selectedTarget();
     if (event.detail <= 1 && current && session.root?.archived_at) void change(current, "restore");
@@ -567,18 +679,17 @@ function initSessionActions(session: ThreadSession, openTree: (id: string) => vo
       deletion.confirm(current, listedTitle(current));
     }
   };
-  copy.onclick = async event => {
-    if (!fromMenu(event)) return;
-    const { generation, selectedTree } = session;
+  async function copyTree(id: string) {
+    const { generation, connection } = session;
     try {
-      await navigator.clipboard.writeText(selectedTree);
+      await navigator.clipboard.writeText(id);
       flash(t("已复制树 ID。", "Tree ID copied."));
     } catch {
-      if (generation !== session.generation) return;
+      if (generation !== session.generation || connection !== session.connection) return;
       const box = element("dialog", "", "session-dialog session-copy");
-      box.setAttribute("aria-label", copy.textContent!);
+      box.setAttribute("aria-label", copyLabel);
       const value = element("input");
-      value.value = selectedTree;
+      value.value = id;
       value.readOnly = true;
       value.setAttribute("aria-label", t("树 ID", "Tree ID"));
       value.onfocus = () => value.select();
@@ -590,22 +701,26 @@ function initSessionActions(session: ThreadSession, openTree: (id: string) => vo
       box.showModal();
       value.select();
     }
-  };
-
-  rename.onclick = () => {
-    const current = begin();
-    if (current) edit(current);
-  };
+  }
   function edit(current: SessionTarget, row?: HTMLButtonElement) {
+    rename = titleEdit(current);
+    const prior = rename.read();
+    if (prior?.receipt) {
+      receipts.set(current.tree_id, { workspace: current.workspace,
+        result: { kind: "verify", message: prior.reason + " · " + prior.receipt.request_id } });
+      return update();
+    }
     target = current;
-    title.value = listedTitle(current);
+    title.value = prior?.raw.title ?? listedTitle(current);
     identity.textContent = t(`${current.workspace}\n树 ID ${current.tree_id} · 基准 #${current.base_head_seq}`,
       `${current.workspace}\nTree ID ${current.tree_id} · Base #${current.base_head_seq}`);
-    validate(true);
+    const error = validate(!prior);
+    if (prior && prior.base !== current.base_head_seq) {
+      show(hint, t("树头已改变，请对照当前标题后放弃旧稿，再重新输入。", "The head changed. Compare the title, discard the stale draft, then edit again.") + " " + listedTitle(current));
+    } else if (prior && !error) show(hint, prior.reason);
     if (row) {
       inline = row;
       row.parentElement!.append(dialog);
-      rename.disabled = pin.disabled = archive.disabled = true;
       dialog.show();
     } else dialog.showModal();
     title.select();
@@ -619,44 +734,83 @@ function initSessionActions(session: ThreadSession, openTree: (id: string) => vo
       update();
     }
   };
-  title.oninput = () => validate();
+  function titleEdit(current: SessionTarget) {
+    return openEdit<{ title: string }>({ workspace: current.workspace, scope: "project", kind: "rename", id: current.tree_id,
+      persistent: current.connection.negotiated.mode === "persistent", resource: "rename:" + current.tree_id,
+      location: [t("会话标题", "Conversation title"), current.workspace, current.tree_id].join(" · ") }, current.base_head_seq);
+  }
+  title.oninput = event => {
+    if (!target || !rename) return;
+    const value = title.value, confirmed = target;
+    const raw = { title: value };
+    const error = titleError(value);
+    if (!error && value === listedTitle(target) && !rename.read()?.receipt) rename.discard();
+    else rename.change(raw, sensitiveText(value) ? undefined : raw, {
+      reason: error, ...(!error && !(event as InputEvent)?.isComposing && { run: async (ctx: EditContext) => {
+        if (confirmed !== target || title.value !== value || ctx.base !== confirmed.base_head_seq) return ctx.fail(changed);
+        await renameTitle(ctx);
+      } }),
+    });
+    validate();
+    if (!error && rename?.read()) show(hint, rename.read()!.reason);
+  };
+  title.addEventListener("compositionend", event => title.oninput?.(event));
+  title.onblur = event => {
+    if (target && event.relatedTarget !== discardTitle && event.relatedTarget !== cancel) rename?.flush();
+  };
+  discardTitle.onclick = () => { if (rename?.discard()) { close(); update(); } };
   title.onkeydown = (event) => {
     if (event.key !== "Enter" || event.isComposing || event.keyCode === 229) return;
     event.preventDefault();
-    if (!event.repeat) save.click();
+    if (!event.repeat) rename?.flush();
   };
   cancel.onclick = () => { close(); update(); };
   dialog.oncancel = (event) => {
     event.preventDefault();
     close();
   };
-  save.onclick = async () => {
+  async function renameTitle(ctx: EditContext) {
     if (!dialog.open || !target || session.root?.archived_at || changes.has(target.tree_id) || !matches(target, session.managementTarget())) return;
     validate();
-    if (save.disabled) return;
+    if (titleError(title.value)) return;
     const confirmed = target;
     const { connection, generation, workspace, tree_id, base_head_seq } = confirmed;
     const params = { workspace, tree_id, base_head_seq, title: title.value };
     const owner: SessionWrite = { workspace, result: { kind: "pending", message: t("正在等待改名回执…", "Waiting for rename receipt…") } };
     receipts.set(tree_id, owner);
+    rename = undefined;
     close();
     update();
     try {
       await rename_root({
-        params, ack: connection.negotiated,
-        current: () => receipts.get(tree_id) === owner && matches(confirmed, session.managementTarget()),
+        params, ack: connection.negotiated, remember: ctx.remember,
+        current: () => ctx.current() && receipts.get(tree_id) === owner && matches(confirmed, session.managementTarget()),
       });
     } catch (error) {
       owner.result = failure(error);
+      const code = (error as BridgeError | null)?.code;
+      if (code === "run_unresolved" || !code || code === "storage_error" || code === "protocol_error") ctx.unknown(owner.result.message);
+      else ctx.fail(owner.result.message);
+      if (session.connection === connection && (code === "head_conflict" || code === "run_busy" || archiveError(code))) {
+        refresh(confirmed, true);
+      }
       update();
       return;
     }
+    const verified = await root_view({ params: { workspace, tree_id } }).catch(() => undefined);
+    if (!verified || verified.tree_id !== tree_id || BigInt(verified.head_seq) <= BigInt(base_head_seq)) {
+      owner.result = failure({ code: "run_unresolved" });
+      ctx.unknown(owner.result.message);
+      update();
+      return;
+    }
+    ctx.applied(verified.head_seq);
     owner.result = { kind: "saved", base: base_head_seq, message: t("会话已改名。", "Conversation renamed.") };
     update();
     if (session.connection.status === "connected"
       && session.connection.negotiated.instance_id === connection.negotiated.instance_id) {
       if (workspace !== session.workspace && session.root?.tree_id !== tree_id) {
-        void session.loadProjects();
+        refresh(confirmed);
       } else if (session.hasIndex || session.hasRecent) {
         // If the event arrived first, it already started the refresh for this view.
         if (generation !== session.generation || session.root?.head_seq === base_head_seq) session.refreshRoots();
@@ -689,6 +843,25 @@ function initSessionActions(session: ThreadSession, openTree: (id: string) => vo
     review = { target: current, state: "checking" };
     update();
     const { workspace, tree_id } = current;
+    const handle = titleEdit(current);
+    const prior = handle.read();
+    if (prior?.receipt) {
+      const key = prior.receipt;
+      handle.verify(async ctx => {
+        try {
+          const result = await editReceipt(key);
+          if (result?.error) ctx.fail(failure({ code: result.error }).message);
+          else if (result?.renamed) {
+            const view = await root_view({ params: { workspace, tree_id } });
+            if (view.tree_id === tree_id && BigInt(view.head_seq) > BigInt(prior.base)) ctx.applied(view.head_seq);
+          }
+        } finally {
+          if (review?.target === current) review.state = handle.read()?.receipt ? "failed" : "checked";
+          update();
+        }
+      });
+      return;
+    }
     void session.loadProjects();
     try {
       const [view] = await Promise.all([root_view({ params: { workspace, tree_id } }), session.loadSessions()]);
@@ -702,5 +875,16 @@ function initSessionActions(session: ThreadSession, openTree: (id: string) => vo
     }
     update();
   };
-  return Object.assign(update, { archived });
+  function addSharedContext(button: HTMLButtonElement) {
+    shared = button;
+  }
+  function updateBlockers() {
+    const blockers = deletion.updateBlockers();
+    for (const tree of changes.keys()) blockers.push({ location: tree,
+      reason: t("请等待会话操作回执或核实原请求后解锁。", "Wait for the conversation action or verify the original request before unlocking.") });
+    return blockers;
+  }
+  return Object.assign(update, { archived, addSharedContext, bindRow, workflowActions, updateBlockers,
+    focusLost() { if (!banner.hidden && !resolve.hidden) summary.focus({ preventScroll: true }); },
+    onWorkflowRefresh(callback: (target: RootViewParams) => void) { workflowRefresh = callback; } });
 }

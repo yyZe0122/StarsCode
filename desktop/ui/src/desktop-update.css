@@ -1,0 +1,49 @@
+#open-update { color: var(--accent); }
+
+#desktop-update {
+  width: min(32rem, 100vw - 2rem);
+  max-height: calc(100vh - 2rem);
+  padding: 1.125rem;
+  margin: auto;
+  overflow: auto;
+}
+#desktop-update[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+#desktop-update header { justify-content: space-between; }
+#desktop-update h2 { font-size: 1.125rem; }
+#desktop-update footer { flex-wrap: wrap; justify-content: flex-end; }
+#desktop-update footer:not(:has(> button:not([hidden]))) { display: none; }
+.update-details, #update-status {
+  min-height: 2.5rem;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  scrollbar-width: thin;
+}
+#update-versions { color: var(--accent); font-weight: 600; }
+#update-highlights { margin-block: 0.875rem; }
+#update-summary, #update-status, #update-problem { white-space: pre-wrap; unicode-bidi: plaintext; }
+#update-summary { margin-top: 0.25rem; }
+.update-checks { color: var(--muted); }
+#update-status {
+  flex: none;
+  max-height: 32vh;
+  padding: 0.625rem;
+  border-radius: var(--radius-card);
+  background: var(--tint);
+}
+#update-status.warning, #update-problem { color: var(--warn); background: var(--note); }
+#update-problem { padding: 0.625rem; }
+.operation-receipt {
+  display: grid;
+  gap: 0.375rem;
+  min-width: 0;
+  padding: 0.625rem;
+  overflow-wrap: anywhere;
+  background: var(--note);
+  color: var(--warn);
+}
+.operation-receipt p:empty { display: none; }
+.operation-receipt button { justify-self: start; white-space: normal; }

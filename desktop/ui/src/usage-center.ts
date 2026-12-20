@@ -15,7 +15,7 @@ export function createUsageCenter(session: ThreadSession, roles: ReturnType<type
   const list = element("div", "", "quota-list");
   const header = element("div", "", "overview-heading");
   header.append(element("h2", t("官方配额", "Official Quotas")),
-    action("refresh", t("重新读取实例", "Reload providers"), () => select(0, false, true), "quiet"));
+    action("refresh", t("刷新全部配额", "Refresh all quotas"), () => select(0, false, true), "quiet"));
   views[0].append(header, list);
   let index = 0;
   const positions = tabs.map(() => 0);
@@ -48,8 +48,10 @@ export function createUsageCenter(session: ThreadSession, roles: ReturnType<type
       tab.setAttribute("aria-selected", String(i === index));
     });
     if (focus) tabs[index].focus({ preventScroll: true });
-    const { connection, workspace } = session;
-    const valid = index === 1 ? () => connection === session.connection && workspace === session.workspace : session.selectionGuard();
+    const { connection, workspace, caughtUp } = session;
+    const selected = session.selectionGuard();
+    const valid = index === 1 ? () => connection === session.connection && workspace === session.workspace
+      : index === 0 ? () => selected() && caughtUp === session.caughtUp : selected;
     owner = valid;
     const current = () => owner === valid && valid() && !panel.hidden;
     if (index === 0) dispose = mountQuotas(session, list, current, { refresh }, snapshot);
@@ -80,14 +82,14 @@ export function createUsageCenter(session: ThreadSession, roles: ReturnType<type
     list.textContent = t("设置或会话已变化。请重新读取实例。", "Settings or session changed. Reload providers to check access.");
   }
 
-  // Clear before the provider editor can save, switch accounts or update
-  // installations. Closing Settings must never launch an automatic check.
+  // Re-read local access after leaving Settings. The shared inspection
+  // cache keeps a still-current quota from being fetched twice.
   const settings = document.getElementById("settings-panel")!;
   new MutationObserver(() => {
     if (settings.hasAttribute("open")) {
       snapshot();
       invalidate();
-    }
+    } else if (!panel.hidden && index === 0) select(0);
   }).observe(settings, { attributeFilter: ["open"] });
 
   tabs.forEach((tab, i) => {
@@ -111,7 +113,10 @@ export function createUsageCenter(session: ThreadSession, roles: ReturnType<type
       panel.scrollTop = 0;
     }
     if (!panel.hidden && owner && !owner()) {
-      if (index === 0) invalidate();
+      if (index === 0) {
+        if (settings.hasAttribute("open")) invalidate();
+        else select(0);
+      }
       else if (index === 1) select(index);
       else {
         owner = session.selectionGuard();

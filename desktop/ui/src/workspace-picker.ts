@@ -1,5 +1,6 @@
 import { pick_workspace, root_worktree_branches, root_worktree_create, root_worktree_clean } from "./bridge";
 import { t } from "./i18n";
+import { rememberOperation, unconfirmedWrite } from "./operation-receipts";
 import { cleanedWorktreeHint, type ThreadSession } from "./session";
 import { element } from "./turn";
 import type { BridgeError, RootWorktreeCreateParams } from "./types";
@@ -49,7 +50,8 @@ export function worktreeError(error: unknown) {
   switch (code) {
     case "worktree_cleaned": return cleanedWorktreeHint;
     case "worktree_busy": return t("此目录有任务运行或正在准备发轮。请稍后再试。", "A turn is starting or running here. Try again later.");
-    case "worktree_dirty": return t("目录中有未提交、未跟踪或被忽略的文件。请先在目录中检查并处理。", "Check the directory for uncommitted, untracked or ignored files before cleanup.");
+    case "worktree_dirty": return t("请先处理未提交改动和未被忽略的未跟踪文件。被忽略的文件不阻止清理，但可能随目录删除，需要保留请先移走。",
+      "Resolve uncommitted changes and untracked files that Git does not ignore. Ignored files do not block cleanup but may be deleted with the directory. Move any you want to keep first.");
     case "worktree_changed": return t("工作树与 Git 登记不一致。请检查目录和分支。", "The worktree no longer matches Git’s records. Check its directory and branch.");
     case "worktree_base_changed": return t("基准分支已变化，请关闭后重新选择。", "The base branch changed. Close this dialog and select it again.");
     case "worktree_no_branches": return t("请先在本地分支上创建提交。", "Create a commit on a local branch first.");
@@ -127,23 +129,32 @@ export async function openWorktreePicker(session: ThreadSession, open: (path: st
       branch.disabled = name.disabled = true;
       busy(true);
       status.textContent = t("正在创建工作树…", "Creating worktree…");
+      let created;
       try {
-        const created = await root_worktree_create({ params, ack, current });
-        if (!current()) return;
-        session.rememberProject(created.workspace, {
-          project_id: refs.project_id, project_root: refs.project_root, worktree_id: created.worktree_id,
-          branch: created.branch, worktree_state: "active", base_ref: params.base_ref, base_oid: params.base_oid,
-        });
-        dialog.close();
-        open(created.workspace);
-        void session.loadProjects();
+        created = await root_worktree_create({ params, ack, current });
       } catch (error) {
+        if (unconfirmedWrite(error)) rememberOperation(
+          [t("创建工作树", "Create worktree"), params.project_root, "root-" + params.worktree_id].join(" · "),
+          t("结果未确认。请核对 Git 登记、分支和新目录，勿重复创建。",
+            "Outcome unknown. Check the Git worktree registration, branch and new folder before creating another."),
+          (error as BridgeError)?.request_id,
+          { session, origin_instance: ack.instance_id,
+            target: { method: "root_worktree_create", worktree_id: params.worktree_id, project_root: params.project_root } });
         status.textContent = worktreeError(error);
         confirm.textContent = t("重试同一请求", "Retry this request");
+        return;
       } finally {
         busy(false);
         confirm.disabled = !current();
       }
+      if (!current()) return;
+      session.rememberProject(created.workspace, {
+        project_id: refs.project_id, project_root: refs.project_root, worktree_id: created.worktree_id,
+        branch: created.branch, worktree_state: "active", base_ref: params.base_ref, base_oid: params.base_oid,
+      });
+      dialog.close();
+      open(created.workspace);
+      void session.loadProjects();
     };
   } catch (error) {
     status.textContent = worktreeError(error);
@@ -160,7 +171,8 @@ export function confirmWorktreeCleanup(session: ThreadSession) {
   body.append(element("strong", project.branch), element("p", workspace), element("p", t(
     "请先保存编辑器中的文件。清理将移除上方目录，保留 Git 分支和会话历史。清理后只能查阅历史，不能续聊。",
     "Save open files first. Cleanup removes this directory and keeps the Git branch and chat history. Chats become read-only.")),
-    element("p", t("有活动任务、未提交改动、未跟踪或被忽略的文件时将拒绝清理。", "Active turns, uncommitted changes, untracked or ignored files block cleanup.")));
+    element("p", t("活动任务、未提交改动和未被忽略的未跟踪文件会阻止清理。被忽略的文件不阻止清理，但可能随目录删除，需要保留请先移走。",
+      "Active tasks, uncommitted changes and untracked files that Git does not ignore block cleanup. Ignored files may be deleted with the directory. Move any you want to keep first.")));
   dialog.showModal();
   confirm.onclick = async () => {
     if (!current() || confirm.disabled) return;
@@ -168,16 +180,23 @@ export function confirmWorktreeCleanup(session: ThreadSession) {
     status.textContent = t("正在核实并清理…", "Checking and cleaning up…");
     try {
       await root_worktree_clean({ ack: connection.negotiated, current, params: { worktree_id } });
-      if (current()) {
-        dialog.close();
-        session.markWorktreeCleaned();
-      }
     } catch (error) {
+      if (unconfirmedWrite(error)) rememberOperation(
+        [t("清理工作树", "Clean up worktree"), project.project_root, workspace, project.branch].filter(Boolean).join(" · "),
+        t("结果未确认。请核对 Git 登记和原目录是否已移除，勿重复清理。",
+          "Outcome unknown. Check whether the Git worktree registration and folder were removed. Do not repeat cleanup."),
+        (error as BridgeError)?.request_id,
+        { session, origin_instance: connection.negotiated.instance_id, target: { method: "root_worktree_clean", worktree_id } });
       status.textContent = worktreeError(error);
       if (current() && (error as BridgeError)?.code === "worktree_cleaned") session.markWorktreeCleaned();
+      return;
     } finally {
       busy(false);
       confirm.disabled = !current() || session.worktreeCleaned;
+    }
+    if (current()) {
+      dialog.close();
+      session.markWorktreeCleaned();
     }
   };
 }

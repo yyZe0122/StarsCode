@@ -1,7 +1,7 @@
 import { locale, t } from "./i18n";
 import { layers } from "./profiles";
 import type { ThreadSession } from "./session";
-import { starIcon } from "./star-icons";
+import { iconButton, iconReason, starIcon } from "./star-icons";
 import { element } from "./turn";
 import type { Capability, ProfileScope } from "./types";
 
@@ -14,7 +14,8 @@ export function available(session: ThreadSession, ...names: Capability[]) {
 
 export function action(name: Icon, label: string, click: () => void, style = "") {
   const button = element("button", "", style);
-  button.append(starIcon(name), element("span", label));
+  if (name === "refresh" && style === "quiet") iconButton(button, name, label);
+  else button.append(starIcon(name), element("span", label));
   button.onclick = event => { if (event.detail <= 1) click(); };
   return button;
 }
@@ -123,6 +124,7 @@ export function panelHome(session: ThreadSession, kind: "profile" | "workflow",
     notice.classList.toggle("loading", busy);
     refresh.ariaDisabled = String(roles && busy);
     refresh.disabled = session.connection.status !== "connected";
+    iconReason(refresh, refresh.disabled ? t("请重新连接", "Reconnect first") : roles && busy ? t("正在刷新…", "Refreshing…") : "");
     results.setAttribute("aria-busy", String(busy));
     const entry = document.querySelector<HTMLButtonElement>(roles ? "#manage-profiles" : "#manage-workflows")!;
     catalog.disabled = entry.disabled;

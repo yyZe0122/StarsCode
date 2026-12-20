@@ -86,22 +86,6 @@
   color: var(--accent);
   font-weight: 600;
 }
-.editor-footer {
-  display: flex;
-  flex: none;
-  align-items: center;
-  column-gap: 0.5rem;
-  margin-top: 0.25rem;
-}
-.shortcut {
-  padding-inline: 0.5rem;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 0.75rem;
-  color: var(--muted);
-}
 #draft {
   display: block;
   width: 100%;
@@ -125,8 +109,10 @@
 .actions, .model-choice { display: flex; align-items: center; gap: 0.4375rem; font-size: 0.875rem; }
 .actions { flex: none; }
 .model-choice .profile-trigger { white-space: nowrap; color: var(--accent); font-size: 0.8125rem; }
-.actions .image-pick, .actions .send {
+.send-group { display: flex; flex: none; align-items: center; gap: 0.375rem; }
+.actions .image-pick, .actions .send, .actions .stop {
   width: 2.125rem;
+  min-height: 0;
   height: 2.125rem;
   padding: 0;
   border-radius: 50%;
@@ -135,6 +121,9 @@
 .actions .image-pick svg { width: 1.125rem; height: 1.125rem; }
 .actions .send svg { width: 1.1875rem; height: 1.1875rem; stroke-width: 2.3; }
 .actions .send:disabled { opacity: 1; color: var(--muted); background: var(--hover); }
+.actions .stop svg { width: 1.25rem; height: 1.25rem; fill: currentColor; }
+.actions .stop.compact { width: 1.75rem; height: 1.75rem; }
+.actions .stop.compact svg { width: 1rem; height: 1rem; }
 .model-choice {
   flex: 1;
   justify-content: end;
@@ -169,26 +158,26 @@
   transform: rotate(45deg);
   color: var(--muted);
 }
-.actions .staged, .composer .access.staged, .actions:has(:popover-open) .model-trigger {
+.actions .staged, .actions:has(:popover-open) .model-trigger {
   color: var(--accent);
   background: var(--tint);
 }
-.composer .access {
-  margin: 0 0.375rem 0 auto;
+.model-choice .task-options-trigger {
+  position: relative;
+  width: 1.75rem;
+  height: 1.75rem;
+  min-height: 1.75rem;
   color: var(--muted);
-  padding: 0.25rem 0.375rem;
-  min-height: 1.625rem;
-  gap: 0.3125rem;
-  font-size: 0.75rem;
-  anchor-name: --turn-access;
+  padding: 0;
 }
-.composer .access svg { width: 0.875rem; height: 0.875rem; }
+.task-options-trigger.info-dot::after { background: var(--accent); box-shadow: 0 0 0 1px var(--editor); }
+.composer:has(.turn-settings:popover-open) .task-options-trigger, .task-options-trigger:enabled:hover { color: var(--accent); }
 .turn-settings {
   position: fixed;
-  inset: auto 0 3.25rem;
+  inset: 0;
   width: min(30rem, 100vw - 1.5rem);
-  max-height: min(35rem, 72vh);
-  margin: 0 auto;
+  max-height: calc(100vh - 2rem);
+  margin: auto;
   overflow: auto;
   padding: 1rem;
   border: 1px solid var(--line);
@@ -204,13 +193,6 @@
     position-anchor: --notice-summary;
     bottom: min(anchor(top) + 0.375rem, 55vh);
   }
-  .turn-settings {
-    left: auto;
-    right: clamp(0.75rem, anchor(right), 100vw - min(32rem, 100cqi) - 0.75rem);
-    margin: 0;
-    position-anchor: --turn-access;
-    bottom: min(anchor(top) + 0.375rem, 24vh);
-  }
   .actions .model-picker {
     position-anchor: --model-choice;
     margin: 0;
@@ -219,7 +201,7 @@
     bottom: min(anchor(top) + 0.5rem, 28vh);
   }
 }
-#thread[hidden] + #compose-stage :is(.model-picker, .turn-settings) {
+#thread[hidden] + #compose-stage .model-picker {
   inset: 0;
   margin: auto;
   height: fit-content;
@@ -227,6 +209,12 @@
 }
 .turn-settings > * + * { margin-top: 0.625rem; }
 .turn-settings .line:first-child { justify-content: space-between; }
+.turn-settings > .line:first-child {
+  position: sticky;
+  top: -1rem;
+  z-index: 1;
+  background: var(--surface);
+}
 .turn-settings button { color: var(--accent); font-size: 0.8125rem; }
 .turn-settings .role-actions { gap: 0.25rem; }
 .turn-settings .choices {
@@ -278,9 +266,36 @@
   #turn-notices { margin-bottom: 0.25rem; }
 }
 .editor:has(.image-file) #draft { min-height: 1.75rem; }
+/* Wait for the answer controls. Shrinking on the short loading placeholder
+   can clamp the transcript's scroll position before the question arrives. */
+#thread:not([hidden]):has(> #pending-view:not([hidden]) .question:not([hidden]) > .interaction-actions:not([hidden])) + #compose-stage:not([inert]) .editor.idle-guidance {
+  flex-direction: row;
+  align-items: center;
+  padding-block: 0.25rem;
+  & .steer-strip { margin-block: 0; max-width: 45%; flex-wrap: nowrap; }
+  & .steer-hint {
+    /* The single row has no room for a tooltip below the mode label. */
+    position: fixed;
+    inset: auto auto 4.5rem;
+    width: max-content;
+    max-width: min(26rem, 100cqw);
+    pointer-events: none;
+  }
+  & #draft {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    height: 2rem;
+    margin-bottom: 0;
+    padding-block: 0.25rem;
+    line-height: 1.5rem;
+    white-space: nowrap;
+    overflow: hidden;
+  }
+}
 @container (max-width: 36rem) {
   .editor .actions, .editor .model-choice { gap: 0.25rem; }
-  .editor .actions > .quiet:not(.image-pick), .editor .model-choice .quiet { padding-inline: 0.3125rem; }
+  .editor .model-choice .quiet { padding-inline: 0.3125rem; }
   .editor .actions .model-trigger { flex: 1; }
 }
 @container (max-width: 30rem) {
@@ -290,25 +305,23 @@
 @container (max-width: 23rem) {
   .editor .actions { flex-wrap: wrap; }
   .editor .model-choice { flex-basis: 60%; }
-  .editor .actions .send { margin-left: auto; }
 }
 
 .composer { overflow-y: auto; scrollbar-width: thin; }
 .composer .editor { flex: none; }
 .composer > .feedback, .task-options .feedback { color: var(--warn); }
 .task-options {
-  width: min(31rem, 100vw - 2rem);
-  max-height: calc(100vh - 2rem);
-  padding: 1rem;
-  overflow: auto;
-  background: var(--surface);
-  color: inherit;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-overlay);
-  box-shadow: var(--shadow-overlay);
-  font-size: 0.875rem;
+  min-width: 0;
+  margin-inline: 0;
+  padding: var(--field-gap) 0 0;
+  border: 0;
+  border-top: 1px solid var(--line);
 }
-.task-options > * + * { margin-top: 0.625rem; }
+.turn-settings .task-options .line { justify-content: start; gap: 0.25rem; }
+.task-options .line:not(:has(button:not([hidden]))) { display: none; }
+.task-options > * + * { margin-top: var(--field-gap); }
+.task-options > label + button { float: right; margin-top: 0; min-height: 1.5rem; }
+.task-options .hint { font-size: var(--text-meta); }
 .task-options label { display: block; font-weight: 600; }
 .task-options :is(textarea, input) {
   display: block;
@@ -323,7 +336,7 @@
   color: inherit;
   resize: vertical;
 }
-.task-options button, .editor .model-choice .staged { color: var(--accent); }
+.editor .model-choice .staged { color: var(--accent); }
 .task-options ul { padding-inline-start: 1.25rem; overflow-wrap: anywhere; }
 .recovery-actions {
   display: flex;
@@ -342,11 +355,10 @@
 .recovery-actions .line { flex-wrap: wrap; }
 .recovery-actions button { max-width: 100%; overflow-wrap: anywhere; color: var(--accent); }
 .editor .model-choice .quiet:not(.model-trigger, .profile-model) { flex: none; }
-.editor .steer-toggle { flex: none; font-size: 0.8125rem; }
 @container (max-width: 35rem) {
   .editor .actions { flex-wrap: wrap; gap: 0.25rem; }
   .editor .model-choice { flex: 1 1 15rem; flex-wrap: wrap; }
   .editor .model-choice .model-trigger { min-width: 5rem; }
   .editor .model-trigger .model-level { display: none; }
-  .editor .actions .send { margin-left: auto; }
+  .editor .send-group { margin-left: auto; }
 }

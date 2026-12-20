@@ -2,6 +2,7 @@ import { supportsMethod } from "./protocol-helpers";
 import { t, locale } from "./i18n";
 import { failureSlot } from "./failure";
 import { model_metadata_refresh, official_cli_check } from "./bridge";
+import { programCheckScope, programVerification, reselectProgram } from "./cli-verification";
 import { officialProducts } from "./model-presets";
 import { element } from "./turn";
 import type {
@@ -92,17 +93,10 @@ function cacheResult(report: ModelMetadataRefreshReport) {
 export function versionResult(report: OfficialCLICheckReport) {
   const { product, local, verified_version, compatibility, upstream, update_available } = report;
   const products = { ...officialProducts, acp: "ACP", "": t("不支持此实例", "Unsupported instance") };
-  const states = {
-    missing: t("未找到程序", "Program not found"), unsafe: t("程序位置未通过安全检查", "Program location failed a safety check"),
-    unknown: t("无法确认", "Unknown"), unsupported: t("不支持", "Unsupported"),
-  };
-  const hashes = {
-    match: t("原生程序校验通过", "Native executable verified"), mismatch: t("未通过校验", "Verification failed"),
-    unsupported_platform: t("不支持当前平台", "Unsupported platform"), unknown: t("无法确认", "Unknown"), not_applicable: t("不适用", "Not applicable"),
-  };
+  const metadata = local.state === "detected" && local.sha256 === "not_applicable";
   const compatibilityText = {
-    verified: t("与已验证版本一致", "Matches the verified version"),
-    unverified: t("与已验证版本不同，兼容性未经验证", "Different version. Compatibility unverified."),
+    verified: t("通过版本检查", "Version check passed"),
+    unverified: t("包版本与基准不同，兼容性未核实", "Package version differs from the baseline. Compatibility unverified."),
     unknown: t("无法确认", "Unknown"),
   };
   const releases = { not_checked: t("未查询", "Not queried"), unsupported: t("不支持", "Unsupported"), unknown: t("查询失败", "Query failed") };
@@ -112,30 +106,24 @@ export function versionResult(report: OfficialCLICheckReport) {
   }
   row(t("最近回执", "Last result"), localTime(report.checked_at));
   row(t("产品", "Product"), products[product]);
-  if (local.sha256 === "mismatch") {
-    row(t("程序", "Program"), t("已找到，但文件与已验证的版本不匹配。请核对版本和原生程序路径。",
-      "Found a file that doesn’t match the verified version. Check the version and native executable path."));
-  } else if (local.state === "missing" && product === "codex") {
-    row(t("程序", "Program"), t("找不到 codex.exe。使用 npm 安装时，请指定原生 codex.exe 的完整路径，不能选 .cmd 或 .ps1 启动脚本。",
-      "Couldn’t find codex.exe. For npm installs, specify the full path to the native codex.exe instead of a .cmd or .ps1 launcher."));
-  } else if (local.state === "missing" && product === "antigravity") {
-    row(t("程序", "Program"), t("找不到 agy。请检查 Antigravity CLI 的安装和路径。仅安装桌面应用无法启动 CLI 对话。",
-      "Couldn’t find agy. Check the Antigravity CLI installation and path. The desktop app alone can’t start CLI conversations."));
-  } else {
-    row(t("本机版本", "Local version"), local.state === "detected" ? local.version : states[local.state]);
+  if (local.state === "detected") {
+    row(metadata ? t("包声明版本（仅供参考）", "Package version (reference only)") : t("本机版本", "Local version"), local.version);
   }
-  if (verified_version) row(t("登录状态", "Sign-in status"), t("未验证。本次仅检查程序，不访问账号。",
-    "Unverified. This check only inspects the program and doesn’t access your account."));
-  row(t("程序校验", "Program verification"), hashes[local.sha256]);
-  row(t("StarsCode 已验证", "Verified by StarsCode"), verified_version || t("无", "None"));
+  row(t("程序校验", "Program verification"), programVerification(local, product));
+  if (verified_version && local.sha256 !== "match") {
+    row(t("版本基准（仅供参考）", "Version baseline (reference only)"), verified_version);
+    if (local.state !== "unsupported") row(t("重新选择", "Reselect"), reselectProgram);
+  }
+  if (verified_version) row(t("检查范围", "Scope"), programCheckScope);
   row(t("兼容性", "Compatibility"), compatibilityText[compatibility]);
   const release = upstream.state === "available" ? upstream.version : releases[upstream.state];
   const unknown429 = report.failure?.category === "unclassified" && report.failure.code === "http_unknown" && report.failure.http_status === 429;
   const reason = upstream.reason && !(unknown429 && upstream.reason === "rate_limited") && messages.get(upstream.reason);
   row(t("上游版本", "Upstream version"), reason ? release + " · " + reason : release);
   if (upstream.checked_at !== null) row(t("查询时间", "Checked at"), localTime(upstream.checked_at));
-  row(t("版本比较", "Comparison"), update_available === null ? t("无法比较", "Can’t compare")
-    : update_available ? t("上游版本较新", "Newer version available") : t("上游版本不高于本机", "Local version is the same or newer"));
+  row(metadata ? t("与包声明版本比较", "Compared with package version") : t("版本比较", "Comparison"),
+    update_available === null ? t("无法比较", "Can’t compare")
+    : update_available ? t("上游版本较新", "Newer version available") : t("上游版本相同或更旧", "Upstream version is the same or older"));
   return list;
 }
 
@@ -154,8 +142,8 @@ function createPanel({ ack, current }: Options, target?: Target): Panel {
   const heading = element("h3", target ? t("官方 CLI 版本 · ", "Official CLI version · ") : t("公共模型限额", "Public model limits"));
   if (target) heading.append(element("bdi", target.provider_id));
   const hint = target
-    ? t("本机检查只读安装信息，不启动程序或验证登录。联网时匿名查询 GitHub（Codex、Kimi Code、Antigravity CLI）或 npm（Claude Code）的正式版，不会安装或升级。",
-      "Local checks read installation details without starting the program or verifying sign-in. Online checks anonymously query stable releases on GitHub (Codex, Kimi Code, Antigravity CLI) or npm (Claude Code). Nothing is installed or updated.")
+    ? t("Windows 上可能在隔离目录中运行已验签 CLI 的 --version，不验证登录。联网时匿名查询 GitHub（Codex、Kimi Code、Antigravity CLI）或 npm（Claude Code）的正式版，不会安装或升级。",
+      "On Windows a signature-checked CLI may run --version in an isolated directory. Sign-in is not checked. Online checks anonymously query stable releases on GitHub (Codex, Kimi Code, Antigravity CLI) or npm (Claude Code). Nothing is installed or updated.")
     : t("匿名读取 models.dev/models.json，刷新上下文和输出上限缓存。不发送实例凭据，不改变当前快照。",
       "Fetch models.dev/models.json anonymously to refresh cached context and output limits. No instance credentials are sent. The current snapshot stays unchanged.");
   const actions = element("div", "", "line");
@@ -241,7 +229,8 @@ function createPanel({ ack, current }: Options, target?: Target): Panel {
       }
       status.classList.add("warning");
       problem.show(failure?.failure);
-      const message = unresolved ? unconfirmed : name + " · " + (messages.get(code) ?? t("未能取得检查结果。", "Couldn’t get the check results."));
+      const message = unresolved ? unconfirmed : target && failure?.failure?.code === "version_mismatch" ? reselectProgram
+        : name + " · " + (messages.get(code) ?? t("未能取得检查结果。", "Couldn’t get the check results."));
       status.textContent = message + (request ? t("\n本机请求 ID  ", "\nLocal request ID  ") + request : "")
         + (result.childElementCount ? t("\n以下为上一次的检查结果。", "\nPrevious results are shown below.") : "");
     } finally {

@@ -7,14 +7,17 @@ import type { ProfileDraft } from "./profile-editor";
 import { openProfileManagement, type ProfileAction } from "./profile-management";
 import { existingPreset, kindNames, limits, presets } from "./profile-presets";
 import { profileErrorCodes, profileModelLabels, usesProfileCandidates } from "./profile-types";
-import { label, select } from "./provider-editor";
+import { select } from "./provider-editor";
 import type { ThreadSession } from "./session";
 import { element, modelHint } from "./turn";
 import type {
   BridgeError, Capability, ConnectionState, ProfileKind, ProfileMode, ProfilePermission, ProfilePreflightResult, ProfileRef,
   ProfileScope, ProfileSummary, ProfilesListParams, ProfilesListResult, ProfileV1,
 } from "./types";
-import { workflowPresets } from "./workflow-presets";
+import { presetLockKey, workflowPresets } from "./workflow-presets";
+import type { createWorkflowStart } from "./workflow-start";
+import { ownsResource } from "./workflow-workspace";
+import { createStarsDirectory, type RowView } from "./stars-directory";
 import "./profiles.css";
 
 export const layers = { global: t("全局", "Global"), workspace: t("工作区", "Workspace"), project: t("项目", "Project") };
@@ -115,9 +118,9 @@ export type WatchProfile = (workspace: string) => WatchedProfile | undefined;
 
 // Bind one page or choice to its owner. The caller retires active on changes
 // to its selection, draft or dialog, including a switch away and back.
-export function createProfileReader(session: ThreadSession, active: () => boolean, watched?: WatchedProfile) {
-  const { connection, workspace, generation } = session;
-  const current = () => active() && session.connection === connection && session.workspace === workspace
+export function createProfileReader(session: ThreadSession, active: () => boolean, watched?: WatchedProfile, workspace = session.workspace) {
+  const { connection, workspace: origin, generation } = session;
+  const current = () => active() && session.connection === connection && session.workspace === origin
     && supports(connection, "profiles");
   const canPreflight = () => current() && !!workspace && supports(connection, "profiles");
 
@@ -380,49 +383,23 @@ function byId<T extends HTMLElement = HTMLElement>(id: string) {
 }
 
 type QuickRole = (kind: ProfileKind, scope: ProfileScope, trigger: HTMLButtonElement, ref?: ProfileRef,
-  saved?: (ref: ProfileRef) => void) => void;
+  saved?: (ref: ProfileRef) => void, node?: { copy: boolean; current(): boolean }) => void;
 const quickEditors = new WeakMap<ThreadSession, QuickRole>();
 
 export function editRole(session: ThreadSession, ...args: Parameters<QuickRole>) {
   quickEditors.get(session)!(...args);
 }
 
-export function createProfiles(session: ThreadSession, watchProfile: WatchProfile) {
+export function createProfiles(session: ThreadSession, watchProfile: WatchProfile,
+  direct: ReturnType<typeof createWorkflowStart>["direct"], roleUsage: () => void) {
   const entry = byId<HTMLButtonElement>("manage-profiles");
-  const panel = byId<HTMLElement>("profiles-panel");
-  const close = byId<HTMLButtonElement>("show-runs");
-  const path = byId("profiles-workspace");
-  const scopes = panel.querySelectorAll<HTMLInputElement>("input[name=profile-scope]");
-  const page = byId("profiles-page");
-  const list = byId("profiles-list");
+  const panel = byId("profiles-panel");
   const detail = byId("profile-detail");
-  const refreshButton = byId<HTMLButtonElement>("profiles-refresh");
-  const directory = panel.querySelector<HTMLElement>(".profiles-layout")!;
-  const library = element("section", "", "profile-library");
-  library.id = "profile-library";
-  library.hidden = true;
-  library.tabIndex = -1;
-  const browse = element("button", t("预设库", "Presets"));
-  browse.setAttribute("aria-controls", library.id);
-  panel.querySelector("header")!.append(browse);
-  directory.after(library);
+  const library = byId("profile-library");
   const kinds = ["star", "planet"] as const;
-  const create = element("div", "", "line profile-create");
-  create.append(...kinds.map(createButton));
-  const origin = select({ "": t("全部", "All"), unmarked, ...Object.fromEntries(workflowPresets.map(p => [p.key, p.name])) });
-  const filter = label(originLabel, origin);
-  filter.className = "profile-origin";
-  origin.onchange = refresh;
-  const kind = select({ "": t("全部", "All"), star: t("恒星", "Stars"), planet: t("行星", "Planets"), archived: t("已归档", "Archived") });
-  kind.setAttribute("aria-label", t("筛选角色", "Filter roles"));
-  kind.onchange = () => {
-    if (kind.value === "archived" && !scope) {
-      scope = workspace ? "workspace" : "global";
-      scopes.forEach(input => { input.checked = input.value === scope; });
-    }
-    refresh();
-  };
-  refreshButton.after(kind, filter, create);
+  const origin = select({ "": t("全部来源", "All origins"), unmarked, ...Object.fromEntries(workflowPresets.map(p => [p.key, p.name])) });
+  origin.setAttribute("aria-label", originLabel);
+  origin.title = originLabel;
   const notice = element("div", "", "line profile-notice");
   const message = element("p");
   message.setAttribute("role", "status");
@@ -430,19 +407,42 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
   const resume = element("button", t("查看操作", "View action"));
   notice.append(message, resume);
   notice.hidden = resume.hidden = true;
-  panel.querySelector("header")!.after(notice);
-  const prev = byId<HTMLButtonElement>("profiles-prev");
-  const next = byId<HTMLButtonElement>("profiles-next");
-  const cursors: (string | undefined)[] = [undefined];
-  let index = 0;
-  let scope: ProfileScope | undefined;
+  panel.prepend(notice);
   let connection: ConnectionState | undefined;
   let workspace = "";
-  let pageEpoch = 0;
   let epoch = 0;
-  let inspected: ProfileSummary | undefined;
-  let selected: (ProfileDetail & { workspace: string; current: () => boolean }) | undefined;
+  let selected: (ProfileDetail & { current: () => boolean }) | undefined;
   let management: ReturnType<typeof openProfileManagement> | undefined;
+  let libraryScope: ProfileScope = "global";
+  const canManage = () => connection === session.connection && workspace === session.workspace && supportsManagement(session.connection);
+  const directory = createStarsDirectory<ProfileSummary>(session, {
+    kind: "profiles", panel, direct, filter: origin, canWrite: canManage, busy: () => !!management, switchTo,
+    async page(scope, after, current) {
+      const reader = createProfileReader(session, current, watchProfile(workspace));
+      const page = await reader.list(scope, after);
+      if (page.truncated !== !!page.next_after_id) throw { code: "protocol_error" };
+      for (const row of page.profiles) {
+        if (!row.kind && row.state === "active") row.kind = (await reader.get(row, scope)).profile.kind;
+      }
+      return { rows: page.profiles, next: page.next_after_id };
+    },
+    open: (row, button, mode) => switchTo(() => void inspect(row, button, mode)),
+    menu(scope, trigger) {
+      const disabled = canManage() ? "" : t("需要角色管理权限。", "Role management access required.");
+      return [
+        ...kinds.map(kind => ({ label: newTitle(kind), disabled,
+          run: () => switchTo(() => manage("create", trigger, undefined, { kind }, scope)) })),
+        { label: t("内置角色预设", "Built-in role presets"), run: () => switchTo(() => void loadLibrary(scope)) },
+      ];
+    },
+    changed(row, receipt) {
+      const watched = watchProfile(workspace);
+      if (watched?.ref.profile_id === row.profile_id && (!receipt || receipt.scope === watched.ref.scope
+          || receipt.state === "active" && priority[receipt.scope] > priority[watched.ref.scope])) watched.invalidate();
+      if (!library.hidden) void loadLibrary(libraryScope);
+    },
+    clear,
+  });
 
   function updateEntry() {
     const read = supports(session.connection, "profiles");
@@ -456,22 +456,6 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
       : workspace && supports(session.connection, "profiles") ? t("可查看和预检。", "View and run preflight.") : t("仅可查看。", "View only.");
   }
 
-  function canManage() {
-    return scope !== undefined && (scope === "global" || !!workspace)
-      && supportsManagement(session.connection);
-  }
-
-  function controls() {
-    create.hidden = !canManage();
-    browse.disabled = !!management;
-    create.querySelectorAll("button").forEach(button => { button.disabled = !!management; });
-    library.querySelectorAll("button").forEach(button => { button.disabled = !!management; });
-    detail.querySelectorAll<HTMLButtonElement>(".profile-actions button").forEach(button => {
-      button.hidden = !supportsManagement(session.connection);
-      button.disabled = !!management;
-    });
-  }
-
   function announce(text: string, pending = false) {
     message.textContent = text;
     notice.hidden = !text;
@@ -479,45 +463,51 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
     notice.classList.toggle("pending", pending);
   }
 
-  // Reload the physical directory and independently resolve this ID in the
-  // effective view. The new winner is informational, never a selection.
-  async function refreshed(id: string, summary: string) {
-    if (inspected && inspected.profile_id !== id) void load(index, id);
-    else refresh();
-    announce(summary);
-    if (!workspace || !supports(session.connection, "profiles")) return;
-    const token = pageEpoch;
-    const current = () => !panel.hidden && token === pageEpoch && !management && !notice.hidden;
-    const reader = createProfileReader(session, current, watchProfile(workspace));
-    try {
-      const { ref } = await reader.effective(id);
-      if (reader.current()) announce((locale === "zh-CN"
-        ? `${summary} 当前生效版本来自${layers[ref.scope]}层 · ${ref.revision.slice(0, 12)}。`
-        : `${summary} Effective version · ${layers[ref.scope]} · ${ref.revision.slice(0, 12)}.`));
-    } catch (error) {
-      if (reader.current()) announce(summary + ((error as BridgeError)?.code === "not_found"
-        ? t(" 当前没有同 ID 的有效模板。", " No template with this ID is currently in effect.") : t(" 有效版本读取失败，请刷新有效列表。", " Could not load the effective version. Refresh the Effective list.")));
-    }
+  function clear() {
+    ++epoch;
+    selected = undefined;
+    directory.select();
+    detail.hidden = false;
+    library.hidden = true;
+    library.replaceChildren();
+    detail.replaceChildren(element("h3", t("选择恒星或行星", "Choose a star or planet")),
+      element("p", workspace ? t("从左侧选择角色，或在「新建」中使用内置角色预设。", "Select a role or choose a built-in preset under New.")
+        : t("未打开项目，可在此管理全局角色。", "No project open. Manage global roles here."), "profile-hint"));
+    const usage = element("button", t("角色用量", "Role usage"), "quiet");
+    usage.onclick = roleUsage;
+    detail.append(usage);
   }
 
-  function manage(action: ProfileAction, trigger: HTMLButtonElement, item?: typeof selected, draft?: ProfileDraft) {
-    if (management || panel.hidden || !scope || !canManage() || connection?.status !== "connected"
-      || connection !== session.connection || workspace !== session.workspace) return;
+  function switchTo(next: () => void) {
+    if (panel.hidden || directory.busy) return;
+    if (!management) return next();
+    const original = workspace;
+    const owner = connection;
+    management.leave(() => {
+      if (original === workspace && owner === connection && !management) next();
+    });
+  }
+
+  function manage(action: ProfileAction, trigger: HTMLButtonElement, item?: typeof selected, draft?: ProfileDraft,
+    scope: ProfileScope = item?.ref.scope ?? "global") {
+    if (management || directory.busy || panel.hidden || !canManage() || connection?.status !== "connected") return;
     if (action !== "create" && (!item || item !== selected || !item.current() || item.ref.scope !== scope
-      || item.profile.profile_id !== item.ref.profile_id)) return;
+        || item.profile.profile_id !== item.ref.profile_id)) return;
+    if (item && direct.locks.has(presetLockKey(workspace, scope, "profile", item.ref.profile_id))) {
+      return announce(t("请先核实角色写入回执。", "Verify the pending role write first."));
+    }
     const token = epoch;
     const owner = connection;
-    const layer = scope;
     const target = workspace;
     const original = item && profileRef(item.ref);
     const watched = watchProfile(target);
-    const sameDirectory = () => !panel.hidden && layer === scope && owner === connection && owner === session.connection
-      && target === workspace && target === session.workspace && canManage();
+    const sameDirectory = () => !panel.hidden && owner === connection && target === workspace && canManage();
     const current = () => sameDirectory() && token === epoch
       && (!item || (item === selected && item.current() && sameProfile(item.ref, original!)));
     announce("");
     management = openProfileManagement({
       panel, session, action, scope, workspace, ack: owner.negotiated, item, current, sameDirectory,
+      pending: id => direct.locks.has(presetLockKey(target, scope, "profile", id)),
       draft: draft ?? { kind: item!.profile.kind },
       describe: profileDescription, problem: profileProblem,
       suspend(text, focus) {
@@ -526,7 +516,6 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
         if (focus) resume.focus();
       },
       onWritten(receipt) {
-        // The draft can outlive the panel that initiated this write.
         if (!watched || receipt.profile_id !== watched.ref.profile_id) return;
         const ref = watched.ref;
         const replaced = receipt.scope === ref.scope && (receipt.state !== "active" || receipt.revision !== ref.revision);
@@ -534,57 +523,50 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
         if (replaced || shadowed) watched.invalidate();
       },
       finish(reload, focus, result) {
-        const returnFocus = focus || notice.contains(document.activeElement);
         management = undefined;
         updateEntry();
-        controls();
         announce("");
         if (panel.hidden) return;
-        if (result && sameDirectory()) void refreshed(result.profile_id, result.summary);
-        else if (current()) {
-          if (reload) refresh();
-          else return trigger.focus();
+        if (result && sameDirectory()) announce(result.summary);
+        if (reload && ownsResource(target, scope, workspace) && session.allows("profile_get")) {
+          void directory.reload(directory.active);
+          if (!library.hidden) void loadLibrary(libraryScope);
         }
-        if (returnFocus) (library.hidden ? refreshButton.disabled ? close : refreshButton : browse).focus();
+        if (focus) (trigger.isConnected ? trigger : directory.search).focus({ preventScroll: true });
       },
     });
-    controls();
   }
 
-  function createButton(kind: ProfileKind) {
-    const button = element("button", kind === "star" ? t("新建恒星", "New star") : t("新建行星", "New planet"), "quiet");
+  function newTitle(kind: ProfileKind) {
+    return kind === "star" ? t("新建恒星", "New star") : t("新建行星", "New planet");
+  }
+  function createButton(kind: ProfileKind, scope: ProfileScope) {
+    const button = element("button", newTitle(kind), "quiet");
     button.onclick = event => {
-      if (event.detail <= 1 && button.isConnected) manage("create", button, undefined, { kind });
+      if (event.detail <= 1 && button.isConnected) manage("create", button, undefined, { kind }, scope);
     };
     return button;
   }
 
-  function showLibrary(open: boolean) {
-    library.hidden = !open;
-    directory.hidden = open;
-    browse.textContent = open ? t("返回目录", "Back to catalog") : t("预设库", "Presets");
-    browse.setAttribute("aria-expanded", String(open));
-    if (!open) library.replaceChildren();
-    else {
-      list.replaceChildren();
-      detail.replaceChildren();
-    }
-  }
-
-  async function loadLibrary() {
-    const token = ++pageEpoch;
-    resetSelection();
-    if (!management) announce("");
-    const current = () => !panel.hidden && !library.hidden && pageEpoch === token;
+  async function loadLibrary(scope: ProfileScope) {
+    const token = ++epoch;
+    selected = undefined;
+    directory.select();
+    libraryScope = scope;
+    library.hidden = false;
+    detail.hidden = true;
+    const current = () => !panel.hidden && !library.hidden && epoch === token;
     const reader = createProfileReader(session, current, watchProfile(workspace));
     const heading = element("div", "", "line");
     const title = element("h3", t("预设库", "Presets"));
     const reload = element("button", t("刷新", "Refresh"), "quiet");
-    reload.onclick = () => { library.focus(); refresh(); };
-    heading.append(title, reload);
-    const hint = element("p", !scope
-      ? t("选择全局、工作区或项目后可新建。有效列表只显示生效版本。", "Choose Global, Workspace or Project to create a role. Effective shows active versions only.")
-      : !canManage() ? t("当前连接只能浏览。", "This connection is read-only.")
+    reload.onclick = () => void loadLibrary(scope);
+    const layer = select(workspace ? layers : { global: layers.global });
+    layer.setAttribute("aria-label", t("保存范围", "Save in"));
+    layer.value = scope;
+    layer.onchange = () => void loadLibrary(layer.value as ProfileScope);
+    heading.append(title, layer, reload);
+    const hint = element("p", !canManage() ? t("当前连接只能浏览。", "This connection is read-only.")
       : scope === "project" ? t("项目角色可随 Git 分享，仅供手选或群星使用。", "Project roles can be shared via Git and used manually or in workflows.")
       : t("同名项打开原配置，停用后可恢复。", "Matching roles open their saved settings and can be restored after disabling."), "profile-hint");
     hint.prepend(t("预设默认关闭，自动分配模型。", "Presets start disabled with automatic models. "));
@@ -599,7 +581,7 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
         const section = element("section");
         const heading = element("div", "", "line");
         heading.append(element("h4", kindNames[kind]));
-        if (canManage()) heading.append(createButton(kind));
+        if (canManage()) heading.append(createButton(kind, scope));
         const grid = element("div", "", "profile-preset-grid");
         for (const preset of presets.filter(p => p.kind === kind)) {
           const row = existingPreset(preset, rows);
@@ -611,15 +593,14 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
             action.textContent = t("查看已有配置", "View saved role");
             action.onclick = event => {
               if (event.detail > 1 || !reader.current() || management) return;
-              showLibrary(false);
-              begin(row, false);
+              void inspect(row, action, "select");
             };
           } else {
             card.append(element("strong", preset.name), element("span", preset.prompt),
               element("span", preset.role + " · " + (preset.permissions.length ? limits(preset.permissions) : t("只读", "Read-only"))));
             action.textContent = t("启用预设…", "Enable preset…");
             action.onclick = event => {
-              if (event.detail <= 1 && current()) manage("create", action, undefined, { kind, preset });
+              if (event.detail <= 1 && current()) manage("create", action, undefined, { kind, preset }, scope);
             };
           }
           if (row || canManage()) card.append(action);
@@ -628,7 +609,7 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
         section.append(heading, grid);
         groups.append(section);
       }
-      controls();
+
     }
     if (!reader.current()) {
       status.textContent = canManage() ? t("无法读取已有角色。仅可按新 ID 创建，冲突时不会覆盖。", "Saved roles are not readable. Only unused IDs can be created. Conflicts never overwrite a file.") : entry.title;
@@ -643,6 +624,7 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
       do {
         const result = await reader.list(scope, after);
         if (!reader.current()) return;
+        if (result.truncated && compareBusinessIds(result.next_after_id, after ?? "") <= 0) throw { code: "protocol_error" };
         rows.push(...result.profiles);
         after = result.next_after_id;
       } while (after);
@@ -655,249 +637,75 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
       }
     }
   }
-  browse.onclick = () => {
-    if (management) return;
-    showLibrary(library.hidden);
-    refresh();
-    if (!library.hidden) library.focus();
-  };
   resume.onclick = () => management?.resume();
 
-  function actions(item: NonNullable<typeof selected>, row: ProfileSummary) {
-    const bar = element("div", "", "line profile-actions");
-    if (!scope && supportsManagement(session.connection)) {
-      const edit = element("button", t("编辑来源版本", "Edit source version"));
-      edit.disabled = !!management;
-      edit.onclick = () => {
-        if (management || item !== selected || !item.current() || !supportsManagement(session.connection)) return;
-        // Re-read this exact physical revision before opening the existing editor.
-        begin(row);
-      };
-      const layer = layers[item.ref.scope];
-      bar.append(edit, element("span", t(`将编辑「${layer}」层的来源版本，同名角色仍按作用域优先级生效。`,
-        `Edits the source in “${layer}”. Scope precedence still applies to roles with the same ID.`), "profile-hint"));
-      return bar;
-    }
-    if (!canManage()) return bar;
-    function add(action: ProfileAction, text: string) {
-      const button = element("button", text, action === "delete" ? "danger-outline" : "");
-      button.disabled = !!management;
-      button.onclick = () => manage(action, button, item);
-      bar.append(button);
-    }
-    add("save", t("编辑", "Edit"));
-    if (item.profile.state === "active") add("archive", t("停用并归档…", "Disable and archive…"));
-    else {
-      add("restore", t("恢复启用…", "Reactivate…"));
-      add("delete", t("永久删除…", "Delete permanently…"));
-    }
-    return bar;
-  }
-
-  function resetSelection(row?: ProfileSummary) {
-    inspected = row;
+  async function inspect(row: ProfileSummary, button: HTMLButtonElement, mode: RowView) {
+    const token = ++epoch;
     selected = undefined;
-    return ++epoch;
-  }
-
-  async function inspect(row: ProfileSummary, button: HTMLButtonElement, edit = false) {
-    if (panel.hidden || !list.contains(button)) return;
     if (!management) announce("");
-    const token = resetSelection(row);
+    library.hidden = true;
+    library.replaceChildren();
+    detail.hidden = false;
+    directory.select(row);
     const reader = createProfileReader(session, () => !panel.hidden && token === epoch, watchProfile(workspace));
-    list.querySelector("[aria-current]")?.removeAttribute("aria-current");
-    button.setAttribute("aria-current", "true");
     detail.scrollTop = 0;
-    detail.replaceChildren(element("p", t("正在读取模板详情…", "Loading template details…"), "profile-hint"));
-    detail.focus();
+    detail.replaceChildren(element("p", t("正在读取角色…", "Loading role…"), "profile-hint"));
     try {
-      const item = await reader.get(row, scope);
+      const item = await reader.get(row, row.scope);
       if (!reader.current()) return;
       if (item.profile.state !== row.state || row.kind && item.profile.kind !== row.kind ||
-        item.profile.workflow_preset !== row.workflow_preset) throw { code: "profile_conflict" };
-      selected = { ...item, workspace, current: reader.current };
-      detail.replaceChildren(element("h3", item.profile.display_name, "profile-name"),
-        element("p", source(row), "profile-hint"), actions(selected, row), preview(row, reader, refresh), profileDescription(item));
-      if (edit && document.activeElement === detail) manage("save", button, selected);
+          item.profile.workflow_preset !== row.workflow_preset) throw { code: "profile_conflict" };
+      const choice = selected = { ...item, current: reader.current };
+      const actions = element("div", "", "line profile-actions");
+      const edit = element("button", t("编辑", "Edit"));
+      edit.onclick = () => manage("save", edit, choice);
+      const restore = element("button", t("恢复启用…", "Reactivate…"));
+      restore.onclick = () => manage("restore", restore, choice);
+      const locked = direct.locks.has(presetLockKey(workspace, row.scope, "profile", row.profile_id));
+      if (canManage() && !locked) {
+        actions.append(edit);
+        if (row.state === "archived") actions.append(restore);
+      }
+      const usage = element("button", t("角色用量", "Role usage"), "quiet");
+      usage.onclick = roleUsage;
+      actions.append(usage);
+      const description = profileDescription(item);
+      description.querySelector("details")!.open = mode === "source";
+      detail.replaceChildren(element("h3", item.profile.display_name, "profile-name"), element("p", source(row), "profile-hint"),
+        actions, description, preview(row, reader, () => void directory.reload(row)));
+      if (mode === "source") description.querySelector("summary")!.focus();
+      if (!locked && (mode === "edit" || mode === "restore")) manage(mode === "edit" ? "save" : "restore", button, choice);
     } catch (error) {
       if (reader.current()) detail.replaceChildren(element("p", profileProblem(error), "profile-error"));
     }
   }
 
-  function rowButton(row: ProfileSummary) {
-    const item = element("li");
-    const button = element("button", "", "quiet");
-    button.append(element("span", row.display_name), element("code", row.profile_id),
-      element("span", source(row)), element("span", originLabel + " · " + presetName(row), "profile-preset"),
-      element("code", row.revision.slice(0, 12)));
-    button.value = row.profile_id;
-    if (inspected && sameProfile(row, inspected)) button.setAttribute("aria-current", "true");
-    button.onclick = () => void inspect(row, button);
-    item.append(button);
-    return item;
-  }
-
-  function resetPage(position: number, readable: boolean, hint: string) {
-    if (!management) announce("");
-    resetSelection();
-    index = position;
-    cursors.length = index + 1;
-    const focused = document.activeElement;
-    if (focused === prev || focused === next || list.contains(focused) || detail.contains(focused)) {
-      (readable ? refreshButton : close).focus();
-    }
-    prev.disabled = next.disabled = true;
-    refreshButton.disabled = !readable;
-    origin.disabled = !readable;
-    controls();
-    list.replaceChildren();
-    list.scrollTop = detail.scrollTop = 0;
-    detail.replaceChildren(element("p", t("选择恒星或行星查看详情", "Choose a star or planet to see details"), "profile-name"), element("p", hint, "profile-hint"));
-  }
-
-  function listedButton(id: string) {
-    return Array.from(list.querySelectorAll("button")).find(button => button.value === id);
-  }
-
-  async function load(position: number, writtenId?: string) {
-    if (panel.hidden) return;
-    // Browsing another row retires its detail read, not a pending page refresh.
-    const token = ++pageEpoch;
-    const reader = createProfileReader(session, () => !panel.hidden && token === pageEpoch, watchProfile(workspace));
-    const hint = !workspace ? t("打开项目后可查看工作区、项目和有效模板。", "Open a project to see workspace, project and effective templates.")
-      : !scope && supportsManagement(session.connection) ? t("切换到全局、工作区或项目后，可新建恒星或行星。", "Switch to Global, Workspace or Project to create a star or planet.")
-      : scope === "project" ? t("项目模板可随 Git 分享，请勿包含凭据或本机配置。",
-        "Project templates can be shared via Git. Omit credentials and local settings.")
-      : t("同名模板优先使用项目层，其次为工作区和全局。归档只撤下所在层。",
-        "For matching IDs, Project takes precedence over Workspace, then Global. Archiving affects only that scope.");
-    if (!writtenId) resetPage(position, reader.current(), hint);
-    if (!reader.current()) {
-      page.textContent = t("目录不可用", "Catalog unavailable");
-      detail.textContent = canManage() ? t("本次连接仅支持新建模板，不能读取或修改已有模板。",
-        "This connection can only create templates. It cannot read or edit existing ones.") : entry.title;
-      return;
-    }
-    page.textContent = t("正在读取…", "Loading…");
-    try {
-      const result = await profileDirectoryPage(after => reader.list(scope, after), origin.value, cursors[index], kind.value);
-      if (!reader.current()) return;
-      cursors.length = index + 1;
-      if (result.truncated) cursors.push(result.next_after_id);
-      next.disabled = !result.truncated;
-      const focused = document.activeElement;
-      const focusId = focused instanceof HTMLButtonElement && list.contains(focused) ? focused.value : "";
-      const scroll = list.scrollTop;
-      list.replaceChildren(...result.profiles.map(rowButton));
-      list.scrollTop = scroll;
-      if (focusId) (listedButton(focusId) ?? refreshButton).focus({ preventScroll: true });
-      // A truncated page cannot prove that a row pushed past its end is gone.
-      if (inspected && !list.querySelector("[aria-current]")
-        && (!result.truncated || compareBusinessIds(inspected.profile_id, result.next_after_id) <= 0)) {
-        resetSelection();
-        if (detail.contains(focused)) detail.focus({ preventScroll: true });
-        detail.replaceChildren(element("p", profileProblem({ code: "profile_conflict" }), "profile-error"));
-      }
-      page.textContent = (locale === "zh-CN"
-        ? `第 ${index + 1} 页 · ${result.profiles.length} 项`
-        : `Page ${index + 1} · Items ${result.profiles.length}`);
-      if (!result.profiles.length) detail.replaceChildren(
-        element("h3", origin.value ? t("没有符合此来源的角色", "No roles match this preset filter")
-          : t("本页还没有恒星或行星", "No stars or planets on this page")),
-        element("p", t("恒星可以发起对话、分派任务，行星负责执行子任务。",
-          "Stars start conversations and delegate tasks. Planets carry out subtasks."), "profile-hint"),
-        element("p", hint, "profile-hint"));
-    } catch (error) {
-      if (!reader.current()) return;
-      page.textContent = (locale === "zh-CN" ? `第 ${index + 1} 页读取失败` : `Could not load page ${index + 1}`);
-      if (writtenId) {
-        const stale = listedButton(writtenId);
-        if (stale === document.activeElement) refreshButton.focus({ preventScroll: true });
-        stale?.parentElement!.remove();
-        return;
-      }
-      const retry = element("button", t("重试本页", "Retry this page"));
-      retry.onclick = () => void load(position);
-      detail.replaceChildren(element("p", profileProblem(error), "profile-error"), retry);
-    }
-    prev.disabled = !index;
-  }
-
-  function refresh() {
-    if (library.hidden) void load(0);
-    else void loadLibrary();
-  }
-
-  function begin(target?: ProfileScope | ProfileSummary, edit = true) {
-    origin.value = "";
-    kind.value = "";
-    if (entry.disabled && !panel.querySelector("dialog[open]")) close.focus();
-    path.textContent = path.title = workspace || t("未打开项目", "No project open");
-    scope = typeof target === "object" ? target.scope : target ?? (workspace && supports(session.connection, "profiles") ? undefined : "global");
-    scopes.forEach(input => {
-      input.disabled = entry.disabled || (!workspace && input.value !== "global")
-        || (!input.value && !supports(session.connection, "profiles"));
-      input.checked = input.value === (scope ?? "");
-    });
-    if (typeof target === "object") {
-      // An exact physical read is independent of directory page boundaries.
-      // Never fall through to a different revision or the effective winner.
-      pageEpoch++;
-      resetPage(0, true, "");
-      page.textContent = t("当前角色", "Selected role");
-      const item = rowButton(target);
-      list.append(item);
-      void inspect(target, item.querySelector("button")!, edit);
-    } else refresh();
-  }
-
-  function dismiss() {
-    pageEpoch++;
-    resetSelection();
-    panel.hidden = true;
-    showLibrary(false);
-    list.replaceChildren();
-    detail.replaceChildren();
-  }
-
   function open(target?: ProfileScope | ProfileSummary) {
     panel.hidden = false;
-    showLibrary(!management && typeof target === "string");
-    begin(management ? undefined : target);
-    if (management) resume.focus();
-    else if (typeof target === "string") library.focus();
-    else if (!target) (panel.querySelector<HTMLInputElement>("input:checked:enabled") ?? close).focus();
+    switchTo(() => {
+      clear();
+      directory.reset(typeof target === "object" ? target.scope : target);
+      if (typeof target === "object") void inspect(target, entry, canManage() ? "edit" : "select");
+      else if (target) void loadLibrary(target);
+      else directory.search.focus();
+    });
   }
-  scopes.forEach(input => {
-    input.onchange = () => {
-      scope = (input.value || undefined) as ProfileScope | undefined;
-      if (!scope && kind.value === "archived") kind.value = "";
-      refresh();
-    };
-  });
-  refreshButton.onclick = refresh;
-  prev.onclick = () => void load(index - 1);
-  next.onclick = () => void load(index + 1);
-  list.onkeydown = event => {
-    if (!(event.target instanceof HTMLButtonElement) || event.isComposing) return;
-    const item = event.target.parentElement!;
-    const to = event.key === "ArrowDown" ? item.nextElementSibling : event.key === "ArrowUp" ? item.previousElementSibling
-      : event.key === "Home" ? list.firstElementChild : event.key === "End" ? list.lastElementChild : null;
-    if (!to) return;
-    event.preventDefault();
-    to.querySelector("button")!.focus();
-  };
 
   function update() {
     if (connection === session.connection && workspace === session.workspace) return;
     connection = session.connection;
     workspace = session.workspace;
     updateEntry();
-    if (!panel.hidden) begin();
+    if (!panel.hidden) {
+      clear();
+      directory.reset();
+    }
     management?.update();
   }
 
   // Quick edits use the same writer, receipt lock and revision guards as the directory.
-  quickEditors.set(session, async (kind, layer, trigger, ref, saved) => {
+  quickEditors.set(session, async (kind, layer, trigger, ref, saved, node) => {
+    if (directory.busy || ref && direct.locks.has(presetLockKey(session.workspace, layer, "profile", ref.profile_id))) return;
     if (management) {
       const pending = panel.querySelector<HTMLDialogElement>("dialog[open]");
       if (pending) {
@@ -909,12 +717,15 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
     const { workspace, generation, connection } = session;
     if (connection.status !== "connected" || !session.allows("profile_save")) return;
     const sameDirectory = () => session.workspace === workspace && session.connection === connection && generation === session.generation;
-    const current = () => sameDirectory() && !management && trigger.isConnected;
+    const current = () => sameDirectory() && !management && trigger.isConnected && (!node || node.current());
     const watch = watchProfile(workspace);
     trigger.disabled = true;
     let item: ProfileDetail | undefined;
     try {
-      if (ref) item = await createProfileReader(session, current, watch).get(ref, layer);
+      if (ref) {
+        item = await createProfileReader(session, current, watch).get(ref, layer);
+        if (item.profile.state !== "active" || item.profile.kind !== kind) throw { code: "profile_conflict" };
+      }
     } catch (error) {
       if (current()) trigger.textContent = profileProblem(error);
       return;
@@ -922,30 +733,46 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
       trigger.disabled = false;
     }
     if (!current()) return;
+    // A copy borrows only the verified declaration. No original ref or
+    // revision enters the creation path, including after a conflict.
+    const draft: ProfileDraft = { kind, quick: true,
+      ...(trigger.dataset.roleDraft && { draftId: trigger.dataset.roleDraft }) };
+    if (node?.copy && item) {
+      draft.copy = item.profile;
+      item = undefined;
+    }
     let written: ProfileRef | undefined;
     const editor = openProfileManagement({
       session, panel: document.body, action: item ? "save" : "create", scope: layer, workspace,
-      ack: connection.negotiated, item, draft: { kind, quick: true }, sameDirectory,
+      pending: id => direct.locks.has(presetLockKey(workspace, layer, "profile", id)),
+      ack: connection.negotiated, item, draft, sameDirectory,
       current: sameDirectory, describe: profileDescription, problem: profileProblem,
       suspend(text) { announce(text, true); updateEntry(); },
       onWritten(receipt) {
         if (receipt.profile_id === watch?.ref.profile_id) watch.invalidate();
-        if (receipt.state === "active") written = profileRef(receipt);
+        if (receipt.state !== "active") return;
+        written = profileRef(receipt);
+        // A late receipt can rebind the original node, but must never reopen
+        // the agent's role picker over whatever the user is doing now.
+        if (node && current()) saved?.(written);
       },
-      finish() {
+      finish(_reload, _focus, result) {
         management = undefined;
         announce("");
         updateEntry();
-        controls();
-        if (!panel.hidden) refresh();
-        if (trigger.isConnected) trigger.focus();
-        if (written && sameDirectory()) saved?.(written);
+        if (!panel.hidden) void directory.reload(directory.active);
+        if (current()) trigger.focus();
+        if (result && written && current()) saved?.(written);
       },
     });
     management = editor;
-    controls();
     updateEntry();
   });
 
-  return { open, dismiss, update, refresh, get scope() { return scope; }, get selected() { return selected; } };
+  function refresh() {
+    if (directory.busy) return;
+    void directory.reload(management ? undefined : directory.active);
+    if (!management && !library.hidden) void loadLibrary(libraryScope);
+  }
+  return { open, update, refresh, get scope() { return directory.scope; }, get selected() { return selected; } };
 }

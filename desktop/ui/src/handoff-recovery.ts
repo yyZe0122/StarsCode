@@ -29,7 +29,8 @@ export function afterRefusal(code: string, root: RootView, params: StartTurnPara
     return { ...request, context: { ...request.context, fresh: true }, expected: code };
   }
   const { driver, model } = root.selection;
-  if (code === "context_withdrawn" && !params.handoff && !params.attachments
+  if ((code === "context_withdrawn" || code === "handoff_history_unverified" && driver === "codex")
+      && !params.handoff && !params.attachments
       && (!params.role || params.role === root.selection.role)
       && (!params.driver || params.driver === driver) && (!params.model || params.model === model)
       && (!params.provider || params.provider === root.selection.provider)) {
@@ -74,7 +75,7 @@ export function matchesReceipt(root: ProjectedRoot, receipt: TurnHandoff, attemp
     && reviewed.source.seq === receipt.source.seq && sameSelection(reviewed.source.selection, receipt.source.selection)
     && sameSelection(reviewed.target, target)
     && (attempt.action === "replace") === !!receipt.import
-    && (receipt.reason !== "handoff_resume_unverified" || attempt.action === "resume")
+    && (receipt.reason !== "handoff_resume_unverified" && receipt.reason !== "handoff_history_unverified" || attempt.action === "resume")
     && reviewed.route?.mode === receipt.import?.mode && reviewed.route?.model === receipt.import?.model
     && (reviewed.route?.mode !== "local" || !result || reviewed.route.reason === result.reason);
 }

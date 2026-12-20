@@ -1,27 +1,29 @@
-import { t, locale } from "./i18n";
-import { workflow_archive, workflow_delete, workflow_get, workflow_save, type WriteGuard } from "./bridge";
+import { t } from "./i18n";
+import { workflow_get, workflow_save, type WriteGuard } from "./bridge";
+import { select } from "./provider-editor";
+import type { EditContext } from "./edit-queue";
+import { completedConflict } from "./edit-receipt";
+import { applied, conflict, interrupted, originalReceipt, overrides, pauseConflict, pendingTemplate, privateDraft, readBack, refused, resourceKey,
+  safeFields, templateEdit, unknownWrite } from "./stars-edits";
+import { iconButton } from "./star-icons";
+import { connectTaskSummary } from "./workflow-summary";
 import type { ThreadSession } from "./session";
 import { element } from "./turn";
 import type {
-  BridgeError, ProfileScope, WorkflowArchiveParams, WorkflowDiagnostic, WorkflowGetParams, WorkflowGetResult,
-  WorkflowV1, WorkflowWriteReceipt,
+  BridgeError, GetCommandReceiptParams, ProfileScope, WorkflowDiagnostic, WorkflowGetParams, WorkflowGetResult,
+  WorkflowV1, WorkflowSummary, WorkflowRef,
 } from "./types";
 import { workflowDetail } from "./workflow-detail";
-import { diagnosticText, resolveWorkflowLocation, workflowProblem, workflowReport, type WorkflowLocation } from "./workflow-diagnostics";
-import { validBusinessId } from "./business-id";
-import { createWorkflowDraft } from "./workflow-draft";
+import { diagnosticText, preflightField, resolveWorkflowLocation, workflowProblem, workflowReport, type WorkflowLocation } from "./workflow-diagnostics";
+import { createWorkflowDraft, graphFields, type GraphInput } from "./workflow-draft";
 import { createWorkflowGraphEditor } from "./workflow-graph-editor";
 import { verifyWorkflowModels } from "./workflow-model-choice";
 import { mountSavedRun, startPreflight } from "./workflow-start";
+import { ownsResource } from "./workflow-workspace";
 import "./workflow-management.css";
 
-const labels = { create: t("新建", "Create"), save: t("保存", "Save"), archive: t("归档", "Archive"), restore: t("恢复", "Restore"), delete: t("永久删除", "Delete permanently") };
 const layers = { global: t("全局", "Global"), workspace: t("工作区", "Workspace"), project: t("项目", "Project") };
-export type WorkflowAction = keyof typeof labels;
-export type WorkflowCheck = (
-  current: () => boolean, output: HTMLElement, locate: (target: WorkflowLocation) => boolean,
-  diagnostic: (issue: WorkflowDiagnostic) => HTMLElement, expired?: (error: unknown) => void,
-) => Promise<void>;
+export type WorkflowAction = "create" | "save";
 
 interface Management {
   panel: HTMLElement;
@@ -31,25 +33,23 @@ interface Management {
   action: WorkflowAction;
   saved: WorkflowGetResult | undefined;
   budget?: WorkflowV1;
-  check: WorkflowCheck | undefined;
+  basic: boolean;
+  copy?: { id: string; name: string };
+  summary(): WorkflowSummary | undefined;
+  written(file: WorkflowGetResult): void;
+  run(ref: WorkflowRef, name: string): void;
   authorize(): WriteGuard | undefined;
+  pending(scope: ProfileScope, workflow: WorkflowV1): boolean;
   suspend(text: string, focus: boolean): void;
   finish(reload: boolean, scope: ProfileScope): void;
 }
 
 function impact(action: WorkflowAction, scope: ProfileScope, archived: boolean) {
-  const lower = scope === "global" ? "" : t("下层同 ID 的活动图可能重新生效，须重新选择。",
-    " An active workflow with the same ID in a lower scope may take effect again. Select it again to use it.");
   const shadow = scope === "global" ? t("上层同 ID 的活动图仍优先。",
     " An active workflow with the same ID in a higher scope still takes precedence.") : t("可能遮蔽下层同 ID 的活动图。", " This may override an active workflow with the same ID in a lower scope.");
   switch (action) {
-    case "archive": return t("只撤下此层群星系统，保留文件供恢复。",
-      "This removes the workflow from use in this scope and keeps the file for restoration.") + lower;
-    case "delete": return t("永久删除此层的群星系统文件，无法撤销。",
-      "This permanently deletes the workflow file in this scope. You cannot undo this action.") + lower;
-    case "restore": return t("重新启用此归档版本。", "This reactivates the archived version.") + shadow;
     case "create": return t("仅在此层没有同 ID 文件时新建。", "Creates a workflow only if this scope has no file with the same ID.") + shadow;
-    case "save": return archived ? t("整份替换此层群星系统，保存后仍为归档状态。",
+    case "save": return archived ? t("整份替换此层群星系统，更改后仍为归档状态。",
       "This replaces the entire workflow in this scope and keeps it archived.")
       : t("整份替换此层群星系统，包括模板引用、预算和布局。",
         "This replaces the entire workflow in this scope, including template references, limits and layout.");
@@ -105,25 +105,39 @@ function sameExecution(before: WorkflowV1, after: WorkflowV1) {
   });
 }
 
-type Phase = "edit" | "confirm" | "writing" | "review" | "unknown" | "done";
+type Phase = "edit" | "confirm" | "review" | "unknown" | "done";
 type FileVersion = WorkflowGetResult | "absent";
 
 // One dialog owns the original physical target, including while a request is
 // suspended. Never reconstruct the editor from a receipt or a directory row.
 export function openWorkflowManagement(options: Management) {
-  const { panel, session, workspace, action, saved } = options;
+  const { panel, session, workspace } = options;
+  const copy = options.copy ? options.saved : undefined;
+  let action = options.action;
+  let saved = copy ? undefined : options.saved;
   let scope = options.scope;
-  let grant = options.authorize()!;
-  let check = options.check;
-  const name = labels[action];
+  const grant = options.authorize()!;
   const dialog = element("dialog", "", "workflow-management");
   const header = element("header", "", "line");
-  const title = element("div");
+  const title = element("div", "", "workflow-title");
   const heading = element("h2");
   heading.id = "workflow-operation-title";
   dialog.setAttribute("aria-labelledby", heading.id);
+  const renameButton = element("button", "", "quiet workflow-name");
+  renameButton.setAttribute("aria-keyshortcuts", "F2");
+  const renameField = element("textarea", "", "workflow-rename");
+  renameField.rows = 1;
+  renameField.spellcheck = false;
+  renameField.placeholder = t("输入星链名称", "Enter a chain name");
+  renameField.setAttribute("aria-label", t("星链显示名", "Chain display name"));
+  renameField.hidden = true;
+  const layer = element("span", "", "sc-badge");
+  const scopeChoice = select(layers);
+  scopeChoice.setAttribute("aria-label", t("创建范围", "Create in"));
+  scopeChoice.title = t("切换范围将保留草稿，重新核对角色。", "Changing scope keeps the draft and rechecks roles.");
   const version = element("span", "", "workflow-muted");
-  title.append(heading, version);
+  version.setAttribute("role", "status");
+  title.append(heading, renameField, layer, scopeChoice, version);
   const buttons = element("div", "", "line");
   header.append(title, buttons);
   const output = element("div", "", "workflow-feedback");
@@ -139,37 +153,61 @@ export function openWorkflowManagement(options: Management) {
   panel.append(dialog);
 
   let phase: Phase = "edit";
-  let discard = false;
-  let viewing = false;
   let epoch = 0;
+  let closed = false;
+  let composing = false;
+  let writing = false;
+  let verifying = false;
   let revision = saved?.revision ?? "absent";
   let id = saved?.workflow.workflow_id ?? "";
-  let occupied: { id: string; scope: ProfileScope } | undefined;
-  let proposal: { generation: number; workflow: WorkflowV1 | undefined } | undefined;
-  let receipt: WorkflowWriteReceipt | undefined;
-  let reviewView: ReturnType<typeof workflowDetail> | undefined;
-  let latest: { file: FileVersion; grant: WriteGuard | undefined } | undefined;
-  let verifying = false;
+  let latest: WorkflowGetResult | undefined;
   let message = "";
-  const available = () => dialog.open && grant.current();
-  const editing = () => phase === "edit" && !discard && available();
-  const draft = !options.budget && (action === "save" || action === "create") ? createWorkflowDraft(scope, saved?.workflow) : undefined;
-  const editor = draft && createWorkflowGraphEditor(draft, session, editing);
+  let shadow = "";
+  const { ack } = grant;
+  const instance = ack.instance_id;
+  const sourceId = copy?.workflow.workflow_id ?? id;
+  const draftId = copy ? JSON.stringify(["copy", copy.scope, sourceId]) : options.budget ? "upgrade" : saved ? "" : options.basic ? "basic" : "blank";
+  const target = (layer: ProfileScope, key: string) => ({ scope: layer, workspace, id: key, kind: "workflow" as const });
+  type Raw = GraphInput | { rename: string };
+  const open = (layer: ProfileScope) => templateEdit<Raw>(target(layer, action === "create" ? sourceId : id),
+    ack, revision, action === "create" || options.budget ? draftId : "");
+  function occupiedDraft() {
+    if (action !== "create" || !id) return false;
+    const destination = templateEdit<Raw>(target(scope, id), ack, "");
+    return !!destination.read() || !!destination.problem();
+  }
+  const occupiedMessage = t("此 ID 另有草稿，请先核对或另选 ID。", "Another draft uses this ID. Review it first or choose another ID.");
+  let edit = open(scope);
+  const stored = edit.read();
+  let input = stored && "graph" in stored.raw ? stored.raw : undefined;
+  if (!input && copy) {
+    const graph = structuredClone(copy.workflow);
+    graph.workflow_id = options.copy!.id;
+    graph.display_name = options.copy!.name;
+    delete graph.workflow_preset;
+    input = { graph, attempts: String(graph.limits.max_total_attempts), followName: false, picks: [] };
+  }
+  const available = () => !closed && dialog.open && grant.current();
+  const editing = () => phase === "edit" && available() && !(action === "create" && writing);
+  const draft = !options.budget ? createWorkflowDraft(scope, saved?.workflow, input, draftId) : undefined;
+  if (draft && stored && "rename" in stored.raw) draft.graph.display_name = stored.raw.rename;
+  if (draft && !input && draft.creating && options.basic) {
+    const graph = draft.graph;
+    graph.nodes.push({ kind: "star", node_id: "star" }, { kind: "planet", node_id: "planet", required: true });
+    graph.terminal_ids.push("planet");
+    connectTaskSummary(graph, graph.nodes[0], graph.nodes[1]);
+  }
+  if (draft) id = draft.graph.workflow_id;
+  if (draft?.creating) edit.setResource(resourceKey(target(scope, id)));
+  const editor = draft && createWorkflowGraphEditor(draft, session, editing, {
+    rename, preflight: () => void preflight(true), details,
+    edgeState: () => { if (editing()) editTitle(); },
+  });
   if (editor) dialog.append(editor.fields);
   const generation = () => draft?.generation() ?? 0;
-  const changed = () => !!draft && (draft.creating || draft.dirty() || revision !== saved?.revision);
-  const unnamed = () => phase === "review" && action === "create" && !validBusinessId(id);
-  let preview: HTMLButtonElement | undefined;
-
-  // Unsubmitted, unnamed creations have no file to read. All other drafts
-  // require a fresh physical read, even if the old and new Core IDs match.
-  function retention() {
-    if (!draft || (phase !== "review" && phase !== "unknown") || verifying || draft.graph.workflow_id !== id) return;
-    if (unnamed()) return options.authorize();
-    if (!latest?.grant?.current() || !readable()) return;
-    if (saved && (latest.file === "absent" || latest.file.workflow.state !== saved.workflow.state)) return;
-    return latest.grant;
-  }
+  const changed = () => !!draft && (draft.creating || draft.dirty());
+  const dirty = () => changed() || !!editor?.pendingEdge || !!edit.read();
+  const visible = () => !panel.closest("[hidden]") && !!panel.getClientRects().length;
 
   function button(text: string, click: () => void, style = "") {
     const node = element("button", text, style);
@@ -180,184 +218,246 @@ export function openWorkflowManagement(options: Management) {
     buttons.append(node);
     return node;
   }
+  const run = button(t("▶ 运行", "▶ Run"), launch, "primary");
+  const create = button(t("创建星链", "Create chain"), () => {
+    if (!editing() || !draft?.creating || writing || composing) return;
+    if (!editor!.read()) return;
+    schedule(false, true);
+  }, "primary");
+  const drop = button(t("放弃草稿", "Discard draft"), discard, "danger-outline");
+  const close = iconButton(button("", finish, "quiet icon"), "close", t("关闭编辑", "Close editor"));
+  let beforeComposition = 0;
+  dialog.addEventListener("compositionstart", event => {
+    const field = event.target as HTMLElement;
+    if (field.closest("dialog") !== dialog || field.closest(".choice-menu, :popover-open")) return;
+    composing = true;
+    beforeComposition = generation();
+  });
+  dialog.addEventListener("compositionend", () => {
+    if (!composing) return;
+    composing = false;
+    if (editing() && generation() !== beforeComposition) schedule(true);
+  });
+  dialog.addEventListener("focusout", () => { if (!composing) edit.flush(); });
   dialog.onkeydown = event => {
-    if (event.key === "Enter" && event.repeat && event.target instanceof HTMLButtonElement) event.preventDefault();
+    const target = event.target as HTMLElement;
+    if (event.isComposing || event.keyCode === 229 || event.defaultPrevented || target.closest("dialog") !== dialog
+        || target.closest(":popover-open") || document.querySelector(":popover-open, dialog:modal")) return;
+    if (event.key === "Enter" && event.repeat && target instanceof HTMLButtonElement) event.preventDefault();
+    if (!editor || !editing()) return;
+    if (event.key === "Escape" && editor.escape()) {
+      event.preventDefault();
+      event.stopPropagation();
+    } else if (event.key === "F2" && !event.repeat && !event.ctrlKey && !event.shiftKey && !event.altKey && !event.metaKey
+        && !target.closest("input, textarea, select, [contenteditable]")) {
+      event.preventDefault();
+      rename();
+    }
   };
+
+  function rename() {
+    if (!editing() || !draft) return;
+    renameField.value = draft.graph.display_name;
+    renameButton.hidden = true;
+    renameField.hidden = false;
+    renameField.focus();
+    renameField.select();
+  }
+  function endRename() {
+    renameField.hidden = true;
+    renameButton.hidden = false;
+  }
+  renameButton.onclick = rename;
+  renameField.oninput = () => {
+    if (editing()) draft!.rename(renameField.value);
+  };
+  renameField.onblur = () => { endRename(); if (!composing) edit.flush(); };
+  renameField.onkeydown = event => {
+    if (event.isComposing || event.keyCode === 229 || event.defaultPrevented || event.repeat) return;
+    if (event.key !== "Escape" && event.key !== "Enter") return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (!composing) edit.flush();
+    endRename();
+    renameButton.focus();
+  };
+  scopeChoice.onchange = () => {
+    const next = scopeChoice.value as ProfileScope;
+    if (editing() && draft?.creating && scope !== next) {
+      const nextEdit = open(next);
+      if (nextEdit.read() || !edit.discard()) {
+        output.textContent = t("目标范围已有草稿或原稿无法移动。请先核对对应草稿。", "Check the draft in that scope before moving this one.");
+      } else {
+        edit = nextEdit;
+        draft.setScope(next);
+      }
+    }
+    scopeChoice.value = scope;
+  };
+
+  function pending(graph: WorkflowV1) {
+    return options.pending(scope, graph) || graph.nodes.some(({ profile_ref: ref }) => ref
+      && pendingTemplate({ workspace, kind: "profile", scope: ref.scope, id: ref.profile_id }));
+  }
+
+  function runProblem() {
+    if (!session.allows("workflow_start")) return t("需要启动工作流的权限。", "Workflow launch permission required.");
+    if (options.summary()?.shadowed_by) return t("此版本已被遮蔽。", "This version is overridden.");
+    if (saved?.diagnostic) return t("请先修复星链异常。", "Resolve chain issues first.");
+    if (pending(saved?.workflow ?? draft!.graph) || edit.blocked()) return t("请先核实待处理的写入。", "Verify pending writes first.");
+    return "";
+  }
+
+  function reference(file: WorkflowGetResult): WorkflowRef {
+    return { scope: file.scope, workflow_id: file.workflow.workflow_id, revision: file.revision };
+  }
+
+  async function effectiveVersion(file: WorkflowGetResult) {
+    const active = await readLayer(file.workflow.workflow_id);
+    if (active === "absent" || active.scope !== file.scope || active.revision !== file.revision) throw { code: "workflow_conflict" };
+    return active;
+  }
+
+  async function launch() {
+    if (!editing() || !visible() || !saved || writing || runProblem()) return;
+    const file = saved;
+    const token = ++epoch;
+    const current = () => token === epoch && editing() && file === saved && visible() && !writing;
+    run.disabled = true;
+    try {
+      const active = workspace && !session.worktreeCleaned ? await effectiveVersion(file) : file;
+      if (!current() || runProblem()) return;
+      if (active.diagnostic) return output.replaceChildren(diagnostic(active.diagnostic));
+      // The existing launch form owns task input, final preflight and receipt locks.
+      options.run(reference(active), active.workflow.display_name);
+    } catch (error) {
+      if (current()) output.replaceChildren(workflowProblem(error));
+    } finally {
+      if (editing()) editTitle();
+    }
+  }
 
   function editTitle() {
     const graph = draft!.graph;
-    heading.textContent = heading.title = graph.display_name || graph.workflow_id || t("新群星系统", "New workflow");
-    const dirty = changed();
-    version.textContent = [layers[scope], revision === "absent" ? t("新建", "Create") : revision.slice(0, 12),
-      graph.state === "archived" ? t("已归档", "Archived") : "", dirty ? t("未保存", "Unsaved") : ""].filter(Boolean).join(" · ");
+    renameButton.textContent = graph.display_name || graph.workflow_id || t("未命名星链", "Untitled chain");
+    renameButton.title = renameButton.textContent + t(" · 点击或按 F2 重命名", " · Click or press F2 to rename");
+    layer.textContent = layers[scope];
+    scopeChoice.hidden = !draft!.creating || !workspace;
+    scopeChoice.value = scope;
+    layer.hidden = !scopeChoice.hidden;
+    renameButton.disabled = !editing();
+    scopeChoice.disabled = !editing() || !!editor?.connecting;
+    const unsaved = dirty();
+    version.textContent = writing ? t("写入中…", "Writing…") : unsaved ?
+      ack.mode === "persistent" && !edit.problem() ? t("草稿 · 未生效", "Draft · Not applied") : t("本窗草稿", "Window draft") : applied;
+    version.classList.toggle("unsaved", unsaved);
     version.title = revision;
-    if (preview) {
-      preview.disabled = dirty || !editing();
-      preview.removeAttribute("aria-disabled");
-      preview.title = dirty ? t("请先保存，再预检有效版本。", "Save first to check the effective version.") : t("预检已保存的有效版本", "Run preflight on the saved effective version");
-    }
+    run.hidden = !saved;
+    run.textContent = unsaved ? t("▶ 运行生效版", "▶ Run applied version") : t("▶ 运行", "▶ Run");
+    run.title = runProblem();
+    run.disabled = writing || !editing() || !!run.title;
+    create.hidden = !draft!.creating;
+    create.disabled = writing || !editing() || !!editor?.connecting;
+    drop.hidden = !edit.read() || writing;
   }
 
   function show() {
-    const edit = phase === "edit" && !discard;
-    dialog.classList.toggle("workflow-discard", discard);
-    body.hidden = edit || viewing;
-    output.hidden = discard;
+    if (!dialog.open || closed) return;
+    const editingView = phase === "edit";
+    dialog.classList.toggle("workflow-editing", editingView);
+    body.hidden = editingView;
     if (editor) {
-      editor.fields.hidden = !edit && !viewing;
+      editor.fields.hidden = !editingView;
       editor.fields.disabled = !editing();
     }
     buttons.replaceChildren();
-    preview = undefined;
-    if (viewing) {
-      button(t("返回核实", "Back to verification"), back);
-      editTitle();
-      version.textContent += t(" · 只读", " · Read-only");
-      return;
-    }
-    if (edit) {
-      button(t("返回", "Back"), back, "quiet");
-      button(t("暂存草稿", "Keep draft"), () => {
-        id = draft!.graph.workflow_id;
-        message = t("草稿保存在本窗口。点击「查看操作」继续编辑，启用前需通过完整校验。",
-          "Draft kept in this window. View action to continue editing. Activation requires full validation.");
-        suspend();
-      }, "quiet");
-      if (check) preview = button(t("预检", "Preflight"), preflight);
-      button(action === "save" ? name : name + "…", prepare, "primary").disabled = !editing();
+    endRename();
+    layer.hidden = scopeChoice.hidden = true;
+    version.classList.remove("unsaved");
+    if (editingView) {
+      heading.replaceChildren(renameButton);
+      buttons.append(run, create, drop, close);
       editTitle();
       return;
     }
-    const reviewing = phase === "review" || phase === "unknown" || phase === "done";
-    heading.textContent = discard ? t("放弃未保存的群星系统？", "Discard the unsaved workflow?") : phase === "writing" ? t("正在", "In progress · ") + name + "…"
-      : phase === "done" && receipt ? t("操作完成", "Update complete")
-      : reviewing ? t("核对群星系统", "Review workflow")
-      : locale === "zh-CN" ? `确认${name}群星系统？` : `Confirm workflow action · ${name}`;
-    heading.title = heading.textContent;
-    const shownId = discard ? draft!.graph.workflow_id : id;
-    version.textContent = `${layers[scope]} · ${shownId || t("未命名", "Untitled")}`;
+    heading.textContent = phase === "done" ? applied : phase === "confirm" ? t("核对本次更改", "Review changes")
+      : t("核对星链", "Review chain");
+    version.textContent = layers[scope] + " · " + id;
     version.title = revision;
-    if (phase === "done" && receipt) {
-      version.textContent += " · " + receipt.revision.slice(0, 12);
-      version.title = receipt.revision;
-    }
     identity.replaceChildren(element("dt", t("工作区", "Workspace")), element("dd", workspace || t("未打开项目", "No project open")),
-      element("dt", t("物理层", "Storage scope")), element("dd", layers[scope]), element("dt", t("群星系统 ID", "Workflow ID")), element("dd", shownId || t("未填写", "Not entered")),
-      element("dt", t("基准版本", "Base version")), element("dd", revision));
-    if (phase === "unknown" || receipt) identity.append(element("dt", t("原 Core 实例", "Original Core instance")), element("dd", grant.ack.instance_id));
-    if (receipt) identity.append(element("dt", t("回执版本", "Confirmed version")), element("dd", receipt.revision));
-    warning.textContent = discard ? t("未保存的群星系统及未确认的连线将丢失。", "The unsaved workflow and any unconfirmed edge changes will be lost.")
-      : reviewing || phase === "writing" ? message : impact(action, scope, saved?.workflow.state === "archived");
-    if (phase === "confirm" && !discard) {
-      if (options.budget) warning.textContent = t("仅更新沿用旧默认值的预算。请核对下方节点重试、返工和总尝试上限。角色、模型和布局保持不变，已启动的实例不受影响。",
-        "Only limits matching the old defaults will change. Review retries, reworks and total attempts below. Roles, models, layout and existing runs stay unchanged.");
-      if (scope === "project" && proposal?.workflow) warning.textContent += t(" 项目群星系统可随 Git 分享，请勿写入凭据或宿主配置。",
-        " Project workflows can be shared via Git. Omit credentials and host settings.");
-      if (action === "save" && scope !== "global" && proposal?.workflow?.state === "active") {
-        warning.textContent += t(" 此版本可能遮蔽下层同名工作流。", " This version may override a lower-scope workflow with the same ID.");
-      }
-      if (!options.budget && saved && proposal?.workflow && !sameExecution(saved.workflow, proposal.workflow)) {
-        warning.textContent += t(" 图结构、人工门、次数上限、角色绑定或指定模型已变化。清除指定模型后将使用角色设置或自动选模。",
-          " Graph structure, human gates, limits, role assignments or models changed. Clearing an explicit model uses the role setting or automatic selection.");
-      }
-      if (proposal?.workflow) warning.textContent += t(" 下方为待提交的图，所列版本为写入前的基准。",
-        " The graph below will be submitted. The version shown is the base version before the update.");
-    }
-    comparison.hidden = discard;
-    if (discard) {
-      if (retention()) button(t("保留草稿，继续编辑", "Keep draft and continue editing"), retain);
-      else button(phase === "edit" ? t("保留草稿", "Keep draft") : t("取消放弃", "Keep editing"), back);
-      button(t("放弃草稿并返回", "Discard draft and go back"), finish, "danger");
-    } else if (phase === "writing") {
-      button(t("暂时收起", "Hide for now"), suspend);
-    } else if (reviewing) {
-      if (!receipt && !comparison.childElementCount) {
-        const workflow = draft?.graph ?? saved!.workflow;
-        comparison.append(element("h3", draft ? t("保留的草稿 · 基准版本", "Retained draft · Base version") : t("原版本", "Original version")),
-          describe({ scope, revision, workflow }).body);
-      }
-      if (phase === "unknown" || draft && !receipt) button(t("暂时收起", "Hide for now"), suspend);
-      if (phase !== "unknown" || latest) button(phase === "unknown" ? t("已核实，返回目录", "Verified · Back to catalog") : t("返回目录", "Back to catalog"), back);
-      if (draft && !receipt) {
-        button(t("查看草稿", "View draft"), () => {
-          viewing = true;
-          show();
-          focusStart();
-        }).disabled = verifying;
-      }
-      if (!unnamed()) {
-        button(verifying ? t("正在重读…", "Reloading…") : t("重读原目标", "Reload original target"), verify).disabled = verifying || !readable();
-        if (!readable()) warning.textContent += t(" 请回到原工作区，连接支持读取群星系统的 Core 后核实。",
-          " Return to the original workspace and connect to a Core that can read workflows to verify the result.");
-      }
-      if (draft && !receipt && !options.authorize()) warning.textContent += t(" 继续编辑需要原工作区的管理权限。",
-        " You need management access to the original workspace to continue editing.");
-      if (saved && !receipt && latest && (latest.file === "absent" || latest.file.workflow.state !== saved.workflow.state)) {
-        warning.textContent += t(" 原文件已移除或启用状态已变化，不能直接覆盖。",
-          " The original file was removed or its activation status changed. You cannot overwrite it directly.");
-      }
-      if (retention()) {
-        button(saved ? t("保留草稿，改用此版本编辑", "Keep draft and edit this version") : latest && latest.file !== "absent"
-          ? t("保留草稿，修改 ID", "Keep draft and change ID") : t("保留草稿，继续编辑", "Keep draft and continue editing"), retain);
-      }
-    } else {
+      element("dt", t("物理层", "Storage scope")), element("dd", layers[scope]),
+      element("dt", t("群星系统 ID", "Workflow ID")), element("dd", id),
+      element("dt", t("基准版本", "Base version")), element("dd", edit.read()?.base ?? revision));
+    warning.textContent = message;
+    if (phase === "confirm") {
+      const graph = draft?.graph ?? options.budget!;
+      warning.textContent = options.budget
+        ? t("仅更新沿用旧默认值的预算。已启动的实例、角色、模型和布局保持不变。",
+          "Only limits matching the old defaults will change. Existing runs, roles, models and layout stay unchanged.")
+        : impact(action, scope, saved?.workflow.state === "archived") +
+          t(" 此版本可能遮蔽下层同名工作流。", " This version may override a lower-scope workflow with the same ID.");
+      if (shadow) warning.textContent += "\n" + shadow;
+      if (saved && !sameExecution(saved.workflow, graph)) warning.textContent += t(
+        " 图结构、人工门、次数上限、角色绑定或指定模型已变化。清除指定模型后将使用角色设置或自动选模。",
+        " Graph structure, human gates, limits, role assignments or models changed. Clearing an explicit model uses the role setting or automatic selection.");
+      comparison.replaceChildren(describe({ scope, revision, workflow: graph }).body);
       button(editor ? t("继续编辑", "Continue editing") : t("取消", "Cancel"), back);
-      button(t("确认", "Confirm · ") + name, submit, action === "delete" ? "danger" : action === "save" ? "warning" : "primary").disabled = !available();
+      const version = generation();
+      button(options.budget ? t("确认更新预算", "Confirm budget update") : t("确认生效", "Confirm changes"), () => {
+        if (!available() || generation() !== version || writing) return;
+        schedule(false, true, true);
+      }, "warning").disabled = writing || !available();
+      return;
+    }
+    button(t("返回目录", "Back to catalog"), finish);
+    if (phase === "unknown") {
+      const ticket = edit.read()?.receipt;
+      if (ticket) warning.textContent = [unknownWrite, ticket.request_id].join(" · ");
+      button(t("核实原回执", "Check original receipt"), verifyReceipt).disabled = verifying || !readable() || !session.allows("get_command_receipt");
+    } else if (phase === "review") {
+      button(t("重读原目标", "Reload original target"), compare).disabled = verifying || !readable();
+      if (latest && draft && latest.workflow.state === draft.graph.state) {
+        if (occupiedDraft()) warning.textContent += " " + occupiedMessage;
+        else button(t("保留草稿，改用此版本编辑", "Keep draft and edit this version"), retain);
+      }
+      if (action === "create") button(t("保留草稿，另选 ID", "Keep draft and choose another ID"), () => {
+        if (verifying || !available()) return;
+        latest = undefined;
+        phase = "edit";
+        comparison.replaceChildren();
+        show();
+        editor!.focus();
+      });
+      button(t("放弃草稿", "Discard draft"), discard, "danger-outline");
     }
   }
 
-  function focusStart() {
-    body.scrollTop = 0;
-    buttons.querySelector("button")!.focus();
+  function discard() {
+    if (!edit.discard()) return;
+    finish();
   }
-
   function finish() {
+    if (closed) return;
+    edit.flush();
+    closed = true;
     ++epoch;
     editor?.close();
     draft?.close();
     dialog.close();
     dialog.remove();
-    options.finish(phase === "done" || phase === "review" || phase === "unknown"
-      || !!saved && revision !== saved.revision, scope);
+    options.finish(phase === "done" || phase === "review" || phase === "unknown", scope);
   }
-
-  function notify(focus: boolean) {
-    options.suspend(`${workspace || t("未打开项目", "No project open")} · ${layers[scope]} · ${id} · ${name}　${message}`, focus);
-  }
-  function suspend() {
-    ++epoch;
-    verifying = false;
-    latest = undefined;
-    if (phase !== "writing") comparison.replaceChildren();
-    dialog.close();
-    notify(true);
-  }
-
   function back() {
-    if (viewing) viewing = false;
-    else if (discard) discard = false;
-    else if (phase === "writing" || phase === "unknown" && !latest) return suspend();
-    else if (phase === "confirm" && editor) {
+    if (phase === "confirm" && editor && !writing) {
       phase = "edit";
-      proposal = undefined;
       comparison.replaceChildren();
-    } else if (editor && (!receipt || proposal?.generation !== generation())
-        && (generation() || changed() || editor.fields.querySelector(".workflow-link-form:not([hidden])"))) {
-      discard = true;
-    } else return finish();
-    ++epoch;
-    verifying = false;
-    show();
-    if (editing()) {
-      editor!.refreshModel();
-      editor!.focus();
-    }
-    else focusStart();
+      show();
+      editor.focus();
+    } else finish();
   }
   dialog.oncancel = event => {
     event.preventDefault();
-    if (phase === "unknown" && !discard && !viewing) suspend();
-    else back();
+    if (!editing() || !editor?.escape()) back();
   };
 
   function locate(target: WorkflowLocation) {
@@ -376,150 +476,274 @@ export function openWorkflowManagement(options: Management) {
     return go;
   }
 
-  async function preflight() {
-    if (!check || preview!.ariaDisabled === "true" || !editing() || changed() || !editor!.read()) return;
-    const token = ++epoch;
-    const current = () => token === epoch && editing();
-    preview!.ariaDisabled = "true";
-    await check(current, output, locate, diagnostic);
-    if (current()) editTitle();
+  function popup(caption: string, content: HTMLElement) {
+    const sheet = element("dialog", "", "workflow-sheet");
+    sheet.setAttribute("aria-label", caption);
+    const bar = element("header", "", "line");
+    const close = iconButton(element("button", "", "quiet icon"), "close", t("关闭", "Close"));
+    close.onclick = () => sheet.close();
+    bar.append(element("h3", caption), close);
+    sheet.append(bar, content);
+    sheet.onclose = () => sheet.remove();
+    dialog.append(sheet);
+    sheet.showModal();
+    return sheet;
   }
 
-  draft?.onChange(() => {
-    scope = draft.scope;
-    ++epoch;
-    output.replaceChildren();
-    if (phase === "confirm") {
-      proposal = undefined;
-      phase = "edit";
-      show();
-    } else if (phase === "edit") editTitle();
-  });
+  function details() {
+    if (!editing() || !editor || !draft) return;
+    const summary = options.summary();
+    const file = saved ?? { scope, revision, workflow: draft.graph };
+    const detail = summary && summary.revision === file.revision && summary.scope === scope
+        && summary.workflow_id === file.workflow.workflow_id ? workflowDetail(file, summary) : describe(file);
+    if (changed()) detail.hint.textContent = saved ? t("显示已生效版本，不含草稿更改。", "Showing the applied revision. Draft changes are excluded.")
+      : t("尚未创建，以下为当前草稿。", "Showing the draft before creation.");
+    popup(t("来源和版本", "Source and revision"), detail.body);
+  }
 
-  function prepare() {
-    if (!editing()) return;
-    // read() also refuses an unfinished edge form, even if the underlying
-    // graph is still byte-for-byte identical to the saved version.
-    const workflow = editor ? editor.read() : action === "restore"
-      ? { ...structuredClone(saved!.workflow), state: "active" as const } : options.budget;
-    if (editor && !workflow) return;
-    if (workflow && occupied?.scope === scope && workflow.workflow_id === occupied.id) {
-      output.textContent = t("此 ID 已有文件，请改用其他 ID 新建。",
-        "A file with this ID already exists. Use a different ID to create the workflow.");
-      editor!.locate({ field: "workflow_id" });
+  // Run Core preflight only on an effective, saved version. Typing, switching
+  // drafts or losing the write grant retires both the report and its actions.
+  async function preflight(manual = false) {
+    if (!editor || !editing() || editor.connecting) return;
+    if (manual && !editor.read()) return;
+    const retry = () => void preflight(true);
+    if (!workspace || !saved || dirty()) {
+      if (manual) editor.status(!workspace ? t("草稿检查通过 · 打开项目后可预检", "Draft valid · Open a project for preflight")
+        : t("草稿检查通过 · 生效后可预检", "Draft valid · Preflight available when applied"), retry);
       return;
     }
-    id = saved?.workflow.workflow_id ?? workflow!.workflow_id;
-    proposal = { generation: generation(), workflow };
-    phase = "confirm";
-    ++epoch;
-    output.replaceChildren();
-    const graph = workflow ?? saved!.workflow;
-    reviewView = describe({ scope, revision, workflow: graph });
-    comparison.replaceChildren(reviewView.body);
-    if (editor && action === "save" && saved && workflow && scope === saved.scope && revision === saved.revision
-        && saved.workflow.state === workflow.state && sameExecution(saved.workflow, workflow)) {
-      return void submit(true);
+    const file = saved;
+    const token = ++epoch;
+    const current = () => token === epoch && file === saved && editing();
+    const issue = (d: WorkflowDiagnostic) => editor.status(diagnosticText(d), () => {
+      if (!locate(d)) output.replaceChildren(diagnostic(d));
+    }, true);
+    if (!manual && file.diagnostic) return issue(file.diagnostic);
+    editor.status(t("预检中…", "Checking…"), retry);
+    try {
+      const active = await effectiveVersion(file);
+      if (!current()) return;
+      if (active.diagnostic) return issue(active.diagnostic);
+      const result = await startPreflight(grant.ack, workspace, reference(file), active.workflow);
+      if (!current()) return;
+      function report() {
+        if (!editing() || !visible() || file !== saved || dirty() || editor!.connecting || document.querySelector("dialog:modal")) return;
+        const sheet = popup(t("逐节点预检", "Node preflight"), workflowReport(result, active.workflow, target => {
+          sheet.close();
+          return locate(target);
+        }));
+      }
+      const first = result.nodes.find(node => node.state === "blocked") ?? result.nodes.find(node => node.state === "conditional");
+      if (first) {
+        const prefix = first.state === "blocked" ? t("预检阻塞", "Blocked") : t("有条件通过", "Conditional");
+        editor.status(prefix + " · " + first.node_id + t(" · 定位", " · Locate"),
+          () => locate({ node_id: first.node_id, field: preflightField(first.reason) }), true);
+      } else editor.status(t("✓ 预检通过", "✓ Preflight passed"), report);
+      if (manual) report();
+    } catch (error) {
+      if (!current()) return;
+      const explain = () => output.replaceChildren(workflowProblem(error, diagnostic));
+      const conflict = (error as BridgeError).code === "workflow_conflict";
+      editor.status(conflict ? t("此版本未生效 · 查看原因", "Revision not effective · Details")
+        : t("未能预检 · 查看原因", "Preflight unavailable · Details"), explain, true);
+      if (manual) explain();
     }
-    show();
-    focusStart();
   }
 
-  async function submit(direct = false) {
-    if (!available() || phase !== "confirm" || !proposal || discard || generation() !== proposal.generation) return;
-    const confirmed = proposal;
-    const { ack } = grant;
-    const token = ++epoch;
-    const params: WorkflowArchiveParams = !workspace && scope === "global"
-      ? { scope, workflow_id: id, expected_revision: revision }
-      : { workspace, scope, workflow_id: id, expected_revision: revision };
-    const current = () => available() && grant.ack === ack && token === epoch && phase === "writing" && proposal === confirmed
-      && generation() === confirmed.generation && scope === params.scope && id === params.workflow_id && revision === params.expected_revision;
-    phase = "writing";
-    message = locale === "zh-CN" ? `正在等待${name}回执…` : `Waiting for confirmation · ${name}…`;
-    output.replaceChildren();
-    show();
-    body.focus();
-    try {
-      if (direct && scope !== "global" && confirmed.workflow?.state === "active") {
-        const lower: ProfileScope[] = scope === "project" ? ["workspace", "global"] : ["global"];
-        const overrides = await Promise.all(lower.map(layer => readLayer(id, layer)
-          .then(file => file !== "absent" && file.workflow.state === "active", () => true)));
-        if (!current()) throw { code: "write_not_submitted" };
-        if (overrides.some(Boolean)) {
-          phase = "confirm";
-          show();
-          focusStart();
-          return;
+  draft?.onChange(change => {
+    scope = draft.scope;
+    ++epoch;
+    if (!editing()) return;
+    schedule(change === "text");
+  });
+
+  function feedback() {
+    if (closed || phase !== "edit") return;
+    const pending = edit.read();
+    output.textContent = [pending?.reason ?? edit.problem(), pending?.missing && ack.mode === "persistent" && privateDraft].filter(Boolean).join(" ");
+    editTitle();
+  }
+
+  function schedule(text: boolean, explicit = false, approved = false) {
+    const raw = draft?.snapshot() ?? { graph: options.budget!, attempts: String(options.budget!.limits.max_total_attempts),
+      followName: false, picks: [] };
+    const { graph } = raw;
+    id = graph.workflow_id;
+    const key = target(scope, id);
+    if (action === "create") edit.setResource(resourceKey(key));
+    if (draft && !draft.creating && !draft.dirty() && !draft.edge && !writing && !edit.read()?.receipt && !approved) {
+      edit.discard();
+      return feedback();
+    }
+    const { safe, missing } = safeFields(graphFields(raw));
+    const reason = composing ? t("输入尚未完成。", "Composition in progress.")
+      : action === "create" && copy && id === sourceId ? t("请为副本使用其他星链 ID。", "Choose a different chain ID for the copy.")
+      : explicit && occupiedDraft() ? occupiedMessage
+      : editor?.problemText()
+      || (pending(graph) || edit.blocked() && !writing ? unknownWrite
+        : action === "create" && !explicit ? t("草稿已保留，点击创建后生效。", "Draft retained. Create the chain to apply it.") : "");
+    const picks = graph.nodes.flatMap((node, index) => {
+      const pick = raw.picks[index];
+      return pick?.driver ? [{ kind: node.kind, pick }] : [];
+    });
+    const version = generation();
+    const sessionGeneration = session.generation;
+    const owner = edit;
+    const connection = () => session.connection.status === "connected" && session.connection.negotiated === ack
+      && ack.instance_id === instance && session.allows("workflow_get");
+    edit.change(raw, safe, { missing, immediate: !text, reason, ...(!reason && {
+      run: async (ctx: EditContext) => {
+        const current = () => ctx.current() && connection() && session.allows("workflow_save")
+          && session.workspace === workspace && session.generation === sessionGeneration && ctx.base === revision && scope === key.scope
+          && !pending(graph) && (!explicit && closed || available() && generation() === version);
+        let ticket: GetCommandReceiptParams | undefined;
+        writing = true;
+        if (editor && action === "create") editor.fields.disabled = true;
+        if (phase === "confirm") show();
+        else feedback();
+        try {
+          if (!current()) return ctx.fail(interrupted);
+          if (copy && action === "create") {
+            const existing = await readLayer(key.id, key.scope);
+            if (!current()) return ctx.fail(interrupted);
+            if (existing !== "absent") return ctx.fail(t("该星链 ID 已被占用，请为副本换一个 ID。", "This ID is in use. Choose another ID for the copy."));
+          }
+          if (picks.length && !await verifyWorkflowModels(ack, "saved", current, picks)) {
+            return ctx.fail(t("节点模型、后端或权限已变化，请重新选择节点模型。", "The node model, driver or permissions changed. Reselect the node model."));
+          }
+          if (!options.budget && scope !== "global" && graph.state === "active") {
+            const currentShadow = await overrides(key);
+            if (!current()) return ctx.fail(interrupted);
+            if (approved ? shadow !== currentShadow : currentShadow) {
+              shadow = currentShadow;
+              ctx.fail(t("待确认遮蔽影响。", "Review the override before applying."));
+              if (!closed && available()) {
+                phase = "confirm";
+                show();
+              }
+              return;
+            }
+          }
+          if (!current()) return ctx.fail(interrupted);
+          const layer = !workspace && scope === "global" ? { scope } as const : { workspace, scope };
+          const receipt = await workflow_save({ ack, current, remember(params) { ctx.remember(params); ticket = params; },
+            params: { ...layer, expected_revision: ctx.base, workflow_id: key.id, workflow: graph } });
+          if (!connection()) return ctx.unknown(unknownWrite);
+          const file = await readBack(key, receipt);
+          if (!connection()) return ctx.unknown(unknownWrite);
+          if (file === "conflict") return changedAfterWrite(ctx);
+          if (file === "absent" || !("workflow" in file)) return ctx.unknown(unknownWrite);
+          complete(ctx, file, graph);
+        } catch (error) {
+          const failure = error as BridgeError;
+          if (!refused(ticket, failure)) return ctx.unknown(unknownWrite);
+          if (failure.code === "workflow_conflict" && action !== "create") {
+            ctx.fail(conflict);
+            if (!closed) {
+              message = conflict;
+              phase = "review";
+              comparison.replaceChildren(describe({ scope, revision, workflow: draft?.graph ?? graph }).body);
+              show();
+            }
+          } else {
+            const explanation = failure.code === "workflow_conflict" ? t("此 ID 已有文件，请改用其他 ID。", "This ID is in use. Choose another ID.")
+              : failure.code === "write_not_submitted" ? interrupted : workflowProblem(failure).textContent!;
+            ctx.fail(explanation);
+            if (phase === "confirm" && editor) { phase = "edit"; show(); }
+            if (failure.diagnostic && !closed && generation() === version) {
+              editor?.status(diagnosticText(failure.diagnostic), () => locate(failure.diagnostic!), true);
+            }
+          }
+        } finally {
+          writing = false;
+          if (!closed) {
+            if (owner.read()?.receipt) {
+              phase = "unknown";
+              comparison.replaceChildren();
+              show();
+            } else if (phase === "edit") {
+              if (editor) editor.fields.disabled = !editing();
+              feedback();
+              if (!dirty()) void preflight();
+            } else show();
+          }
         }
-      }
-      if (draft && confirmed.workflow) {
-        const picks = draft.graph.nodes.flatMap(node => {
-          const pick = draft.model(node);
-          return pick?.driver ? [{ kind: node.kind, pick }] : [];
-        });
-        if (picks.length && !await verifyWorkflowModels(ack, "saved", current, picks)) {
-          if (!current()) throw { code: "write_not_submitted" };
-          phase = "edit";
-          proposal = undefined;
-          comparison.replaceChildren();
-          output.textContent = t("节点模型、后端或可用权限已变化，或无法核实目录。请重新选择模型后保存。",
-            "The node model, driver or permissions changed, or the catalog could not be verified. Reselect the model before saving.");
-          show();
-          editor!.refreshModel();
-          output.focus();
-          return;
-        }
-      }
-      // The bridge verifies the ticket, physical target, revision and state.
-      receipt = action === "archive" ? await workflow_archive({ params, ack, current })
-        : action === "delete" ? await workflow_delete({ params, ack, current })
-        : await workflow_save({ params: { ...params, workflow: confirmed.workflow! }, ack, current });
-      phase = "done";
-      message = (locale === "zh-CN"
-        ? `${layers[scope]}群星系统 ${id} 已${name}。`
-        : `${layers[scope]} workflow ${id} · Action completed · ${name}.`);
-      comparison.replaceChildren();
-    } catch (error) {
-      const failure = error as BridgeError;
-      const request = failure?.request_id;
-      const suffix = request && /^[0-9a-f]{32}$/.test(request) ? t(" 请求 ID ", " Request ID ") + request : "";
-      if (failure?.code === "workflow_conflict") {
-        phase = "review";
-        message = t("版本冲突，未覆盖文件。请重读原目标并对照。",
-          "Version conflict. The file was left intact. Reload the original target and compare.") + suffix;
-      } else if (failure?.code === "write_not_submitted" || rejected.has(failure?.code)) {
-        phase = !grant.current() ? "review" : editor ? "edit" : "confirm";
-        message = failure.code === "write_not_submitted" ? t("本次操作未提交，请核对目标后重新确认。", "Nothing was submitted. Check the target and confirm again.") : t("Core 已拒绝本次操作。", "Core rejected this request. ");
-        output.textContent = message;
-        if (failure.code !== "write_not_submitted") {
-          const render = phase !== "review" && generation() === confirmed.generation && available()
-            ? editor ? diagnostic : reviewView?.diagnostic : undefined;
-          output.append(workflowProblem(error, render));
-        }
-      } else {
-        phase = "unknown";
-        message = (locale === "zh-CN"
-          ? `${name}结果未知。请先核实原目标，切勿重复提交。重读只能确认当前文件。${suffix}`
-          : `${name} · Outcome unknown. Verify the original target first. Do not resubmit. Reloading only confirms the current file.${suffix}`);
-      }
-      if (phase !== "confirm") {
-        proposal = undefined;
+      },
+    }) });
+    feedback();
+  }
+
+  function changedAfterWrite(ctx: EditContext) {
+    pauseConflict(ctx, edit);
+    latest = undefined;
+    message = completedConflict;
+    phase = "review";
+    comparison.replaceChildren(describe({ scope, revision, workflow: draft?.graph ?? options.budget! }).body);
+  }
+
+  function complete(ctx: EditContext, file: WorkflowGetResult, snapshot: WorkflowV1) {
+    ctx.applied(file.revision);
+    revision = file.revision;
+    saved = file;
+    if (closed) return;
+    const created = action === "create";
+    action = "save";
+    if (created) edit = open(scope);
+    if (available()) options.written(file);
+    if (draft && editor) {
+      draft.savedVersion(snapshot);
+      editor.saved();
+      if (phase !== "edit") {
+        phase = "edit";
         comparison.replaceChildren();
+        show();
       }
+    } else {
+      phase = "done";
+      message = t("预算已生效。", "Budget updated.");
+      const detail = describe(file);
+      comparison.replaceChildren(detail.body);
+      if (available() && workspace && !file.diagnostic) savedActions(file, detail, epoch);
+      show();
     }
-    if (phase === "done" && readable()) void verify();
-    else if (dialog.open) show();
-    if (!dialog.open) return notify(false);
-    if (phase === "edit") {
-      editor!.refreshModel();
-      output.focus();
-    }
-    else focusStart();
+  }
+
+  function verifyReceipt() {
+    const pending = edit.read();
+    const ticket = pending?.receipt;
+    if (!ticket || verifying || !readable() || !session.allows("get_command_receipt")) return;
+    const { connection: owner, generation } = session;
+    const current = () => session.connection === owner && generation === session.generation && readable() && session.allows("get_command_receipt");
+    const key = target(scope, id);
+    edit.verify(async ctx => {
+      verifying = true;
+      show();
+      try {
+        if (!current() || ctx.base !== pending.base || ctx.generation !== pending.generation) return ctx.unknown(unknownWrite);
+        const result = await originalReceipt(ticket, key, "rename" in pending.raw ? "active" : pending.raw.graph.state);
+        if (!current() || !result) return ctx.unknown(unknownWrite);
+        if (result.error) {
+          ctx.fail(t("原写入已被拒绝。", "Original write rejected.") + " · " + result.error);
+          phase = draft ? "edit" : "confirm";
+          return;
+        }
+        const file = await readBack(key, result.receipt!);
+        if (!current()) return ctx.unknown(unknownWrite);
+        if (file === "conflict") return changedAfterWrite(ctx);
+        if (file === "absent" || !("workflow" in file)) return ctx.unknown(unknownWrite);
+        complete(ctx, file, file.workflow);
+      } catch {
+        ctx.unknown(unknownWrite);
+      } finally {
+        verifying = false;
+        show();
+        feedback();
+      }
+    });
   }
 
   function readable() {
-    return (!workspace || workspace === session.workspace) && session.allows("workflow_get");
+    return ownsResource(workspace, scope, session.workspace) && session.allows("workflow_get");
   }
 
   async function readLayer(workflow_id: string, layer?: ProfileScope): Promise<FileVersion> {
@@ -554,7 +778,7 @@ export function openWorkflowManagement(options: Management) {
       check.onclick = async event => {
         if (event.detail > 1 || check.disabled || !current()) return;
         check.disabled = true;
-        detail.output.textContent = t("正在预检已保存的版本…", "Checking the saved version…");
+        detail.output.textContent = t("正在预检已生效版本…", "Checking the applied version…");
         try {
           const active = await effective();
           const report = await startPreflight(ack, workspace, ref, active.workflow);
@@ -573,138 +797,97 @@ export function openWorkflowManagement(options: Management) {
     });
   }
 
-  async function verify() {
-    if (verifying || !readable() || !validBusinessId(id)) return;
+  async function compare() {
+    if (verifying || !readable() || phase !== "review") return;
     const token = ++epoch;
     const owner = session.connection;
-    const target = id;
-    const authorization = options.authorize();
     verifying = true;
     latest = undefined;
-    comparison.replaceChildren();
-    if (dialog.open) {
-      const focus = buttons.contains(document.activeElement);
-      show();
-      if (focus) body.focus();
-    }
-    const [physical, effective] = await Promise.allSettled([readLayer(target, scope), ...(workspace ? [readLayer(target)] : [])]);
-    if (token !== epoch || target !== id || owner !== session.connection || !readable()) return;
-    verifying = false;
-    if (physical.status === "fulfilled") {
-      const file = physical.value;
-      latest = { file, grant: authorization };
-      if (file === "absent") comparison.prepend(element("p", t("此层当前没有同 ID 的群星系统。", "This scope has no workflow with that ID.")));
+    show();
+    try {
+      const file = await readLayer(id, scope);
+      if (token !== epoch || owner !== session.connection || !readable()) return;
+      comparison.replaceChildren();
+      if (file === "absent") comparison.append(element("p", t("原文件已移除，不能覆盖。", "The file was removed and cannot be overwritten.")));
       else {
-        const detail = describe(file);
-        comparison.prepend(element("h3", t("当前文件", "Current file")), detail.body);
-        const active = effective?.status === "fulfilled" ? effective.value : undefined;
-        if (phase === "done" && receipt?.state === "active" && receipt.revision === file.revision
-          && active && active !== "absent" && active.scope === file.scope && active.revision === file.revision
-          && file.workflow.state === "active" && !file.diagnostic && !active.diagnostic && grant.current()) {
-          savedActions(file, detail, token);
-        }
+        latest = file;
+        comparison.append(element("h3", t("当前文件", "Current file")), describe(file).body);
+        if (file.workflow.state !== (draft?.graph ?? options.budget!).state) comparison.append(element("p",
+          t("启用状态已变化，请返回目录重新选择。", "Activation state changed. Select the workflow again.")));
       }
-      if (receipt && (file === "absent" ? receipt.revision !== "absent"
-        : file.revision !== receipt.revision || file.workflow.state !== receipt.state)) {
-        comparison.prepend(element("p", t("当前文件与写入回执不同，请核对其他修改。",
-          "The current file differs from the confirmed version. Check for other changes."), "workflow-impact"));
-      }
-    } else comparison.prepend(element("p", t("未能核实原物理层。", "Could not verify the original storage scope.")), workflowProblem(physical.reason));
-    if (effective?.status === "fulfilled") {
-      const active = effective.value;
-      comparison.prepend(element("p", active === "absent" ? t("当前没有同 ID 的有效群星系统。", "No workflow with this ID is currently in effect.")
-        : (locale === "zh-CN"
-          ? `当前生效 · ${layers[active.scope]} · ${active.revision}`
-          : `Effective now · ${layers[active.scope]} · ${active.revision}`)));
-    } else if (effective) comparison.prepend(t("未能核实有效版本。", "Could not verify the effective version."), workflowProblem(effective.reason));
-    if (dialog.open) {
-      const focus = buttons.contains(document.activeElement);
+      comparison.append(element("h3", t("保留的草稿", "Retained draft")),
+        describe({ scope, revision, workflow: draft?.graph ?? options.budget! }).body);
+    } catch (error) {
+      if (token === epoch) comparison.prepend(workflowProblem(error));
+    } finally {
+      verifying = false;
       show();
-      if (focus) focusStart();
     }
   }
 
   function retain() {
-    const fresh = retention();
-    if (!dialog.open || !fresh) return;
-    const file = latest?.file;
-    grant = fresh;
-    occupied = !saved && file && file !== "absent" ? { id, scope } : undefined;
-    if (saved && file && file !== "absent") {
-      revision = file.revision;
-      // The source belongs to the physical version, not the editable fields.
-      const source = file.workflow.workflow_preset;
-      if (source === undefined) delete draft!.graph.workflow_preset;
-      else draft!.graph.workflow_preset = source;
-      draft!.changed();
-    }
-    ++epoch;
-    discard = false;
-    latest = proposal = undefined;
+    if (!draft || !latest || !available() || occupiedDraft() || !edit.discard()) return;
+    revision = latest.revision;
+    saved = latest;
+    action = "save";
+    const source = saved.workflow.workflow_preset;
+    if (source === undefined) delete draft.graph.workflow_preset;
+    else draft.graph.workflow_preset = source;
+    draft.savedVersion(saved.workflow);
+    editor!.saved();
+    edit = open(scope);
+    const raw = draft.snapshot();
+    const { safe, missing } = safeFields(graphFields(raw));
+    edit.change(raw, safe, { missing, reason: t("已保留草稿，继续编辑后将整份替换核对的版本。", "Draft kept. The next edit replaces the reviewed version.") });
     phase = "edit";
+    ++epoch;
     comparison.replaceChildren();
-    output.textContent = saved ? t("已保留草稿中的编辑，预设来源沿用刚核对的版本。请手动合并，再次保存将整份替换该版本。",
-      "Your edits were kept with the reviewed version’s preset source. Merge your changes manually before replacing that version.")
-      : file && file !== "absent" ? t("此 ID 已有文件，请改用其他 ID 新建。",
-        "A file with this ID already exists. Use a different ID to create the workflow.")
-      : t("已保留新建草稿。请核对群星系统 ID 和图，重新确认新建。",
-        "New workflow draft retained. Check the workflow ID and graph, then confirm creation again.");
     show();
+    feedback();
     editor!.refreshModel();
     editor!.focus();
   }
 
   function update() {
     ++epoch;
-    // Dismiss stale role picks and node removal confirmations. The pending
-    // edge form belongs to the editor itself and stays mounted.
     dialog.querySelector<HTMLDialogElement>("dialog[open]")?.requestClose();
-    latest = undefined;
-    verifying = discard = viewing = false;
-    check = undefined;
-    comparison.replaceChildren();
-    if (phase === "edit" || phase === "confirm") {
-      phase = "review";
-      proposal = undefined;
-      id = draft?.graph.workflow_id ?? id;
-      message = !draft ? t("原确认已失效，请返回目录重选。",
-        "The original confirmation expired. Select the workflow again from the catalog.")
-        : unnamed() ? t("新建草稿尚无有效 ID。请回到原工作区，保留草稿后继续填写。",
-          "This new draft has no valid ID yet. Return to the original workspace and keep the draft to continue editing.")
-        : t("原连接或目录已变化。请重读原目标，核对后再保留草稿继续编辑。",
-          "The original connection or directory changed. Reload the original target and review it before keeping the draft and continuing.");
-    }
-    output.replaceChildren();
-    if (dialog.open) {
-      const focus = buttons.contains(document.activeElement) || editor?.fields.contains(document.activeElement);
-      show();
-      if (focus) focusStart();
-    } else notify(false);
+    if (!available()) finish();
+    else refresh();
   }
-
-  function openDialog() {
-    if (action === "delete") dialog.showModal();
-    else dialog.show();
+  function leave(next: () => void) {
+    finish();
+    next();
   }
-
   function resume() {
-    if (panel.hidden || dialog.open) return;
-    openDialog();
+    if (closed || panel.hidden || dialog.open) return;
+    dialog.show();
     show();
-    focusStart();
+    refresh();
   }
-  openDialog();
-  if (editor) {
-    show();
-    if (saved?.diagnostic) output.append(diagnostic(saved.diagnostic));
-    editor.focus();
-  } else prepare();
-  return { resume, update };
+  function refresh() {
+    if (!editor || !editing() || !visible()) return;
+    feedback();
+    editor.refreshModel();
+    void preflight();
+  }
+  if (stored?.receipt) phase = "unknown";
+  else if (stored && (stored.base !== revision || stored.reason === completedConflict)) {
+    phase = "review";
+    message = stored.reason === completedConflict ? completedConflict : conflict;
+  } else if (options.budget) phase = "confirm";
+  dialog.show();
+  show();
+  if (editor && editing()) {
+    feedback();
+    if (draft!.creating) rename();
+    else editor.focus();
+    void preflight();
+  }
+  function reselect(row: WorkflowSummary, source: boolean) {
+    if (!editor || !editing() || !saved || scope !== row.scope || id !== row.workflow_id || revision !== row.revision) return false;
+    if (source) details();
+    else editor.focus();
+    return true;
+  }
+  return { resume, refresh, update, leave, reselect };
 }
-
-// Receipt-generation failures do not prove that a mutation was rejected.
-const rejected = new Set([
-  "invalid_workspace", "not_found", "storage_error", "core_closing", "workflow_invalid", "workflow_unsafe",
-  "workflow_io_error", "protocol_error", "unsupported_command", "instance_changed", "request_id_conflict",
-  "idempotency_full", "command_failed",
-]);

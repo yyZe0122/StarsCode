@@ -46,11 +46,14 @@ export function pendingSummary(pending: WorkflowPending, shortcuts: HTMLElement,
     block.append(line(t("自动续轮未启动，未扣次数。请恢复原配置后手动继续或终止实例。系统不会自动重发。",
       "The next turn did not start automatically. No attempt was used. Restore the original settings, then continue manually or terminate the instance. There is no automatic retry.")));
   }
-  if (location.some(Boolean)) block.append(element("p", location.filter(Boolean).join(" · ")));
   block.append(shortcuts);
   if (failure) block.append(failure);
-  block.append(element("p", t("原轮 ", "Original turn ")), element("code", pending.run_id), element("p", t("待项 ", "Pending item ")), element("code", pending.pending_id),
+  const details = element("details");
+  details.append(element("summary", t("待项详情", "Pending item details")));
+  if (location.some(Boolean)) details.append(element("p", location.filter(Boolean).join(" · ")));
+  details.append(element("p", t("原轮 ", "Original turn ")), element("code", pending.run_id), element("p", t("待项 ", "Pending item ")), element("code", pending.pending_id),
     element("p", t("允许操作 · ", "Available actions · ") + pending.actions.map(a => actions[a]).join(t("、", ", "))));
+  block.append(details);
   return block;
 }
 
@@ -157,18 +160,20 @@ export function createProgressRows(graph: ExecutionGraph, visit: (n: WorkflowNod
     const agent = element("span");
     const note = element("span", "", "progress-note");
     const meta = [kinds[node.kind], node.required && t("必需", "Required"), graph.terminal_ids.includes(node.node_id) && t("终点", "Terminal")];
-    heading.append(element("strong", node.node_id), status, element("span", meta.filter(Boolean).join(" · ")), agent, note);
+    heading.append(element("strong", node.node_id), status, agent);
+    const metadata = element("div", "", "progress-note");
+    metadata.append(element("p", meta.filter(Boolean).join(" · ")), note);
     const history = element("button", node.kind === "planet" ? t("查看本次调用", "View this call") : t("查看本轮记录", "View turn history"), "quiet");
     const body = element("div");
     const incoming = graph.edges.filter(e => e.to === node.node_id);
     const sources = new Set(incoming.filter(e => e.kind === "artifact" || e.kind === "precedes").map(e => e.from));
     const rework = incoming.filter(e => e.kind === "rework");
-    if (sources.size) heading.append(element("span", t("依赖 ", "Depends on ") + [...sources].join(t("、", ", ")), "progress-note"));
-    if (rework.length) heading.append(element("span", t("返工来源 ", "Rework from ") + rework.map(e => e.from).join(t("、", ", ")), "progress-note"));
+    if (sources.size) metadata.append(line(t("依赖 ", "Depends on ") + [...sources].join(t("、", ", "))));
+    if (rework.length) metadata.append(line(t("返工来源 ", "Rework from ") + rework.map(e => e.from).join(t("、", ", "))));
     const links = element("ul", "", "progress-links");
     const definition = element("details");
     definition.append(element("summary", t("冻结的节点声明", "Frozen node definition")), declaration(node, graph));
-    details.append(heading, body, history, links, definition);
+    details.append(heading, metadata, body, history, links, definition);
     list.append(details);
     let current: WorkflowNodeState;
     history.onclick = () => visit(current, history);

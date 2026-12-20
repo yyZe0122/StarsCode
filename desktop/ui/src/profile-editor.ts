@@ -54,52 +54,72 @@ function checks<T extends string>(title: string, names: Record<T, string>, selec
 export interface ProfileDraft extends RoleDraft {
   kind: ProfileKind;
   quick?: boolean;
+  draftId?: string | undefined;
+  copy?: ProfileV1;
   preset?: ProfilePreset;
 }
 
+export interface RoleInput {
+  profile: ProfileV1;
+  customId: boolean;
+  omittedPrompt?: boolean;
+}
+interface EditOwner {
+  workspace: string;
+  objectId: string;
+  input?: RoleInput | undefined;
+  change(text: boolean, composing: boolean): void;
+}
+
 export function createProfileEditor(scope: ProfileScope, saved: ProfileV1 | undefined, draft: ProfileDraft,
-  restoring: boolean, guard: WriteGuard) {
+  restoring: boolean, guard: WriteGuard, owner?: EditOwner) {
   const { ack } = guard;
   const fields = element("fieldset", "", "profile-editor");
   const preset = saved ? undefined : draft.preset;
-  const id = input(saved?.profile_id ?? preset?.name);
+  const restored = owner?.input;
+  const source = restored?.profile ?? saved ?? draft.copy;
+  let omittedPrompt = !!restored?.omittedPrompt;
+  const suffix = t(" 副本", " copy");
+  const copyId = draft.copy && [...draft.copy.profile_id].slice(0, 64 - suffix.length).join("") + suffix;
+  const id = input(restored?.profile.profile_id ?? saved?.profile_id ?? copyId ?? preset?.name);
   setupBusinessIdInput(id);
   id.readOnly = !!saved;
-  let customId = !!saved;
-  const name = text(saved?.display_name ?? preset?.name);
+  let customId = restored?.customId ?? !!saved;
+  const name = text(restored?.profile.display_name ?? (draft.copy ? draft.copy.display_name + suffix : saved?.display_name ?? preset?.name));
   name.field.oninput = () => {
     if (!customId) id.value = /[\r\n]/.test(name.read()) ? "" : name.read();
   };
   id.oninput = () => { customId = true; };
   const kind = select(kindNames);
-  kind.value = saved?.kind ?? draft.kind;
+  kind.value = source?.kind ?? draft.kind;
   kind.disabled = !!draft.quick;
-  const prompt = text(saved?.initial_prompt ?? preset?.prompt, 4, t("可留空", "Optional"));
+  const prompt = text(source?.initial_prompt ?? preset?.prompt, 4, t("可留空", "Optional"));
+  prompt.field.oninput = () => { omittedPrompt = false; };
   const mode = select({ plan: t("只读 · plan", "Read-only · plan"), agent: t("执行 · agent", "Execute · agent") });
-  const initialMode = saved?.mode ?? (preset && !preset.permissions.length ? "plan" : "agent");
+  const initialMode = source?.mode ?? (preset && !preset.permissions.length ? "plan" : "agent");
   mode.value = initialMode;
   const worktree = select({ inherit: t("继承工作目录", "Inherit working directory"), isolated: t("独立检出", "Isolated worktree") });
-  worktree.value = saved?.worktree ?? "inherit";
-  const initialGrants = saved?.permission_ceiling ?? preset?.permissions ?? developmentPermissions(draft.kind, false);
+  worktree.value = source?.worktree ?? "inherit";
+  const initialGrants = source?.permission_ceiling ?? preset?.permissions ?? developmentPermissions(draft.kind, false);
   const ceiling = checks<ProfilePermission>(t("权限上限", "Permission limits"), permissionNames, initialGrants);
   const { defaults, ...executionPlans } = permissionPlans;
-  const plan = select({ ...(saved || preset ? { defaults: saved ? t("保留已保存的权限", "Use saved permissions") : defaults } : {}), ...executionPlans,
+  const plan = select({ ...(source || preset ? { defaults: source ? t("保留已保存的权限", "Use saved permissions") : defaults } : {}), ...executionPlans,
     readonly: t("Native 只读", "Native read-only") });
-  plan.value = saved || preset ? "defaults" : "native";
+  plan.value = restored ? "custom" : source || preset ? "defaults" : "native";
   const accessHint = element("p", "", "profile-editor-warning");
   accessHint.setAttribute("role", "status");
-  const inputs = checks<ProfileModality>(t("输入", "Input"), modalities, saved?.input_modalities ?? ["text"]);
-  const outputs = checks<ProfileModality>(t("输出", "Output"), modalities, saved?.output_modalities ?? ["text"]);
+  const inputs = checks<ProfileModality>(t("输入", "Input"), modalities, source?.input_modalities ?? ["text"]);
+  const outputs = checks<ProfileModality>(t("输出", "Output"), modalities, source?.output_modalities ?? ["text"]);
   const state = select({ archived: t("停用 · 归档", "Disabled · Archived"), active: t("启用", "Enabled") });
-  state.value = restoring ? "active" : saved?.state ?? "active";
-  state.disabled = !!saved;
+  state.value = restoring ? "active" : source?.state ?? "active";
+  state.disabled = !!saved || !!draft.copy;
   const advanced = element("details");
   const access = element("div", "", "profile-permissions");
   const restrictions = element("p", "", "profile-editor-warning");
   const error = element("p", "", "profile-error");
   error.setAttribute("role", "alert");
   error.hidden = true;
-  let role = saved?.role ?? preset?.role ?? "general";
+  let role = source?.role ?? preset?.role ?? "general";
   let switchedExplorer = false;
   let generation = 0;
   let closed = false;
@@ -109,7 +129,7 @@ export function createProfileEditor(scope: ProfileScope, saved: ProfileV1 | unde
     permission_ceiling: ceiling.read(), worktree: worktree.value as ProfileV1["worktree"],
   });
   const roleChoice = createRoleChoice({
-    ack, owner: draft, current, value: () => role, allowWeb: () => kind.value === "planet",
+    ack, owner: draft, current, ...(owner && { workspace: owner.workspace, objectId: owner.objectId }), value: () => role, allowWeb: () => kind.value === "planet",
     onPick(value) {
       if (!current() || value === "web" && kind.value !== "planet") return;
       role = value;
@@ -123,7 +143,7 @@ export function createProfileEditor(scope: ProfileScope, saved: ProfileV1 | unde
   roleField.append(element("span", t("职责", "Role")), roleChoice.root);
   const roleHint = element("p", t("本次连接无法核实已保存的自定义职责。", "This connection cannot verify the saved custom role."));
   roleField.append(roleHint);
-  const models = profileModels(saved, { ack, current }, requirements, change);
+  const models = profileModels(source, { ack, current }, requirements, change);
   kind.oninput = () => { plan.value = "custom"; models.refresh(); };
   mode.oninput = ceiling.group.oninput = () => { plan.value = "custom"; };
   plan.onchange = () => {
@@ -148,9 +168,11 @@ export function createProfileEditor(scope: ProfileScope, saved: ProfileV1 | unde
   const stateField = label(t("启用状态", "Status"), state);
   const stateRow = element("div", "", "profile-state");
   stateRow.append(stateField);
-  if (saved) stateRow.append(element("p", restoring ? t("确认后恢复原版本，可先调整权限。", "Review permissions before reactivating this version.")
-    : t("在角色详情中停用或恢复。", "Disable or restore from role details.")));
-  else stateRow.append(element("p", t("保存前需确认。停用时保留归档，不参与派发。", "Confirm before saving. Disabled roles stay archived and are excluded from dispatch.")));
+  if (draft.copy) stateRow.append(element("p", t("将新建启用的独立角色并绑定到此节点，原角色保持不变。",
+    "Create and bind a separate active role to this node. The original role stays unchanged.")));
+  else if (saved) stateRow.append(element("p", restoring ? t("确认后恢复原版本，可先调整权限。", "Review permissions before reactivating this version.")
+    : t("右键侧栏角色可归档或恢复。", "Right-click a role in the sidebar to archive or restore it.")));
+  else stateRow.append(element("p", t("创建后才可使用。停用时保留归档，不参与派发。", "Create the role to use it. Disabled roles stay archived and are excluded from dispatch.")));
   access.append(ceiling.group, restrictions);
   const media = element("details");
   media.append(element("summary", t("输入与输出", "Inputs and outputs")), row(inputs.group, outputs.group),
@@ -206,26 +228,37 @@ export function createProfileEditor(scope: ProfileScope, saved: ProfileV1 | unde
     roleChoice.close();
     models.close();
   }
-  const changes = element("p", t("当前角色有未保存的编辑。保存后才能用新版本预检或切换到其他角色。",
-    "Save your changes to check the new version or switch roles."), "profile-editor-warning");
-  changes.hidden = true;
-  fields.append(changes);
-  function change() {
+  let composing = false;
+  let beforeComposition = 0;
+  fields.addEventListener("compositionstart", event => {
+    if ((event.target as HTMLElement).closest(".choice-menu, :popover-open")) return;
+    composing = true;
+    beforeComposition = generation;
+  });
+  fields.addEventListener("compositionend", () => {
+    if (!composing) return;
+    composing = false;
+    if (current() && generation !== beforeComposition) owner?.change(true, false);
+  });
+  function change(event?: Event) {
+    const target = event?.target as HTMLElement | undefined;
+    if (target === plan || target?.closest(".choice-menu, :popover-open")) return;
     generation++;
     closeDirectory();
     error.hidden = true;
-    changes.hidden = false;
     update();
+    if (current()) owner?.change(!!target && (target.tagName === "TEXTAREA" || target === id),
+      composing || !!(event as InputEvent | undefined)?.isComposing);
   }
   fields.oninput = change;
 
-  // Reverting a field clears the dirty state but retires pending choices.
   const snapshot = () => JSON.stringify([id.value, name.read(), state.value, requirements(), inputs.read(), outputs.read()]);
   const initial = snapshot();
+  let locate = true;
   function reject(message: string, field?: HTMLElement) {
     error.textContent = message;
     error.hidden = false;
-    if (field) {
+    if (field && locate) {
       let section = field.closest("details");
       while (section) {
         section.open = true;
@@ -241,10 +274,22 @@ export function createProfileEditor(scope: ProfileScope, saved: ProfileV1 | unde
     return undefined;
   }
 
-  function read(base = saved): ProfileV1 | undefined {
+  function raw(base = saved ?? draft.copy): RoleInput {
+    const candidates = models.raw();
+    return { customId, ...(omittedPrompt && { omittedPrompt }), profile: {
+      schema_version: 1, profile_id: saved?.profile_id ?? id.value, display_name: name.read(), state: state.value as ProfileV1["state"],
+      ...requirements(), binding: candidates[0] ?? { slot: "default" },
+      ...(candidates.length > 1 && { fallbacks: candidates.slice(1) }), input_modalities: inputs.read(), output_modalities: outputs.read(),
+      ...(!draft.copy && base?.workflow_preset && { workflow_preset: base.workflow_preset }),
+    } };
+  }
+  function read(base = saved ?? draft.copy, focus = true): ProfileV1 | undefined {
     if (!current()) return;
+    locate = focus;
+    if (omittedPrompt) return reject(t("请重新填写未恢复的初始提示词。", "Re-enter the omitted initial prompt."), prompt.field);
     const profile_id = saved?.profile_id ?? id.value;
     if (!/\P{White_Space}/u.test(name.read())) return reject(t("请填写名称。", "Enter a name."), name.field);
+    if (draft.copy?.profile_id === profile_id) return reject(t("请为副本使用其他 ID。", "Choose a different ID for the copy."), id);
     if (!validBusinessId(profile_id)) return reject(t("模板 ID · ", "Template ID · ") + businessIdHint, id);
     if (!validBusinessId(role) || role === "web" && kind.value !== "planet") {
       return reject(t("请重新选择职责，web 仅供行星。", "Choose another role. Only planets support web."), roleChoice.trigger);
@@ -257,20 +302,15 @@ export function createProfileEditor(scope: ProfileScope, saved: ProfileV1 | unde
     const output_modalities = outputs.read();
     if (!input_modalities.length) return reject(t("请至少选择一种输入。", "Select at least one input."), inputs.first);
     if (!output_modalities.length) return reject(t("请至少选择一种输出。", "Select at least one output."), outputs.first);
-    const candidates = models.read(reject);
+    const candidates = models.read(reject, locate);
     if (!candidates) return;
-    const profile: ProfileV1 = {
-      schema_version: 1, profile_id, display_name: name.read(), state: state.value as ProfileV1["state"],
-      ...p, binding: candidates[0] ?? { slot: "default" },
-      ...(candidates.length > 1 && { fallbacks: candidates.slice(1) }), input_modalities, output_modalities,
-      ...(base?.workflow_preset && { workflow_preset: base.workflow_preset }),
-    };
+    const { profile } = raw(base);
     // Core escapes these five characters as six ASCII bytes in canonical JSON.
-    const raw = JSON.stringify(profile);
+    const serialized = JSON.stringify(profile);
     const normalized = JSON.stringify({ ...profile, initial_prompt: profile.initial_prompt.replace(/\r+\n/g, "\n") });
     const encoder = new TextEncoder();
     const limit = 128 * 1024;
-    if (encoder.encode(raw).length > limit || encoder.encode(normalized.replace(/[<>&\u2028\u2029]/g, "\\u0000")).length > limit) {
+    if (encoder.encode(serialized).length > limit || encoder.encode(normalized.replace(/[<>&\u2028\u2029]/g, "\\u0000")).length > limit) {
       return reject(t("恒星与行星模板总大小不能超过 128 KiB，请缩短内容。", "Shorten the template to fit within 128 KiB."), prompt.field);
     }
     return profile;
@@ -292,7 +332,7 @@ export function createProfileEditor(scope: ProfileScope, saved: ProfileV1 | unde
     (ceiling.items.find(item => !item.box.disabled)?.box ?? worktree).focus();
   }
   return {
-    fields, read, focus: () => name.field.focus(), closeDirectory, evidence: models.evidence,
+    fields, read, raw, problem: () => error.hidden ? "" : error.textContent!, focus: () => name.field.focus(), closeDirectory, evidence: models.evidence,
     dirty: () => !!draft.roleRegistration || snapshot() !== initial || models.dirty(), generation: () => generation, close,
     adjust,
   };

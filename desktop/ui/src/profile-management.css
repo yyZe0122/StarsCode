@@ -33,6 +33,7 @@
 .profile-management-body > .fields dd { unicode-bidi: plaintext; white-space: pre-wrap; }
 .profile-management-body > .fields dd:last-child { user-select: all; }
 .profile-impact, .profile-write-status {
+  white-space: pre-wrap;
   padding: 0.5rem 0.75rem;
   margin: 0 0.25rem 0.625rem;
   background: var(--note);

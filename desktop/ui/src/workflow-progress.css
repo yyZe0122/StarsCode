@@ -14,6 +14,7 @@
   color: var(--warn);
 }
 #workflow-progress-body {
+  grid-row: 2;
   min-height: 0;
   overflow: auto;
   outline-offset: -2px;
@@ -29,26 +30,31 @@
 }
 #workflow-identity p, .progress-pending p, .progress-definition p { margin-top: 0.375rem; }
 #workflow-identity p { unicode-bidi: plaintext; }
-#workflow-progress code:not(.output-body code) {
+#workflow-progress code:not(.output-body code), #workflow-progress-controls code {
   display: block;
   user-select: all;
   font-size: 0.75rem;
 }
 #workflow-gate, .progress-pending {
-  margin-top: 0.625rem;
-  padding: 0.625rem;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .25rem .625rem;
+  padding: .375rem .625rem;
+  overflow-wrap: anywhere;
   background: var(--note);
   color: var(--warn);
   border-radius: 0.5rem;
   font-size: 0.8125rem;
 }
+.progress-pending > details[open], .progress-pending > .progress-note { flex-basis: 100%; }
 .progress-shortcuts {
   display: flex;
   flex-wrap: wrap;
   gap: .5rem;
   min-width: 0;
   padding: 0;
-  margin: .625rem 0 .25rem;
+  margin: 0;
   border: 0;
 }
 .progress-shortcuts:empty { display: none; }
@@ -70,7 +76,7 @@
 .progress-nodes > details > summary strong::before { content: "›"; display: inline-block; margin-right: 0.5rem; }
 .progress-nodes > details[open] > summary strong::before { transform: rotate(90deg); }
 .progress-nodes > details[open] > summary { margin-bottom: 0.625rem; }
-.progress-nodes > details > summary .progress-note { grid-column: 1 / -1; }
+.progress-nodes > details > summary > :empty { display: none; }
 .progress-nodes > details > summary .state { text-align: right; }
 .progress-nodes .state[data-state="approved"] { color: var(--ok); }
 .progress-nodes .state:is([data-state="invalidated"], [data-state="changes_requested"]) { color: var(--warn); }
@@ -88,6 +94,7 @@
   color: var(--accent);
 }
 .progress-history {
+  grid-row: 2;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto auto auto minmax(0, 1fr);

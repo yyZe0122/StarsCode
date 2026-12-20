@@ -2,9 +2,11 @@ import { supportsSteering } from "./protocol-helpers";
 import { supportsShared } from "./shared-wire";
 import { get_turn_steers, steer_turn, withdraw_steer } from "./bridge";
 import { t } from "./i18n";
+import { bindContextMenu, disclosureItem, type MenuItem } from "./context-menu";
 import type { ProjectedRoot } from "./projection";
 import type { ThreadSession } from "./session";
 import { recordedSteer, steerLabel, steerText } from "./steer-card";
+import { iconButton } from "./star-icons";
 import { element, type Draft } from "./turn";
 import { type BridgeError, type ConnectionState, type SteerItem, type TreeEvent, type TurnSteersResult } from "./types";
 import "./steering.css";
@@ -71,7 +73,7 @@ function problem(code: string) {
   }
 }
 
-export function createSteering(session: ThreadSession, input: HTMLTextAreaElement, update: () => void) {
+export function createSteering(session: ThreadSession, input: HTMLTextAreaElement, update: () => void, saveDraft: () => void) {
   // Composer owns one draft object per workspace and tree. Guidance keeps
   // its own text, never the regular selection, attachment or upload state.
   const locals = new WeakMap<Draft, Local>();
@@ -82,26 +84,25 @@ export function createSteering(session: ThreadSession, input: HTMLTextAreaElemen
   let pinned = "";
   const strip = element("div", "", "steer-strip");
   const mode = element("strong", "", "steer-mode");
+  mode.tabIndex = 0;
+  mode.setAttribute("aria-describedby", "steer-hint");
   const reason = element("span", "", "steer-reason");
   reason.setAttribute("role", "status");
   const actions = element("div", "", "steer-line");
-  const toggle = element("button", "", "steer-toggle");
+  const toggle = element("button", "", "quiet icon steer-toggle");
   toggle.type = "button";
-  const actionLabel = element("span");
-  toggle.append(actionLabel);
   toggle.setAttribute("aria-controls", input.id);
   const retarget = element("button", t("改为引导当前轮", "Use for current turn"), "quiet");
   const restore = element("button", t("转到下一轮草稿", "Move to next draft"), "quiet");
   const verify = element("button", t("重新核实", "Recheck"), "quiet");
   const unlock = element("button", t("已自行核实", "Verified manually"), "quiet");
   const dismiss = element("button", t("关闭提示", "Dismiss"), "quiet");
-  const hint = element("p", queued, "steer-warning");
-  hint.setAttribute("role", "status");
+  const hint = element("span", "", "steer-hint");
+  hint.setAttribute("role", "tooltip");
   const notice = element("p", "", "feedback");
   notice.setAttribute("role", "status");
   hint.id = "steer-hint";
   actions.append(verify, unlock, dismiss);
-  strip.append(mode, hint, reason, restore, retarget);
   const items = element("section", "", "steer-queue");
   const rows = new Map<string, ReturnType<typeof pendingRow>>();
   let stateCounts = { queued: 0, sending: 0, held: 0, unknown: 0 };
@@ -109,6 +110,7 @@ export function createSteering(session: ThreadSession, input: HTMLTextAreaElemen
   items.setAttribute("aria-label", t("引导状态", "Guidance status"));
   const panel = document.getElementById("guidance-panel")!;
   const queue = document.getElementById("guidance-trigger")!;
+  strip.append(mode, hint, queue, reason, restore, retarget);
   document.getElementById("guidance")!.append(notice, actions, items);
 
   function current(v: View) {
@@ -271,12 +273,13 @@ export function createSteering(session: ThreadSession, input: HTMLTextAreaElemen
     draft.edits.input = { value: prior ? prior + "\n" + text : text };
     draft.revision = (draft.revision ?? 0) + 1;
     local.editing = false;
+    saveDraft();
     update();
     if (panel.matches(":popover-open")) panel.hidePopover();
     input.focus();
   }
 
-  function pendingRow(item: SteerItem) {
+  function pendingRow(item: SteerItem, snapshot: TurnSteersResult) {
     const row = element("div", "", "steer-row");
     const details = element("details");
     const summary = element("summary");
@@ -291,7 +294,17 @@ export function createSteering(session: ThreadSession, input: HTMLTextAreaElemen
     take.setAttribute("aria-label", take.textContent + number);
     withdraw.setAttribute("aria-label", t("撤回引导", "Withdraw guidance") + number);
     row.append(details, take, withdraw);
-    return { row, summary, status, origin, text, take, withdraw };
+    const card = { row, summary, status, origin, text, take, withdraw, snapshot };
+    bindContextMenu(row, () => {
+      const source = card.snapshot;
+      const items: MenuItem[] = [disclosureItem(details)];
+      const disabled = withdraw.disabled ? t("请先等待引导状态或回执。", "Wait for guidance status or the previous receipt.") : "";
+      if (!take.hidden) items.push({ label: take.textContent!, disabled, run: () => take.click() });
+      if (!withdraw.hidden) items.push({ label: withdraw.textContent!, disabled, danger: true, run: () => withdraw.click() });
+      return { items, current: () => source === card.snapshot && !!view?.snapshot && current(view)
+        && (view.snapshot === source || view.past === source) };
+    });
+    return card;
   }
 
   // Keep a disclosure and its controls mounted for the lifetime of one
@@ -318,7 +331,8 @@ export function createSteering(session: ThreadSession, input: HTMLTextAreaElemen
     for (const [id, { snapshot, item }] of pending) {
       if (item.state === "queued" || item.state === "deferred") stateCounts.queued++;
       else if (item.state === "sending" || item.state === "held" || item.state === "unknown") stateCounts[item.state]++;
-      const card = rows.get(id) ?? pendingRow(item);
+      const card = rows.get(id) ?? pendingRow(item, snapshot);
+      card.snapshot = snapshot;
       rows.set(id, card);
       const { row, summary, status, origin, text, take, withdraw } = card;
       if (items.children[index] !== row) items.insertBefore(row, items.children[index] ?? null);
@@ -421,6 +435,11 @@ export function createSteering(session: ThreadSession, input: HTMLTextAreaElemen
 
   toggle.onclick = event => {
     if (event.detail > 1 || toggle.hidden || toggle.disabled) return;
+    if (!editing && !local.edit && !destination()) {
+      if (draft.edits.input) saveDraft();
+      input.focus();
+      return;
+    }
     if (editing && local.edit && !local.write) {
       const text = local.edit.value;
       delete local.edit;
@@ -431,6 +450,7 @@ export function createSteering(session: ThreadSession, input: HTMLTextAreaElemen
       local.edit = { value: draft.edits.input.value, target: destination() };
       delete draft.edits.input;
       draft.revision = (draft.revision ?? 0) + 1;
+      saveDraft();
     }
     local.editing = !editing;
     update();
@@ -482,19 +502,17 @@ export function createSteering(session: ThreadSession, input: HTMLTextAreaElemen
     const next = enabled && s?.mode === "queue";
     const problemItem = [s, view?.past].some(page => page?.items.some(item => item.state === "unknown"));
     const queuedItems = s?.items.some(item => item.state === "deferred" || item.state === "queued" && s.mode === "queue");
-    const action = editing ? t("保留草稿", "Keep draft")
-      : local.edit ? t("返回引导草稿", "Resume guidance draft") : t("切换到引导", "Switch to guidance");
-    const method = !enabled || stale ? t("原目标已变化或暂不可用", "Original turn changed or unavailable")
-      : next ? t("排到下一轮", "Queue for next turn") : t("立即引导", "Guide now");
-    const explanation = t("仅发送文字，沿用当前模型。Ctrl+Enter 发送。", "Text only, using the current model. Ctrl+Enter to send.");
-    const label = [method, action, explanation, enabled && !next && t("若转为排队，续轮可能另计费。", "Queued follow-ups may cost extra.")]
-      .filter(Boolean).join(" · ");
-    toggle.hidden = session.workflowTree || !(editing || enabled || local.edit);
-    toggle.disabled = session.deleteBlocked || !!op;
-    actionLabel.textContent = editing || local.edit ? action : method;
-    toggle.setAttribute("aria-pressed", String(editing));
-    toggle.title = label;
-    toggle.setAttribute("aria-label", t("引导", "Guidance") + " · " + label);
+    const hasDraft = !!(owner.edits.input || owner.attachment);
+    const toGuidance = !editing && (enabled || !!local.edit);
+    const action = editing ? local.edit ? t("移入下一轮草稿", "Move to next draft") : t("切换到下一轮草稿", "Switch to next draft")
+      : local.edit ? t("返回引导草稿", "Resume guidance draft")
+      : enabled ? next ? t("切换到排队", "Switch to queue") : t("切换到引导", "Switch to guidance")
+      : t("编辑草稿", "Edit draft");
+    const label = hasDraft ? action + t(" · 有未发送草稿", " · Unsent draft") : action;
+    toggle.hidden = session.workflowTree || !(editing || toGuidance || hasDraft);
+    toggle.disabled = session.deleteBlocked || !!session.root?.archived_at || !!op || !!owner.sending || owner.unresolvedAt !== undefined;
+    toggle.classList.toggle("info-dot", hasDraft);
+    if (toggle.title !== label) iconButton(toggle, toGuidance ? "handoff" : "draft", label);
     restore.hidden = !editing || !stale || !!op || session.deleteBlocked;
     retarget.hidden = !editing || !enabled || !stale || !!op;
     verify.hidden = !view || !(view.failed || view.pastFailed || op?.unknown || problemItem);
@@ -503,21 +521,20 @@ export function createSteering(session: ThreadSession, input: HTMLTextAreaElemen
     unlock.disabled = !!view?.reading;
     dismiss.hidden = !local.message;
     actions.hidden = verify.hidden && unlock.hidden && dismiss.hidden;
-    const charge = next || queuedItems ? t("正常结束后合并续轮，可能另计费", "Extra charges may apply after this turn.")
-      : t("转为排队可能另计费", "Queueing may cost extra");
-    hint.hidden = !(editing && enabled && !stale || queuedItems);
-    if (hint.textContent !== charge) hint.textContent = charge;
-    hint.title = queued;
     const running = session.root?.state === "running";
-    const destinationLabel = editing ? stale || !enabled ? t("引导待核实", "Check guidance target") : method
-      : t("下一轮草稿", "Next turn draft");
+    const destinationLabel = !editing ? t("草稿", "Draft") : next ? t("排队", "Queue") : t("引导", "Guide");
     if (mode.textContent !== destinationLabel) mode.textContent = destinationLabel;
+    const explanation = !editing ? t("下一轮草稿不会自动发送。", "Next-turn drafts are not sent automatically.")
+      : next ? queued : t("仅发送文字，优先交给当前 Agent。若转为排队，后续轮次可能另计费。",
+        "Text goes to the current agent first. If queued for a later turn, extra charges may apply.");
+    const description = !editing && queuedItems ? explanation + " " + queued : explanation;
+    if (hint.textContent !== description) hint.textContent = description;
     const validationError = editing && validation();
     const message = [
       op?.unknown && [(op.withdraw ? t("撤回结果待核实", "Withdrawal unconfirmed") : t("提交结果待核实", "Submission unconfirmed")),
         op.ticket, op.run, t("请勿重复提交。", "Do not resubmit.")].join(" · "),
       busy && (op.withdraw ? t("正在撤回…", "Withdrawing…") : t("等待受理…", "Awaiting receipt…")),
-      editing && (!enabled || stale) && method,
+      editing && (!enabled || stale) && t("原目标已变化或暂不可用", "Original turn changed or unavailable"),
       validationError,
       view?.failed && t("引导状态读取失败。", "Could not load guidance."),
       view?.pastFailed && t("指定轮次的引导读取失败。", "Could not load guidance for the selected turn."),
@@ -525,24 +542,26 @@ export function createSteering(session: ThreadSession, input: HTMLTextAreaElemen
     ].filter(Boolean).join("\n");
     if (notice.textContent !== message) notice.textContent = message;
     notice.hidden = !message;
-    const inline = message || (editing && !local.edit?.value.trim() ? t("请输入引导文字", "Enter guidance text")
-      : !editing && running ? enabled ? t("草稿已保留，可切换发送方式", "Draft kept. Choose a delivery mode.") : t("草稿已保留，当前轮暂不接受引导", "Draft kept. Guidance unavailable for this turn.") : "");
-    reason.hidden = !inline;
-    if (reason.textContent !== inline) reason.textContent = inline;
-    reason.classList.toggle("warning", !!message);
-    strip.hidden = session.workflowTree || !(running || editing || message || queuedItems);
+    reason.hidden = !message;
+    if (reason.textContent !== message) reason.textContent = reason.title = message;
     queue.hidden = session.workflowTree || items.hidden && notice.hidden && actions.hidden;
-    const localUnknown = op?.unknown && !op.withdraw && !rows.has(op.run + "/" + op.ticket);
-    const unknown = stateCounts.unknown + (localUnknown ? 1 : 0);
+    strip.hidden = session.workflowTree || !(running || editing || !queue.hidden);
+    const localSend = op && !op.withdraw && !rows.has(op.run + "/" + op.ticket);
+    const unknown = stateCounts.unknown + (localSend && op.unknown ? 1 : 0);
+    const sending = stateCounts.sending + (localSend && busy ? 1 : 0);
+    const total = rows.size + (localSend ? 1 : 0);
     const caption = [t("引导", "Guidance"),
       stateCounts.queued && t("排队 ", "Queued ") + stateCounts.queued,
-      stateCounts.sending && t("投递中 ", "Sending ") + stateCounts.sending,
+      sending && t("投递中 ", "Sending ") + sending,
       stateCounts.held && t("暂停 ", "Paused ") + stateCounts.held,
       unknown && t("待核实 ", "Unconfirmed ") + unknown,
       op?.unknown && op.withdraw && t("撤回待核实", "Check withdrawal"),
     ].filter(Boolean).join(" · ");
-    if (queue.textContent !== caption) queue.textContent = caption;
-    queue.classList.toggle("attention", !notice.hidden || !verify.hidden || !unlock.hidden);
+    const count = total ? String(total) : busy ? "…" : "!";
+    if (queue.textContent !== count) queue.textContent = count;
+    queue.title = caption;
+    queue.setAttribute("aria-label", caption);
+    queue.classList.toggle("attention", !notice.hidden || !verify.hidden || !unlock.hidden || !!stateCounts.held);
     if (queue.hidden && panel.matches(":popover-open")) panel.hidePopover();
     for (const { withdraw, take } of rows.values()) {
       take.disabled = withdraw.disabled = !!op || !view?.snapshot;
@@ -552,6 +571,12 @@ export function createSteering(session: ThreadSession, input: HTMLTextAreaElemen
 
   return {
     toggle, render, strip,
+    updateBlocker(owner: Draft) {
+      const state = locals.get(owner);
+      if (state?.write) return t("请等待引导回执，结果未知时在引导队列中核实。", "Wait for the guidance receipt or verify it in the guidance queue.");
+      if (state?.edit) return t("引导仅在本窗口保留。请移入下一轮草稿或处理后再更新。",
+        "Guidance is kept in this window only. Move it to the next draft or finish editing before updating.");
+    },
     pinHistory(run: string) {
       if (pinned === run) return;
       pinned = run;
@@ -566,7 +591,6 @@ export function createSteering(session: ThreadSession, input: HTMLTextAreaElemen
     get value() { return local.edit?.value ?? ""; },
     get disabled() { return !canSend(); },
     get queue() { return view?.snapshot?.mode === "queue"; },
-    get warned() { return !hint.hidden; },
     edit(value: string) {
       local.editing = true;
       if (value) local.edit = { value, target: local.edit?.target ?? destination() };

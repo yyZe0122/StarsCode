@@ -3,6 +3,7 @@ import { businessIdHint, validBusinessId } from "./business-id";
 import { t } from "./i18n";
 import type { MediaDraft } from "./media-input";
 import type { TurnModel } from "./model-candidates";
+import type { EffortSource } from "./official-effort";
 import { maxInputBytes, maxSystemPromptBytes } from "./types";
 import { validWorkflowModel } from "./workflow-types";
 import { cleanedWorktreeHint, type ThreadSession } from "./session";
@@ -15,7 +16,7 @@ export type HandoffRequest = {
   input: string;
   prepare: Omit<PrepareHandoffParams, "body" | "context">;
   context?: HandoffContext;
-  expected?: "handoff_resume_unverified" | "context_withdrawn";
+  expected?: "handoff_resume_unverified" | "handoff_history_unverified" | "context_withdrawn";
   // Local recovery only. Neither field belongs to prepare_handoff or start_turn.
   reviewed?: HandoffMetadata & { route?: Omit<HandoffImportPlan, "refs"> };
   editedBody?: string;
@@ -41,6 +42,7 @@ export interface ProfileChoice {
   permission: number;
   driver: string;
   model: string;
+  effort?: string;
   ack: Negotiated;
   workspace: string;
   invalid?: boolean;
@@ -74,7 +76,7 @@ export function overrideProblem(value: TurnOverrides) {
 
 export interface Draft extends TurnOverrides {
   edits: Partial<Record<Field, { value: string }>>;
-  effort?: { driver: string; model: string; value: string };
+  effort?: { driver: string; model: string; value: string; source?: EffortSource };
   takeover?: boolean;
   profile?: ProfileChoice;
   // A single ordered selection. Omit it when the last item is removed.
@@ -113,6 +115,7 @@ export function modelHint(code?: string) {
   if (code === "permission_escalation") return t("当前实例或角色限制了此操作。请核对实例设置和角色权限。",
     "The instance or role restricts this action. Check its settings and permissions.");
   if (code === "handoff_resume_unverified") return t("无法核实原线程末轮，可能已被续写、回退或无法找到。", "Could not verify the last turn. The original thread may have changed, rolled back or become unavailable.");
+  if (code === "handoff_history_unverified") return t("上次交接已送达 Codex。原线程历史未通过核验，已停止续写。请勿重发原问题，核对资料后可确认新开线程。", "Codex received the handoff. History verification failed, so this thread cannot continue. Do not resend the original question. Review the context before confirming a new thread.");
   if (code === "context_withdrawn") return t("此线程可能已收到撤回的资料，无法抹去外部副本。请核对新线程的资料。", "This thread may have received withdrawn material. External copies cannot be erased. Review the context for a new thread.");
   if (code === "resume_point_missing") return t("缺少可靠的末轮记录，无法确认是否能恢复。", "No reliable last-turn record is available to verify resumption.");
   if (code === "handoff_context_overflow") return t("目标窗口不足，请减少资料或缩短问题。", "The target context window is too small. Select less material or shorten your question.");

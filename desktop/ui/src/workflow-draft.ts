@@ -1,7 +1,7 @@
 import { businessIdHint, validBusinessId } from "./business-id";
 import { t } from "./i18n";
 import type {
-  ProfileScope, WorkflowDiagnosticField, WorkflowNode, WorkflowPort, WorkflowV1,
+  ProfileScope, WorkflowDiagnosticField, WorkflowEdge, WorkflowNode, WorkflowPort, WorkflowV1,
 } from "./types";
 import { validNodeModel } from "./workflow-types";
 import type { WorkflowPick } from "./workflow-model-choice";
@@ -171,16 +171,85 @@ export function workflowLimits(withRework = true) {
   return { default_node_retries: 2, max_reworks_per_edge: withRework ? 4 : 0, max_total_attempts: 128 };
 }
 
+export type GraphInput = {
+  graph: WorkflowV1;
+  attempts: string;
+  followName: boolean;
+  edge?: WorkflowEdge;
+  picks: (WorkflowPick | null)[];
+};
+
+// Only graph declarations and the control values the editor can change.
+// No catalog rows, prompts, permissions, DOM state or runtime evidence.
+export function graphFields(input: GraphInput): GraphInput {
+  const { graph, attempts, followName } = input;
+  const { workflow_id, display_name, state, terminal_ids, workflow_preset } = graph;
+  const { default_node_retries, max_reworks_per_edge, max_total_attempts } = graph.limits;
+  const port = ({ port_id, type_id, modality }: WorkflowPort) => ({ port_id, type_id, modality });
+  const edge = ({ edge_id, from, to, kind, on, input_port, output_port, max_reworks }: WorkflowEdge): WorkflowEdge => ({
+    edge_id, from, to, kind, ...(on !== undefined && { on }), ...(input_port !== undefined && { input_port }),
+    ...(output_port !== undefined && { output_port }), ...(max_reworks !== undefined && { max_reworks }),
+  });
+  return {
+    graph: { schema_version: 1, workflow_id, display_name, state, terminal_ids, ...(workflow_preset && { workflow_preset }),
+      limits: { default_node_retries, max_reworks_per_edge, max_total_attempts }, edges: graph.edges.map(edge),
+      nodes: graph.nodes.map(({ node_id, kind, model, profile_ref: ref, inputs, outputs, required, max_retries, layout }) => ({
+        node_id, kind, ...(model !== undefined && { model }), ...(inputs && { inputs: inputs.map(port) }),
+        ...(outputs && { outputs: outputs.map(port) }), ...(required !== undefined && { required }),
+        ...(max_retries !== undefined && { max_retries }), ...(layout && { layout: { x: layout.x, y: layout.y } }),
+        ...(ref && { profile_ref: { scope: ref.scope, profile_id: ref.profile_id, revision: ref.revision } }),
+      })),
+    },
+    followName, attempts, ...(input.edge && { edge: edge(input.edge) }),
+    picks: input.picks.map(pick => pick && ({ model: pick.model, ...(pick.driver && { driver: pick.driver }),
+      ...(pick.configured !== undefined && { configured: pick.configured }) })),
+  };
+}
+
+type Change = "edit" | "text" | "preview";
+
 // Canvas and forms mutate the same graph and call changed() once per edit.
 // Only an independent, validated snapshot may leave the editor for a write.
-export function createWorkflowDraft(scope: ProfileScope, saved?: WorkflowV1) {
+export function createWorkflowDraft(scope: ProfileScope, saved?: WorkflowV1, input?: GraphInput, draftId = "") {
   const graph: WorkflowV1 = saved ? structuredClone(saved) : {
     schema_version: 1, workflow_id: "", display_name: "", state: "active",
     nodes: [], edges: [], terminal_ids: [],
     limits: workflowLimits(),
   };
-  const original = JSON.stringify(graph);
-  const fixedId = saved?.workflow_id;
+  let original = JSON.stringify(graph);
+  if (input) Object.assign(graph, input.graph);
+  let fixedId = saved?.workflow_id;
+  let followName = input?.followName ?? !saved;
+  let edge = input?.edge;
+  let attempts = input?.attempts ?? String(graph.limits.max_total_attempts);
+  function setAttempts(text: string) {
+    attempts = text;
+    graph.limits.max_total_attempts = /^\d+$/.test(text) ? Number(text) : NaN;
+  }
+  if (input) setAttempts(attempts);
+  function snapshot(): GraphInput {
+    return { graph: structuredClone(graph), attempts, followName, ...(edge && { edge: { ...edge } }),
+      picks: graph.nodes.map(node => model(node) ?? null) };
+  }
+
+  function rename(name: string) {
+    graph.display_name = name;
+    if (followName) graph.workflow_id = validBusinessId(name) ? name : "";
+    changed("text");
+  }
+  function setId(id: string) {
+    if (fixedId !== undefined) return;
+    followName = false;
+    graph.workflow_id = id;
+    changed("text");
+  }
+  // Only a confirmed write fixes the identity of a newly created graph.
+  // Retain the live node objects, selection, model evidence and viewport.
+  function savedVersion(snapshot: WorkflowV1) {
+    fixedId = snapshot.workflow_id;
+    followName = false;
+    original = JSON.stringify(snapshot);
+  }
   const picks = new WeakMap<WorkflowNode, WorkflowPick>();
   function model(node: WorkflowNode): WorkflowPick | undefined {
     if (node.model === undefined) return;
@@ -196,19 +265,22 @@ export function createWorkflowDraft(scope: ProfileScope, saved?: WorkflowV1) {
       delete node.model;
     }
   }
-  const listeners = new Set<() => void>();
+  input?.picks.forEach((pick, i) => {
+    if (pick && graph.nodes[i]?.model === pick.model) picks.set(graph.nodes[i], pick);
+  });
+  const listeners = new Set<(change: Change) => void>();
   let generation = 0;
   let closed = false;
-  function changed() {
+  function changed(change: Change = "edit") {
     generation++;
-    listeners.forEach(listener => listener());
+    listeners.forEach(listener => listener(change));
   }
   function setScope(next: ProfileScope) {
-    if (closed || saved || next === scope) return;
+    if (closed || fixedId !== undefined || next === scope) return;
     scope = next;
     changed();
   }
-  function onChange(listener: () => void) {
+  function onChange(listener: (change: Change) => void) {
     listeners.add(listener);
     return () => listeners.delete(listener);
   }
@@ -231,7 +303,10 @@ export function createWorkflowDraft(scope: ProfileScope, saved?: WorkflowV1) {
     listeners.clear();
   }
   return {
-    graph, get scope() { return scope; }, setScope, creating: !saved, changed, onChange, check, read, close, model, setModel,
+    graph, draftId, snapshot, get attempts() { return attempts; }, setAttempts,
+    get edge() { return edge; }, set edge(next: WorkflowEdge | undefined) { edge = next; },
+    get scope() { return scope; }, get creating() { return fixedId === undefined; },
+    setScope, rename, setId, savedVersion, changed, onChange, check, read, close, model, setModel,
     generation: () => generation, dirty: () => JSON.stringify(graph) !== original,
     current: (version: number) => !closed && generation === version,
   };

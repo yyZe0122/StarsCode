@@ -20,5 +20,4 @@
 .shared-plan { padding: 0.625rem; background: var(--note); border-radius: 0.5rem; }
 .shared-plan > * + * { margin-top: 0.5rem; }
 .shared-plan code { display: block; max-height: 6rem; overflow: auto; overflow-wrap: anywhere; }
-.shared-open { flex: none; padding-inline: 0.5rem; color: var(--accent); }
 .handoff .handoff-reason { color: var(--warn); font-weight: 600; }

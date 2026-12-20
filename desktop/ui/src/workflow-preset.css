@@ -1,46 +1,28 @@
 .workflow-presets {
-  display: grid;
-  grid-template-columns: clamp(11.5rem, 23%, 16rem) minmax(0, 1fr);
-  min-height: 100%;
+  max-width: 62rem;
+  margin-inline: auto;
   overflow-wrap: anywhere;
-  background: var(--surface);
 }
-.preset-list {
-  display: flex;
-  flex-direction: column;
-  gap: .25rem;
-  padding: .875rem .625rem;
-  border-right: 1px solid var(--line);
+.workflow-presets > .preset-close { display: block; margin: .375rem .625rem 0 auto; color: var(--muted); }
+.workflow-presets > .preset-target { padding-inline: clamp(.875rem, 2vw, 1.5rem); }
+.workflow-presets .preset-target > button { margin: .25rem .375rem .25rem 0; color: var(--accent); }
+.workflow-presets .workflow-workspace label { gap: .375rem; }
+.workflow-presets .workflow-workspace select { flex-basis: 10rem; padding: .3125rem; }
+.preset-step svg { flex: none; width: 1.125rem; height: 1.125rem; color: var(--accent); }
+.preset-match {
+  flex-wrap: wrap;
+  padding: .625rem;
+  border-radius: var(--radius-control);
   background: var(--side);
 }
-.preset-list button {
-  display: flex;
-  align-items: center;
-  gap: .625rem;
-  justify-content: flex-start;
-  text-align: start;
-  min-height: 2.75rem;
-  padding: .625rem .75rem;
-  background: transparent;
-  border: 1px solid transparent;
-  box-shadow: none;
-  white-space: normal;
-}
-.preset-list svg, .preset-step svg { flex: none; width: 1.125rem; height: 1.125rem; color: var(--accent); }
-.preset-list button[aria-pressed=true] {
-  font-weight: 600;
-  color: var(--accent);
-  background: var(--tint);
-  border-color: color-mix(in srgb, var(--accent) 38%, transparent);
-}
-.preset-list button[aria-pressed=true]::after { margin-left: auto; content: "✓"; }
-.preset-content, .preset-discard {
+.preset-match button { color: var(--accent); }
+.preset-content {
   min-width: 0;
   padding: clamp(.875rem, 2vw, 1.5rem);
   display: flex;
   flex-direction: column;
   align-items: start;
-  gap: .875rem;
+  gap: .625rem;
   font-size: .875rem;
 }
 .preset-content:focus-visible { outline-offset: -3px; }
@@ -115,8 +97,5 @@
 .preset-content footer button { padding: .5rem .875rem; }
 .preset-content footer button:not(.primary) { border-color: var(--control-border); }
 @media (max-width: 44rem) {
-  .workflow-presets { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; }
-  .preset-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr)); border: 0; border-bottom: 1px solid var(--line); }
-  .preset-list button { min-height: 2rem; padding: .375rem; }
   .preset-content footer .workflow-muted { flex-basis: 100%; }
 }

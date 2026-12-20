@@ -1,11 +1,12 @@
-import { openRewind } from "./rewind";
+import { openRewind, rewindProblem } from "./rewind";
+import { bindContextMenu, contextMenuInside, disclosureItem, menuButton, type MenuItem } from "./context-menu";
 import { t, locale } from "./i18n";
 import { candidateNotice } from "./candidate-notice";
 import { failureCapsule } from "./failure";
 import type { ChoiceItem } from "./choice";
 import type { createComposer } from "./composer";
 import type { createInspector } from "./inspector";
-import { iconButton } from "./star-icons";
+import { iconButton, starIcon } from "./star-icons";
 import {
   hasInputHistory, HistoryWindow, LiveTail, mediaHistory, modelFallbackNotice, readFinishMedia, readRunStart, readSteer, rootRecord,
   type Direction, type HistoryTurn, type RunFinish, type RunStart,
@@ -13,7 +14,9 @@ import {
 import { InputMessages } from "./history-input";
 import { MarkdownReply } from "./markdown";
 import { ReplyActivity } from "./reply-activity";
-import { ToolActivity } from "./tool-activity";
+import { TaskActivity } from "./task-activity";
+import type { WorkflowSnapshot } from "./workflow-stream";
+import { issueLabel, ToolActivity } from "./tool-activity";
 import { readTurnItems } from "./turn-items";
 import { issueButtons, processLabel, processSummary } from "./turn-process";
 import type { MediaViewer } from "./media-view";
@@ -58,10 +61,57 @@ function atBottom() {
 }
 
 let followBottom = true;
+let observedHeight = viewport.clientHeight;
 
 function following() {
-  return !latest.classList.contains("return-live")
-    && (viewport.clientHeight ? atBottom() : followBottom);
+  // A pending question can shrink the viewport before the next paint or
+  // ResizeObserver callback. The new gap isn't a scroll away from live output.
+  return !contextMenuInside(viewport) && !latest.classList.contains("return-live")
+    && (viewport.clientHeight ? atBottom() || followBottom && viewport.clientHeight < observedHeight : followBottom);
+}
+
+// Rebuilds can replace every text node while a reader is selecting a reply.
+// Restore only the same text in the same visible records, never hidden details
+// or new content that arrived between the two endpoints.
+function preserveSelection(sources: Map<Sequence, HTMLElement>) {
+  const selection = window.getSelection();
+  if (!selection?.rangeCount || selection.isCollapsed) return;
+  const range = selection.getRangeAt(0);
+  if (!transcript.contains(range.commonAncestorContainer)) return;
+  const text = range.toString();
+  const reverse = selection.anchorNode === range.endContainer && selection.anchorOffset === range.endOffset;
+  function point(node: Node, offset: number) {
+    const entry = (node instanceof HTMLElement ? node : node.parentElement)?.closest<HTMLElement>("[data-reading]");
+    if (!entry) return;
+    const seq = entry.dataset.reading!;
+    const prefix = document.createRange();
+    prefix.selectNodeContents(entry);
+    prefix.setEnd(node, offset);
+    const index = prefix.toString().length;
+    return () => {
+      const target = sources.get(seq);
+      if (!target || target.closest("details:not([open])")) return;
+      const walker = document.createTreeWalker(target, NodeFilter.SHOW_TEXT);
+      let rest = index;
+      for (let next = walker.nextNode(); next; next = walker.nextNode()) {
+        const size = (next as Text).length;
+        if (rest <= size) return [next, rest] as const;
+        rest -= size;
+      }
+    };
+  }
+  const start = point(range.startContainer, range.startOffset);
+  const end = point(range.endContainer, range.endOffset);
+  return () => {
+    const a = start?.(), b = end?.();
+    if (!a || !b) return;
+    const next = document.createRange();
+    next.setStart(...a);
+    next.setEnd(...b);
+    if (next.toString() !== text) return;
+    if (reverse) selection.setBaseAndExtent(...b, ...a);
+    else selection.setBaseAndExtent(...a, ...b);
+  };
 }
 
 // Docking the drawer can reflow the entire transcript. Keep the first visible
@@ -78,35 +128,59 @@ export function resizeConversation(change: () => void) {
   followBottom = following();
 }
 
+// LiveTail packs consecutive root text into one bounded chunk, ignoring
+// child events. Remember the public text breaks only where an admission
+// actually bisects a chunk. The history cursor and size limits stay intact.
+class TranscriptTail extends LiveTail {
+  readonly parts = new WeakMap<RootHistoryRecord, RootHistoryRecord[]>();
+  afterTask = false;
+
+  override append(record: RootHistoryRecord) {
+    const trimmed = super.append(record);
+    const chunk = this.records.at(-1)!;
+    if (chunk !== record && (chunk.type === "delta" || chunk.type === "thinking")) {
+      const parts = this.parts.get(chunk);
+      if (this.afterTask) {
+        const rows = parts ?? [{ ...chunk, text: chunk.text!.slice(0, -record.text!.length) }];
+        rows.push(record);
+        this.parts.set(chunk, rows);
+      } else if (parts) parts.at(-1)!.text += record.text!;
+    }
+    this.afterTask = false;
+    return trimmed;
+  }
+}
+
 // Rebuild on page and lifecycle changes. Stream into the final turn's
 // Markdown parser in between, including the open segment crossing H.
 class OutputList {
   readonly replyActivity: ReplyActivity;
+  readonly tasks: TaskActivity;
   inputs: InputMessages | undefined;
   mediaAck: Negotiated | undefined;
   readonly checked = new WeakSet<RootHistoryRecord>();
   private mediaRows = new WeakMap<RunFinish, HTMLElement>();
   private readonly sources = new Map<Sequence, HTMLElement>();
   private readonly delivered = new Set<string>();
-  private readonly opened = new Set<string>();
-  private locate?: { run: string; seq: Sequence; active: boolean };
+  private readonly opened = new Map<string, boolean>();
+  private locate?: { run: string; seq: Sequence };
   private run = "";
   private host: HTMLElement = transcript;
-  private processHost: HTMLElement = transcript;
   private pendingBody = false;
-  private phase = "";
   private copyable = false;
   private previous = "";
   private last: RootHistoryRecord | undefined;
   private reply?: MarkdownReply;
-  private textRows: { text?: string }[] = [];
+  private replyText: { text?: string }[] = [];
   private activity?: ToolActivity;
 
   constructor(private readonly viewer: MediaViewer, private readonly session: ThreadSession,
     private readonly composer: ReturnType<typeof createComposer>,
     private readonly request: (turn: HistoryTurn, section: "process" | "body", index?: Sequence) => void,
-    private readonly inspect: (run: string, origin: HTMLElement) => void) {
-    this.replyActivity = new ReplyActivity(session, transcript, change => this.resize(change, following()));
+    private readonly inspect: (run: string, origin: HTMLElement) => void,
+    showTree: (origin: HTMLElement) => void) {
+    this.replyActivity = new ReplyActivity(session, transcript, change => this.resize(change, following()), inspect);
+    this.tasks = new TaskActivity(session, showTree);
   }
 
   bindMedia(ack: Negotiated | undefined) {
@@ -141,6 +215,7 @@ class OutputList {
     if (restore) this.remember();
     else this.opened.clear();
     this.replyActivity.clear();
+    this.tasks.clear();
     this.inputs = undefined;
     this.bindMedia(undefined);
     delete this.locate;
@@ -148,13 +223,13 @@ class OutputList {
   }
 
   private clearRows() {
-    this.replyActivity.resetEvents();
+    this.replyActivity.setPrefix();
     transcript.replaceChildren();
     this.sources.clear();
     this.delivered.clear();
     this.run = "";
-    this.textRows = [];
-    this.host = this.processHost = transcript;
+    this.replyText = [];
+    this.host = transcript;
     this.previous = "";
     this.last = undefined;
     delete this.reply;
@@ -182,8 +257,7 @@ class OutputList {
   anchor(): ReadingPosition | undefined {
     const { top, bottom } = viewport.getBoundingClientRect();
     let preceding;
-    // Process disclosures and ordinary replies have independent hosts. Use
-    // visual order, including the activity row at the foot of the transcript.
+    // Use visual order, including folded activity and the turn footer.
     for (const node of Array.from(viewport.querySelectorAll<HTMLElement>("[data-reading]"))) {
       const box = this.position(node);
       if (box.top >= bottom) break;
@@ -196,7 +270,7 @@ class OutputList {
   }
 
   private restorePosition(anchor: ReadingPosition) {
-    const summary = anchor.key && Array.from(viewport.querySelectorAll<HTMLElement>("summary[data-anchor]"))
+    const summary = anchor.key && Array.from(viewport.querySelectorAll<HTMLElement>("[data-anchor]"))
       .find(node => node.dataset.anchor === anchor.key);
     const exact = summary || this.sources.get(anchor.seq);
     const source = exact ?? Array.from(this.sources.values()).find(node => node.dataset.turn === anchor.run);
@@ -214,20 +288,28 @@ class OutputList {
 
   private remember() {
     viewport.querySelectorAll<HTMLDetailsElement>("details[data-fold]").forEach(fold => {
-      if (fold.open) this.opened.add(fold.dataset.fold!);
-      else this.opened.delete(fold.dataset.fold!);
+      const key = fold.dataset.fold!;
+      if (fold.open !== fold.matches(".workflow-turn") || fold.matches(".turn-process")) this.opened.set(key, fold.open);
+      else this.opened.delete(key);
+      // Loading or hiding a prefix can move a live result into a group
+      // with a different first sequence. Keep its explicit disclosure.
+      if (fold.matches(".output-tools")) fold.querySelectorAll<HTMLElement>("li").forEach(row => {
+        if (fold.open) this.opened.set(row.dataset.seq + "-tools", true);
+        else this.opened.delete(row.dataset.seq + "-tools");
+      });
     });
   }
 
-  private fold(fold: HTMLDetailsElement, key: string) {
+  private fold(fold: HTMLDetailsElement, key: string, expanded = false) {
     fold.dataset.fold = key;
     fold.querySelector("summary")!.dataset.anchor = key;
-    fold.open = this.opened.has(key);
+    fold.open = this.opened.get(key) ?? expanded;
     return fold;
   }
 
-  rebuild(history: HistoryWindow, live: LiveTail, excerpt: Excerpt, follow: boolean, position?: ReadingPosition) {
+  rebuild(history: HistoryWindow, live: TranscriptTail, excerpt: Excerpt, follow: boolean, position?: ReadingPosition) {
     const anchor = follow ? undefined : position ?? this.anchor();
+    const restoreSelection = preserveSelection(this.sources);
     const focused = viewport.contains(document.activeElement) ? (document.activeElement as HTMLElement).dataset.anchor : undefined;
     const offsets = new Map<string, number>();
     viewport.querySelectorAll<HTMLElement>("pre, .md-table").forEach(block => {
@@ -245,15 +327,16 @@ class OutputList {
       groups.set(excerpt.run_id, { rows: [] });
     }
     const tail = !history.base.run_id && !history.newer;
+    this.tasks.retain(new Set([excerpt.run_id, this.session.root!.run_id, ...live.records.map(row => row.run_id)]));
     if (tail) for (const row of live.records) {
       if (!groups.has(row.run_id)) groups.set(row.run_id, { rows: [] });
-      groups.get(row.run_id)!.rows.push(row);
+      groups.get(row.run_id)!.rows.push(...(live.parts.get(row) ?? [row]));
     }
     if (this.locate && !groups.has(this.locate.run)) delete this.locate;
     for (const [run, { turn, rows }] of groups) {
       const initial = run === excerpt.run_id ? excerpt : undefined;
-      const gap = tail && live.truncated && (initial?.state === "running" || rows[0] === live.records[0] && rows[0]?.type !== "run.started");
-      this.renderTurn(run, turn, rows, initial, history.base.head_seq, live, gap);
+      const gap = tail && live.truncated && (initial?.state === "running" || rows[0]?.seq === live.records[0]?.seq && rows[0]?.type !== "run.started");
+      this.renderTurn(run, turn, rows, initial, history.base.head_seq, live, gap, tail);
     }
     this.inputs?.prune();
     this.viewer.update();
@@ -262,6 +345,7 @@ class OutputList {
       if (key === focused) node.focus({ preventScroll: true });
       if (offsets.has(key)) node.scrollLeft = offsets.get(key)!;
     });
+    restoreSelection?.();
     if (follow) viewport.scrollTop = viewport.scrollHeight;
     else if (anchor && !this.restorePosition(anchor)) {
       const last = history.pages.at(-1)?.turns.at(-1);
@@ -272,15 +356,11 @@ class OutputList {
 
   private jump() {
     if (!this.locate) return;
-    const { seq, run, active } = this.locate;
-    if (this.replyActivity.active(run) !== active) {
-      delete this.locate;
-      return;
-    }
+    const { seq } = this.locate;
     const node = this.sources.get(seq);
     if (!node) return;
     delete this.locate;
-    if (node.closest(".turn-process:not([open]), .workflow-turn:not([open]), .reply-activity:not([open])")) return;
+    if (node.closest(".workflow-turn:not([open])")) return;
     const fold = node.closest("details");
     if (fold) fold.open = true;
     node.classList.add("process-target");
@@ -310,24 +390,19 @@ class OutputList {
   }
 
   private renderTurn(run: string, turn: HistoryTurn | undefined, rows: RootHistoryRecord[], initial: Excerpt | undefined,
-    head: Sequence, live: LiveTail, gap: boolean) {
+    head: Sequence, live: LiveTail, gap: boolean, tail: boolean) {
     this.run = run;
     this.last = undefined;
     this.previous = "";
-    this.textRows = [];
+    this.replyText = [];
     this.host = transcript;
     delete this.activity;
     delete this.reply;
     const start = turn?.start ?? rows.find((row): row is RunStart => row.type === "run.started");
     const end = turn?.end ?? rows.find((row): row is RunFinish => row.type === "run.finished");
     const source = turn?.source ?? (start && live.sources.get(start));
-    const workflow = source === "workflow_followup" || (!source && this.session.workflowTree && (start?.seq ?? initial?.start_seq) !== "1");
-    const active = this.replyActivity.active(run);
-    this.phase = active ? "active" : end ? "detail" : "snapshot";
+    const workflow = source === "workflow_followup";
     const duration = end && this.replyActivity.duration(end, start);
-    const prefix = turn?.processItems?.at(-1);
-    const summary = processSummary(turn?.process, rows, !gap && rows[0]?.type === "thinking"
-      && (live.continuation ?? (prefix?.type === "thinking" && prefix.last_seq === head)));
     const time = start && new Date(start.at).toLocaleString(locale, {
       month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false,
     });
@@ -337,68 +412,81 @@ class OutputList {
     if (workflow) {
       outer = element("details", "", "workflow-turn");
       const title = element("summary");
-      title.append(element("span", [t("群星续轮", "Workflow follow-up"), time, duration].filter(Boolean).join(" · "), "process-title"));
-      const result = element("span", "", "state");
-      showState(result, state);
-      title.append(" · ", result);
+      title.append(starIcon("workflow"), t("群星续轮", "Workflow follow-up"), starIcon("chevron"));
+      title.title = time ?? "";
       this.host = element("div", "", "workflow-reply");
       outer.append(title, this.host);
-      this.fold(outer, run + (state === "running" ? "-workflow-live" : "-workflow"));
+      this.fold(outer, run + "-workflow", true);
+      bindContextMenu(title, () => {
+        const menu = this.turnMenu(run, title, true);
+        return { ...menu, items: [disclosureItem(outer!), ...menu.items] };
+      });
       transcript.append(outer);
       if (seq) this.source(seq, title);
     } else {
       const input = start && source === "user" && this.inputs && this.inputMessage(start);
-      if (input) transcript.append(input);
+      if (input) {
+        input.title = time ?? "";
+        transcript.append(input);
+        this.source(start.seq, input);
+      }
       if (start && live.failedStarts.has(start)) transcript.append(line("output-note",
         t("未能核实本轮来源或输入。", "Could not verify this turn's source or input.")));
-      if (start || rows.length || initial?.text || initial?.truncated) {
-        const heading = this.heading(time ?? t("当前轮", "Current turn"));
-        transcript.append(heading);
-        if (seq) this.source(seq, input || heading);
-      }
     }
 
-    // The live row is never reused as the terminal disclosure. Its open
-    // state and child preferences cannot leak through the first finish.
-    this.processHost = this.replyActivity.events;
-    if (active || summary.item_count) {
-      const fold = active ? this.replyActivity.row : element("details", "", "turn-process");
-      const locate = (issue: TurnProcessIssue) => {
-        if (outer) outer.open = true;
-        fold.open = true;
-        this.locate = { run, seq: issue.first_seq, active };
-        if (turn && !turn.processItems && BigInt(issue.first_seq) <= BigInt(head)) {
-          this.request(turn, "process", issue.first_item_index);
-        } else this.jump();
+    // A fixed-head summary has no placement information. Fetch that prefix
+    // only on disclosure or an explicit jump. Live rows are always inline.
+    let historyFold: HTMLDetailsElement | undefined;
+    const locate = (issue: TurnProcessIssue) => {
+      if (outer) outer.open = true;
+      this.locate = { run, seq: issue.first_seq };
+      if (turn && historyFold && BigInt(issue.first_seq) <= BigInt(head)) {
+        historyFold.open = true;
+        if (!this.sources.has(issue.first_seq)) return this.request(turn, "process", issue.first_item_index);
+      }
+      this.jump();
+    };
+    if (this.replyActivity.active(run)) this.replyActivity.setPrefix(turn?.process, locate);
+    if (outer && end) {
+      const title = outer.querySelector("summary")!;
+      const collapsed = element("span", "", "workflow-collapsed");
+      if (state === "completed") {
+        const result = element("span", "", "state");
+        showState(result, state);
+        collapsed.append(result);
+      }
+      issueButtons(collapsed, processSummary(turn?.process, rows, false), locate);
+      collapsed.querySelectorAll("button").forEach(button => { button.dataset.anchor = "workflow-" + button.dataset.anchor; });
+      title.insertBefore(collapsed, title.lastElementChild);
+    }
+    if (turn?.process.item_count) {
+      const fold = historyFold = element("details", "", "turn-process");
+      const label = element("summary");
+      label.title = processLabel(turn.process);
+      label.append(starIcon("activity"), element("span", label.title, "process-title"));
+      label.dataset.turn = run;
+      label.dataset.reading = turn.start_seq;
+      this.source(turn.start_seq, label);
+      issueButtons(label, turn.process, locate);
+      label.append(starIcon("chevron"));
+      bindContextMenu(fold, () => ({ items: [disclosureItem(fold), ...turn.process.issues.map(issue => ({
+        label: t("定位首条", "Locate first ") + issueLabel[issue.kind], run: () => locate(issue),
+      }))] }));
+      fold.append(label);
+      this.host.append(this.fold(fold, run + "-process", !!turn.processItems));
+      const expanded = fold.open;
+      const request = () => {
+        if (!turn.processError && !turn.processRequest) this.request(turn, "process");
       };
-      if (!active) {
-        const label = element("summary");
-        label.title = processLabel(summary, workflow ? undefined : duration);
-        label.append(element("span", label.title, "process-title"));
-        if (seq) {
-          label.dataset.turn = run;
-          label.dataset.reading = seq;
-        }
-        issueButtons(outer?.querySelector("summary") ?? label, summary, locate);
-        this.processHost = element("div", "", "process-items");
-        fold.append(label, this.processHost);
-        this.fold(fold, run + (end ? "-process" : "-snapshot-process"));
-        this.host.append(fold);
+      if (!turn.processItems) {
+        fold.append(this.loading(turn, "process"));
+        if (expanded) request();
       }
-      if (turn?.process.item_count && !turn.processItems) {
-        if (active) this.replyActivity.setPrefix(turn.process, () => {
-          const first = turn.process.issues.find(issue => issue.kind === "failed");
-          if (first) locate(first);
-          return !!first;
-        });
-        this.processHost.append(this.loading(turn, "process"));
-        fold.ontoggle = () => {
-          if (!fold.isConnected) return;
-          if (fold.open && !turn.processError && !turn.processRequest) this.request(turn, "process");
-          if (!fold.open && this.locate?.run === run) delete this.locate;
-        };
-        if (fold.open && !turn.processError && !turn.processRequest) this.request(turn, "process");
-      }
+      fold.ontoggle = () => {
+        if (!fold.isConnected) return;
+        if (!fold.open && this.locate?.run === run) delete this.locate;
+        if (fold.open !== expanded && (turn.processItems || fold.open)) request();
+      };
     }
 
     this.pendingBody = !!turn && !turn.body;
@@ -416,33 +504,66 @@ class OutputList {
     }
     if (turn && !turn.body) (outer?.querySelector("summary") ?? this.host).append(this.loading(turn, "body"));
 
-    // The two sections use independent item indexes. Merge their sequence
-    // ranges for parser boundaries while keeping their display hosts separate.
-    const items = [...(turn?.body ?? []), ...(turn?.processItems ?? [])].sort((a, b) => BigInt(a.first_seq) < BigInt(b.first_seq) ? -1 : 1);
-    for (const item of items) this.historyItem(item);
-    if (gap || turn && items.at(-1)?.last_seq !== head && live.continuation === false) this.previous = "";
+    // Section indexes are independent. Only physical sequences order both
+    // sections and the subscribed suffix. Keep the same Markdown boundaries.
+    const items = [...(turn?.body ?? []), ...(historyFold?.open ? turn?.processItems ?? [] : [])]
+      .sort((a, b) => BigInt(a.first_seq) < BigInt(b.first_seq) ? -1 : 1);
+    // Only known admissions have an exact location. Leave other children
+    // at the snapshot boundary and out of pinned historical turns.
+    const tasks = tail ? this.tasks.rows(run).sort((a, b) => {
+      const left = BigInt(a.admission ?? head), right = BigInt(b.admission ?? head);
+      return left < right ? -1 : left > right ? 1 : 0;
+    }) : [];
+    let index = 0;
+    const appendTasks = (before?: Sequence) => {
+      while (index < tasks.length) {
+        const { admission, button } = tasks[index];
+        if (before && BigInt(admission ?? head) >= BigInt(before)) break;
+        this.host.append(button);
+        if (admission) this.source(admission, button);
+        else if (seq) {
+          button.dataset.turn = run;
+          button.dataset.reading = seq;
+          this.source(seq, button);
+        }
+        this.previous = "";
+        delete this.activity;
+        index++;
+      }
+    };
+    for (const item of items) {
+      appendTasks(item.first_seq);
+      this.historyItem(item);
+    }
+    if (gap || turn && items.at(-1)?.last_seq !== head && live.continuation !== true) this.previous = "";
     if (gap) {
       delete this.activity;
-      transcript.append(line("output-note", t("实时输出有缺失，以下内容可能不完整。", "Live output was dropped. This turn may be incomplete.")));
+      this.host.append(line("output-note", t("实时输出有缺失，以下内容可能不完整。", "Live output was dropped. This turn may be incomplete.")));
     }
-    for (const row of rows) this.append(row);
+    for (const row of rows) {
+      appendTasks(row.seq);
+      this.append(row);
+    }
+    appendTasks();
     if (end) {
       const status = line("state output-end", "");
       showState(status, state);
       if (!this.copyable) status.append(t(" · 输出未补齐", " · Output incomplete"));
-      if (duration && !summary.item_count && !workflow) status.append(" · " + duration);
+      if (duration) status.append(" · " + duration);
+      status.title = time ?? "";
       this.source(end.seq, status);
-      if (!this.textRows.length) status.append(this.info(run, end.seq));
       if (this.session.allows("turn_diff")) {
-        const diff = element("button", t("本轮 Diff", "Turn diff"), "quiet");
+        const diff = element("button", "Diff", "quiet");
+        diff.title = t("查看本轮 Diff", "View turn diff");
+        diff.setAttribute("aria-label", diff.title);
+        diff.dataset.anchor = end.seq + "-diff";
         diff.onclick = () => openRewind(this.session, run, true);
         status.append(diff);
       }
-      if (this.session.allows("rewind_preview")) {
-        const rewind = element("button", t("回滚到此轮前", "Rewind to before this turn"), "quiet");
-        rewind.onclick = () => openRewind(this.session, run);
-        status.append(rewind);
-      }
+      const more = menuButton(t("轮次操作", "Turn actions"));
+      more.dataset.anchor = end.seq + "-more";
+      status.append(more);
+      bindContextMenu(status, () => this.turnMenu(run, more, true), more);
       (workflow && state === "completed" ? this.host : transcript).append(status);
       if (end.failure) {
         const capsule = failureCapsule(end.failure);
@@ -487,7 +608,7 @@ class OutputList {
     if (record.candidate) {
       const notice = candidateNotice(record.candidate);
       if (type === "candidate.switched") this.source(seq, notice);
-      transcript.append(notice);
+      this.host.append(notice);
     }
     if (type === "candidate.switched" || type === "run.started" || type === "assistant_end" || type === "run.finished") return;
     if (type === "steer.applied") {
@@ -495,14 +616,14 @@ class OutputList {
         this.delivered.add(record.steer_id);
         const card = this.inputMessage(record);
         this.source(seq, card);
-        transcript.append(card);
+        this.host.append(card);
       }
       return;
     }
     if (type === "model_fallback") {
       const notice = modelFallbackNotice(text);
       this.source(seq, notice);
-      transcript.append(notice);
+      this.host.append(notice);
       return;
     }
     if (type === "delta" || type === "thinking") {
@@ -510,65 +631,81 @@ class OutputList {
         this.reply = new MarkdownReply();
         if (type === "thinking") {
           const fold = element("details", "", "process-thinking");
-          fold.append(element("summary", t("思考", "Thinking")), this.reply.body);
-          this.processHost.append(this.fold(fold, seq + "-" + this.phase + "-thinking"));
+          bindContextMenu(fold, () => ({ items: [disclosureItem(fold)] }));
+          const label = element("summary");
+          label.append(starIcon("activity"), t("思考", "Thinking"), starIcon("chevron"));
+          fold.append(label, this.reply.body);
+          this.host.append(this.fold(fold, seq + "-thinking"));
         } else {
-          const rows = this.textRows;
+          const rows = this.replyText;
           const node = this.message(this.reply.body, run_id, seq, () => rows.map(row => row.text).join(""), this.copyable);
           this.host.append(node);
         }
       }
-      if (type === "delta") this.textRows.push(record);
+      if (type === "delta") this.replyText.push(record);
       const first = this.reply!.append(seq, text ?? "");
       this.source(seq, previous === type ? first : this.reply!.body);
       return;
     }
-    const tool = item ? { ...record, issues: item.issues ?? [] } : record;
+    if (!item && this.replyActivity.active(run_id)) this.replyActivity.appendTool(record);
+    const tool = item?.issues ? { ...record, issues: item.issues } : record;
     let row = this.activity?.append(tool);
     if (!row) {
       this.activity = new ToolActivity();
       row = this.activity.append(tool)!;
-      this.processHost.append(this.fold(this.activity.fold, seq + "-" + this.phase + "-tools"));
+      this.host.append(this.fold(this.activity.fold, seq + "-tools"));
     }
+    if (this.opened.get(seq + "-tools")) this.activity!.fold.open = true;
     this.source(seq, row);
     if (this.activity!.isolated) delete this.activity;
   }
 
   private inputMessage(record: RunStart | Extract<RootHistoryRecord, { type: "steer.applied" }>) {
     const row = this.inputs!.render(record);
-    if (row.classList.contains("output-input-note")) return row;
+    if (row.classList.contains("output-input-note")) {
+      bindContextMenu(row, () => this.turnMenu(record.run_id, row, false));
+      return row;
+    }
     if (row instanceof HTMLDetailsElement) row.querySelector("summary")!.dataset.anchor = record.seq + "-input";
     // Large inputs are copyable only while their verified disclosure is open.
     return this.message(row, record.run_id, record.seq, () => row instanceof HTMLDetailsElement
       ? row.open ? row.querySelector("p[data-recorded]")?.textContent : undefined : record.input?.text);
   }
 
-  private info(run: string, key: string) {
-    const info = iconButton(element("button", "", "quiet icon"), "info", t("轮次详情", "Turn details"));
-    info.dataset.anchor = key + "-info";
-    info.onclick = () => this.inspect(run, info);
-    return info;
+  private turnMenu(run: string, origin: HTMLElement, assistant: boolean, copy?: MenuItem) {
+    const items: MenuItem[] = copy ? [copy] : [];
+    items.push({ label: t("轮次详情", "Turn details"), run: () => this.inspect(run, origin) });
+    if (assistant && this.composer.canHandoff(run)) {
+      items.push({ label: t("交接到其他模型…", "Hand off to another model…"), run: () => {
+        if (this.composer.canHandoff(run)) this.composer.chooseModel();
+      } });
+    }
+    if (this.session.allows("turn_diff")) {
+      items.push({ label: t("查看本轮 Diff", "View turn diff"), disabled: rewindProblem(this.session, true),
+        run: () => openRewind(this.session, run, true) });
+    }
+    if (assistant && this.session.allows("rewind_preview")) {
+      items.push({ label: t("回滚到此轮前…", "Rewind to before this turn…"), danger: true, separator: true,
+        disabled: rewindProblem(this.session), run: () => openRewind(this.session, run) });
+    }
+    const { generation, connection, workspace, selectedTree } = this.session;
+    return { items, current: () => origin.isConnected && generation === this.session.generation
+      && connection === this.session.connection && workspace === this.session.workspace && selectedTree === this.session.selectedTree };
   }
 
   private message(body: HTMLElement, run: string, key: string, raw: () => string | null | undefined, copyable = true) {
     const message = element("div", "", "output-message");
-    if (body.classList.contains("output-body")) message.classList.add("assistant-message");
+    const assistant = body.classList.contains("output-body");
+    if (assistant) message.classList.add("assistant-message");
     const actions = element("div", "", "message-actions");
-    const copyTitle = t("复制 Markdown", "Copy Markdown");
+    const copyTitle = assistant ? t("复制 Markdown", "Copy Markdown") : t("复制原文", "Copy original text");
     const copy = iconButton(element("button", "", "quiet icon"), "copy", copyTitle);
     copy.hidden = !copyable;
-    const info = this.info(run, key);
-    const handoff = iconButton(element("button", "", "quiet icon"), "handoff", t("交接 · 选择目标模型", "Handoff · Choose target model"));
-    handoff.hidden = true;
+    const more = menuButton(t("消息操作", "Message actions"));
     copy.dataset.anchor = key + "-copy";
-    handoff.dataset.anchor = key + "-handoff";
-    actions.append(copy, info, handoff);
+    more.dataset.anchor = key + "-more";
+    actions.append(copy, more);
     message.append(body, actions);
-    const update = () => {
-      handoff.hidden = !this.composer.canHandoff(run);
-    };
-    message.onmouseenter = update;
-    message.addEventListener("focusin", update);
     let reset: number;
     copy.onclick = async () => {
       if (!copyable) return;
@@ -583,27 +720,27 @@ class OutputList {
       window.clearTimeout(reset);
       reset = window.setTimeout(() => iconButton(copy, "copy", copyTitle), 1400);
     };
-    handoff.onclick = () => {
-      if (this.composer.canHandoff(run)) this.composer.chooseModel();
-      else update();
-    };
+    const copyItem = { label: copyTitle, run: () => copy.click() };
+    bindContextMenu(message, () => this.turnMenu(run, more, assistant, copyable ? {
+      ...copyItem,
+      disabled: !assistant && !raw() ? t("请先展开并读完原文。", "Open and load the full input first.") : "",
+    } : undefined), more);
     return message;
   }
 
-  private heading(label: string) {
-    const heading = line("output-run", "");
-    heading.append(element("strong", "StarsCode"), label);
-    return heading;
-  }
 }
 
 export class RootOutput {
+  workflowTasks(view?: WorkflowSnapshot) {
+    this.list.tasks.workflow(view);
+  }
+
   private generation = -1;
   private history: HistoryWindow | undefined;
   private bookmark: Bookmark | undefined;
   private pendingPosition: ReadingPosition | undefined;
   private excerpt!: Excerpt;
-  private live = new LiveTail();
+  private live = new TranscriptTail();
   private frame?: number;
   private readonly pending = new Set<RootHistoryRecord>();
   private rebuildPending = false;
@@ -620,6 +757,7 @@ export class RootOutput {
     this.pin = composer.pinHistory;
     this.list = new OutputList(viewer, session, composer, (turn, section, index) => {
       if (!this.history?.turns.includes(turn)) return;
+      if (section === "process" && turn.processItems) return this.rebuild(false);
       const retry = section === "body" ? turn.bodyError : turn.processError;
       if (section === "body") delete turn.bodyError;
       else {
@@ -629,15 +767,16 @@ export class RootOutput {
       if (retry) this.rebuild(false);
       queueMicrotask(() => this.controls());
     }, (run, origin) => {
+      if (!this.history) return;
       if (session.root?.run_id === run) inspector.showTurn(origin);
       else {
-        const turn = this.history!.turns.find(item => item.run_id === run);
+        const turn = this.history.turns.find(item => item.run_id === run);
         const rows = turn ? [turn.start, ...(turn.end ? [turn.end] : [])] : [];
-        if (!this.history!.base.run_id) rows.push(...this.live.records.filter((row): row is RunStart | RunFinish =>
+        if (!this.history.base.run_id) rows.push(...this.live.records.filter((row): row is RunStart | RunFinish =>
           row.run_id === run && (row.type === "run.started" || row.type === "run.finished")));
         inspector.showPast(origin, run, rows, this.canReadTurn && turn ? () => this.readTurn(run) : undefined);
       }
-    });
+    }, inspector.showTree);
     turns.set(session, live => this.turns(live));
     iconButton(latest, "down", t("回到底部", "Scroll to bottom"));
     latest.append(element("span", t("返回实时对话", "Return to live chat")));
@@ -650,6 +789,7 @@ export class RootOutput {
       if (!viewport.clientHeight) return;
       const up = viewport.scrollTop < this.lastScroll;
       const down = viewport.scrollTop > this.lastScroll;
+      if (up) followBottom = false;
       if (up || down) this.pendingPosition = undefined;
       this.syncScroll();
       if (up && viewport.scrollTop < 72) this.page("older");
@@ -663,7 +803,8 @@ export class RootOutput {
     }, { passive: true });
     const resize = new ResizeObserver(() => {
       if (!viewport.clientHeight) return;
-      if (followBottom && !latest.classList.contains("return-live")) viewport.scrollTop = viewport.scrollHeight;
+      observedHeight = viewport.clientHeight;
+      if (followBottom && !contextMenuInside(viewport) && !latest.classList.contains("return-live")) viewport.scrollTop = viewport.scrollHeight;
       this.syncScroll();
     });
     resize.observe(viewport);
@@ -806,7 +947,7 @@ export class RootOutput {
       followBottom = following();
       if (this.rebuildPending) return this.rebuild(followBottom);
       for (const row of this.live.records) {
-        if (this.pending.has(row)) this.list.append(row);
+        if (this.pending.has(row)) this.list.append(this.live.parts.get(row)?.at(-1) ?? row);
       }
       this.pending.clear();
       if (followBottom) viewport.scrollTop = viewport.scrollHeight;
@@ -841,7 +982,7 @@ export class RootOutput {
       this.pin(this.bookmark?.run ?? "");
       this.history = undefined;
       this.pendingPosition = undefined;
-      this.live = new LiveTail();
+      this.live = new TranscriptTail();
       this.error = "";
       followBottom = !this.bookmark;
       this.list.clear(!!this.bookmark);
@@ -858,6 +999,7 @@ export class RootOutput {
       const run = this.bookmark?.run;
       this.history = new HistoryWindow({ workspace, tree_id: root.tree_id, head_seq: root.head_seq, ...(run && { run_id: run }) });
       this.excerpt = { ...root.root_reply, run_id: root.run_id, start_seq: root.start_seq, state: root.state };
+      this.list.tasks.update(root);
       if (this.bookmark && this.session.connection.status === "connected"
           && !this.session.connection.negotiated.capabilities.includes("core")) {
         this.bookmark = undefined;
@@ -883,6 +1025,10 @@ export class RootOutput {
       return this.controls();
     }
     if (BigInt(event.seq) <= BigInt(this.history.base.head_seq)) return;
+    if (this.list.tasks.update(root, event)) {
+      this.live.afterTask = true;
+      this.paint();
+    }
     const record = rootRecord(event, root);
     const wasActive = this.list.replyActivity.active(root.run_id);
     // The last catch-up frame can be an event with no visible output.
@@ -899,6 +1045,9 @@ export class RootOutput {
     if (!record) return;
     if (fresh && !latest.hidden) latest.classList.add("info-dot");
     const trimmed = this.live.append(record);
+    if (trimmed && (this.history.newer || this.history.base.run_id)) {
+      this.list.tasks.retain(new Set([this.excerpt.run_id, root.run_id, ...this.live.records.map(row => row.run_id)]));
+    }
     // Let the subscription acknowledge this frame before starting any read.
     if (record.type === "run.started" || record.type === "run.finished" || trimmed
       || this.live.records.length === 1 && record === this.live.records[0]) queueMicrotask(() => this.controls());

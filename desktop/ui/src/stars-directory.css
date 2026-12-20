@@ -1,0 +1,142 @@
+/* Navigation is independent of the project tree, including in global-only mode. */
+#panel-nav:has(#stars-navigation:not([hidden])) #project-links {
+  flex: none;
+  min-height: 0;
+  margin-bottom: 0;
+  max-height: 32%;
+}
+#panel-nav:has(#stars-navigation:not([hidden])) #browser { flex: 0 1 auto; min-height: 0; padding: 0; }
+#stars-projects { margin-right: auto; padding-inline: .25rem; font-size: var(--text-meta); color: var(--muted); }
+#stars-projects[aria-expanded="false"] svg { transform: rotate(-90deg); }
+#stars-navigation {
+  display: grid;
+  grid-template: auto minmax(0, 1fr) / minmax(0, 1fr);
+  flex: 1;
+  min-height: 10rem;
+  font-size: .8125rem;
+}
+.stars-switch {
+  display: grid;
+  grid-template-columns: 1.25fr 1fr 1fr;
+  gap: .125rem;
+  border-block: 1px solid var(--line);
+  padding-block: .375rem;
+}
+.stars-switch button {
+  min-width: 0;
+  padding-inline: .125rem;
+  font-size: .8125rem;
+  gap: .1875rem;
+  color: var(--muted);
+}
+.stars-tools [aria-pressed="true"] {
+  color: var(--accent);
+  background: var(--tint);
+  font-weight: 600;
+}
+#workflow-history, .stars-directory {
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+#workflow-history > .line { gap: .125rem; padding-block: .5rem; }
+#runs-refresh { color: var(--muted); }
+#runs-list, .stars-list {
+  overflow: auto;
+  scrollbar-width: thin;
+  overscroll-behavior: contain;
+  padding: .125rem;
+}
+.stars-tools { padding-block: .5rem .25rem; gap: .125rem; }
+.stars-tools input { padding-inline: .4375rem; font-size: var(--text-meta); }
+.stars-tools button { gap: .125rem; padding-inline: .1875rem; color: var(--accent); }
+.stars-tools .icon { width: 1.625rem; color: var(--muted); }
+.stars-tools svg, .stars-filters svg { height: .9375rem; width: .9375rem; }
+.stars-tools .stars-new { color: var(--accent); }
+.stars-group, .stars-archive > summary, .stars-status {
+  color: var(--muted);
+  font-size: var(--text-meta);
+  min-height: 2rem;
+  padding: .25rem .125rem .25rem .375rem;
+}
+.stars-group { justify-content: space-between; gap: .25rem; }
+.stars-group h3 { flex: none; font-weight: 600; }
+.stars-filters { min-width: 0; gap: .125rem; }
+.stars-filters select { min-width: 0; max-width: 7rem; min-height: 1.625rem; padding: .0625rem; text-overflow: ellipsis; }
+.stars-filters .icon { width: 1.5rem; height: 1.5rem; min-height: 1.5rem; }
+.stars-status:empty { display: none; }
+.stars-archive { border-top: 1px solid var(--line); margin-top: .5rem; padding-top: .25rem; }
+.stars-archive > summary { font-weight: 600; }
+.stars-item {
+  display: flex;
+  align-items: center;
+  border-radius: var(--radius-control);
+  margin-block: .0625rem;
+}
+.stars-item:hover { background: var(--hover); }
+.stars-item:has([aria-current]) { color: var(--accent); background: var(--tint); }
+.stars-item .stars-row, .stars-rename {
+  flex: 1;
+  min-width: 0;
+  padding: .375rem .4375rem;
+  text-align: start;
+  justify-content: start;
+  gap: .375rem;
+}
+.stars-item bdi {
+  min-width: 0;
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.stars-item small { font-size: .6875rem; color: var(--muted); }
+.stars-quick { display: flex; align-items: center; padding-right: .125rem; }
+@media (hover: hover) and (pointer: fine) {
+  .stars-item:not(:hover, :focus-within, :has([aria-expanded="true"])) .stars-quick { display: none; }
+}
+.stars-item:is(:hover, :focus-within, :has([aria-expanded="true"])) small { display: none; }
+.stars-row > svg { flex: none; width: .875rem; height: .875rem; color: var(--accent); }
+#workflows-directory .stars-item:is(:hover, :focus-within, :has([aria-expanded="true"])) small { display: inline; }
+#profiles-panel, #workflows-panel {
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  font-size: .8125rem;
+}
+.stars-feedback {
+  flex: none;
+  padding: .4375rem .625rem;
+  background: var(--tint);
+  border-top: 1px solid var(--line);
+}
+#catalog :is(#profiles-panel, #workflows-panel):has(> dialog[open]:not(:modal)) > .stars-feedback:not([hidden]) {
+  display: flex;
+  grid-row: 2;
+}
+.stars-feedback p { flex: 1; min-width: 0; max-height: 16vh; overflow: auto; unicode-bidi: plaintext; }
+.stars-feedback button { color: var(--accent); }
+.stars-warning { color: var(--warn); }
+.stars-confirm {
+  width: min(26rem, 100vw - 2rem);
+  max-height: calc(100vh - 2rem);
+  margin: auto;
+  padding: 1rem;
+  overflow: auto;
+  font-size: .875rem;
+}
+.stars-confirm h3 { font-size: 1rem; }
+.stars-confirm p { margin-top: .4375rem; color: var(--muted); unicode-bidi: plaintext; }
+.stars-confirm .stars-warning { color: var(--warn); }
+.stars-confirm .line { margin-top: .875rem; justify-content: end; }
+@media (max-width: 62rem) {
+  .stars-switch button { font-size: .75rem; }
+  .stars-switch { grid-template-columns: 1.4fr 1fr 1fr; }
+}
+@media (max-height: 38rem) {
+  .stars-group, .stars-archive > summary { padding-block: .125rem; min-height: 1.625rem; }
+  .stars-switch { padding-block: .1875rem; }
+}

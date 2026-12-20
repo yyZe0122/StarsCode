@@ -1,5 +1,8 @@
 import { list_external_editors, open_in_external_editor, open_workspace_folder, workspace_git_summary } from "./bridge";
+import { iconButton, iconReason } from "./star-icons";
 import { locale, t } from "./i18n";
+import { openEdit } from "./edit-queue";
+import { bindContextMenu, controlItem, copyItem, copyPath } from "./context-menu";
 import type { createInspector } from "./inspector";
 import { projectName } from "./navigation";
 import { createSessionQuota, meter } from "./official-quotas";
@@ -17,11 +20,17 @@ function headName(data: GitStats) {
     ? data.short_sha! : t("尚无提交", "Unborn branch");
 }
 
-function gitRow(data: GitStats, path: string, review: (button: HTMLButtonElement) => void, enabled: boolean) {
+function gitRow(data: GitStats, path: string, repo: string, current: () => boolean,
+    review: (button: HTMLButtonElement, repo: string) => void, enabled: boolean) {
   const row = element("button", "", "quiet git-row");
   row.setAttribute("aria-controls", "diff-panel");
   row.disabled = !enabled;
-  row.onclick = () => review(row);
+  row.onclick = () => { if (current()) review(row, repo); };
+  bindContextMenu(row, () => {
+    const items = [controlItem(row, t("查看项目改动", "View project changes")), copyPath(repo)];
+    if (data.branch) items.push(copyItem(t("复制分支名", "Copy branch name"), data.branch));
+    return { current, items };
+  });
   const label = element("span", "", "git-name");
   if (path) label.append(element("bdi", path), " · ");
   label.append(element("bdi", headName(data)));
@@ -52,8 +61,12 @@ async function editors(host: HTMLElement, session: ThreadSession, tree_id: strin
   path.placeholder = t("本机 .exe 绝对路径", "Absolute path to a local .exe");
   path.setAttribute("aria-label", path.placeholder);
   const open = element("button", t("打开", "Open"), "primary");
-  const save = element("button", t("保存路径", "Save path"), "quiet");
-  try { path.value = localStorage.getItem(storage) ?? ""; } catch { /* Opening without saving remains available. */ }
+  const edit = openEdit<{ path: string }>({ scope: "global", kind: "editor", id: "executable", workspace: "",
+    persistent: false, location: t("自定义编辑器路径", "Custom editor path") }, "");
+  const failure = t("无法核实本机编辑器路径，仍可直接打开。", "Could not verify the local editor path. You can still open it.");
+  let saved = "", error = "";
+  try { saved = localStorage.getItem(storage) ?? ""; } catch { error = failure; }
+  path.value = edit.read()?.raw.path ?? saved;
   const options = tree_id ? await list_external_editors(current).catch(() => undefined) : [];
   if (!current()) return;
   for (const editor of options ?? []) select.append(new Option(editor.label, editor.id));
@@ -62,33 +75,45 @@ async function editors(host: HTMLElement, session: ThreadSession, tree_id: strin
   select.value = !tree_id ? "folder" : path.value || !options?.length ? "custom"
     : options.find(item => item.id === "vscode")?.id ?? options[0].id;
   host.classList.add("editor-menu");
-  host.replaceChildren(select, open, path, save, status);
+  host.replaceChildren(select, open, path, status);
   function update() {
-    path.hidden = save.hidden = select.value !== "custom";
+    path.hidden = select.value !== "custom";
     open.disabled = !tree_id && select.value !== "folder";
-    status.textContent = open.disabled ? t("同步会话后即可使用编辑器。也可先保存路径。", "Sync a conversation to open an editor. You can save a path now.")
-      : !options ? t("无法读取已安装的编辑器，可输入路径或打开文件夹。", "Could not detect editors. Enter a path or open the folder.") : "";
+    status.textContent = !path.hidden && (edit.read()?.reason || error) || (open.disabled ? t("同步会话后即可使用编辑器。", "Sync a conversation to open an editor.")
+      : !options ? t("无法读取已安装的编辑器，可输入路径或打开文件夹。", "Could not detect editors. Enter a path or open the folder.") : "");
   }
-  function executable() {
+  function executable(focus = true) {
     const value = path.value.trim();
-    if (/^[a-z]:[\\/].+\.exe$/i.test(value) && !/[\p{Cc}"]/u.test(value)) return value;
+    if (/^[a-z]:[\\/][^\p{Cc}":?*<>|]+\.exe$/iu.test(value) && !value.split(/[\\/]/).includes("..")) return value;
     status.textContent = t("请输入本机 .exe 的完整路径，不含引号或参数。", "Enter a full path to a local .exe without quotes or arguments.");
-    path.focus();
+    if (focus) path.focus();
     return "";
   }
-  save.onclick = () => {
-    if (!current()) return;
-    const value = path.value ? executable() : "";
-    if (path.value && !value) return;
-    try {
-      if (value) localStorage.setItem(storage, value);
-      else localStorage.removeItem(storage);
-      status.textContent = value ? t("已在本机保存。清空后保存可移除路径。", "Saved locally. Save an empty field to remove the path.")
-        : t("已清除路径。", "Path removed.");
-    } catch {
-      status.textContent = t("无法保存路径，仍可直接打开。", "Could not save the path. You can still open it.");
+  path.oninput = event => {
+    const raw = path.value;
+    const value = raw ? executable(false) : "";
+    if (raw && !value || (event as InputEvent)?.isComposing) {
+      edit.change({ path: raw }, undefined, { reason: status.textContent || t("输入中…", "Composing…") });
+      return;
     }
+    edit.change({ path: raw }, undefined, { run: async ctx => {
+      try {
+        if (localStorage.getItem(storage) !== (saved || null)) throw new Error();
+        if (value) localStorage.setItem(storage, value);
+        else localStorage.removeItem(storage);
+        if (localStorage.getItem(storage) !== (value || null)) throw new Error();
+        saved = value;
+        error = "";
+        ctx.applied("");
+        status.textContent = value ? t("已在本机记住此路径。", "Path remembered locally.") : t("已清除路径。", "Path removed.");
+      } catch {
+        ctx.fail(failure);
+        status.textContent = failure;
+      }
+    } });
   };
+  path.addEventListener("compositionend", event => path.oninput?.(event));
+  path.onblur = edit.flush;
   select.onchange = update;
   update();
   open.onclick = async event => {
@@ -96,7 +121,7 @@ async function editors(host: HTMLElement, session: ThreadSession, tree_id: strin
     if (event.detail > 1 || !current() || open.disabled || connection.status !== "connected") return;
     const custom = select.value === "custom" ? executable() : undefined;
     if (custom === "") return;
-    open.disabled = select.disabled = save.disabled = path.disabled = true;
+    open.disabled = select.disabled = path.disabled = true;
     status.textContent = "";
     try {
       if (select.value === "folder") await open_workspace_folder({ workspace, current });
@@ -108,7 +133,7 @@ async function editors(host: HTMLElement, session: ThreadSession, tree_id: strin
     } catch {
       if (current()) status.textContent = t("无法打开项目，请核对目录和编辑器路径。", "Couldn’t open the project. Check the folder and editor path.");
     } finally {
-      if (current()) open.disabled = select.disabled = save.disabled = path.disabled = false;
+      if (current()) open.disabled = select.disabled = path.disabled = false;
     }
   };
 }
@@ -153,7 +178,7 @@ export function createWorkspaceStatus(session: ThreadSession, inspector: ReturnT
   const external = document.getElementById("status-editor")!;
   const shortcut = document.getElementById("open-editor")!;
   const path = document.getElementById("status-path")!;
-  const refresh = document.querySelector<HTMLButtonElement>("#git-refresh")!;
+  const refresh = iconButton(document.querySelector("#git-refresh")!, "refresh", t("刷新 Git 摘要", "Refresh Git status"));
   const summary = document.getElementById("git-summary")!;
   const baseline = element("button", t("基线 Diff", "Baseline diff"), "quiet");
   baseline.setAttribute("aria-controls", "diff-panel");
@@ -211,33 +236,34 @@ export function createWorkspaceStatus(session: ThreadSession, inspector: ReturnT
     const current = () => ticket === request && workspace === session.workspace && connection === session.connection;
     const supported = !session.worktreeCleaned && session.allows("workspace_git_summary");
     refresh.disabled = !supported;
+    refresh.ariaDisabled = "false";
     branch.replaceChildren();
     if (session.worktreeCleaned) {
-      refresh.ariaDisabled = "false";
+      iconReason(refresh, cleanedWorktreeHint);
       summary.textContent = cleanedWorktreeHint;
       branch.textContent = session.workspaceProject?.branch ?? "";
       return;
     }
     if (!workspace || connection.status !== "connected" || !supported) {
       summary.textContent = t("当前连接不提供 Git 摘要。", "Git summary unavailable on this connection.");
+      iconReason(refresh, summary.textContent);
       return;
     }
     refresh.ariaDisabled = "true";
     summary.textContent = t("正在读取 Git 摘要…", "Reading Git status…");
+    iconReason(refresh, summary.textContent);
     try {
       const data = await workspace_git_summary({ ack: connection.negotiated, current, params: { workspace } });
       if (!current()) return;
       const enabled = session.allows("workspace_git_summary");
-      const review = (repo: string) => (button: HTMLButtonElement) => {
-        if (current()) inspector.openChanges(button, repo);
-      };
-      summary.replaceChildren(gitRow(data, "", review(workspace), enabled));
+      const review = (button: HTMLButtonElement, repo: string) => inspector.openChanges(button, repo);
+      summary.replaceChildren(gitRow(data, "", workspace, current, review, enabled));
       // Only direct child names validated by the summary bridge can become
       // review targets. Never derive a repository from a file or an approval.
       const base = workspace.replace(/[\\/]+$/, "") + (workspace.includes("\\") ? "\\" : "/");
       for (const sub of data.subrepos) {
         if (/^[a-z]:/i.test(base) && /[. ]$|:/.test(sub.path)) continue;
-        summary.append(gitRow(sub, sub.path, review(base + sub.path), enabled));
+        summary.append(gitRow(sub, sub.path, base + sub.path, current, review, enabled));
       }
       branch.append(element("bdi", headName(data)), element("span", "+" + data.additions, "git-add"),
         element("span", "−" + data.deletions, "git-delete"));
@@ -248,7 +274,10 @@ export function createWorkspaceStatus(session: ThreadSession, inspector: ReturnT
         ? t("当前目录不是 Git 工作树根目录。", "This folder isn’t a Git worktree root.")
         : t("无法读取 Git 摘要，请检查本机 Git 和仓库状态。", "Couldn’t read Git status. Check Git and the repository.");
     } finally {
-      if (current()) refresh.ariaDisabled = "false";
+      if (current()) {
+        refresh.ariaDisabled = "false";
+        iconReason(refresh, "");
+      }
     }
   }
   refresh.onclick = () => { if (refresh.ariaDisabled !== "true") void refreshGit(); };
@@ -259,15 +288,24 @@ export function createWorkspaceStatus(session: ThreadSession, inspector: ReturnT
     const current = () => workspace === session.workspace && connection === session.connection;
     feedback.textContent = "";
     folder.ariaDisabled = "true";
+    iconReason(folder, t("正在打开文件夹…", "Opening folder…"));
     try {
       await open_workspace_folder({ workspace, current });
     } catch {
       if (current()) feedback.textContent = t("无法打开文件夹，请核对本机项目路径。", "Couldn’t open the folder. Check the local path.");
     } finally {
-      if (current()) folder.ariaDisabled = "false";
+      if (current()) {
+        folder.ariaDisabled = "false";
+        if (!folder.disabled) iconReason(folder, "");
+      }
     }
   };
   path.onfocus = () => window.getSelection()?.selectAllChildren(path);
+  bindContextMenu(path, () => {
+    const { connection, workspace } = session;
+    return { items: [copyPath(workspace), controlItem(folder)],
+      current: () => connection === session.connection && workspace === session.workspace };
+  });
 
   let menu: HTMLDialogElement | undefined;
   function openEditor() {
@@ -275,7 +313,7 @@ export function createWorkspaceStatus(session: ThreadSession, inspector: ReturnT
     const dialog = element("dialog", "", "editor-dialog");
     const title = t("打开项目", "Open project");
     dialog.setAttribute("aria-label", title);
-    const close = element("button", t("关闭", "Close"), "quiet");
+    const close = iconButton(element("button", "", "quiet"), "close", t("关闭", "Close"));
     const host = element("section");
     const header = element("header", "", "line");
     header.append(element("h2", title), close);
@@ -283,7 +321,10 @@ export function createWorkspaceStatus(session: ThreadSession, inspector: ReturnT
     const tree = session.caughtUp ? session.selectedTree : "";
     const current = () => dialog.open && generation === session.generation && connection === session.connection
       && workspace === session.workspace && !session.worktreeCleaned && (!tree || session.caughtUp && tree === session.selectedTree);
-    dialog.append(header, element("p", workspace), host);
+    const target = element("p", workspace);
+    target.tabIndex = 0;
+    bindContextMenu(target, () => ({ current, items: [copyPath(workspace)] }));
+    dialog.append(header, target, host);
     close.onclick = () => dialog.close();
     dialog.onclose = () => dialog.remove();
     menu = dialog;
@@ -311,6 +352,8 @@ export function createWorkspaceStatus(session: ThreadSession, inspector: ReturnT
       feedback.textContent = "";
       folder.ariaDisabled = "false";
       folder.disabled = !local || connection.status !== "connected";
+      iconReason(folder, cleaned ? cleanedWorktreeHint : !local ? t("仅支持本机目录。", "Local folders only.")
+        : folder.disabled ? t("请先重新连接本机 Core。", "Reconnect to the local Core first.") : "");
       void refreshGit();
     } else if (finished) void refreshGit();
 

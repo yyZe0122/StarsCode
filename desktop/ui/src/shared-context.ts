@@ -1,4 +1,5 @@
 import { read_shared_context, update_shared_context, type WriteGuard } from "./bridge";
+import { iconButton } from "./star-icons";
 import { choiceButton, createChoice } from "./choice";
 import { t } from "./i18n";
 import { loadedTurns } from "./output";
@@ -30,6 +31,12 @@ const edits: Record<Op, [string, string]> = {
 // A request can outlive both the confirmation and the context browser.
 // Keep no draft or excerpt in this registry.
 const writes = new Map<string, { workspace: string; notice: HTMLElement }>();
+
+export function sharedUpdateBlockers() {
+  return [...writes].map(([tree, { workspace }]) => ({ location: workspace + " · " + tree,
+    reason: t("请等待共享资料回执，结果未知时在原会话的「通知与回执」中核实。",
+      "Wait for the shared context receipt or verify it in the original conversation’s Notifications and receipts.") }));
+}
 
 export function updateSharedReceipts(session: ThreadSession) {
   for (const [tree, record] of writes) {
@@ -70,7 +77,7 @@ export function sharedBrowser(session: ThreadSession, root: RootView, guard: Wri
   const feedback = element("p", "", "feedback");
   feedback.setAttribute("role", "status");
   const more = choiceButton(t("加载更多", "Load more"));
-  const search = element("button", t("查找", "Search"));
+  const search = iconButton(element("button"), "search", t("查找共享资料", "Search shared context"));
   more.hidden = true;
   const summary = element("p");
   let run = "";
@@ -108,8 +115,8 @@ export function sharedBrowser(session: ThreadSession, root: RootView, guard: Wri
   form.onsubmit = e => { e.preventDefault(); void read(); };
   more.onclick = () => { if (next) void read(next); };
   const description = view
-    ? t("选入或排除单个片段。目标签收后排除持续生效，只有显式选回才会再发。全局排除需先在对话资料中恢复。",
-      "Choose individual fragments. After delivery, exclusions remain for this target until re-included. Restore chat-wide exclusions in Context first.")
+    ? t("选入或排除单个片段。目标签收后排除持续生效，只有显式选回才会再发。全局排除需先在会话 ⋯ 菜单的「管理本对话共享内容」中恢复。",
+      "Choose individual fragments. After delivery, exclusions remain for this target until re-included. Restore chat-wide exclusions first under ⋯ → Manage shared context for this chat.")
     : t("操作影响本对话所有目标，作用于整个来源。已排除项仅保留恢复标记，不能用路径或关键词找到。",
       "Changes apply to the whole source for all targets in this chat. Excluded items only have restore markers and cannot match a path or keyword.");
   section.append(element("p", description), form, summary, feedback, list, more);

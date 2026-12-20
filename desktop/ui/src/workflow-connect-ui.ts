@@ -33,7 +33,7 @@ export function createQuickConnect(draft: WorkflowDraft, canvas: Canvas, hint: H
   repair.type = "button";
   repair.className = "workflow-summary-repair";
   const stop = button(t("取消连线", "Cancel connection"), () => cancel(true));
-  const instructions = t("点选高亮目标，连线只改草稿。Esc 取消。", "Choose a highlighted target to update the draft. Esc cancels.");
+  const instructions = t("点选高亮目标建立连线。Esc 取消。", "Choose a highlighted target to connect. Esc cancels.");
   let revertLast: (() => boolean) | undefined;
   let active: ReturnType<typeof begin> | undefined;
 
@@ -50,7 +50,7 @@ export function createQuickConnect(draft: WorkflowDraft, canvas: Canvas, hint: H
     if (!target || !star) return;
     const caption = t("补任务摘要 · 行星 #", "Add task summary · Planet #") + (graph.nodes.indexOf(target) + 1);
     repair.textContent = caption;
-    repair.title = caption + " · " + target.node_id + t("。仅补草稿，不授予权限。", ". Draft only. Permissions stay unchanged.");
+    repair.title = caption + " · " + target.node_id + t("。补线不授予权限。", ". Permissions stay unchanged.");
     repair.onclick = event => {
       if (event.detail <= 1 && !active && options.current()) fill(star, target);
     };
@@ -129,7 +129,7 @@ export function createQuickConnect(draft: WorkflowDraft, canvas: Canvas, hint: H
       let point = canvas.position(node);
       if (pointer && !choosing) {
         const rect = board.getBoundingClientRect();
-        point = { x: pointer.x - rect.left, y: pointer.y - rect.top };
+        point = { x: (pointer.x - rect.left) / canvas.scale, y: (pointer.y - rect.top) / canvas.scale };
         const hovered = document.elementFromPoint(pointer.x, pointer.y)?.closest(".workflow-card");
         node = Array.from(cards).find(([, card]) => card === hovered)?.[0];
       }
@@ -176,7 +176,7 @@ export function createQuickConnect(draft: WorkflowDraft, canvas: Canvas, hint: H
           return;
         }
         draft.changed();
-        hint.textContent = choice.label + t(" · 已加入草稿，保存后生效。", " · Added to the draft. Save to apply.");
+        hint.textContent = choice.label + t(" · 已加入星链。", " · Added to the chain.");
         canvas.focus(target);
         return;
       }

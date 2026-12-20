@@ -16,7 +16,18 @@ interface Panel {
   refresh: () => void;
 }
 
-// Keep only the target and receipt across panel changes, never the next input.
+// The receipt lock is per tree. Unsent input belongs to a particular decision
+// in this window, and is never part of the receipt.
+interface InputDraft {
+  workspace: string;
+  tree: string;
+  instance: string;
+  run: string;
+  pending: string;
+  seq: string;
+  inputs: Map<string, string>;
+}
+
 interface Receipt {
   workspace: string;
   tree: string;
@@ -84,21 +95,49 @@ export function createWorkflowControls(session: ThreadSession) {
   feedback.setAttribute("role", "status");
   feedback.tabIndex = -1;
   const form = element("fieldset");
+  const options = element("details");
+  const summary = element("summary");
+  options.append(summary, form);
   const shortcuts = element("fieldset", "", "progress-shortcuts");
   const dialog = element("dialog", "", "control-confirm");
-  section.append(feedback, form, dialog);
+  section.append(feedback, options, dialog);
   // Tree IDs are stable across path aliases and Core restarts.
   const receipts = new Map<string, Receipt>();
+  const drafts = new Set<InputDraft>();
   let active: Panel | undefined;
 
   function authorized({ view, ack }: Panel) {
     const { connection, workspace, selectedTree } = session;
-    return connection.status === "connected" && connection.negotiated === ack && ack.instance_id === view.instance_id
+    return !session.worktreeCleaned && !session.root?.archived_at
+      && connection.status === "connected" && connection.negotiated === ack && ack.instance_id === view.instance_id
       && supportsMethod(ack, "workflow_decide") && view.workspace === workspace && view.tree_id === selectedTree
       && !session.deleteBlocked && !session.isRemoved(selectedTree);
   }
 
+  // A typed path can acquire its indexed directory key after editing began.
+  function draftFor(view: WorkflowSnapshot) {
+    for (const draft of drafts) if (draft.tree === view.tree_id
+      && session.directoryKey(draft.workspace) === session.directoryKey(view.workspace)) return draft;
+  }
+
+  function pruneDrafts() {
+    const { connection } = session;
+    for (const draft of drafts) {
+      if (session.isRemoved(draft.tree) || session.isArchived(draft.tree)
+        || connection.status === "connected" && connection.negotiated.instance_id !== draft.instance) drafts.delete(draft);
+    }
+  }
+
+  function workflowFinished(tree: string) {
+    for (const draft of drafts) if (draft.tree === tree) drafts.delete(draft);
+    // A terminal summary can beat this panel's own graph. Release its stale
+    // editor while leaving in-flight and unknown receipts for verification.
+    if (active?.view.tree_id === tree && active.view.pending) update(undefined, active.refresh);
+  }
+
   function updateReceipt() {
+    // This runs even when another conversation is selected and there is no graph.
+    pruneDrafts();
     const record = receipts.get(session.selectedTree);
     const hidden = !record || record.workspace !== session.workspace || session.isRemoved(session.selectedTree);
     if (notice.hidden !== hidden) notice.hidden = hidden;
@@ -112,20 +151,24 @@ export function createWorkflowControls(session: ThreadSession) {
   function status(panel?: Panel) {
     updateReceipt();
     const stored = receipts.get(session.selectedTree);
-    const record = panel || stored?.workspace === session.workspace ? stored : undefined;
+    const settled = stored?.status === "accepted" && panel && panel.view.pending?.pending_id !== stored.pending;
+    const record = !settled && (panel || stored?.workspace === session.workspace) ? stored : undefined;
     section.hidden = !panel?.view.pending && !record;
+    options.hidden = !panel?.view.pending;
     feedback.replaceChildren();
     feedback.hidden = !record;
     shortcuts.disabled = form.disabled = !panel;
     if (!record) return;
     const unknown = record.status === "unknown";
     feedback.className = record.status === "accepted" ? "control-success" : "control-warning";
-    feedback.append(element("strong", record.operation + t(" · 图版本 #", " · Graph version #") + record.seq), element("p", message(record)));
+    feedback.append(element("strong", record.operation), element("p", message(record)));
+    const details = element("details");
+    details.append(element("summary", t("回执详情", "Receipt details")), element("p", identity(record)));
     if (record.error) {
-      feedback.append(element("code", record.error.code));
-      if (record.error.request_id) feedback.append(element("code", t("请求 ID ", "Request ID ") + record.error.request_id));
+      details.append(element("code", record.error.code));
+      if (record.error.request_id) details.append(element("code", t("请求 ID ", "Request ID ") + record.error.request_id));
     }
-    if (unknown) feedback.append(element("p", identity(record)));
+    feedback.append(details);
     // A local receipt remains readable without a live graph. Only a verified
     // panel can offer actions or let the user unlock an unknown submission.
     if (!panel) return;
@@ -148,12 +191,14 @@ export function createWorkflowControls(session: ThreadSession) {
   async function submit(panel: Panel, record: Receipt, params: Control, current: () => boolean) {
     const generation = session.generation;
     const { ack, view } = panel;
+    const draft = draftFor(view);
     receipts.set(view.tree_id, record);
     status(panel);
     try {
       if ("state" in params) await workflow_resolve_run({ ack, params, current });
       else await workflow_decide({ ack, params, current });
       record.status = "accepted";
+      if (draft && drafts.delete(draft)) draft.inputs.clear();
     } catch (error) {
       const failure = error as BridgeError;
       record.error = failure;
@@ -176,20 +221,45 @@ export function createWorkflowControls(session: ThreadSession) {
     if (record.status === "accepted" && "state" in params) void session.openTree(view.tree_id);
   }
 
-  function edit(panel: Panel) {
+  function edit(panel: Panel, saved?: InputDraft) {
     const { view } = panel;
     const { pending, tree_id, workspace, state_seq } = view;
+    if (saved && (saved.instance !== view.instance_id || saved.seq !== state_seq || pending?.kind !== "needs_decision"
+      || saved.run !== pending.run_id || saved.pending !== pending.pending_id || !pending.actions.includes("amend"))) {
+      drafts.delete(saved);
+      saved = undefined;
+    }
     form.oninput = form.onchange = null;
     form.replaceChildren();
-    form.hidden = !pending;
+    options.open = false;
     if (!pending) return;
+    const { pending_id, run_id } = pending;
+    const draft = saved ?? { workspace, tree: tree_id, instance: view.instance_id, seq: state_seq,
+      run: run_id, pending: pending_id, inputs: new Map<string, string>() };
+    const { inputs } = draft;
+    function showDrafts() {
+      summary.textContent = inputs.size ? t("更多操作与参数 · 有下次输入草稿", "More actions and parameters · Next input saved in this window")
+        : t("更多操作与参数", "More actions and parameters");
+    }
+    showDrafts();
     const native = () => {
       const root = session.root;
       return root?.tree_id === tree_id && root.run_id === pending.run_id && root.selection.driver === "native";
     };
     let editId = 0;
     const editor = pending.kind === "needs_decision" ? decisionEditor(view, pending, native, {
-      ack: panel.ack, current: () => active === panel && authorized(panel) && !form.disabled, generation: () => editId,
+      ack: panel.ack, generation: () => editId,
+      current: () => active === panel && authorized(panel) && !form.disabled && view.state_seq === state_seq
+        && view.pending === pending && pending.pending_id === pending_id && pending.run_id === run_id,
+      inputs, setInput(node, text) {
+        const hadDrafts = !!inputs.size;
+        inputs.delete(node);
+        if (text) inputs.set(node, text);
+        if (hadDrafts === !!inputs.size) return;
+        if (inputs.size) drafts.add(draft);
+        else drafts.delete(draft);
+        showDrafts();
+      },
     }) : resolutionEditor(view);
     const preview = element("div", "", "control-preview");
     preview.setAttribute("role", "status");
@@ -197,14 +267,28 @@ export function createWorkflowControls(session: ThreadSession) {
     form.append(editor.body, preview, action);
     const recovery = pending.kind === "needs_decision" && budgetRecovery(view, pending);
     const quick = recovery && recovery.args ? element("button", recovery.label, "primary") : undefined;
+    const resume = !quick && pending.kind === "needs_decision" && pending.actions.includes("continue")
+      ? element("button", t("继续运行", "Continue"), "primary") : undefined;
     const terminate = pending.kind === "needs_decision" && pending.actions.includes("terminate")
       ? element("button", t("终止实例", "Terminate instance"), "danger-outline") : undefined;
     if (recovery && recovery.notice) shortcuts.append(element("p", recovery.notice));
     if (quick) shortcuts.append(quick);
+    if (resume) shortcuts.append(resume);
+    if (pending.kind === "lost_run") {
+      const resolve = element("button", t("核实并裁决…", "Review and resolve…"), "primary");
+      resolve.onclick = () => {
+        if (form.disabled || active !== panel || !authorized(panel)) return;
+        options.open = true;
+        summary.focus();
+        summary.scrollIntoView({ block: "start" });
+      };
+      shortcuts.append(resolve);
+    }
     if (pending.kind === "needs_decision" && pending.actions.includes("amend") && "adjust" in editor) {
       const adjust = element("button", t("调整参数", "Adjust parameters"), "quiet");
       adjust.onclick = () => {
         if (form.disabled || active !== panel || !authorized(panel)) return;
+        options.open = true;
         editor.adjust();
         invalidate();
       };
@@ -219,6 +303,7 @@ export function createWorkflowControls(session: ThreadSession) {
       preview.replaceChildren();
       bind(action, editor.read);
       if (quick && recovery && recovery.args) bind(quick, () => ({ action: "amend", args: recovery.args }));
+      if (resume) bind(resume, () => ({ action: "continue", args: {} }));
       if (terminate) bind(terminate, () => ({ action: "terminate", args: {} }));
     }
     // Card shortcuts and the full editor share the same frozen target, ticket,
@@ -251,7 +336,7 @@ export function createWorkflowControls(session: ThreadSession) {
           : pending.kind === "lost_run" && view.state.run_id === record.run && pending.actions[0] === "resolve_run");
       const terminate = "action" in choice ? choice.action === "terminate" : choice.terminate;
       if (button === action) {
-        preview.append(element("p", identity(record)), element("strong", describe(params)));
+        preview.append(element("strong", describe(params)));
         action.textContent = "state" in choice ? t("确认", "Confirm · ") + describe(params)
           : choice.action === "redirect" ? t("转至 ", "Go to ") + (choice.args.node_id ?? choice.args.edge_id)
           : record.operation;
@@ -302,6 +387,8 @@ export function createWorkflowControls(session: ThreadSession) {
   }
 
   function update(view: WorkflowSnapshot | undefined, refresh: () => void) {
+    const saved = view && draftFor(view);
+    if (view && saved && saved.instance === view.instance_id && BigInt(view.state_seq) < BigInt(saved.seq)) return;
     shortcuts.replaceChildren();
     dialog.close();
     dialog.replaceChildren();
@@ -311,9 +398,21 @@ export function createWorkflowControls(session: ThreadSession) {
     if (!active) {
       form.oninput = form.onchange = null;
       form.replaceChildren();
-      form.hidden = true;
-    } else edit(active);
+    } else edit(active, saved);
     status(active);
   }
-  return { element: section, shortcuts, update, updateReceipt };
+  function updateBlockers() {
+    pruneDrafts();
+    const blockers = [...receipts.values()].filter(r => r.status === "sending" || r.status === "unknown").map(r => ({
+      location: r.workspace + " · " + r.tree,
+      reason: t("请等待回执或在群星进度中核实原决策。", "Wait for a receipt or verify the original decision in workflow progress."),
+    }));
+    for (const { workspace, tree, inputs } of drafts) blockers.push({
+      location: [workspace, tree, ...inputs.keys()].join(" · "),
+      reason: t("请回到群星进度的“调整参数”，处理或清空这些节点的下次输入。",
+        "Open Adjust parameters in Stars progress to review or clear the next input for these nodes."),
+    });
+    return blockers;
+  }
+  return { element: section, shortcuts, update, updateReceipt, workflowFinished, updateBlockers };
 }

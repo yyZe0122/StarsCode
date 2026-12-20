@@ -7,6 +7,8 @@ import {
 } from "./bridge";
 import { driverAgent, type Agent } from "./agent-mark";
 import { ThreadProjection, type ProjectedRoot } from "./projection";
+import type { DesktopNotifications } from "./desktop-notifications";
+import { workspaceKey } from "./workspace-key";
 
 import type {
   BridgeError, Capability, ConnectionState, DeleteRootParams, RequestId, RootSummary, RootView, RootViewParams, Sequence, SessionSummary,
@@ -20,10 +22,22 @@ export function workspacePathKey(path: string) {
   return path.replaceAll("/", "\\").replace(/\\+$/, "").toLowerCase();
 }
 
-export type SessionEntry = SessionSummary | RootSummary;
+// Pending index entries have only a path. Keep directory case until Core
+// identifies aliases, and never use a worktree's project ID as its own key.
+function directoryPath(path: string) {
+  return workspaceKey(path.replace(/(?<=[\\/])\.(?:[\\/]|$)/g, ""));
+}
+
+// A command snapshot and the channel can describe the very same handshake.
+// A later channel transition still owns a new generation, even on the same Core.
+function sameHandshake(a: ConnectionState, b: ConnectionState) {
+  return a.status === "connected" && b.status === "connected" && JSON.stringify(a.negotiated) === JSON.stringify(b.negotiated);
+}
+
+export type SessionEntry = (SessionSummary | RootSummary) & { workspace: string };
 type VerifiedStatus = { head_seq: Sequence; agent: Agent; state: SessionState };
 
-function indexedSession(row: WorkspaceSummary | SessionEntry): row is SessionSummary {
+function indexedSession(row: WorkspaceSummary | SessionEntry): row is SessionSummary & { workspace: string } {
   return "tree_id" in row;
 }
 
@@ -38,6 +52,8 @@ function withPin<T extends SessionSummary>(row: T, pinnedAt: string | undefined)
 export interface SessionTarget extends RootViewParams {
   connection: Extract<ConnectionState, { status: "connected" }>;
   generation: number;
+  workspaceKey: string;
+  archived: boolean;
   base_head_seq: Sequence;
 }
 
@@ -48,6 +64,7 @@ export interface SessionActionTarget extends SessionTarget {
 export function matches(target: SessionTarget, current: SessionTarget | string) {
   return typeof current !== "string" && current.connection === target.connection
     && current.generation === target.generation && current.workspace === target.workspace
+    && current.workspaceKey === target.workspaceKey && current.archived === target.archived
     && current.tree_id === target.tree_id && current.base_head_seq === target.base_head_seq;
 }
 
@@ -57,7 +74,7 @@ function timestamp(at: string) {
   return at.slice(0, 19) + at.slice(20, -1).padEnd(9, "0");
 }
 
-function newestFirst<T extends { updated_at: string }>(pinned: boolean) {
+export function newestFirst<T extends { updated_at: string }>(pinned: boolean) {
   function key(row: T) {
     return pinned && "pinned_at" in row && typeof row.pinned_at === "string"
       ? "1" + timestamp(row.pinned_at) : "0" + timestamp(row.updated_at);
@@ -126,10 +143,24 @@ function retire(subscription_id: RequestId) {
 }
 
 export class ThreadSession {
+  notifications?: DesktopNotifications;
   connection: ConnectionState = { status: "disconnected", error: null };
   workspace = "";
   projects: NavigationList<WorkspaceSummary> | null = null;
-  sessions: NavigationList<SessionEntry> | null = null;
+  private readonly workspaceKeys = new Map<string, string>();
+  private readonly directories = new Map<string, NavigationList<SessionEntry>>();
+  get sessions() { return this.sessionsFor(this.workspace) ?? null; }
+  directoryKey(workspace: string) {
+    const path = directoryPath(workspace);
+    return this.workspaceKeys.get(path) ?? path;
+  }
+  indexedKey(workspace: string) { return this.workspaceKeys.get(directoryPath(workspace)); }
+  knownDirectory(workspace: string, key: string) {
+    const id = this.indexedKey(workspace);
+    return !id || id === key;
+  }
+  sessionsFor(workspace: string) { return this.directories.get(this.directoryKey(workspace)); }
+  get loadedSessions() { return this.directories.values(); }
   generation = 0;
   private message = "";
   private lastRun = "";
@@ -144,6 +175,7 @@ export class ThreadSession {
   private archiveAccess = false;
   private pinAccess = false;
   private readonly workspaceProjects = new Map<string, WorkspaceProject>();
+  private readonly worktreePaths = new Map<string, Set<string>>();
   private readonly verified = new Map<string, VerifiedStatus>();
   private readonly metadata = new Map<string, { head_seq: Sequence; archived: boolean; pinned_at: string | undefined }>();
   private tree = "";
@@ -162,20 +194,66 @@ export class ThreadSession {
     private readonly onArchive?: (tree: string) => void,
   ) {}
 
-  get workspaceProject() { return this.workspaceProjects.get(workspacePathKey(this.workspace)); }
+  projectFor(path: string) { return this.workspaceProjects.get(directoryPath(path)); }
+  get workspaceProject() { return this.projectFor(this.workspace); }
   get worktreeCleaned() { return this.workspaceProject?.worktree_state === "cleaned"; }
 
-  rememberProject(workspace: string, project: WorkspaceProject) {
-    const key = workspacePathKey(workspace);
-    // Cleanup is final even if an earlier index read completes later.
-    if (this.workspaceProjects.get(key)?.worktree_state === "cleaned") return;
+  indexWorkspace(row: WorkspaceProject & Pick<WorkspaceSummary, "workspace" | "workspace_key">) {
+    if (row.project_id || row.worktree_state) this.rememberProject(row.workspace, row, row.workspace_key);
+    else if (this.projectFor(row.workspace)?.worktree_state !== "cleaned") this.indexDirectory(row.workspace, row.workspace_key);
+  }
+
+  private indexDirectory(workspace: string, key: string, cleaned = false) {
+    const path = directoryPath(workspace);
+    const before = this.workspaceKeys.get(path) ?? path;
+    if (before !== key) {
+      const existing = this.directories.get(before);
+      if (existing) {
+        // A manually opened directory may enter the index after its first
+        // conversation. Cleanup assigns a separate key to the same history.
+        this.directories.delete(before);
+        if (before === path || cleaned) this.directories.set(key, existing);
+      }
+      this.workspaceKeys.set(path, key);
+    }
+  }
+
+  rememberProject(workspace: string, project: WorkspaceProject, directory?: string) {
+    const key = directoryPath(workspace);
     // Session rows also contain conversation titles. Cache only the grouping fields.
     const { project_root, project_id, branch, worktree_id, worktree_state, base_oid, base_ref } = project;
-    this.workspaceProjects.set(key, {
+    const fields = {
       ...(project_root && { project_root }), ...(project_id && { project_id }), ...(branch && { branch }),
       ...(worktree_id && { worktree_id }), ...(worktree_state && { worktree_state }),
       ...(base_oid && { base_oid }), ...(base_ref && { base_ref }),
-    });
+    };
+    if (!worktree_id || !project_id) {
+      if (this.workspaceProjects.get(key)?.worktree_state === "cleaned") return;
+      // For a main checkout Core uses its own directory key as project_id.
+      const main = directory ?? project_id;
+      if (main) this.indexDirectory(workspace, main);
+      this.workspaceProjects.set(key, fields);
+      return;
+    }
+    if (project_root && !this.projectFor(project_root)) {
+      // A checkout can be the only indexed directory in the project.
+      this.workspaceProjects.set(directoryPath(project_root), { project_root, project_id });
+    }
+    // list_sessions can identify an alias before or after the directory
+    // index arrives. Only the same registered checkout shares its key.
+    const id = project_id + ":" + worktree_id;
+    const paths = this.worktreePaths.get(id) ?? new Set<string>();
+    paths.add(key);
+    this.worktreePaths.set(id, paths);
+    const first = paths.values().next().value!;
+    const prior = this.workspaceProjects.get(first);
+    const stale = prior?.worktree_state === "cleaned" && worktree_state !== "cleaned";
+    const source = stale ? prior : fields;
+    const physical = (stale ? undefined : directory) ?? this.workspaceKeys.get(first);
+    for (const path of paths) {
+      this.workspaceProjects.set(path, source);
+      if (physical) this.indexDirectory(path, physical, source.worktree_state === "cleaned");
+    }
   }
 
   markWorktreeCleaned() {
@@ -191,8 +269,8 @@ export class ThreadSession {
   allows(method: Method) {
     return this.connection.status === "connected" && supportsMethod(this.connection.negotiated, method);
   }
-  canManage() {
-    return !this.worktreeCleaned && this.supports("core");
+  canManage(workspace = this.workspace) {
+    return !!workspace && this.projectFor(workspace)?.worktree_state !== "cleaned" && this.supports("core");
   }
   // Reading the sidebar never establishes or changes a turn's binding.
   get loading(): boolean { return this.opening; }
@@ -211,18 +289,19 @@ export class ThreadSession {
   isWorkflow(id: string) {
     return this.workflowTrees.has(id) || this.sessions?.items.get(id)?.tree_kind === "workflow";
   }
-  unresolvedTree(id: string) {
-    const row = this.sessions?.items.get(id);
+  unresolvedTree(id: string, workspace = this.workspace) {
+    const row = this.sessionsFor(workspace)?.items.get(id);
     return id === this.tree && this.unresolved || !!row && "state" in row && row.state === "unresolved"
       && (!this.root || this.root.tree_id !== id || BigInt(this.root.head_seq) < BigInt(row.head_seq));
   }
-  pinnedAt(id: string) {
-    const row = this.sessions?.items.get(id);
+  pinnedAt(id: string, workspace = this.workspace) {
+    const row = this.sessionsFor(workspace)?.items.get(id);
     const view = this.root;
     if (view?.tree_id === id && (!row || !("head_seq" in row) || BigInt(view.head_seq) >= BigInt(row.head_seq))) return view.pinned_at;
     return row && "pinned_at" in row ? row.pinned_at : undefined;
   }
   isRemoved(id: string): boolean { return this.removed.has(id); }
+  isArchived(id: string): boolean { return this.metadata.get(id)?.archived ?? false; }
   get caughtUp(): boolean {
     return this.subscribed && !this.stream!.snapshot
       && BigInt(this.root!.head_seq) >= BigInt(this.stream!.wire!.boundary.head_seq);
@@ -279,8 +358,8 @@ export class ThreadSession {
     if (driver && seq === admission) return driverAgent(driver);
   }
 
-  statusFor(tree: string): VerifiedStatus | undefined {
-    const row = this.sessions?.items.get(tree);
+  statusFor(tree: string, workspace = this.workspace): VerifiedStatus | undefined {
+    const row = this.sessionsFor(workspace)?.items.get(tree);
     let status = this.verified.get(tree);
     if (row && "agent" in row && row.agent && row.state && (!status || BigInt(row.head_seq) >= BigInt(status.head_seq))) {
       status = { head_seq: row.head_seq, agent: row.agent, state: row.state };
@@ -300,6 +379,39 @@ export class ThreadSession {
     if (this.tree === tree_id) this.onChange();
   }
 
+  // A confirmation owns this directory and head even if another project
+  // happens to be selected. The bridge checks it again after reserving a ticket.
+  actionTarget(workspace: string, row: Pick<SessionSummary, "tree_id" | "head_seq" | "archived_at">,
+    visible: () => boolean): SessionActionTarget | undefined {
+    const { connection, generation } = this;
+    if (connection.status !== "connected") return;
+    const target = {
+      workspace, connection, generation, workspaceKey: this.directoryKey(workspace),
+      tree_id: row.tree_id, base_head_seq: row.head_seq, archived: !!row.archived_at,
+    };
+    return { ...target, current: () => this.currentTarget(target) && visible() };
+  }
+
+  currentTarget(target: SessionTarget) {
+    return this.canManage(target.workspace) && this.matchesHead(target);
+  }
+
+  matchesHead(target: SessionTarget) {
+    const { workspace, workspaceKey, tree_id, base_head_seq, archived } = target;
+    if (target.connection !== this.connection || target.generation !== this.generation
+      || workspaceKey !== this.directoryKey(workspace) || this.isRemoved(tree_id)) return false;
+    const head = BigInt(base_head_seq);
+    const verified = this.verified.get(tree_id);
+    if (verified && BigInt(verified.head_seq) > head) return false;
+    const known = this.metadata.get(tree_id);
+    if (known && (BigInt(known.head_seq) > head || known.head_seq === base_head_seq && known.archived !== archived)) return false;
+    const row = this.sessionsFor(workspace)?.items.get(tree_id);
+    if (row && "head_seq" in row && (BigInt(row.head_seq) > head || archived && row.head_seq === base_head_seq)) return false;
+    const root = this.root;
+    return root?.tree_id !== tree_id || BigInt(root.head_seq) < head
+      || root.head_seq === base_head_seq && !!root.archived_at === archived;
+  }
+
   managementTarget(pendingDelete?: string): SessionTarget | string {
     if (this.worktreeCleaned) return cleanedWorktreeHint;
     const { connection, generation, workspace, tree, root } = this;
@@ -316,7 +428,10 @@ export class ThreadSession {
     if (entry && "head_seq" in entry && BigInt(entry.head_seq) > BigInt(root.head_seq)) {
       return t("会话有新变更，请等待实时进度同步。", "Conversation changed. Wait for live updates to sync.");
     }
-    return { connection, generation, workspace, tree_id: tree, base_head_seq: root.head_seq };
+    const target = { connection, generation, workspace, workspaceKey: this.directoryKey(workspace),
+      tree_id: tree, base_head_seq: root.head_seq, archived: !!root.archived_at };
+    return this.currentTarget(target) ? target
+      : t("会话有新变更，请等待实时进度同步。", "Conversation changed. Wait for live updates to sync.");
   }
 
   blockForDelete(id: string, blocked: boolean) {
@@ -326,11 +441,48 @@ export class ThreadSession {
   }
 
   private unlist(id: string) {
-    if (!this.sessions?.items.has(id)) return false;
-    // Navigation renders by Map identity. Remove before any refresh can fail.
-    this.sessions.items = new Map(this.sessions.items);
-    this.sessions.items.delete(id);
+    for (const list of this.directories.values()) {
+      list.pendingPage?.delete(id);
+      if (!list.items.has(id)) continue;
+      // Navigation renders by Map identity. Remove before a refresh can fail.
+      list.items = new Map(list.items);
+      list.items.delete(id);
+    }
+  }
+
+  rememberHead({ tree_id, head_seq, archived_at, pinned_at }: Pick<SessionSummary, "tree_id" | "head_seq" | "archived_at" | "pinned_at">) {
+    const known = this.metadata.get(tree_id);
+    if (this.isRemoved(tree_id) || known && (BigInt(known.head_seq) > BigInt(head_seq)
+      || known.head_seq === head_seq && known.archived !== !!archived_at)) return false;
+    this.metadata.set(tree_id, { head_seq, archived: !!archived_at, pinned_at });
+    if (archived_at) this.unlist(tree_id);
     return true;
+  }
+
+  // A notification pass has its own cursor. Only patch rows that the
+  // current list already shows, keeping recent history in its original form.
+  mergeAgentRows(workspace: string, rows: SessionSummary[]) {
+    const list = this.sessionsFor(workspace);
+    if (!list) return;
+    let items: Map<string, SessionEntry> | undefined;
+    for (const row of rows) {
+      const id = row.tree_id;
+      const prior = list.items.get(id);
+      if (!prior || prior.tree_kind === "workflow") continue;
+      const status = this.statusFor(id, workspace);
+      if (status && BigInt(status.head_seq) > BigInt(row.head_seq)) continue;
+      const displayed = "root_id" in prior ? status : prior;
+      if (displayed?.head_seq === row.head_seq && displayed.state === row.state && displayed.agent === row.agent) continue;
+      items ??= new Map(list.items);
+      if ("root_id" in prior) {
+        this.verified.set(id, { head_seq: row.head_seq, agent: row.agent!, state: row.state! });
+        items.set(id, { ...prior, updated_at: row.updated_at });
+      } else items.set(id, { ...row, workspace: prior.workspace });
+    }
+    if (items) {
+      list.items = new Map([...items].sort(newestFirst<SessionEntry>(!list.recent)));
+      this.onChange();
+    }
   }
 
   private syncMetadata(view: RootView, updatedAt?: string) {
@@ -340,9 +492,8 @@ export class ThreadSession {
     const row = list?.items.get(tree_id);
     if (row && "head_seq" in row && BigInt(row.head_seq) > BigInt(head_seq)) return;
     // A later page can arrive after the user has already left this tree.
-    this.metadata.set(tree_id, { head_seq, archived: !!archived_at, pinned_at });
+    if (!this.rememberHead(view)) return;
     if (archived_at) {
-      this.unlist(tree_id);
       this.onArchive?.(tree_id);
     } else if (this.pinAccess && list && row && "head_seq" in row && row.pinned_at !== pinned_at) {
       // Preserve the head that actually vouched for the indexed title and
@@ -354,15 +505,18 @@ export class ThreadSession {
     }
   }
 
-  // Archiving releases the selection, never the tree's drafts or receipts.
-  archived({ tree_id: tree, generation, base_head_seq }: SessionTarget) {
-    const view = this.root;
-    if (view?.tree_id === tree && !view.archived_at && BigInt(view.head_seq) > BigInt(base_head_seq)) return this.refreshRoots();
-    this.metadata.set(tree, { head_seq: String(BigInt(base_head_seq) + 1n), archived: true, pinned_at: undefined });
-    this.unlist(tree);
-    if (this.tree === tree && this.generation === generation) this.reset();
-    this.onArchive?.(tree);
-    this.refreshRoots();
+  // Archive changes visibility, never selection. A newer stream or page
+  // may already have observed another restore or archive.
+  archiveChanged({ tree_id, base_head_seq }: SessionTarget, archived: boolean) {
+    const head_seq = String(BigInt(base_head_seq) + 1n);
+    const known = this.metadata.get(tree_id);
+    if (this.isRemoved(tree_id) || known && BigInt(known.head_seq) > BigInt(head_seq)) return false;
+    this.metadata.set(tree_id, { head_seq, archived, pinned_at: undefined });
+    if (archived) {
+      this.unlist(tree_id);
+      this.onArchive?.(tree_id);
+    }
+    return true;
   }
 
   // Only a delete receipt can retire the tree. Its stream may already have
@@ -374,11 +528,11 @@ export class ThreadSession {
     this.verified.delete(tree_id);
     this.metadata.delete(tree_id);
     this.onRemove(tree_id);
-    const listed = this.unlist(tree_id);
+    this.unlist(tree_id);
     const selected = this.tree === tree_id;
     if (selected) this.reset();
-    if (selected || listed || workspace === this.workspace) this.refreshRoots();
-    else void this.loadProjects();
+    this.refreshRoots(workspace);
+    this.onChange();
   }
 
   async connect(): Promise<void> {
@@ -387,18 +541,25 @@ export class ThreadSession {
     this.connection = { status: "connecting" };
     this.onChange();
     let receivedOutcome = false;
+    let snapshot: ConnectionState | undefined;
     try {
       if (!isTauri()) throw new Error(t("请在 StarsCode 桌面应用中打开此页。", "Open this page in StarsCode Desktop."));
       if (this.observer) this.observer.onmessage = () => {};
       const observer = new Channel<ConnectionState>((state) => {
+        if (snapshot?.status === "connected" && state.status === "connecting") return;
+        const duplicate = snapshot && sameHandshake(snapshot, state);
+        snapshot = undefined;
         receivedOutcome ||= state.status === "connected" || state.status === "closed"
           || (state.status === "disconnected" && state.error !== null);
-        this.observe(state);
+        if (!duplicate) this.observe(state);
       });
       this.observer = observer;
       const state = await connection_state({ connection_changed: observer });
       // The channel can report a disconnect before the command returns.
-      if (!receivedOutcome && this.observer === observer) this.observe(state);
+      if (!receivedOutcome && this.observer === observer) {
+        snapshot = state;
+        this.observe(state);
+      }
     } catch (error) {
       if (!receivedOutcome && this.connection.status === "connecting") {
         const failure = error && typeof error === "object" && "code" in error
@@ -416,13 +577,19 @@ export class ThreadSession {
     this.projection?.clearContext();
     if (this.connection.status === "connected" && state.status !== "connected") this.following = false;
     this.connection = state;
+    // Every outstanding cursor, including background pin scans, belongs to
+    // the old connection. Keep the last visible rows while offline.
+    for (const list of [...this.directories.values(), this.projects]) {
+      if (!list) continue;
+      list.request++;
+      delete list.pendingPage;
+      list.busy = false;
+      list.stale = true;
+    }
     if (state.status !== "connected") {
-      this.projects = null;
-      if (this.sessions) {
-        this.sessions.request++;
-        delete this.sessions.pendingPage;
-        this.sessions.busy = false;
-        this.sessions.stale = true;
+      if (state.status === "disconnected" && state.error?.code === "version_mismatch") {
+        this.clearIndex();
+        this.reset(this.tree);
       }
       if (!this.stream && this.opening) this.reset(this.tree);
       this.onChange();
@@ -430,7 +597,6 @@ export class ThreadSession {
     }
     const { instance_id, capabilities } = state.negotiated;
     const changed = this.instance !== instance_id;
-    if (changed) this.workspaceProjects.clear();
     this.instance = instance_id;
     const candidates = capabilities.includes("profiles");
     const history = (["core","media"] as const).filter(name => capabilities.includes(name)).join(",");
@@ -451,20 +617,26 @@ export class ThreadSession {
     this.effortAccess = effort;
     this.candidateAccess = candidates;
     this.historyAccess = history;
-    if (changed || !this.hasIndex) this.projects = null;
-    if (changed || statusChanged || !(this.sessions?.recent ? this.hasRecent : this.hasIndex)) {
-      this.sessions = null;
-      this.verified.clear();
-      this.metadata.clear();
-    }
+    if (changed || statusChanged || !this.hasIndex) this.clearIndex();
     if (changed || projectionChanged || (!this.stream && !this.opening)) {
-      if (this.tree) void this.open(this.tree, "");
+      if (this.tree && !this.isRemoved(this.tree)) void this.open(this.tree, "");
       else if (changed) this.reset();
     }
     this.refreshRoots();
   }
 
-  openWorkspace(path: string): void {
+  private clearIndex() {
+    this.projects = null;
+    this.directories.clear();
+    this.workspaceKeys.clear();
+    this.workspaceProjects.clear();
+    this.worktreePaths.clear();
+    this.verified.clear();
+    this.metadata.clear();
+    this.workflowTrees.clear();
+  }
+
+  openWorkspace(path: string, tree = ""): void {
     if (this.connection.status !== "connected") return;
     if (!/^(?:[a-zA-Z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/.test(path)) {
       this.notice = t("请输入工作区的绝对路径。", "Enter an absolute workspace path.");
@@ -473,46 +645,64 @@ export class ThreadSession {
     }
     this.reset();
     this.workspace = path;
-    this.sessions = null;
-    this.verified.clear();
-    this.metadata.clear();
-    void this.loadSessions();
+    if (tree) void this.openTree(tree);
+    const list = this.sessions;
+    if (!list || !list.busy && (!tree || list.stale)) void this.loadSessions();
+    else if (!tree) this.onChange();
   }
 
-  refreshRoots(): void {
+  restoreAgent(path: string, tree: string) {
+    if (path && this.connection.status === "connected" && !this.isRemoved(tree)) {
+      return this.openWorkspace(path, tree);
+    }
+    // Empty and offline locations are valid return targets. Keep an unavailable
+    // tree explicit so a draft never gets redirected to another conversation.
+    this.reset(tree, false);
+    this.workspace = path;
+    if (this.isRemoved(tree)) this.notice = t("原会话已移除。", "The original conversation was removed.");
+    else if (tree) this.notice = t("重新连接后再读取原会话。", "Reconnect to read the original conversation.");
+    this.onChange();
+  }
+
+  refreshRoots(workspace = this.workspace): void {
     void this.loadProjects();
-    void this.loadSessions();
+    if (workspace === this.workspace || this.sessionsFor(workspace)) void this.loadDirectory(workspace);
   }
 
   async loadProjects(more = false): Promise<void> {
     if (!this.hasIndex) return;
     const list = this.projects ??= new NavigationList<WorkspaceSummary>();
-    return this.loadList(list, more, () => this.projects === list, async (after) => {
+    const owner = this.connection;
+    return this.loadList(list, more, () => this.projects === list && this.connection === owner, async (after) => {
       const page = await list_workspaces({ params: after ? { after_key: after } : {} });
       return { ...page, rows: page.workspaces, next: page.next_after_key };
     });
   }
 
-  async loadSessions(more = false, recent = this.sessions?.recent ?? !this.hasIndex): Promise<void> {
-    if (this.worktreeCleaned && this.hasIndex) recent = false;
-    const { workspace } = this;
+  loadSessions(more = false, recent?: boolean) {
+    return this.loadDirectory(this.workspace, more, recent);
+  }
+
+  async loadDirectory(workspace: string, more = false, recent = this.sessionsFor(workspace)?.recent ?? !this.hasIndex): Promise<void> {
+    if (this.projectFor(workspace)?.worktree_state === "cleaned" && this.hasIndex) recent = false;
     if (!workspace || !(recent ? this.hasRecent : this.hasIndex)) {
       this.onChange();
       return;
     }
-    if (!this.sessions || this.sessions.recent !== recent) this.sessions = new NavigationList<SessionEntry>(recent);
-    const list = this.sessions;
+    const prior = this.sessionsFor(workspace);
+    const list = prior?.recent === recent ? prior : new NavigationList<SessionEntry>(recent);
+    this.directories.set(this.directoryKey(workspace), list);
     const owner = this.connection;
     const status = this.statusAccess;
-    return this.loadList(list, more, () => this.sessions === list && this.connection === owner && this.workspace === workspace, async (after) => {
+    return this.loadList(list, more, () => this.sessionsFor(workspace) === list && this.connection === owner, async (after) => {
       if (recent) {
         const page = await list_roots({ params: { workspace } });
-        return { ...page, rows: page.roots, next: undefined };
+        return { ...page, rows: page.roots.map(row => ({ ...row, workspace })), next: undefined };
       }
       const params = after ? { workspace, after_id: after } : { workspace };
       const page = await list_sessions({ params });
       if (!page.sessions.every(row => !row.archived_at && validSessionStatus(row, status))) throw { code: "protocol_error" };
-      return { ...page, rows: page.sessions, next: page.next_after_id };
+      return { ...page, rows: page.sessions.map(row => ({ ...row, workspace })), next: page.next_after_id };
     }, { collectPinned: !recent && this.supports("core") });
   }
 
@@ -524,7 +714,6 @@ export class ThreadSession {
     if (!page.sessions.every(row => row.archived_at && !row.pinned_at && validSessionStatus(row, this.statusAccess))) {
       throw { code: "protocol_error" };
     }
-    for (const row of page.sessions) if (row.tree_kind === "workflow") this.workflowTrees.add(row.tree_id);
     return page;
   }
 
@@ -555,10 +744,11 @@ export class ThreadSession {
         const page = await read(after);
         if (!active()) return;
         const next = page.truncated ? page.next ?? "" : "";
+        if (page.truncated && (!next || next <= after) && !list.recent) throw { code: "invalid_cursor" };
         for (const row of page.rows) {
-          if ("workspace" in row && row.project_id) this.rememberProject(row.workspace, row);
-          else if (indexedSession(row) && row.project_id) {
-            this.rememberProject(this.workspace, row);
+          if ("workspace_key" in row) this.indexWorkspace(row);
+          else if (indexedSession(row) && (row.project_id || row.worktree_state)) {
+            this.rememberProject(row.workspace, row);
             break;
           }
         }
@@ -583,8 +773,9 @@ export class ThreadSession {
           if ("tree_kind" in entry && entry.tree_kind === "workflow") this.workflowTrees.add(id);
           if (indexedSession(entry)) {
             const known = this.metadata.get(id);
-            const newer = known && BigInt(known.head_seq) >= BigInt(entry.head_seq);
-            if (newer && known.archived) continue;
+            const newer = known && BigInt(known.head_seq) > BigInt(entry.head_seq);
+            if (known?.archived && (newer || known.head_seq === entry.head_seq)) continue;
+            if (!newer && this.rememberHead(entry) && entry === row) this.notifications?.agent(entry);
             const merged = newer ? withPin(entry, known.pinned_at) : entry;
             if (!regular && !items.has(id)) {
               // A foreground page may already have passed a now-absent tree.
@@ -595,7 +786,7 @@ export class ThreadSession {
               }
             }
             entry = merged;
-          } else if ("root_id" in entry && this.root?.tree_id === id && this.root.archived_at) continue;
+          } else if ("root_id" in entry && this.metadata.get(id)?.archived) continue;
           if (entry !== items.get(id)) {
             items.set(id, entry);
             changed = true;
@@ -656,6 +847,7 @@ export class ThreadSession {
 
   private async open(tree_id: string, recovery?: string) {
     // Only automatic recovery retains the last verified IDs, never the projection.
+    if (recovery !== undefined) this.notifications?.baseline(tree_id);
     this.reset(tree_id, recovery !== undefined);
     const generation = this.generation;
     this.opening = true;
@@ -666,7 +858,7 @@ export class ThreadSession {
         const before = this.connection;
         const state = await connection_state();
         if (generation !== this.generation) return;
-        if (before === this.connection) this.observe(state);
+        if (before === this.connection) this.observe(sameHandshake(before, state) ? before : state);
         if (generation !== this.generation) return;
       }
       const view = await root_view({ params: { tree_id, workspace: this.workspace } });
@@ -693,7 +885,7 @@ export class ThreadSession {
       this.unresolved = problem?.code === "run_unresolved";
       this.notice = this.deleteBlocked ? t("会话暂时不可读，请核实删除结果。", "Conversation temporarily unavailable. Verify the deletion result.")
         : problem?.code === "run_unresolved"
-          ? [this.workflowTree ? t("轮次失租，请在执行台核实并裁决。", "Turn lease lost. Review and resolve it in the console.") : t("轮次失租，请核实后人工裁决。", "Turn lease lost. Verify and resolve it manually."), problem.request_id].filter(Boolean).join(" · ")
+          ? [this.workflowTree ? t("任务执行中断，请在群星会话中核实并处理。", "Execution was interrupted. Review and resolve it in the Stars conversation.") : t("轮次失租，请核实后人工裁决。", "Turn lease lost. Verify and resolve it manually."), problem.request_id].filter(Boolean).join(" · ")
         : describe(error);
       this.onChange();
     }
@@ -717,6 +909,7 @@ export class ThreadSession {
           batches: 0, frames: 0, bytes: 0, serial: Promise.resolve(),
         };
         stream.snapshot = frame.boundary.mode === "snapshot";
+        if (stream.snapshot) this.notifications?.baseline(this.tree);
         this.opening = false;
         this.following = true;
         this.notice = "";
@@ -866,10 +1059,7 @@ export class ThreadSession {
     if (this.observer) this.observer.onmessage = () => {};
     delete this.observer;
     this.reset();
-    this.projects = null;
-    this.sessions = null;
-    this.verified.clear();
-    this.metadata.clear();
+    this.clearIndex();
     this.connection = { status: "closed" };
     this.onChange();
   }

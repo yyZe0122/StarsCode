@@ -1,14 +1,20 @@
 import { syncRewind } from "./rewind";
 import { t, locale, localizePage } from "./i18n";
+import { effortLabel } from "./effort";
 import { failureSlot } from "./failure";
 import { showAgent, statusNames } from "./agent-mark";
 import { createCommandPalette } from "./command-palette";
-import { starIcon } from "./star-icons";
+import { closeContextMenu, installDesktopMenus } from "./context-menu";
+import { iconButton, iconReason, installIconHints, starIcon } from "./star-icons";
 import { createNavigation, projectName, shortId } from "./navigation";
 import { RootOutput } from "./output";
 import { MediaViewer } from "./media-view";
 import { ThreadSession, workspacePathKey } from "./session";
-import { createSessionActions } from "./session-actions";
+import { createDesktopNotifications } from "./desktop-notifications";
+import { createDesktopUpdate } from "./desktop-update";
+import { sharedUpdateBlockers } from "./shared-context";
+import { metadataRefreshReceipts } from "./inspection-updates";
+import { createSessionActions, type OpenTreeOptions } from "./session-actions";
 import { createTaskCancel } from "./task-cancel";
 import { createTaskHistory } from "./task-history";
 import { renderTree } from "./tree";
@@ -21,6 +27,7 @@ import { createWorkspacePicker } from "./workspace-picker";
 
 // The desktop packager accepts one entry bundle. All controllers are needed at startup.
 import { createComposer } from "./composer";
+import { clearInspections } from "./discovery-cache";
 import { createControlCenter } from "./control-center";
 import { createWorkbench } from "./workbench";
 import { createInspector } from "./inspector";
@@ -28,6 +35,11 @@ import { createWorkflowStart } from "./workflow-start";
 import { createInteractions } from "./interactions";
 
 localizePage();
+installDesktopMenus();
+installIconHints();
+document.querySelectorAll<HTMLButtonElement>('button[popovertargetaction="hide"]').forEach(button => {
+  iconButton(button, "close", t("关闭", "Close"));
+});
 
 const labels: Record<ConnectionState["status"], string> = {
   connecting: t("正在连接", "Connecting"),
@@ -56,29 +68,42 @@ function message(id: string, text: string) {
 }
 
 const lastTrees = new Map<string, string>();
-const projectKey = (path: string, workflow: boolean) => JSON.stringify([workspacePathKey(path), workflow]);
 const session = new ThreadSession(render, (tree) => {
+  notifications.forget(tree);
   for (const [path, id] of lastTrees) if (id === tree) lastTrees.delete(path);
   composer.forgetTree(tree);
   starts.forgetTree(tree);
   interactions.forgetTree(tree);
   workbench.removed();
 }, (tree) => {
+  notifications.forget(tree);
   for (const [path, id] of lastTrees) if (id === tree) lastTrees.delete(path);
+  composer.archiveTree(tree);
+  if (session.isWorkflow(tree)) workflowFinished(tree);
 });
-const updateLists = createNavigation(session, switchProject, path => {
-  if (openWorkspace(path, true)) newConversation();
-}, openTree,
-  trigger => inspector.openChanges(trigger, session.workspace, true));
+const notifications = createDesktopNotifications(session);
+session.notifications = notifications;
 const updateSessionActions = createSessionActions(session, openTree);
+const updateLists = createNavigation(session, switchProject, path => {
+  if (openWorkspace(path, true)) newThread.click();
+}, openTree, updateSessionActions.bindRow, trigger => {
+  if (!inspector.available()) workbench.agent();
+  inspector.openChanges(trigger, session.workspace, true);
+});
 const taskHistory = createTaskHistory(session);
 const updateTaskCancel = createTaskCancel(session);
 const media = new MediaViewer(session);
-const starts = createWorkflowStart(session, inspectRun, path => openWorkspace(path, true));
-const composer = createComposer(session, starts.records, media.records, openWorkspace);
+const starts = createWorkflowStart(session, inspectRun);
+const composer = createComposer(session, starts.records, media.records);
+updateSessionActions.addSharedContext(composer.sharedContext);
 const inspector = createInspector(session, taskHistory.leave);
 const output = new RootOutput(session, media, composer, inspector);
 const interactions = createInteractions(session, media, inspector);
+const workflowControls = createWorkflowControls(session);
+function workflowFinished(tree: string) {
+  interactions.workflowFinished(tree);
+  workflowControls.workflowFinished(tree);
+}
 const workspaceStatus = createWorkspaceStatus(session, inspector, () => workbench.quotas());
 const workspace = element<HTMLInputElement>("workspace");
 const workspaceForm = element<HTMLFormElement>("workspace-form");
@@ -92,11 +117,21 @@ const pickWorkspace = createWorkspacePicker(session, workspace, openWorkspace, (
   editPath(true);
   pickerError.hidden = false;
 });
+// Only the Agent view publishes a return location. Stars may visit several
+// workspaces or show a new task without changing this draft's owner.
+const agent = {
+  workspace: "", tree: "",
+  restore() {
+    workspace.value = this.workspace;
+    session.restoreAgent(this.workspace, this.tree);
+  },
+};
 const workbench = createWorkbench(session, composer.watchProfile, starts, inspectRun, pickWorkspace, agent => {
+  closeContextMenu();
   inspector.update();
   if (!agent) composer.leaveView();
-  updateLists.render(workbench.workflow);
-}, workspaceStatus.snapshot, restorePanel, newWorkflow, () => progress.update());
+  updateLists.render(!element("stars-navigation").hidden);
+}, workspaceStatus.snapshot, agent, updateSessionActions, () => progress.update(), workflowFinished);
 const updateControlCenter = createControlCenter(session, composer, workbench.manageProfiles);
 const newThread = element<HTMLButtonElement>("new-thread");
 const retry = element<HTMLButtonElement>("retry");
@@ -104,7 +139,17 @@ const empty = element("empty");
 const navigation = element("navigation");
 const emptyAction = element<HTMLButtonElement>("empty-action");
 const narrow = matchMedia("(max-width: 42rem)");
-const progress = createWorkflowProgress(session, createWorkflowControls(session), interactions, workbench.follow, inspector, workbench.reference, starts.direct.use);
+const progress = createWorkflowProgress(session, workflowControls, interactions, workbench.follow, inspector,
+  workbench.reference, starts.direct.use, workbench.summary, view => output.workflowTasks(view));
+const syncDesktopUpdate = createDesktopUpdate(session, () => {
+  const state = composer.updateCheckpoint();
+  state.blockers.push(...starts.updateBlockers(), ...workflowControls.updateBlockers(), ...notifications.updateBlockers(),
+    ...interactions.updateBlockers(), ...updateSessionActions.updateBlockers(), ...updateTaskCancel.updateBlockers(),
+    ...media.updateBlockers(), ...sharedUpdateBlockers());
+  if (metadataRefreshReceipts.childElementCount) state.blockers.push({ location: t("设置", "Settings"),
+    reason: t("请核实公共模型限额刷新结果。", "Verify the public model limit refresh.") });
+  return state;
+});
 const draft = element<HTMLTextAreaElement>("draft");
 let connection: ConnectionState | undefined;
 let previous: RootView | null = null;
@@ -116,18 +161,18 @@ const activityPanel = element("activity-panel");
 const connectionFailure = failureSlot("reconnect");
 element("problem").after(connectionFailure.host);
 const activityTrigger = element<HTMLButtonElement>("activity-trigger");
-activityTrigger.append(starIcon("bell"), t("通知", "Notifications"));
-element("open-diagnostics").onclick = () => updateControlCenter.show(element("settings-diagnostics"));
-createCommandPalette(session, workbench, updateControlCenter, composer, output, workspaceStatus, {
+activityTrigger.append(starIcon("bell"));
+const updatePalette = createCommandPalette(session, workbench, updateControlCenter, composer, output, workspaceStatus, {
   openWorkspace: switchProject, openTree, newConversation, focusDraft,
   overview: inspector.showOverview,
   tasks: () => inspector.showTree(element("command-trigger")),
   failed: () => inspector.showFailure(element("command-trigger")),
   changes: () => inspector.openChanges(element("command-trigger")),
-  workflow: () => progress.open(),
+  progress, pendingTarget: interactions.pendingTarget,
+  focusLost() { inspector.hide(false); updateSessionActions.focusLost(); },
   openProject(event) { void pickWorkspace(event); },
   enterProjectPath() { setNavigation(true); editPath(true); },
-  currentProject() { setNavigation(true); updateLists.expand(); element("project-toggle").focus(); },
+  currentProject() { setNavigation(true); updateLists.expand(true); },
 });
 const main = document.querySelector("main")!;
 const allClear = activityPanel.querySelector<HTMLElement>(".all-clear")!;
@@ -135,8 +180,8 @@ const allClear = activityPanel.querySelector<HTMLElement>(".all-clear")!;
 // Receipts and bridge errors can arrive independently of a tree render.
 function updateActivity() {
   const agent = main.dataset.panel !== "usage";
-  const problem = activityPanel.querySelector("#problem:not([hidden])");
-  const receipt = activityPanel.querySelector(".project-records button:not([hidden])")
+  const problem = activityPanel.querySelector("#problem:not([hidden]), #notification-problem:not([hidden]), #update-problem:not([hidden])");
+  const receipt = activityPanel.querySelector(".operation-receipt, .project-records button:not([hidden])")
     || agent && activityPanel.querySelector(".session-receipt:not([hidden]), #interaction-receipts > :not([hidden])");
   const notice = agent && activityPanel.querySelector("#notice:not([hidden]), #history-status:not(:empty)");
   const label = problem ? t("告警", "Alerts") : receipt ? t("回执", "Receipts")
@@ -174,16 +219,18 @@ function editPath(edit: boolean) {
 function focusDraft() {
   if (narrow.matches) setNavigation(false);
   if (workbench.workflow) {
+    if (!element("catalog").hidden) return workbench.focus();
     if (session.selectedTree) element("runs-title").focus();
+    else if (!element("workflow-overview").hidden) element("tasks-heading").focus();
     else element("workflow-launch").querySelector<HTMLElement>("textarea, select")?.focus();
   } else draft.focus();
 }
 
-function openWorkspace(path: string, deferFocus = false) {
+function openWorkspace(path: string, deferFocus = false, tree = "") {
   if (session.connection.status !== "connected") return;
   const before = session.generation;
   workspace.value = path;
-  session.openWorkspace(path);
+  session.openWorkspace(path, tree);
   if (session.generation === before) {
     setNavigation(true);
     editPath(true);
@@ -191,7 +238,7 @@ function openWorkspace(path: string, deferFocus = false) {
   }
   editPath(false);
   if (!deferFocus) {
-    restorePanel(workbench.workflow);
+    restorePanel();
     focusDraft();
   }
   return true;
@@ -199,40 +246,38 @@ function openWorkspace(path: string, deferFocus = false) {
 
 function switchProject(path: string) {
   if (!openWorkspace(path, true)) return;
-  restorePanel(workbench.workflow);
+  restorePanel();
   focusDraft();
 }
 
-function restorePanel(workflow: boolean) {
-  const key = projectKey(session.workspace, workflow);
-  const id = lastTrees.get(key);
+function restorePanel() {
+  if (workbench.workflow) return workbench.show("workflow");
+  const id = lastTrees.get(workspacePathKey(session.workspace));
   if (id && !session.isRemoved(id) && session.connection.status === "connected") {
-    if (workflow) session.markWorkflowTree(id);
     void session.openTree(id);
   } else session.newThread();
 }
 
 let explicitTree = "";
-function openTree(id: string) {
-  if (session.isWorkflow(id)) return inspectRun(id);
+function openTree(id: string, { workspace: path = session.workspace, preserveSidebar = false }: OpenTreeOptions = {}) {
+  if (session.isRemoved(id) || session.connection.status !== "connected") return;
+  if (session.isWorkflow(id)) return inspectRun(id, path);
   explicitTree = id;
-  if (session.sessions?.items.has(id)) workbench.show("agent", true);
+  if (session.sessionsFor(path)?.items.has(id) || path !== session.workspace) workbench.show("agent", true);
   const before = session.generation;
-  void session.openTree(id);
-  if (session.generation !== before) focusDraft();
+  if (path !== session.workspace) openWorkspace(path, true, id);
+  else void session.openTree(id);
+  if (session.generation !== before && !preserveSidebar) focusDraft();
 }
 
-function inspectRun(id: string) {
+function inspectRun(id: string, path = session.workspace) {
+  if (session.isRemoved(id) || session.connection.status !== "connected") return;
   session.markWorkflowTree(id);
   workbench.show("workflow", true);
   if (narrow.matches) setNavigation(false);
-  if (session.selectedTree !== id || (!session.loading && !session.root)) void session.openTree(id);
-  if (session.selectedTree === id) progress.open();
-}
-
-function newWorkflow() {
-  workbench.show("workflow", true);
-  newConversation();
+  if (path !== session.workspace) openWorkspace(path, true, id);
+  else if (session.selectedTree !== id || (!session.loading && !session.root)) void session.openTree(id);
+  if (session.selectedTree === id) element("runs-title").focus({ preventScroll: true });
 }
 
 const connectionHints = new Map([
@@ -260,10 +305,14 @@ function describeError({ code, detail, supported_major, request_id, failure }: B
 function renderConnection(state: ConnectionState) {
   pickerError.hidden = true;
   projectButton.disabled = picker.disabled = emptyPicker.disabled = openPath.disabled = state.status !== "connected";
+  const reason = projectButton.disabled ? labels[state.status] : "";
+  iconReason(projectButton, reason);
+  iconReason(openPath, reason);
   const status = element("status");
   status.dataset.state = state.status;
   status.textContent = labels[state.status];
-  element("connection").title = labels[state.status] + " · " + t("本机 Core 握手详情", "Local Core handshake details");
+  element("connection").title = [labels[state.status], state.status === "connected" && shortId(state.negotiated.instance_id),
+    t("本机 Core 握手详情", "Local Core handshake details")].filter(Boolean).join(" · ");
   element("connection").setAttribute("aria-label", element("connection").title);
   element<HTMLButtonElement>("connection").disabled = state.status !== "connected";
   retry.hidden = state.status !== "disconnected";
@@ -295,9 +344,13 @@ function renderNavigation() {
       workbench.show(session.workflowTree ? "workflow" : "agent", true);
     }
     explicitTree = "";
-    if (!session.root?.archived_at && !session.isRemoved(selectedTree)) {
-      lastTrees.set(projectKey(workspace, session.workflowTree), selectedTree);
+    if (!session.workflowTree && !session.root?.archived_at && !session.isArchived(selectedTree) && !session.isRemoved(selectedTree)) {
+      lastTrees.set(workspacePathKey(workspace), selectedTree);
     }
+  }
+  if (!workbench.workflow && !session.workflowTree && (!selectedTree || session.root || session.sessions?.items.has(selectedTree))) {
+    agent.workspace = workspace;
+    agent.tree = selectedTree;
   }
   if (selectedTree !== explicitTree) explicitTree = "";
   const ready = connection.status === "connected" && !!workspace;
@@ -308,7 +361,7 @@ function renderNavigation() {
   element("title").textContent = workspace ? `${title} / ${name}` : t("工作区", "Workspace");
   element("title").title = workspace ? title : "";
   newThread.disabled = !ready || session.worktreeCleaned;
-  updateLists.render(workbench.workflow);
+  updateLists.render(!element("stars-navigation").hidden);
 }
 
 function showOpenAction() {
@@ -322,11 +375,11 @@ function renderEmpty() {
   hint.removeAttribute("title");
   emptyPicker.hidden = !!session.workspace;
   emptyAction.classList.toggle("quiet", !session.workspace);
-  emptyAction.hidden = selectedTree ? loading : !!session.workspace;
+  emptyAction.hidden = selectedTree ? loading || session.isRemoved(selectedTree) : !!session.workspace;
   emptyAction.disabled = !!session.workspace && session.connection.status !== "connected";
   if (selectedTree) {
     title.textContent = loading ? t("正在打开会话…", "Opening conversation…") : t("暂时无法读取会话", "Can’t read this conversation right now");
-    hint.textContent = selectedTree;
+    hint.textContent = !loading && session.notice ? session.notice : selectedTree;
     emptyAction.textContent = t("重新打开会话", "Reopen conversation");
     emptyAction.onclick = () => openTree(selectedTree);
   } else if (session.workspace) {
@@ -368,7 +421,7 @@ function renderThread(root: RootView) {
     const selection = root.selection;
     element("model").textContent = selection.model;
     const active = element("active-model");
-    const strength = root.effort ? " · " + root.effort : "";
+    const strength = root.effort ? " · " + effortLabel(selection.driver, root.effort) : "";
     active.textContent = selection.model + strength;
     active.title = (locale === "zh-CN"
       ? `当前 · ${selection.driver} · ${selection.model}${strength} · 职责 ${selection.role}`
@@ -395,6 +448,7 @@ function render(event?: TreeEvent) {
   const { root } = session;
   if (panelGeneration !== session.generation) output.rememberPosition();
   if (panelGeneration !== session.generation || connection !== session.connection) {
+    closeContextMenu();
     panelGeneration = session.generation;
     main.querySelectorAll<HTMLElement>(".status-panel:popover-open").forEach(panel => panel.hidePopover());
   }
@@ -414,11 +468,14 @@ function render(event?: TreeEvent) {
       return;
     }
   }
+  notifications.sync(live);
   if (event) updateLists.syncSelected();
   if (!event) {
     if (connection !== session.connection) {
+      if (connection?.status === "connected") clearInspections(connection.negotiated);
       connection = session.connection;
       renderConnection(connection);
+      syncDesktopUpdate();
     }
     renderNavigation();
     starts.update();
@@ -445,7 +502,8 @@ function render(event?: TreeEvent) {
   composer.update(event);
   interactions.update();
   progress.update();
-  workbench.update(event?.type === "run.finished");
+  workbench.update(event?.type === "run.finished", event?.type);
+  updatePalette();
   workspaceStatus.update(event?.type === "run.finished");
   media.update();
   previous = root;
@@ -466,7 +524,7 @@ document.addEventListener("keydown", event => {
   if (event.repeat && event.key === "Enter" && event.target instanceof HTMLButtonElement) event.preventDefault();
 }, true);
 document.addEventListener("click", event => {
-  if (event.detail > 1 && (event.target as Element).closest(":is(#pending-view, #turn-tools, #drawer, dialog, .status-panel) button")) {
+  if (event.detail > 1 && (event.target as Element).closest(":is(#pending-view, #turn-tools, .send-group, .steer-strip, #drawer, dialog, .status-panel) button")) {
     event.preventDefault();
     event.stopPropagation();
   }
@@ -495,16 +553,15 @@ navigation.onkeydown = (event) => {
   collapseNavigation();
 };
 retry.onclick = () => void session.connect();
-function newConversation() {
-  if (newThread.disabled) return;
-  lastTrees.delete(projectKey(session.workspace, workbench.workflow));
+function newConversation(path: string) {
+  if (newThread.disabled || path !== session.workspace || session.worktreeCleaned) return;
+  const fromStars = workbench.workflow;
+  workbench.show("agent", true);
+  lastTrees.delete(workspacePathKey(path));
   updateLists.expand();
-  if (session.selectedTree) session.newThread();
+  if (session.selectedTree || fromStars) session.newThread();
   focusDraft();
 }
-newThread.onclick = () => {
-  workbench.show("agent", true);
-  newConversation();
-};
+newThread.onclick = () => newConversation(session.workspace);
 window.addEventListener("pagehide", () => session.close());
 void session.connect();

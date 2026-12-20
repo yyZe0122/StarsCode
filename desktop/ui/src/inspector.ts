@@ -8,9 +8,11 @@ import { showState } from "./tree";
 import { element } from "./turn";
 import { createWorkspaceDiff } from "./workspace-diff";
 
+type PendingState = "empty" | "folded" | "open";
+
 export function createInspector(session: ThreadSession, leaveHistory: () => void) {
   const drawer = document.getElementById("drawer")!;
-  const back = document.getElementById("drawer-back")!;
+  const back = iconButton(document.querySelector("#drawer-back")!, "back", t("返回概览", "Back to overview"));
   const overview = document.getElementById("status-card")!;
   const summary = document.getElementById("workspace-status")!;
   const main = document.querySelector("main")!;
@@ -30,6 +32,10 @@ export function createInspector(session: ThreadSession, leaveHistory: () => void
   const title = inspector.querySelector("h2")!;
   const heading = document.getElementById("drawer-title")!;
   const pending = document.getElementById("pending-view")!;
+  const banner = document.getElementById("pending")!;
+  const trigger = document.getElementById("inspect-pending")!;
+  const tools = document.getElementById("turn-tools")!;
+  let pendingState: PendingState = "empty";
   function copyTurnId(code: HTMLElement) {
     const label = t("复制轮次 ID", "Copy turn ID");
     const copy = iconButton(element("button", "", "quiet icon copy-turn-id"), "copy", label);
@@ -78,7 +84,7 @@ export function createInspector(session: ThreadSession, leaveHistory: () => void
   drawer.classList.toggle("docked", wide.matches);
   wide.onchange = () => {
     const focused = drawer.contains(document.activeElement);
-    resizeConversation(() => {
+    changeView(() => {
       drawer.classList.toggle("docked", wide.matches);
       if (!active) displayOverview(wide.matches);
     });
@@ -103,8 +109,23 @@ export function createInspector(session: ThreadSession, leaveHistory: () => void
   }
 
   function changeView(change: () => void) {
-    if (drawer.classList.contains("docked")) resizeConversation(change);
-    else change();
+    resizeConversation(() => {
+      change();
+      // A floating drawer can cover the entire chat column. Move the same
+      // counter into its header and change both rows under one scroll anchor.
+      const floating = !drawer.hidden && !wide.matches;
+      if (floating !== drawer.contains(banner)) {
+        if (floating) dismiss.before(banner);
+        else tools.prepend(banner);
+      }
+      pending.hidden = pendingState !== "open" || floating;
+      banner.hidden = pendingState === "empty" || !pending.hidden;
+      trigger.setAttribute("aria-expanded", String(!pending.hidden));
+    });
+  }
+
+  function setPending(state: PendingState) {
+    if (state !== pendingState) changeView(() => { pendingState = state; });
   }
 
   function displayOverview(open: boolean) {
@@ -156,7 +177,7 @@ export function createInspector(session: ThreadSession, leaveHistory: () => void
   back.onclick = () => hide(true, true);
   summary.onclick = () => !overview.hidden ? hide(true) : showOverview();
   dismiss.onclick = () => hide(true);
-  document.getElementById("inspect-pending")!.addEventListener("click", event => {
+  trigger.addEventListener("click", event => {
     if (drawer.hidden || wide.matches) return;
     // The floating drawer only obscures the pending panel. If it was
     // already open, reveal it without toggling the user's collapsed state.
@@ -304,5 +325,5 @@ export function createInspector(session: ThreadSession, leaveHistory: () => void
     const target = event.target;
     if (target instanceof HTMLElement && target.matches("code[tabindex]")) window.getSelection()?.selectAllChildren(target);
   });
-  return { update, reviewButton, show, hide, showOverview, openChanges, showTree, showFailure, showTurn, showPast };
+  return { update, available, setPending, reviewButton, show, hide, showOverview, openChanges, showTree, showFailure, showTurn, showPast };
 }

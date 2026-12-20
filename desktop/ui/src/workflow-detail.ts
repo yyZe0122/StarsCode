@@ -196,5 +196,5 @@ export function workflowDetail(saved: WorkflowGetResult, row: WorkflowSummary) {
     return button;
   }
   if (saved.diagnostic) output.before(diagnostic(saved.diagnostic));
-  return { body, actions, hint, output, locate, diagnostic };
+  return { body, metadata, actions, hint, output, locate, diagnostic };
 }

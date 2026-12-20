@@ -1,0 +1,300 @@
+import { bindContextMenu, menuButton } from "./context-menu";
+import { moveToTrash } from "./archived-sessions";
+import { locale, t } from "./i18n";
+import { projectName, updated } from "./navigation";
+import { newestFirst, type ThreadSession } from "./session";
+import type { createSessionActions } from "./session-actions";
+import { iconButton, iconReason, starIcon } from "./star-icons";
+import { element } from "./turn";
+import type { WorkflowRef, WorkflowSessionSummary as Row } from "./types";
+import type { WorkflowPages } from "./workflow-runs";
+import { ended, needsAttention } from "./workflow-summaries";
+import "./workflow-session-list.css";
+
+const labels = {
+  waiting: t("等待回应", "Waiting for you"), lost_run: t("失租待裁决", "Lost turn"),
+  needs_decision: t("待决策", "Decision needed"), unknown: t("待核实", "Unverified"),
+  running: t("执行中", "Running"), between_turns: t("等待下一轮", "Between turns"),
+  completed: t("已完成", "Completed"), terminated: t("已终止", "Terminated"),
+};
+const icons = { running: "activity", between_turns: "workflow", waiting: "bell", lost_run: "issues",
+  needs_decision: "issues", unknown: "info", completed: "check", terminated: "close" } as const;
+const project = (row: Row) => row.project_id ?? row.workspace_key;
+const root = (row: Row) => row.project_root || row.workspace;
+const count = (value: number) => value.toLocaleString(locale);
+
+function byId<T extends HTMLElement = HTMLElement>(id: string) {
+  return document.getElementById(id) as T;
+}
+
+export function createWorkflowSessionList(session: ThreadSession,
+  actions: ReturnType<typeof createSessionActions>["workflowActions"],
+  prepare: (ref: WorkflowRef, workspace: string, name: string) => void,
+  refresh: () => void, more: (view: "ended" | "archived") => void) {
+  const sidebar = byId("runs-list");
+  const home = byId("tasks-list");
+  const search = byId<HTMLInputElement>("runs-search");
+  const filter = byId<HTMLButtonElement>("tasks-filter");
+  const refreshList = iconButton(byId("runs-refresh"), "refresh", t("刷新群星会话", "Refresh Stars conversations"));
+  const refreshHome = iconButton(byId("tasks-refresh"), "refresh", t("刷新任务", "Refresh tasks"));
+  const badge = byId("workflow-pending");
+  const seen = new Map<string, bigint>();
+  const collapsed = new Set<string>();
+  const searchCollapsed = new Set<string>();
+  let origin = "";
+  let local = false;
+  let archived = false;
+  let query = "";
+  let draw = () => {};
+
+  filter.onclick = () => { local = !local; draw(); };
+  refreshList.onclick = refreshHome.onclick = refresh;
+  search.oninput = () => {
+    query = search.value.trim().toLocaleLowerCase(locale);
+    searchCollapsed.clear();
+    draw();
+  };
+  search.onkeydown = event => {
+    if (event.key !== "Escape" || event.isComposing || !search.value) return;
+    event.preventDefault();
+    event.stopPropagation();
+    search.value = query = "";
+    draw();
+  };
+
+  const unavailableReason = (allowed: boolean) => session.connection.status !== "connected"
+    ? t("已离线，记录可能已过期。", "Offline. Records may be out of date.")
+    : !allowed ? t("需要会话和工作流权限。", "Session and workflow access required.") : "";
+
+  function notice(pages: WorkflowPages, allowed: boolean) {
+    const unavailable = unavailableReason(allowed);
+    const text = (views: (keyof WorkflowPages)[]) => {
+      const items = views.map(view => pages[view]);
+      return unavailable || [
+        items.some(page => page.failed) && t("读取失败，请刷新重试。", "Couldn’t load. Refresh to retry."),
+        items.some(page => page.partial) && t("部分记录不可读。", "Some records are unavailable."),
+        items.some(page => page.loading) ? t("读取中…", "Loading…")
+          : items.some(page => page.next) && t("尚未列全。", "More available."),
+        query && views.length > 1 && t("仅搜索已加载项。", "Searching loaded items only."),
+      ].filter(Boolean).join(" ");
+    };
+    byId("tasks-notice").textContent = text(["active"]);
+    byId("runs-notice").textContent = text(archived ? ["active", "ended", "archived"] : ["active", "ended"]);
+    refreshList.disabled = refreshHome.disabled = search.disabled = !allowed;
+    iconReason(refreshList, unavailable);
+    iconReason(refreshHome, unavailable);
+  }
+
+  function render(pages: WorkflowPages, summaries: Map<string, Row>, allowed: boolean, current: (row: Row, writing: boolean) => boolean) {
+    const all = [...summaries].sort(newestFirst<Row>(true)).map(([, row]) => row);
+    const tasks = [...summaries].filter(([, row]) => !ended(row.status) && !row.archived_at)
+      .sort(newestFirst<Row>(false)).map(([, row]) => row);
+    const projects = new Map<string, Set<string>>();
+    for (const row of all) {
+      const name = projectName(root(row));
+      if (!projects.has(name)) projects.set(name, new Set());
+      projects.get(name)!.add(project(row));
+    }
+    const projectLabel = (row: Row) => {
+      const path = root(row);
+      const name = projectName(path);
+      return projects.get(name)!.size > 1 ? path : name;
+    };
+    const pending = tasks.filter(row => needsAttention(row.status)).length;
+    badge.hidden = !pending;
+    badge.textContent = pending ? count(pending) : "";
+    badge.setAttribute("aria-label", t("待处理 ", "Needs you · ") + count(pending));
+
+    function item(row: Row, detailed = false) {
+      const { tree_id: id, title, status, workflow_name, workflow_ref: ref, workspace } = row;
+      const line = element("li", "", "workflow-session");
+      const button = element("button", "", "quiet run-link");
+      const cleaned = row.worktree_state === "cleaned";
+      const branch = [row.branch, cleaned && t("已清理 · 只读", "Cleaned · Read-only")].filter(Boolean).join(" · ");
+      const state = element("span", "", "session-indicator");
+      state.dataset.state = status;
+      state.append(starIcon(icons[status]));
+      state.title = labels[status];
+      const time = element("time");
+      updated(time, row.archived_at || row.updated_at);
+      const selected = session.selectedTree === id && session.workflowTree;
+      const previous = seen.get(id);
+      const unread = !selected && previous !== undefined && previous < BigInt(row.head_seq);
+      const pin = row.pinned_at && t("已置顶", "Pinned");
+      button.value = id;
+      button.title = [title, workflow_name, [projectLabel(row), branch].filter(Boolean).join(" · "), labels[status], pin,
+        unread && t("有新动态", "New activity"), time.title].filter(Boolean).join("\n");
+      button.setAttribute("aria-label", button.title);
+      button.setAttribute("aria-current", String(selected));
+      button.disabled = !allowed;
+      button.classList.toggle("unread", unread);
+      button.append(state);
+      if (pin) button.append(starIcon("pin"));
+      button.append(element("bdi", title));
+      if (detailed) {
+        button.append(element("bdi", workflow_name, "flow-name"),
+          element("bdi", [projectLabel(row), branch].filter(Boolean).join(" · "), "flow-project"),
+          element("span", labels[status], "flow-status"));
+      } else if (branch) button.append(element("bdi", branch, "flow-branch"));
+      button.append(time);
+      line.dataset.group = needsAttention(status) ? "attention" : ended(status) ? "ended" : "running";
+      const more = menuButton(t("会话操作 · ", "Conversation actions · ") + title);
+      const quick = element("div", "", "run-quick");
+      const visible = (writing: boolean) => line.isConnected && !line.closest("[hidden]") && current(row, writing);
+      const menu = () => {
+        const result = actions(row, visible);
+        if (!result.open) return result;
+        if (ref && !cleaned) {
+          result.items.splice(1, 0, { label: t("准备同类任务", "Prepare a similar task"),
+            disabled: session.allows("workflow_start") ? "" : t("需要启动权限", "Launch permission required"),
+            run: () => {
+              if (result.current() && session.allows("workflow_start")) prepare(ref, workspace, workflow_name);
+            } });
+        }
+        return result;
+      };
+      button.onclick = () => menu().open?.();
+      if (!row.archived_at && ended(status)) {
+        const label = t("归档会话 · ", "Archive · ") + title;
+        const archive = iconButton(element("button", "", "quiet icon"), "archive", label);
+        const readOnly = cleaned ? t("工作树已清理，只能查看。", "Cleaned worktree. Read-only.")
+          : t("当前目录不可写或权限不足。", "Directory is read-only or access is missing.");
+        const availability = (reason: string) => {
+          archive.disabled = !!reason;
+          iconReason(archive, reason);
+        };
+        function check() {
+          if (!allowed || cleaned || !session.canManage(workspace)) return availability(readOnly);
+          const target = menu();
+          availability(target.archive ? "" : target.items.find(item => item.label === moveToTrash)?.disabled
+            || t("会话已变化，请刷新后重试。", "Conversation changed. Refresh to retry."));
+        }
+        availability(allowed && !cleaned && session.canManage(workspace) ? "" : readOnly);
+        line.addEventListener("pointerenter", check);
+        line.addEventListener("focusin", check);
+        archive.onclick = event => {
+          if (event.detail <= 1) menu().archive?.();
+          check();
+        };
+        quick.append(archive);
+      }
+      more.disabled = !allowed;
+      if (!allowed) iconReason(more, unavailableReason(allowed));
+      quick.append(more);
+      line.append(button, quick);
+      bindContextMenu(line, menu, more);
+      return line;
+    }
+
+    function overview() {
+      const key = local && (session.projectFor(origin)?.project_id ?? session.directoryKey(origin));
+      filter.hidden = !origin;
+      filter.setAttribute("aria-pressed", String(local));
+      filter.textContent = local ? projectName(session.projectFor(origin)?.project_root || origin) : t("全部项目", "All projects");
+      filter.title = local ? t("查看全部项目", "Show all projects")
+        : t("只看进入群星时的项目 · ", "Only show the original Agent project · ") + origin;
+      filter.setAttribute("aria-label", filter.title);
+      const visible = local ? tasks.filter(row => project(row) === key) : tasks;
+      home.replaceChildren();
+      for (const attention of [true, false]) {
+        const group = visible.filter(row => needsAttention(row.status) === attention);
+        if (!group.length) continue;
+        const label = attention ? t("待处理", "Needs you") : t("正在执行", "Running");
+        const list = element("ul");
+        for (const row of group) list.append(item(row, true));
+        home.append(element("h3", label + " · " + count(group.length)), list);
+      }
+      if (visible.length || !allowed || !pages.active.pages || pages.active.loading || pages.active.partial || pages.active.failed) return;
+      const empty = element("div", "", "overview-empty");
+      const browse = element("button", t("选择工作流", "Choose a workflow"), "quiet");
+      browse.onclick = () => {
+        if (byId("navigation").hidden) byId("expand").click();
+        if (byId("workflows-directory").hidden) byId("manage-workflows").click();
+        byId("workflows-directory").querySelector("input")?.focus();
+      };
+      empty.append(starIcon("workflow"), element("p", local ? t("当前项目暂无活动任务。", "No active tasks in this project.")
+        : t("暂无待处理或正在执行的任务。", "No tasks need attention or are running.")), browse);
+      home.append(empty);
+    }
+
+    function history() {
+      const groups = new Map<string, Row[]>();
+      const matches = all.filter(row => !query || [row.title, row.tree_id, row.workspace, row.branch, root(row),
+        row.workflow_name, row.workflow_ref?.workflow_id].some(value => value?.toLocaleLowerCase(locale).includes(query)));
+      for (const row of matches) {
+        if (row.archived_at) continue;
+        const key = project(row);
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key)!.push(row);
+      }
+      sidebar.replaceChildren();
+      const folded = query ? searchCollapsed : collapsed;
+      function section(title: string, rows: Row[], key?: string) {
+        const head = element("button", "", "quiet run-group");
+        const open = key ? !folded.has(key) : archived;
+        head.setAttribute("aria-expanded", String(open));
+        head.title = key ? root(rows[0]) : title;
+        head.append(starIcon(key ? "chevron" : "archive"), element("bdi", title));
+        const waiting = rows.filter(row => needsAttention(row.status)).length;
+        if (waiting) {
+          const mark = element("span", count(waiting), "run-attention");
+          mark.setAttribute("aria-label", t("待处理 ", "Needs you · ") + count(waiting));
+          head.append(mark);
+        }
+        const list = element("ul");
+        list.hidden = !open;
+        for (const row of rows) list.append(item(row));
+        head.onclick = () => {
+          const expand = list.hidden;
+          list.hidden = !expand;
+          head.setAttribute("aria-expanded", String(expand));
+          if (key) {
+            if (expand) folded.delete(key);
+            else folded.add(key);
+          } else {
+            archived = expand;
+            if (expand && !pages.archived.pages) more("archived");
+          }
+        };
+        sidebar.append(head, list);
+        return list;
+      }
+      function loadMore(view: "ended" | "archived", host: HTMLElement) {
+        const page = pages[view];
+        if (!page.next && !page.failed) return;
+        const button = element("button", page.failed ? t("重试", "Retry") : t("加载更多", "Load more"), "quiet more");
+        button.disabled = !allowed || page.loading;
+        button.onclick = () => more(view);
+        host.append(button);
+      }
+      for (const [key, rows] of groups) section(projectLabel(rows[0]), rows, key);
+      if (!groups.size && query) sidebar.append(element("p", t("无匹配会话", "No matching chats"), "stars-status"));
+      loadMore("ended", sidebar);
+      const archive = matches.filter(row => row.archived_at);
+      const list = section(t("已归档会话", "Archived conversations"), archive);
+      if (!archive.length && pages.archived.pages && !pages.archived.partial && !pages.archived.failed) {
+        list.append(element("li", query ? t("无匹配会话", "No matching chats") : t("暂无归档", "No archives"), "stars-status"));
+      }
+      loadMore("archived", list);
+    }
+
+    draw = () => {
+      const focused = document.activeElement;
+      const host = sidebar.contains(focused) ? sidebar : home.contains(focused) ? home : undefined;
+      const id = focused?.closest(".workflow-session")?.querySelector<HTMLButtonElement>(".run-link")?.value;
+      notice(pages, allowed);
+      overview();
+      history();
+      if (id && host && !host.closest("[hidden]")) {
+        Array.from(host.querySelectorAll<HTMLButtonElement>(".run-link")).find(button => button.value === id)?.focus({ preventScroll: true });
+      }
+    };
+    draw();
+  }
+
+  return { render, notice,
+    enter(path: string) { origin = path; local = false; },
+    clear() { seen.clear(); collapsed.clear(); archived = false; search.value = query = ""; },
+    viewed(id: string, head: string) { seen.set(id, BigInt(head)); },
+    get archived() { return archived; } };
+}

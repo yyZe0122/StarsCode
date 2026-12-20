@@ -138,7 +138,7 @@ const reasons: Record<WorkflowNodePreflight["reason"], string> = {
   approval_unavailable: t("审批通道不可用，请检查 Core 审批支持或更换模型", "Approval is unavailable. Check Core approval support or choose another model"),
 };
 
-function preflightField(reason: WorkflowNodePreflight["reason"]): WorkflowDiagnosticField {
+export function preflightField(reason: WorkflowNodePreflight["reason"]): WorkflowDiagnosticField {
   switch (reason) {
     case "supported": case "profile_conflict": case "star_task_missing": case "parent_permission_narrowed":
     case "parent_delegation_blocked": case "permission_unsupported": case "permission_escalation":
@@ -168,8 +168,8 @@ export function workflowReport(result: WorkflowPreflightResult, graph: WorkflowV
   const missing = missingTaskSummaries(graph);
   const layer = { global: t("全局", "Global"), workspace: t("工作区", "Workspace"), project: t("项目", "Project") }[result.workflow_ref.scope];
   if (locate) report.append(element("p", locale === "zh-CN"
-    ? `点结果定位。如需改绑，请在「${layer}」层编辑此图，重选角色版本或模型后保存并重新预检。`
-    : `Select a result to locate it. To change the profile version or model, edit this workflow in “${layer}”, save and run preflight again.`, "workflow-muted"));
+    ? `点结果定位。如需改绑，请在「${layer}」层编辑此图，重选角色版本或模型，生效后重新预检。`
+    : `Select a result to locate it. To change the profile version or model, edit this workflow in “${layer}”, then run preflight again once the changes apply.`, "workflow-muted"));
   if (result.nodes.some(row => row.reason === "star_task_missing" || row.reason === "parent_permission_narrowed")) {
     report.append(element("p", t("在「恒星与行星 → 角色管理」核对权限。Native 只读协调可用 general + plan + Task。explore 始终只读，只补 Task 也不能让行星使用 Shell。若验证需要 Shell，请改绑 general + agent 且有 Task 和 Shell 的恒星。恒星自身也能执行 Shell。",
       "Check permissions in Stars and planets → Manage roles. For read-only Native coordination use general + plan + Task. If verification needs Shell, adding Task to a read-only star is insufficient. The explore role stays read-only. Choose a general + agent star with Task and Shell. The star can also run shell commands."), "workflow-impact"));

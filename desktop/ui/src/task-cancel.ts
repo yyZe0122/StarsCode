@@ -44,6 +44,7 @@ interface Receipt {
   generation: number;
   state: "pending" | "requested" | "verify";
   notice?: HTMLElement;
+  checked?: boolean;
 }
 
 const receiptLabels = {
@@ -57,7 +58,7 @@ const callLabels = {
   ended: t("已结束", "Ended"),
 };
 
-export function createTaskCancel(session: ThreadSession): () => void {
+export function createTaskCancel(session: ThreadSession) {
   const tasks = document.getElementById("tasks")!;
   const notices = document.getElementById("interaction-receipts")!;
   const tree = document.querySelector<HTMLDetailsElement>("#task-card")!;
@@ -218,14 +219,19 @@ export function createTaskCancel(session: ThreadSession): () => void {
       try {
         if (connection.negotiated.capabilities.includes("core")) {
           const call = await readCall({ ...params, head_seq: root.head_seq }, current);
-          if (current() && call) progress.textContent = t(`截至 #${root.head_seq} · `, `As of #${root.head_seq} · `) + callLabels[call.state];
+          if (current() && call) {
+            receipt.checked = call.state !== "open";
+            progress.textContent = t(`截至 #${root.head_seq} · `, `As of #${root.head_seq} · `) + callLabels[call.state];
+          }
           else progress.textContent = t("无法核实原调用。", "Could not verify the original call.");
         } else {
           const view = await root_view({ params: { workspace: params.workspace, tree_id: params.tree_id } });
-          if (current()) progress.textContent = t(`截至 #${view.head_seq} · `, `As of #${view.head_seq} · `) +
-            (view.run_id !== run_id || view.state !== "running"
+          if (current()) {
+            receipt.checked = view.run_id !== run_id || view.state !== "running";
+            progress.textContent = t(`截至 #${view.head_seq} · `, `As of #${view.head_seq} · `) + (receipt.checked
               ? t("原轮次已结束。", "Original turn ended.") : t("原轮次仍在运行，当前连接无法读取单次调用历史。",
                 "Original turn still active. This connection cannot read individual call history."));
+          }
         }
       } catch {
         progress.textContent = t("核实失败，请稍后重试。", "Could not verify. Try again later.");
@@ -344,5 +350,12 @@ export function createTaskCancel(session: ThreadSession): () => void {
       if (button.title !== hint) button.title = hint;
     });
   }
-  return update;
+  function updateBlockers() {
+    return [...requests.values()].filter(r => r.state === "pending" || r.state === "verify" && !r.checked).map(({ params }) => ({
+      location: params.workspace + " · " + params.tree_id,
+      reason: t("请等待取消回执或在原会话的「通知与回执」中核实子任务调用。",
+        "Wait for the cancellation receipt or check the subtask in the original conversation’s Notifications and receipts."),
+    }));
+  }
+  return Object.assign(update, { updateBlockers });
 }

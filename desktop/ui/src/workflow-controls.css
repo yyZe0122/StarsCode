@@ -1,7 +1,8 @@
 .workflow-controls {
-  margin-top: 0.75rem;
+  overflow-wrap: anywhere;
   font-size: 0.8125rem;
 }
+.workflow-controls > details > summary { color: var(--accent); }
 .workflow-controls :is(fieldset, [role="status"]:not(:empty)):not(:where(.choice-menu *)) {
   min-width: 0;
   margin: 0.5rem 0 0;

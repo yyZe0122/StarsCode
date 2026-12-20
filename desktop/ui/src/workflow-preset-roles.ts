@@ -56,8 +56,8 @@ export function roleMatch(spec: ProfilePreset, profile: ProfileV1, ack: Negotiat
 }
 
 export async function readPresetRoles(session: ThreadSession, ack: Negotiated, current: () => boolean,
-  template: WorkflowPreset, scope: ProfileScope) {
-  const source = createProfileReader(session, current);
+  template: WorkflowPreset, scope: ProfileScope, workspace = session.workspace) {
+  const source = createProfileReader(session, current, undefined, workspace);
   const reader = {
     ...source,
     async list(layer?: ProfileScope, after?: string) {
@@ -75,8 +75,9 @@ export async function readPresetRoles(session: ThreadSession, ack: Negotiated, c
   const priority = { global: 0, workspace: 1, project: 2 };
   let next: string | undefined;
   do {
-    const page = await reader.list(undefined, next);
+    const page = await reader.list(workspace ? undefined : "global", next);
     for (const row of page.profiles) {
+      if (row.state === "archived") continue;
       if (!Object.hasOwn(priority, row.scope) || effective.has(row.profile_id)) throw { code: "profile_conflict" };
       effective.set(row.profile_id, row);
       occupied.add(row.profile_id);

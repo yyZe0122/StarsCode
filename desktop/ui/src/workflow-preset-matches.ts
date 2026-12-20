@@ -94,12 +94,14 @@ async function* workflowRows(workspace: string, current: () => boolean, scope?: 
   let after_id: string | undefined;
   do {
     if (!current()) throw { code: "instance_changed" };
-    const page = await workflows_list({ params: { workspace, ...(scope && { scope }), ...(after_id && { after_id }) } });
+    const target = workspace ? { workspace, ...(scope && { scope }) } : { scope: "global" } as const;
+    const page = await workflows_list({ params: { ...target, ...(after_id && { after_id }) } });
     if (!current()) throw { code: "instance_changed" };
     if (typeof page.truncated !== "boolean" || !Array.isArray(page.workflows)
         || (page.truncated ? !validBusinessId(page.next_after_id) || compareBusinessIds(page.next_after_id, after_id ?? "") <= 0
           : page.next_after_id !== undefined)) throw { code: "protocol_error" };
     for (const row of page.workflows) {
+      if (!workspace && !scope && row.state === "archived") continue;
       if (!validBusinessId(row.workflow_id) || !/^[0-9a-f]{64}$/.test(row.revision) || !Object.hasOwn(priority, row.scope)
           || (scope ? scope !== row.scope : row.state !== "active" || row.shadowed_by)) throw { code: "workflow_conflict" };
       yield row;
@@ -108,9 +110,8 @@ async function* workflowRows(workspace: string, current: () => boolean, scope?: 
   } while (after_id);
 }
 
-export async function findPresetGraphs(session: ThreadSession, { ack, current }: WriteGuard, template: WorkflowPreset) {
-  const { workspace } = session;
-  const reader = createProfileReader(session, current);
+export async function findPresetGraphs(session: ThreadSession, { ack, current }: WriteGuard, template: WorkflowPreset, workspace = session.workspace) {
+  const reader = createProfileReader(session, current, undefined, workspace);
   const matches: PresetMatch[] = [];
   const upgrades: PresetUpgrade[] = [];
   const ids = new Set<string>();
@@ -118,7 +119,7 @@ export async function findPresetGraphs(session: ThreadSession, { ack, current }:
     const { workflow_id, scope, revision } = row;
     if (!current() || ids.has(workflow_id)) throw { code: "workflow_conflict" };
     ids.add(workflow_id);
-    const saved = await workflow_get({ params: { workspace, workflow_id } });
+    const saved = await workflow_get({ params: workspace ? { workspace, workflow_id } : { scope: "global", workflow_id } });
     if (!current()) throw { code: "instance_changed" };
     if (saved.scope !== scope || saved.revision !== revision || saved.workflow.workflow_id !== workflow_id
         || saved.workflow.state !== "active") throw { code: "workflow_conflict" };
@@ -132,7 +133,7 @@ export async function findPresetGraphs(session: ThreadSession, { ack, current }:
     }
     if (row.diagnostic || saved.diagnostic) throw { code: "workflow_conflict" };
     const roles: ProfileDetail[] = [];
-    for (const ref of refs) roles.push(await reader.get(ref));
+    for (const ref of refs) roles.push(await reader.get(ref, workspace ? undefined : "global"));
     const kinds = roles.map(({ profile }, i) => roleMatch(template.roles[i], profile, ack, i ? roles[0].profile : undefined));
     if (kinds.every(Boolean)) matches.push({ saved, roles, automatic: kinds.every(kind => kind === "automatic") });
   }

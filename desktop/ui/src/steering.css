@@ -30,23 +30,19 @@
   font-weight: 400;
 }
 .actions .steer-toggle {
+  position: relative;
   color: var(--muted);
-  background: transparent;
-  padding: 0.1875rem 0.5625rem;
+  width: 1.75rem;
+  height: 1.75rem;
   min-height: 1.75rem;
-  border-radius: var(--radius-control);
-  gap: 0.25rem;
+  border-radius: 50%;
 }
-.steer-toggle .steer-label { color: inherit; }
-.actions .steer-toggle[aria-pressed="true"] {
-  background: var(--tint);
-  border-color: color-mix(in srgb, var(--accent) 42%, var(--line));
-  color: var(--accent);
-}
-.steer-toggle[aria-pressed="true"] svg { fill: currentColor; }
+.actions .steer-toggle.info-dot::after { background: var(--accent); box-shadow: 0 0 0 1px var(--editor); }
+.actions .steer-toggle:enabled:hover { color: var(--accent); }
 .guiding .actions { justify-content: end; }
 .guiding .steer-toggle { margin-inline-start: auto; }
 .steer-strip {
+  position: relative;
   display: flex;
   align-items: center;
   flex: none;
@@ -56,17 +52,36 @@
   color: var(--muted);
   white-space: nowrap;
 }
-.steer-mode { color: var(--accent); flex: none; }
-.steer-strip .steer-warning { max-width: 48%; }
-.steer-strip :is(.steer-warning, .steer-reason) {
+.steer-mode { color: var(--accent); flex: none; cursor: help; }
+.steer-hint {
+  display: none;
+  position: absolute;
+  z-index: 1;
+  inset: calc(100% + 0.25rem) auto auto 0;
+  max-width: min(26rem, 100%);
+  padding: 0.375rem 0.625rem;
+  color: var(--ink);
+  background: var(--popover);
+  border: 1px solid var(--edge);
+  border-radius: var(--radius-control);
+  box-shadow: var(--shadow-card);
+  white-space: normal;
+}
+.steer-mode:is(:hover, :focus) + .steer-hint { display: block; }
+#guidance-trigger {
+  font-size: inherit;
+  min-width: 1.5rem;
+  min-height: 1.25rem;
+  padding: 0 0.375rem;
+  font-variant-numeric: tabular-nums;
+}
+.steer-strip .steer-reason {
+  flex: 1;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
-  font-size: inherit;
-  white-space: nowrap;
 }
-.steer-strip .steer-reason { flex: 1; }
-.steer-strip .warning, #guidance .feedback { color: var(--warn); }
+.steer-reason, #guidance .feedback { color: var(--warn); }
 #guidance .feedback { white-space: pre-wrap; }
 .steer-strip .quiet { min-height: 1.5rem; padding: 0.125rem 0.25rem; color: var(--accent); }
 .steer-row, .steer-line {
@@ -105,6 +120,4 @@
 @container (max-width: 28rem) {
   .steer-strip:has(button:not([hidden])) { flex-wrap: wrap; column-gap: 0.25rem; row-gap: 0; }
   .steer-strip:has(button:not([hidden])) .steer-reason { flex-basis: 55%; }
-  .actions .steer-toggle .steer-label svg { display: none; }
 }
-#turn-tools #guidance-trigger { white-space: normal; text-align: left; }

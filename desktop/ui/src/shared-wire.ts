@@ -1,5 +1,6 @@
 import { supportsMethod, validPromptLanguage } from "./protocol-helpers";
 import { validBusinessId } from "./business-id";
+import { officialEffortDriver, validThoughtLevel } from "./effort";
 import { maxContextRefs, maxHandoffBytes, maxInputBytes, permissionTiers } from "./types";
 import type {
   HandoffConfirmation, HandoffContext, HandoffImport, HandoffImportPlan, HandoffPlan, HandoffSelection, Negotiated,
@@ -15,7 +16,7 @@ export function supportsShared(ack: Negotiated) {
 const encoder = new TextEncoder();
 const maxSeq = 9223372036854775807n;
 const actions = ["open", "resume", "replace"];
-const replacements = ["handoff_resume_unverified", "resume_point_missing", "resume_unsupported", "context_withdrawn"];
+const replacements = ["handoff_resume_unverified", "handoff_history_unverified", "resume_point_missing", "resume_unsupported", "context_withdrawn"];
 const drivers = ["native", "codex", "claude", "acp", "antigravity"];
 
 function fields(value: object, required: string[], optional: string[] = []) {
@@ -129,7 +130,7 @@ export function validPrepare(p: PrepareHandoffParams, ack: Negotiated) {
     && ack.capabilities.includes("core")
     && text(p.workspace) && id(p.tree_id) && target(p.driver, p.model, ack)
     && (!("provider" in p) || p.provider === p.model.split("/", 1)[0]) && (!("mode" in p) || ["plan", "agent"].includes(p.mode))
-    && (!("effort" in p) || ack.capabilities.includes("core") && text(p.effort))
+    && (!("effort" in p) || (officialEffortDriver(p.driver) ? validThoughtLevel(p.effort) : text(p.effort)))
     && (!("body" in p) || text(p.body) && encoder.encode(p.body).length <= maxHandoffBytes)
     && (!("context" in p) || supportsShared(ack) && validContext(p.context));
 }
@@ -212,10 +213,12 @@ export function validPreview(v: PreparedHandoff, p: PrepareHandoffParams) {
     || !actions.includes(plan.action) || !Number.isSafeInteger(plan.omitted_count) || plan.omitted_count < 0) return false;
   if (plan.action === "replace") {
     const source = v.source.selection;
+    const unverified = plan.reason === "handoff_history_unverified";
     if (!plan.reason || !replacements.includes(plan.reason) || !plan.import || !validImportPlan(plan.import)
       || !Array.isArray(plan.sent) || plan.sent.length || !!c.fresh !== (plan.reason === "handoff_resume_unverified")
-      || source.driver === v.target.driver && (source.model === v.target.model
-        ? plan.reason !== "context_withdrawn" : source.driver === "native")) return false;
+      || unverified && v.target.driver !== "codex"
+      || source.driver === v.target.driver && source.model === v.target.model && plan.reason !== "context_withdrawn" && !unverified
+      || source.driver === "native" && v.target.driver === "native" && plan.reason === "resume_unsupported") return false;
   } else if ("reason" in plan || "import" in plan || c.fresh) return false;
   const selected = plan.import?.refs ?? plan.sent;
   return refs(selected, plan.skipped, BigInt(v.base_seq))
@@ -228,8 +231,10 @@ export function validReceipt(v: TurnHandoff, ack: Negotiated) {
     && (!("import" in v) || supportsShared(ack) && v.reason !== "handoff_resume_unverified"
       && validImport(v.import, v.state === "applied"))
     && fields(v.effective_binding, ["seq", "selection"]) && seq(v.effective_binding.seq) && selection(v.effective_binding.selection)
-    && (!("reason" in v) || supportsShared(ack) && v.state === "unconfirmed"
-      && ["handoff_resume_unverified", "handoff_context_overflow", "handoff_delivery_unconfirmed"].includes(v.reason))
+    && (!("reason" in v) || supportsShared(ack) && (v.reason === "handoff_history_unverified"
+      ? v.state === "applied" && v.target.driver === "codex" && !("import" in v)
+        && (v.source.selection.driver !== v.target.driver || v.source.selection.model !== v.target.model)
+      : v.state === "unconfirmed" && ["handoff_resume_unverified", "handoff_context_overflow", "handoff_delivery_unconfirmed"].includes(v.reason)))
     && (v.state === "applied" ? !!v.target.backend_ref && BigInt(v.effective_binding.seq) > BigInt(v.base_seq)
       && sameSelection(v.target, v.effective_binding.selection) : ["pending", "unconfirmed"].includes(v.state)
       && v.effective_binding.seq === v.source.seq && sameSelection(v.source.selection, v.effective_binding.selection));

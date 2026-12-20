@@ -46,24 +46,30 @@
 .turn-inspector { padding: 0.875rem; overflow: auto; }
 .turn-inspector code { user-select: all; }
 .turn-inspector p { margin: 1rem 0; color: var(--muted); font-size: 0.8125rem; }
-.output-message { min-width: 0; }
-/* Reserve the hover controls' row so showing them never covers the next turn. */
+.output-message {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 0.375rem;
+  min-width: 0;
+}
+/* Keep a small action gutter instead of a blank toolbar after every chunk. */
 .output-message:has(> .output-user) {
   display: flex;
-  flex-direction: column-reverse;
+  flex-direction: row-reverse;
+  align-items: center;
 }
 .message-actions {
   display: flex;
-  width: fit-content;
-  gap: 0.125rem;
+  align-items: center;
+  gap: 0.0625rem;
   color: var(--muted);
   opacity: 0;
   pointer-events: none;
 }
-.output-user + .message-actions { margin: 0 0 0.125rem auto; }
-.assistant-message > .message-actions { margin-top: 0.375rem; }
-.output-message:is(:hover, :focus-within) > .message-actions,
-.assistant-message:not(:has(~ .assistant-message)) > .message-actions {
+.output-message:is(:hover, :focus-within, :has(.context-trigger[aria-expanded="true"])) > .message-actions,
+#transcript > .assistant-message:not(:has(~ :is(.assistant-message, .workflow-turn))) > .message-actions,
+#transcript > .workflow-turn:not(:has(~ .workflow-turn)) .assistant-message:not(:has(~ .assistant-message)) > .message-actions {
   opacity: 1;
   pointer-events: auto;
 }
@@ -119,53 +125,31 @@ html:lang(en) #thread:not(:has(#empty:not([hidden]))) #transcript:empty::before 
 #transcript > * + * { margin-top: 0.5625rem; }
 #output-scroll .output-user {
   width: fit-content;
-  max-width: 88%;
-  margin: 0 0 1.125rem auto;
+  max-width: min(88%, 100% - 3.75rem);
+  margin: 0;
   padding: 0.625rem 0.875rem;
   border-radius: var(--radius-card);
   background: color-mix(in srgb, var(--tint) 68%, var(--surface));
   font-size: 0.9375rem;
   line-height: var(--leading);
 }
-#transcript > * + .output-user { margin-top: 1.625rem; }
+#transcript > * + .output-message:has(> .output-user) { margin-top: 1.375rem; }
 #output-scroll p.output-user, #output-scroll .output-user p {
   white-space: pre-wrap;
   unicode-bidi: plaintext;
 }
 #output-scroll .output-user p { margin-top: 0.5rem; }
 #output-scroll .output-input-note { color: var(--muted); background: var(--side); font-size: 0.8125rem; }
-#output-scroll .output-run {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 0.25rem 0.625rem;
-  font-size: 0.75rem;
-  color: var(--muted);
-}
-#output-scroll .output-run:not(:first-child, .output-user + .output-run, .output-message:has(.output-user) + .output-run) {
-  margin-top: 1.125rem;
-  padding-top: 1rem;
-  border-top: 1px solid var(--line);
-}
-#output-scroll .output-run strong { color: var(--accent); font-size: 0.875rem; letter-spacing: -0.015em; }
-#output-scroll .output-run strong::before {
-  content: "";
-  display: inline-block;
-  width: 0.9375rem;
-  height: 0.9375rem;
-  margin-right: 0.375rem;
-  vertical-align: -0.15em;
-  background: currentColor;
-  clip-path: polygon(50% 0, 64% 36%, 100% 50%, 64% 64%, 50% 100%, 36% 64%, 0 50%, 36% 36%);
-}
+.output-message > .output-body { min-width: 0; }
 #history-id { user-select: all; }
 #output-scroll .output-end {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 0.25rem 0.375rem;
-  margin-top: 0.75rem;
+  margin-top: 0.375rem;
   font-size: var(--text-meta);
+  font-family: var(--ui);
 }
 #output-scroll .output-end::before { margin-right: 0; }
 #output-scroll .output-end > button:not(.icon) {
@@ -176,6 +160,15 @@ html:lang(en) #thread:not(:has(#empty:not([hidden]))) #transcript:empty::before 
   color: var(--ink-secondary);
 }
 #output-scroll .output-end > button:enabled:hover { color: var(--accent); background: var(--tint); }
+@media (hover: hover) {
+  #output-scroll .output-end:not(:hover, :focus-within, :has([aria-expanded="true"])) > button {
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+@media (hover: none) {
+  .message-actions { opacity: 1; pointer-events: auto; }
+}
 #output-scroll .output-end > button.icon, button.icon.copy-turn-id {
   width: 1.5rem;
   height: 1.5rem;
@@ -253,31 +246,41 @@ html:lang(en) #thread:not(:has(#empty:not([hidden]))) #transcript:empty::before 
   color: var(--muted);
   font-size: 0.875rem;
 }
-#transcript .turn-process > summary, #transcript .workflow-turn > summary {
+#transcript :is(.turn-process, .workflow-turn, .process-thinking) > summary,
+.output-tools > summary {
   display: flex;
   align-items: center;
   gap: 0.375rem;
   min-height: 1.625rem;
+  max-width: 100%;
+  width: fit-content;
+  font-size: var(--text-ui);
   color: var(--muted);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
-  overflow-x: auto;
-  scrollbar-width: thin;
+  border-radius: var(--radius-xs);
 }
-#transcript :is(.turn-process, .workflow-turn) > summary::before {
-  content: "▸";
+#transcript .turn-process > summary { flex-wrap: wrap; }
+#transcript .workflow-turn > summary { flex-wrap: wrap; }
+.workflow-collapsed { display: contents; }
+.workflow-turn[open] .workflow-collapsed { display: none; }
+#transcript :is(.turn-process, .workflow-turn, .process-thinking) > summary:is(:hover, :focus-visible),
+.output-tools > summary:is(:hover, :focus-visible) { color: var(--ink); background: var(--hover); }
+#transcript :is(.turn-process, .workflow-turn, .process-thinking) > summary > svg,
+.output-tools summary svg {
   flex: none;
-  color: var(--accent);
+  display: block;
+  width: 1rem;
+  height: 1rem;
+  stroke-width: 1.7;
 }
-#transcript :is(.turn-process, .workflow-turn)[open] > summary::before { transform: rotate(90deg); }
-#transcript :is(.turn-process, .workflow-turn) > summary:hover { color: var(--accent); }
-.process-title { min-width: 5em; overflow: hidden; text-overflow: ellipsis; }
+#transcript details > summary > svg:last-child, .output-tools summary > svg:last-child { opacity: 0; }
+#transcript details:is([open], :hover, :focus-within) > summary > svg:last-child,
+.output-tools:is([open], :hover, :focus-within) summary > svg:last-child { opacity: 1; }
+#transcript details[open] > summary > svg:last-child, .output-tools[open] summary > svg:last-child { transform: rotate(180deg); }
+.process-title, .tool-action { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .workflow-reply > * + * { margin-top: 0.5625rem; }
-.process-items {
-  margin-block: 0.375rem;
-  padding-left: 0.75rem;
-  border-left: 1px solid var(--line);
-}
+#transcript :is(.output-tools, .process-thinking, .task-activity) + :is(.output-tools, .process-thinking, .task-activity) { margin-top: 0.125rem; }
 button.quiet.process-issue, #output-scroll .output-note button {
   flex: none;
   padding: 0.125rem 0.375rem;
@@ -361,21 +364,12 @@ button.quiet.process-issue, #output-scroll .output-note button {
 .md-reference { color: var(--accent); }
 .md-address { color: var(--muted); font-size: 0.85em; }
 .output-tools { min-width: 0; }
-.output-tools summary { color: var(--muted); font-variant-numeric: tabular-nums; }
-.output-tools summary bdi {
-  display: inline-block;
-  vertical-align: bottom;
-  max-width: min(32ch, 100%);
-  margin-inline-start: 0.5rem;
-  padding-inline: 0.375rem;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--muted);
-  background: var(--side);
-  border-radius: 0.3125rem;
-  font: 0.75rem/1.75 var(--mono);
-}
+.output-tools summary .tool-icon { flex: none; }
+.output-tools .tool-action { white-space: nowrap; }
+.output-tools .tool-outcome { flex: none; color: var(--muted); font-size: var(--text-meta); }
+.output-tools .tool-outcome:empty { display: none; }
+.output-tools .tool-completed > span { color: var(--ok); }
+.output-tools button.tool-issue { color: var(--warn); }
 .output-tools ol {
   margin: 0.3125rem 0 0.625rem 0.3125rem;
   padding: 0 0 0 0.875rem;
@@ -384,27 +378,25 @@ button.quiet.process-issue, #output-scroll .output-note button {
   font-size: 0.8125rem;
 }
 .output-tools li { padding-block: 0.25rem; }
+.output-tools li bdi { overflow-wrap: anywhere; }
 .output-tools li > span { color: var(--muted); margin-right: 0.625rem; }
 .output-tools pre { margin-block: 0.375rem; max-height: 35vh; overflow: auto; }
 #transcript .tool-warning summary, .task-records .tool-warning summary { color: var(--warn); font-weight: 600; }
-.tool-warning { padding: 0.25rem 0.625rem; border-radius: 0.5rem; background: var(--note); }
+.output-tools li:focus { outline: 2px solid var(--warn); outline-offset: 2px; }
 @container (height < 11rem) {
   #history-scope { max-height: 2em; }
   #output-scroll { padding-bottom: 0.375rem; }
 }
 @media (max-height: 680px) {
   #output-scroll { padding-top: 0.875rem; }
-  #transcript > * + .output-user { margin-top: 1rem; }
+  #transcript > * + .output-message:has(> .output-user) { margin-top: 1rem; }
   #output-scroll .reply-activity { padding-top: 0.375rem; }
 }
 :root[data-density="compact"] #output-scroll { padding-block: 0.75rem 0.375rem; }
 :root[data-density="compact"] #transcript > * + * { margin-top: 0.3125rem; }
-:root[data-density="compact"] #transcript > * + .output-user { margin-top: 0.875rem; }
-:root[data-density="compact"] #output-scroll .output-user { margin-bottom: 0.5rem; padding-block: 0.4375rem; }
-:root[data-density="compact"] #output-scroll .output-run:not(:first-child, .output-user + .output-run, .output-message:has(.output-user) + .output-run) {
-  margin-top: 0.625rem;
-  padding-top: 0.5rem;
-}
+:root[data-density="compact"] #transcript > * + .output-message:has(> .output-user) { margin-top: 0.875rem; }
+:root[data-density="compact"] #output-scroll .output-user { padding-block: 0.4375rem; }
+:root[data-density="compact"] .workflow-reply > * + * { margin-top: 0.3125rem; }
 :root[data-density="compact"] #output-scroll .output-end { margin-top: 0.375rem; }
 :root[data-density="compact"] #output-scroll .reply-activity { padding-top: 0.25rem; }
 :root[data-density="compact"] .reply-activity > summary { padding-block: 0.125rem; gap: 0.375rem; }

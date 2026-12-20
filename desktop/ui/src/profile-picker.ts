@@ -1,4 +1,6 @@
 import { t, locale } from "./i18n";
+import { iconButton } from "./star-icons";
+import { bindContextMenu, controlItem, copyItem } from "./context-menu";
 import { compareBusinessIds } from "./business-id";
 import { failureCapsule, failureOf } from "./failure";
 import { createProfileReader, profileDescription, profileProblem, profileReport, sameProfile, type WatchProfile } from "./profiles";
@@ -67,7 +69,7 @@ export function createProfilePicker(session: ThreadSession, panel: HTMLElement, 
     const header = element("header");
     const path = element("span", workspace);
     path.title = workspace;
-    const close = element("button", t("关闭", "Close"), "quiet");
+    const close = iconButton(element("button", "", "quiet"), "close", t("关闭", "Close"));
     header.append(element("h2", t("选择恒星", "Choose star")), path, close);
     const directory = element("section", "", "role-directory");
     const search = element("input");
@@ -79,7 +81,7 @@ export function createProfilePicker(session: ThreadSession, panel: HTMLElement, 
     const nav = element("nav");
     const count = element("span");
     count.setAttribute("role", "status");
-    const refresh = element("button", t("刷新", "Refresh"), "quiet");
+    const refresh = iconButton(element("button", "", "quiet"), "refresh", t("刷新恒星目录", "Refresh star catalog"));
     nav.append(count, refresh);
     const list = element("ul");
     const pages = element("nav");
@@ -149,6 +151,8 @@ export function createProfilePicker(session: ThreadSession, panel: HTMLElement, 
           return;
         }
         const automatic = profile.binding.slot === "default";
+        const candidate = !automatic && [profile.binding, ...(profile.fallbacks ?? [])]
+          .find(b => b.driver === driver && b.model === model);
         const label = [layers[ref.scope], ref.profile_id, effective_mode, basis, automatic ? t("自动选择", "Automatic") : model].join(" · ");
         status.textContent = (locale === "zh-CN"
           ? `${basis} · 预检允许。请核对来源、提示词和权限。选用只修改草稿，发送时再次核准。`
@@ -162,6 +166,7 @@ export function createProfilePicker(session: ThreadSession, panel: HTMLElement, 
           draft.profile = {
             ref, label, automatic, effectiveMode: effective_mode, permission: result.selection.effective_permission,
             driver, model, ack, workspace, inputs: profile.input_modalities,
+            ...(candidate && candidate.effort && { effort: candidate.effort }),
           };
           const item = { ...ref, display_name: profile.display_name, kind: profile.kind, state: profile.state };
           recent.set(key, [item, ...(recent.get(key) ?? []).filter(entry => entry.profile_id !== ref.profile_id)].slice(0, 8));
@@ -187,6 +192,8 @@ export function createProfilePicker(session: ThreadSession, panel: HTMLElement, 
       button.append(element("strong", row.display_name), element("code", row.profile_id), element("span", source),
         element("code", row.revision.slice(0, 12)));
       button.onclick = () => void inspect(row, button);
+      bindContextMenu(item, () => ({ current: valid, items: [controlItem(button, t("查看角色详情", "View role details")),
+        copyItem(t("复制角色 ID", "Copy role ID"), row.profile_id)] }));
       item.append(button);
       return item;
     }

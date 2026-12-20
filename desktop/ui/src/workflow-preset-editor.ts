@@ -7,8 +7,9 @@ import { developmentPermissions, kindNames, limits, officialAccessHint, permissi
 import { profileModelLabels } from "./profile-types";
 import { layers, profileDescription } from "./profiles";
 import { automaticStarHint, element } from "./turn";
-import type { CatalogPage, ProfilePermission, ProfileScope, ProfileV1 } from "./types";
+import type { CatalogPage, ProfilePermission, ProfileV1 } from "./types";
 import { verifyWorkflowModels, type WorkflowPick } from "./workflow-model-choice";
+import { verifyOfficialEffort } from "./official-effort";
 import type { PresetPlan } from "./workflow-preset-batch";
 import { roleMatch, type PresetRole } from "./workflow-preset-roles";
 import { minimumMode, presetBudget, stageName } from "./workflow-presets";
@@ -62,15 +63,16 @@ export function presetModel(star: ProfileV1, task: Task, { ack }: WriteGuard, pa
       if (pick) return verifyWorkflowModels(ack, "running", current, [{ kind: "star", pick }]);
       if (item) {
         const main = await catalogModel("running", current).catch(() => undefined);
-        return !!main && sameModel(item, main);
+        return !!main && sameModel(item, main) && verifyOfficialEffort({ ack, current }, main);
       }
+      if (!star.binding.slot && !star.fallbacks?.length) return verifyOfficialEffort({ ack, current }, { ...star.binding, profile: true });
       return true;
     },
   };
 }
 
 export function presetEditor(plan: PresetPlan, guard: WriteGuard, page: CatalogPage | undefined, task: Task,
-  change: () => void, changeScope: (scope: ProfileScope) => void) {
+  change: () => void) {
   const { scope, roles, template, existing } = plan;
   const form = element("details", "", "preset-form");
   form.append(element("summary", t("高级选项", "Advanced options")));
@@ -78,6 +80,7 @@ export function presetEditor(plan: PresetPlan, guard: WriteGuard, page: CatalogP
   const model = element("div");
   const star = () => profileOf(roles[0]);
   function choose(pick?: WorkflowPick) {
+    if (!guard.current()) return;
     if (pick) task.mainModel = pick;
     else delete task.mainModel;
     change();
@@ -120,16 +123,11 @@ export function presetEditor(plan: PresetPlan, guard: WriteGuard, page: CatalogP
   }
   function refresh() { showOrder(); change(); }
   if (!existing) {
-    const select = element("select");
-    for (const [value, name] of Object.entries(layers)) select.append(new Option(name, value));
-    select.value = scope;
-    select.onchange = () => changeScope(select.value as ProfileScope);
     form.append(element("p", t("新角色继承目录，自动分配模型，仅处理文本。取消必要权限会阻止启用。",
       "New roles inherit the working directory, use automatic models and handle text only. Removing required permissions prevents activation.")));
     if (plan.workflowIds?.has(template.name)) form.append(element("p",
-      t("同名 ID 已占用。原图保留在「我的工作流」，新图使用其他 ID。", "This ID is taken. The original stays in My workflows. Use a different ID here.")));
-    form.append(field(t("保存范围", "Save in"), select),
-      idField(t("工作流 ID", "Workflow ID"), plan.id, value => { plan.id = value; refresh(); }));
+      t("同名 ID 已占用。原图保留在「我的星链」，新图使用其他 ID。", "This ID is taken. The original stays in My chains. Use a different ID here.")));
+    form.append(idField(t("工作流 ID", "Workflow ID"), plan.id, value => { plan.id = value; refresh(); }));
   }
   const budget = presetBudget(template, existing?.workflow);
   form.append(order, model, element("p", t("恒星向每颗行星派发任务摘要。各阶段必经，依次交付文本，最后一步为终点。",
@@ -169,7 +167,7 @@ export function presetEditor(plan: PresetPlan, guard: WriteGuard, page: CatalogP
     form.append(field(t("权限快捷方案", "Permission preset"), shortcut), element("p",
       t("执行方案会为所有阶段新建角色，保留已有角色。只读 explore 会改用 general。", "Execution presets create new roles for every stage, keeping existing roles intact. Read-only explore switches to general.") +
       " " + officialAccessHint, "workflow-impact"));
-  } else form.append(element("p", t("要更换权限方案，请选择「另建工作流」。", "Choose Create a new workflow to change permission presets."), "workflow-muted"));
+  } else form.append(element("p", t("要更换权限方案，请选择「另建副本」。", "Choose Create a copy to change permission presets."), "workflow-muted"));
   for (const role of roles) {
     const { spec, matches, draft } = role;
     const section = element("section", "", "preset-role");
