@@ -3,6 +3,8 @@ import { invoke, SERIALIZE_TO_IPC_FN, type Channel } from "@tauri-apps/api/core"
 import { validBusinessId } from "./business-id";
 import { logsErrorCodes } from "./diagnostics-types";
 import { language } from "./i18n";
+import { isFrozen } from "./edit-queue";
+import { officialEffortDriver, validThoughtLevel } from "./effort";
 import { inspectionErrorCodes, officialSetupPolicies } from "./inspection-types";
 import { officialPrograms } from "./model-presets";
 import {
@@ -19,6 +21,8 @@ import { methods } from "./types";
 import { editorIds, validFilters, validQuota, validSummary, validUsage } from "./usage-wire";
 import { inlineImageBytes, maxHandoffBytes, maxImageBytes, maxImages, maxInputBytes, maxSystemPromptBytes, maxVideoBytes, mediaChunkBytes } from "./types";
 
+export { validThoughtLevel } from "./effort";
+
 type Params<T> = { params: T };
 
 export function connection_state({
@@ -31,13 +35,52 @@ export function pick_workspace() {
   return invoke<string | null>("pick_workspace");
 }
 
+export function desktop_notification(kind: "finished" | "attention" | "clear") {
+  return invoke<void>("desktop_notification", { kind, language });
+}
+
+export type UpdateEvent =
+  | { kind: "hidden" }
+  | { kind: "available"; ticket: string; current: string; latest: string; summary: string }
+  | { kind: "progress"; phase: "verifying" | "downloading" | "starting" | "waiting" }
+  | { kind: "ready"; ticket: string }
+  | { kind: "failed"; code: "network" | "rate_limited" | "signature" | "package" | "changed" | "installation" | "busy" | "timeout" | "cancelled" };
+
+export function desktop_update(command: { action: "watch"; events: Channel<UpdateEvent> }
+  | { action: "prepare" | "commit" | "cancel"; ticket: string }) {
+  let sent = false;
+  return invoke<void>("desktop_update", {
+    [SERIALIZE_TO_IPC_FN]() {
+      if (sent) return {};
+      sent = true;
+      return command.action === "watch"
+        ? { action: "watch", events: command.events, language } : { action: command.action, ticket: command.ticket };
+    },
+  });
+}
+
+// Cover ticket reservation through acknowledgement, even if the requesting
+// panel goes away. Each owner retains responsibility for unknown receipts.
+const pendingWrites = new Set<{ method: string }>();
+export function writesInProgress() {
+  return [...new Set([...pendingWrites].map(item => item.method))];
+}
+async function trackWrite<T>(method: string, run: () => Promise<T>) {
+  if (isFrozen()) throw notSubmitted;
+  const item = { method };
+  pendingWrites.add(item);
+  try { return await run(); }
+  finally { pendingWrites.delete(item); }
+}
+
 export interface WorkflowWorkspace {
   path: string;
   exists: boolean;
 }
 
 export async function workflow_global_workspace({ action }: { action: "preview" | "prepare" }) {
-  const result = await invoke<WorkflowWorkspace>("workflow_global_workspace", { action });
+  const send = () => invoke<WorkflowWorkspace>("workflow_global_workspace", { action });
+  const result = await (action === "prepare" ? trackWrite("workflow_global_workspace", send) : send());
   if (!result || typeof result.path !== "string" || !/^[a-z]:\\.*\\StarsCode\\Workspaces\\[0-9a-f]{64}$/i.test(result.path)
       || typeof result.exists !== "boolean" || action === "prepare" && !result.exists) {
     throw { code: "protocol_error" } satisfies Wire.BridgeError;
@@ -90,6 +133,15 @@ export function list_workflow_runs({ params }: Params<Wire.ListWorkflowRunsParam
   return invoke<Wire.WorkflowRunsPage>("list_workflow_runs", { params });
 }
 
+export function supportsWorkflowSessions(ack: Wire.Negotiated | undefined) {
+  return !!ack && supportsMethod(ack, "list_workflow_sessions")
+    && ack.capabilities.includes(methods.list_workflow_sessions.conditions.view);
+}
+
+export function list_workflow_sessions({ params }: Params<Wire.ListWorkflowSessionsParams>): Promise<Wire.WorkflowSessionsPage> {
+  return invoke<Wire.WorkflowSessionsPage>("list_workflow_sessions", { params });
+}
+
 export function rename_root(write: WriteParams<Wire.RenameRootParams>): Promise<void> {
   return reservedWrite("rename_root", write);
 }
@@ -137,13 +189,14 @@ function readOnce<T>(method: WorktreeMethod | keyof Wire.CheckpointResponse | "r
   | "model_rule_get" | "model_rule_preview" | "get_turn_steers" | "read_shared_context" | "prepare_handoff" | "get_turn_handoff",
   payload: { params: string; expected_instance?: Wire.CoreId }) {
   let sent = false;
-  return invoke<T>(method, {
+  const send = () => invoke<T>(method, {
     [SERIALIZE_TO_IPC_FN]() {
       if (sent) return {};
       sent = true;
       return payload;
     },
   });
+  return methods[method].access === "write" ? trackWrite(method, send) : send();
 }
 
 async function worktreeCall<T>(method: WorktreeMethod, { params, ack, current }: WriteParams<object>) {
@@ -151,7 +204,9 @@ async function worktreeCall<T>(method: WorktreeMethod, { params, ack, current }:
     throw { code: "unsupported_command" } satisfies Wire.BridgeError;
   }
   const result = await readOnce<T>(method, { expected_instance: ack.instance_id, params: JSON.stringify(params) });
-  if (!current()) throw { code: "instance_changed" } satisfies Wire.BridgeError;
+  // Validate a write receipt against its original target even if its dialog
+  // expired. Only the caller may publish it into a still-current workspace.
+  if (methods[method].access === "read" && !current()) throw { code: "instance_changed" } satisfies Wire.BridgeError;
   return result;
 }
 
@@ -360,6 +415,9 @@ type ConfigWrites = {
 };
 
 type ReservedWrites = ConfigWrites & {
+  answer_question: Wire.QuestionParams;
+  answer_approval: Wire.ApprovalParams;
+  cancel_run: Wire.RunParams;
   model_rule_save: Wire.ModelRuleSaveParams;
   rename_root: Wire.RenameRootParams;
   delete_root: Wire.DeleteRootParams;
@@ -410,6 +468,7 @@ type TemplateReceipts = {
 export interface WriteGuard {
   ack: Wire.Negotiated;
   current: () => boolean;
+  remember?: (params: Wire.GetCommandReceiptParams) => void;
 }
 
 type WriteParams<T> = Params<T> & WriteGuard;
@@ -468,6 +527,43 @@ function isWorkflowControl(method: keyof ReservedWrites) {
   return method === "workflow_decide" || method === "workflow_resolve_run";
 }
 
+function isRunWrite(method: keyof ReservedWrites) {
+  return method === "answer_question" || method === "answer_approval" || method === "cancel_run";
+}
+
+export interface RunReceipt extends Wire.GetCommandReceiptParams {
+  method: "answer_question" | "answer_approval" | "cancel_run";
+}
+
+function runRefusal(method: RunReceipt["method"], code: string) {
+  return (methods[method].errors as readonly string[]).includes(code)
+    && !["storage_error", "run_unresolved", "not_found", "receipt_too_large", "invalid_result",
+      "protocol_error", "request_id_conflict"].includes(code);
+}
+
+export function editRefusal(method: string, code: string) {
+  const declaration = methods[method as keyof typeof methods];
+  return (declaration?.errors as readonly string[] | undefined)?.includes(code) &&
+    !["storage_error", "run_unresolved", "receipt_too_large", "invalid_result", "protocol_error", "request_id_conflict"].includes(code);
+}
+
+// Only the original, method-specific receipt can settle an uncertain write.
+// A still-pending item or an absent receipt says nothing about delivery.
+export async function checkRunReceipt(params: RunReceipt) {
+  try {
+    const { command_receipt } = await get_command_receipt({ params });
+    const { state, reply } = command_receipt;
+    if (state !== "done" || typeof reply !== "string" || new TextEncoder().encode(reply).length + 4 > 1024) return;
+    const frame = JSON.parse(reply);
+    if (frame.request_id !== params.request_id || Object.keys(frame).length !== 3) return;
+    if (frame.kind === "result" && frame.value && typeof frame.value === "object"
+      && !Array.isArray(frame.value) && !Object.keys(frame.value).length) return "accepted";
+    if (frame.kind === "error" && runRefusal(params.method, frame.code)) return frame.code as string;
+  } catch {
+    // Keep the ticket and the lock on query failure or an invalid frame.
+  }
+}
+
 function mainModelAllowed(ack: Wire.Negotiated, params: Wire.WorkflowPreflightParams) {
   return !("main_model" in params)
     || ack.capabilities.includes("workflows") && validWorkflowModel(params.main_model);
@@ -482,6 +578,8 @@ function workflowSaveAllowed(ack: Wire.Negotiated, params: ReservedParams) {
 function profileSaveAllowed(ack: Wire.Negotiated, params: ReservedParams) {
   if (!("profile" in params) || !params.profile) return false;
   return supportsMethod(ack, "profile_save")
+    && [params.profile.binding, ...(params.profile.fallbacks ?? [])].every(b =>
+      !("effort" in b) || b.driver === "native" || officialEffortDriver(b.driver) && validThoughtLevel(b.effort))
     && (!usesProfileCandidates(params.profile) || ack.capabilities.includes("profiles"))
     && (!profileUsesAntigravity(params.profile) || (ack?.mode === "persistent"));
 }
@@ -498,6 +596,7 @@ type TurnRequest = Wire.StartTurnParams | Wire.PrepareHandoffParams | Wire.ReadS
 
 function validTurnOverrides(p: TurnRequest) {
   return !!p && typeof p === "object" && !Array.isArray(p)
+    && (!("effort" in p) || !officialEffortDriver(p.driver) || validThoughtLevel(p.effort))
     && (!("system_prompt" in p) || typeof p.system_prompt === "string" && !/\p{Cs}/u.test(p.system_prompt)
       && new TextEncoder().encode(p.system_prompt).length <= maxSystemPromptBytes)
     && (!("subagent_model" in p) || validWorkflowModel(p.subagent_model))
@@ -549,7 +648,8 @@ function invokeWriteOnce<T>(
   const start = method === "start_turn" || method === "workflow_start";
   const control = isWorkflowControl(method);
   const config = isConfigEdit(method);
-  const strict = config || start || control || mediaWrite(method) || method === "model_rule_save"
+  const runWrite = isRunWrite(method);
+  const strict = runWrite || config || start || control || mediaWrite(method) || method === "model_rule_save"
     || method === "update_shared_context" || method === "steer_turn" || method === "withdraw_steer";
   let pending: typeof payload | undefined = payload;
   let fallback = false;
@@ -569,9 +669,10 @@ function invokeWriteOnce<T>(
     },
   }).then((result) => {
     // An empty Core receipt becomes Rust () and therefore JSON null in Tauri.
-    if ((fallback && (strict || isWorkflowWrite(method)))
-        || (config && request_id && !configReceipt(result))
-        || ((control || method === "withdraw_steer" || method === "update_shared_context") && request_id && result !== null)
+    if ((fallback && (strict || isWorkflowWrite(method) || method === "profile_save" || method === "rename_root"))
+        || ((config || method === "credential_set" || method === "credential_delete") && request_id && !configReceipt(result))
+        || (method === "rename_root" && request_id && result !== null)
+        || ((runWrite || control || method === "withdraw_steer" || method === "update_shared_context") && request_id && result !== null)
         || (method === "steer_turn" && "ticket" in payload && !steerReceipt(result, payload.ticket, payload.params))
         || (start && "params" in payload && (!startReceipt(result)
           || ("session_id" in payload.params && payload.params.session_id !== result.tree_id)))) {
@@ -588,7 +689,8 @@ function invokeWriteOnce<T>(
       // Rust validates the closed Failure object. It cannot identify or settle a write.
       if ("failure" in error && (!("request_id" in error) || error.request_id !== request_id)
           || strict && Object.keys(error).some(key => !["code", "request_id", "failure"].includes(key))
-          || config && "request_id" in error && error.request_id !== request_id) {
+          || (config || method === "credential_set" || method === "credential_delete" || method === "rename_root")
+            && "request_id" in error && error.request_id !== request_id) {
         throw unresolved;
       }
       if (isWorkflowWrite(method) && (Object.keys(error).some(key => !["code", "request_id", "diagnostic", "failure"].includes(key))
@@ -597,13 +699,23 @@ function invokeWriteOnce<T>(
         throw unresolved;
       }
       if (!("request_id" in error) && (error.code === "not_connected" || error.code === "invalid_argument")) throw notSubmitted;
+      if (config || method === "credential_set" || method === "credential_delete" || method === "rename_root") {
+        if (!("request_id" in error) && error.code === "write_not_submitted") throw notSubmitted;
+        if (!("request_id" in error) || error.request_id !== request_id || !editRefusal(method, error.code)) throw unresolved;
+      }
       throw error;
     }
     throw unresolved;
   });
 }
 
-async function reservedWrite<M extends keyof ReservedWrites>(
+function reservedWrite<M extends keyof ReservedWrites>(
+  method: M, write: WriteParams<ReservedWrites[M]>, rememberTicket?: (id: Wire.RequestId) => void,
+) {
+  return trackWrite(method, () => dispatchWrite(method, write, rememberTicket));
+}
+
+async function dispatchWrite<M extends keyof ReservedWrites>(
   method: M, write: WriteParams<ReservedWrites[M]>, rememberTicket?: (id: Wire.RequestId) => void,
 ) {
   const { params, ack, current } = write;
@@ -614,9 +726,11 @@ async function reservedWrite<M extends keyof ReservedWrites>(
   const rule = method === "model_rule_save";
   const config = isConfigEdit(method);
   const steering = method === "steer_turn" || method === "withdraw_steer";
+  const runWrite = isRunWrite(method);
   const sharedEdit = method === "update_shared_context";
   const recall = supportsShared(ack);
-  const guarded = sharedEdit || config || rule || workflow || starting || control || steering || method === "profile_save" || method === "profile_archive" || method === "profile_delete"
+  const edit = config || method === "credential_set" || method === "credential_delete" || method === "rename_root";
+  const guarded = runWrite || sharedEdit || edit || rule || workflow || starting || control || steering || method === "profile_save" || method === "profile_archive" || method === "profile_delete"
     || method === "start_turn" || mediaWrite(method);
   const authorized = () => write.ack === ack && ack.instance_id === instance && supportsMethod(ack, method)
     && (method !== "start_turn" && method !== "steer_turn" || supportsShared(ack) === recall)
@@ -637,8 +751,8 @@ async function reservedWrite<M extends keyof ReservedWrites>(
   // Rust reserves a single-use ID on the confirmed Core instance.
   const snapshot = structuredClone(writeParams(method, params));
   const ticket = await invokeWriteOnce<Wire.RequestId>(method, { prepare: instance });
-  if (!current() || (guarded && (!authorized() || typeof ticket !== "string" || !/^[0-9a-f]{32}$/.test(ticket)))
-      || ((sharedEdit || config || rule || workflow || control || starting || steering || method === "profile_save" || method === "start_turn" || mediaWrite(method))
+  if (isFrozen() || !current() || (guarded && (!authorized() || typeof ticket !== "string" || !/^[0-9a-f]{32}$/.test(ticket)))
+      || ((runWrite || sharedEdit || edit || rule || workflow || control || starting || steering || method === "profile_save" || method === "start_turn" || mediaWrite(method))
         && JSON.stringify(snapshot) !== JSON.stringify(writeParams(method, write.params)))) {
     throw notSubmitted;
   }
@@ -647,8 +761,9 @@ async function reservedWrite<M extends keyof ReservedWrites>(
   // A committed steering event can beat its receipt. Keep the original ID
   // before dispatch so even an interrupted submission can be looked up.
   if (steering) rememberTicket?.(ticket);
+  write.remember?.({ origin_instance: instance, request_id: ticket, method });
   const result = invokeWriteOnce<Receipt>(method, { ticket, params: snapshot });
-  if (!guarded || config) return result;
+  if (!guarded || edit) return result;
   return result.then((receipt) => {
     if (rule && !ruleReceipt(snapshot, receipt)
         || (workflow || method === "profile_save") && !templateReceipt(method, snapshot, receipt)) {
@@ -659,6 +774,10 @@ async function reservedWrite<M extends keyof ReservedWrites>(
   }, (error: unknown) => {
     const failure = error as Wire.BridgeError | null;
     if (failure?.code === "write_not_submitted" && failure.request_id === undefined) throw notSubmitted;
+    if (isRunWrite(method)) {
+      const code = failure?.request_id === ticket && runRefusal(method, failure.code) ? failure.code : "run_unresolved";
+      throw { code, request_id: ticket } satisfies Wire.BridgeError;
+    }
     const codes = sharedEdit ? sharedErrors : steering ? steeringErrors : rule ? modelRuleErrors : control ? workflowControlErrors : starting ? workflowStartErrors : workflow ? workflowWriteErrors
       : method === "media_upload_chunk" || method === "media_upload_commit" ? mediaChunkOrCommitErrors
       : method === "media_upload" || method === "media_upload_begin" ? mediaUploadErrors : method === "media_export" ? mediaExportErrors
@@ -689,8 +808,9 @@ export function canConfigureACP(ack?: Wire.Negotiated) {
   return supportsMethod(ack, "config_apply");
 }
 
-export function validThoughtLevel(level: string) {
-  return typeof level === "string" && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(level);
+function validOfficialLevels(values: string[]) {
+  return Array.isArray(values) && values.length <= 32 && new Set(values).size === values.length
+    && values.every(validThoughtLevel);
 }
 
 function providerFieldsAllowed(ack: Wire.Negotiated, fields: Wire.ProviderFields, patch: boolean) {
@@ -715,12 +835,14 @@ function providerFieldsAllowed(ack: Wire.Negotiated, fields: Wire.ProviderFields
   if ("permission_mode" in fields && fields.permission_mode !== "full" && fields.permission_mode !== "approval") return false;
   if ("supported_efforts" in fields) {
     const levels = fields.supported_efforts;
+    const managed = officialEffortDriver(fields.driver) || !command && !fields.driver
+      && (official || "auth_mode" in fields || "executable" in fields);
     if (!levels || typeof levels !== "object" || Array.isArray(levels)
         || !command && fields.driver === "acp" || fields.driver === "antigravity"
         || Object.entries(levels).some(([id, values]) => !validOfficialModelId(id)
           || ids && !ids.includes(id)
-          || !Array.isArray(values) || new Set(values).size !== values.length
-          || !values.every(value => command ? validThoughtLevel(value) : typeof value === "string" && !!value && value === value.trim()))) return false;
+          || (managed ? !validOfficialLevels(values) : !Array.isArray(values) || new Set(values).size !== values.length
+            || !values.every(value => command ? validThoughtLevel(value) : typeof value === "string" && !!value && value === value.trim())))) return false;
   }
   if (!official) return true;
   if ((!patch || "driver" in fields) && (!fields.driver || !Object.hasOwn(officialPrograms, fields.driver))) return false;
@@ -737,10 +859,8 @@ function providerFieldsAllowed(ack: Wire.Negotiated, fields: Wire.ProviderFields
   const entries = Object.entries(efforts);
   return entries.length <= 128 && entries.every(([id, effort]) =>
     (ids ? ids.includes(id) : patch && validOfficialModelId(id))
-    && (command ? validThoughtLevel(effort) && (fields.supported_efforts
-      ? Object.hasOwn(fields.supported_efforts, id) && fields.supported_efforts[id].includes(effort) : patch)
-      : ["low", "medium", "high", "xhigh", "max"].includes(effort)
-      || fields.driver !== "claude" && ["none", "minimal", "ultra", "persistent"].includes(effort)));
+    && validThoughtLevel(effort) && (!command || (fields.supported_efforts
+      ? Object.hasOwn(fields.supported_efforts, id) && fields.supported_efforts[id].includes(effort) : patch)));
 }
 
 export function config_init(write: WriteParams<Wire.ConfigInitParams>) {
@@ -909,22 +1029,40 @@ async function invokeInspectionOnce<T>(
   throw { code: "command_failed" } satisfies Wire.BridgeError;
 }
 
-function validOfficialSetup({ product, policy, local, verified_version }: Wire.OfficialSetupCheckReport) {
-  if (!officialSetupPolicies.includes(policy) || !verified_version) return false;
-  if (policy === "default_mode_required" && product !== "antigravity") return false;
-  switch (local?.state) {
+const cliVersion = /^(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2}(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+
+function validLocalCLI(product: Wire.OfficialCLICheckReport["product"], local: Wire.LocalCLI, reference: string) {
+  if (!local || typeof reference !== "string" || Object.keys(local).some(key =>
+      !["state", "version", "sha256", "verification"].includes(key))) return false;
+  const { state, sha256, version, verification } = local;
+  if (state !== "detected" && version !== undefined) return false;
+  if (product === "" || product === "acp") {
+    return state === "unsupported" && sha256 === "not_applicable" && verification === undefined && !reference;
+  }
+  if (!["codex", "claude", "antigravity", "kimi-code"].includes(product) || !cliVersion.test(reference)) return false;
+  const metadata = sha256 === "not_applicable" && (product === "codex" || product === "claude");
+  switch (state) {
     case "detected":
-      return local.sha256 === "match" && local.version === verified_version && policy !== "unchecked";
+      if (metadata) return verification === undefined && typeof version === "string" && cliVersion.test(version);
+      return sha256 === "match" && version === reference && (verification === "known_sha256"
+        || verification === "windows_signature" && product !== "kimi-code");
     case "missing":
     case "unsafe":
-      return local.sha256 === "unknown" && policy === "unchecked";
+      return (metadata || sha256 === "unknown") && verification === undefined;
     case "unknown":
-      return (local.sha256 === "unknown" || local.sha256 === "mismatch") && policy === "unchecked";
+      if (verification !== undefined) return verification === "read_failed" && sha256 === "unknown";
+      return metadata || sha256 === "unknown" || sha256 === "mismatch";
     case "unsupported":
-      return local.sha256 === "unsupported_platform" && policy === "unchecked";
+      return sha256 === "unsupported_platform" && verification === undefined;
     default:
       return false;
   }
+}
+
+function validOfficialSetup({ product, policy, local, verified_version }: Wire.OfficialSetupCheckReport) {
+  return officialSetupPolicies.includes(policy) && validLocalCLI(product, local, verified_version)
+    && local.sha256 !== "not_applicable" && (local.state === "detected") === (policy !== "unchecked")
+    && (policy !== "default_mode_required" || product === "antigravity");
 }
 
 function sameOfficialTarget(a: Wire.OfficialModelsDiscoverParams, b: Wire.OfficialModelsDiscoverParams) {
@@ -937,11 +1075,23 @@ function validOfficialModels(params: Wire.OfficialModelsDiscoverParams, report: 
       (report.state === "ok") !== (report.models.length > 0)) return false;
   if (params.installation_id !== undefined ? report.installation_id !== params.installation_id :
       report.installation_id !== undefined && report.installation_id !== report.programs[0]?.id) return false;
+  const ids = new Set<string>();
+  const encoder = new TextEncoder();
+  const text = (s: string) => validOfficialModelId(s) && !/\p{Cf}/u.test(s) && encoder.encode(s).length <= 256;
+  for (const model of report.models) {
+    if (!model || !text(model.id) || /\p{White_Space}/u.test(model.id) || ids.has(model.id)
+        || model.name !== undefined && !text(model.name)) return false;
+    ids.add(model.id);
+    const { efforts = [], default_effort } = model;
+    if (!validOfficialLevels(efforts) || efforts.length && !officialEffortDriver(report.product)
+        || default_effort !== undefined && !efforts.includes(default_effort)) return false;
+  }
   switch (report.state) {
     case "ok":
     case "empty":
     case "signed_out":
-      return report.programs.some(p => p.id === report.installation_id && p.state === "verified" && !!p.executable);
+      return !!report.installation_id && (report.state === "signed_out" || !report.failure && report.login !== "none")
+        && report.programs.some(p => p.id === report.installation_id && p.state === "verified" && !!p.executable);
     case "missing":
     case "unverified":
     case "blocked":
@@ -1138,7 +1288,7 @@ export function official_cli_update_preview(call: InspectionCall<Wire.OfficialCL
 }
 
 export function official_cli_update_apply(call: InspectionCall<Wire.OfficialCLIUpdateApplyParams>) {
-  return inspect("official_cli_update_apply", call);
+  return trackWrite("official_cli_update_apply", () => inspect("official_cli_update_apply", call));
 }
 
 export function provider_models_discover(call: InspectionCall<Wire.ProviderModelsDiscoverParams>) {
@@ -1150,7 +1300,7 @@ export function preset_models_discover(call: InspectionCall<Wire.PresetModelsDis
 }
 
 export function model_metadata_refresh(call: InspectionCall<Wire.ModelMetadataRefreshParams>) {
-  return inspect("model_metadata_refresh", call);
+  return trackWrite("model_metadata_refresh", () => inspect("model_metadata_refresh", call));
 }
 
 export function official_setup_check(call: InspectionCall<Wire.OfficialSetupCheckParams>): Promise<Wire.OfficialSetupCheckReport> {
@@ -1186,12 +1336,9 @@ export function official_models_discover(call: InspectionCall<Wire.OfficialModel
 export async function official_cli_check(call: InspectionCall<Wire.OfficialCLICheckParams>) {
   const report = await inspect("official_cli_check", call);
   const { product, local, verified_version, compatibility } = report;
-  const expected = local.state !== "detected" ? "unknown" : local.version === verified_version ? "verified" : "unverified";
-  const validDigest = local.sha256 === "not_applicable"
-    ? product !== "kimi-code" && product !== "antigravity"
-    : product !== "" && product !== "acp" && expected !== "unverified"
-      && (local.state === "detected") === (local.sha256 === "match");
-  if (!validDigest || compatibility !== expected) {
+  const expected = local?.state !== "detected" ? "unknown" : local.version !== verified_version ? "unverified"
+    : local.sha256 === "match" ? "verified" : "unknown";
+  if (!validLocalCLI(product, local, verified_version) || compatibility !== expected) {
     throw { code: "protocol_error" } satisfies Wire.BridgeError;
   }
   return report;
@@ -1316,6 +1463,7 @@ export async function workflow_start(
   // The guard travels only to Rust, which rechecks it on receipt recovery.
   return reservedWrite("workflow_start", {
     ack: write.ack, current: write.current, params: { params, requires_image_output: write.requiresImageOutput },
+    ...(write.remember && { remember: write.remember }),
   }, rememberTicket);
 }
 
@@ -1629,8 +1777,8 @@ export async function start_turn(
   return reservedWrite("start_turn", write);
 }
 
-export function cancel_run({ params }: Params<Wire.RunParams>) {
-  return invoke<void>("cancel_run", { params });
+export function cancel_run(write: WriteParams<Wire.RunParams>): Promise<void> {
+  return reservedWrite("cancel_run", write);
 }
 
 export function cancel_task(write: WriteParams<Wire.CancelTaskParams>): Promise<void> {
@@ -1641,12 +1789,12 @@ export function get_interaction({ params }: Params<Wire.InteractionParams>) {
   return readOnce<Wire.InteractionDetail>("get_interaction", { params: JSON.stringify(params) }).catch(profileFailure);
 }
 
-export function answer_approval({ params }: Params<Wire.ApprovalParams>) {
-  return invoke<void>("answer_approval", { params });
+export function answer_approval(write: WriteParams<Wire.ApprovalParams>): Promise<void> {
+  return reservedWrite("answer_approval", write);
 }
 
-export function answer_question({ params }: Params<Wire.QuestionParams>) {
-  return invoke<void>("answer_question", { params });
+export function answer_question(write: WriteParams<Wire.QuestionParams>): Promise<void> {
+  return reservedWrite("answer_question", write);
 }
 
 async function handoffRead<T>(method: "read_shared_context" | "prepare_handoff" | "get_turn_handoff", params: object, ack: Wire.Negotiated) {
