@@ -124,7 +124,7 @@ export class TaskActivity {
     const name = task.node || role || t(`子任务 ${number}`, `Subtask ${number}`);
     const snippet = [role !== name && role, agent && agentNames[agent], task.model].filter(Boolean).join(" · ");
     const status = element("span", "", "state");
-    showState(status, state, state === "failed" && root.failedBeforeStart?.has(id));
+    showState(status, state, state === "failed" && root.failedBeforeStart?.has(id), true);
     const terminal = ["completed", "failed", "cancelled"].includes(state);
     const pending = !terminal && root.pending.find(item => item.task_id === id);
     if (pending) status.textContent = pending.kind === "approval" ? t("待审批", "Needs approval") : t("待回答", "Needs answer");
@@ -133,11 +133,11 @@ export class TaskActivity {
       : state === "cancelled" ? "close" : state === "running" ? "activity" : "clock"));
     const at = ended ?? started;
     const time = at && taskTime(at);
-    if (time && started && ended && Date.parse(ended) >= Date.parse(started)) {
-      time.textContent = elapsed(Date.parse(ended) - Date.parse(started));
-    }
+    const duration = started && ended && Date.parse(ended) >= Date.parse(started) ? elapsed(Date.parse(ended) - Date.parse(started)) : "";
+    if (time && duration) time.textContent = duration;
     const action = task.admission ? t("查看本次调用", "View this call") : t("查看历次调用", "View call history");
-    button.title = [action, name, snippet, status.textContent, time && time.title].filter(Boolean).join(" · ");
+    button.title = [action, name, snippet, status.textContent, duration, time && time.title].filter(Boolean).join(" · ");
+    button.setAttribute("aria-label", button.title);
     button.dataset.state = state;
     button.replaceChildren(agent ? agentMark(agent) : starIcon("agent"), element("strong", name),
       element("bdi", snippet, "task-snippet"));
@@ -150,6 +150,7 @@ export class TaskActivity {
     const { generation, workspace, selectedTree } = session;
     const button = element("button", "", "quiet task-activity");
     button.type = "button";
+    button.dataset.visualHint = "";
     button.dataset.anchor = run + "-" + id;
     const task: Task = { id, number, button };
     const valid = () => button.isConnected && session.generation === generation && session.workspace === workspace

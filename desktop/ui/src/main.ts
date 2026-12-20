@@ -524,7 +524,9 @@ document.addEventListener("keydown", event => {
   if (event.repeat && event.key === "Enter" && event.target instanceof HTMLButtonElement) event.preventDefault();
 }, true);
 document.addEventListener("click", event => {
-  if (event.detail > 1 && (event.target as Element).closest(":is(#pending-view, #turn-tools, .send-group, .steer-strip, #drawer, dialog, .status-panel) button")) {
+  // A quick second tap can close a readout. Keep protecting action buttons
+  // that might have moved under the pointer after the first tap.
+  if (event.detail > 1 && (event.target as Element).closest(":is(#pending-view, #turn-tools, .send-group, .steer-strip, #drawer, dialog, .status-panel) button:not([data-reading-toggle])")) {
     event.preventDefault();
     event.stopPropagation();
   }

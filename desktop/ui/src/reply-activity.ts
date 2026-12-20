@@ -16,6 +16,11 @@ export function elapsed(ms: number) {
   return (hours ? hours + ":" : "") + pad(Math.floor(seconds / 60) % 60) + ":" + pad(seconds % 60);
 }
 
+export function toolTotals({ tool_calls: calls, tool_progress: progress, tool_results: results }: TurnProcessSummary) {
+  return t(`调用 ${calls} · 进度 ${progress} · 结果 ${results}`,
+    `Calls ${calls} · Progress ${progress} · Results ${results}`);
+}
+
 type Turn = {
   run_id: string;
   seq: Sequence;
@@ -27,6 +32,9 @@ type Turn = {
 // One row outside the rebuilt transcript. Only the label is a live region.
 export class ReplyActivity {
   readonly row = element("details", "", "reply-activity");
+  private readonly heading = element("summary");
+  private readonly tool = starIcon("tool");
+  private readonly toolLabel = element("span", t("工具 ", "Tools "), "visual-label");
   private readonly totals = element("span");
   private readonly breakdown = element("div", "", "activity-breakdown");
   private readonly badge = toolBadge(this.row, () => {
@@ -51,7 +59,8 @@ export class ReplyActivity {
     this.label.setAttribute("role", "status");
     this.clock.setAttribute("role", "timer");
     this.clock.setAttribute("aria-live", "off");
-    const summary = element("summary");
+    const summary = this.heading;
+    summary.dataset.visualHint = "";
     const badge = this.badge;
     summary.append(badge.count, badge.failures, this.label, this.clock, starIcon("chevron"));
     const details = element("button", t("轮次详情", "Turn details"), "quiet");
@@ -80,11 +89,18 @@ export class ReplyActivity {
   }
 
   private updateBadge() {
-    const { issues, tool_calls: calls, tool_progress: progress, tool_results: results } = this.summary;
+    const { issues, tool_calls: calls, tool_results: results } = this.summary;
     this.row.classList.toggle("has-warning", !!issues.length);
     this.badge.update(calls, results, issues.find(issue => issue.kind === "failed")?.count ?? 0);
-    this.totals.textContent = t(`调用 ${calls} · 进度 ${progress} · 结果 ${results}`,
-      `Calls ${calls} · Progress ${progress} · Results ${results}`);
+    if (!this.badge.count.hidden) this.badge.count.replaceChildren(this.tool, this.toolLabel, String(Math.max(calls, results)));
+    this.totals.textContent = toolTotals(this.summary);
+    this.updateTitle();
+  }
+
+  private updateTitle() {
+    const { tool_calls, tool_progress, tool_results } = this.summary;
+    const tools = tool_calls || tool_progress || tool_results;
+    this.heading.title = [this.label.textContent, tools && this.totals.textContent].filter(Boolean).join("\n");
   }
 
   clear() {
@@ -106,6 +122,7 @@ export class ReplyActivity {
       this.row.open = false;
     });
     this.label.textContent = this.clock.textContent = "";
+    this.heading.title = "";
   }
 
   private tick() {
@@ -163,14 +180,18 @@ export class ReplyActivity {
       const children = new Map(root.tree_state.filter(task => task.task_id !== root.tree_id && task.parent_task_id)
         .map(task => [task.task_id, task.state]));
       const active = [...children.values()].filter(state => ["admitted", "running", "waiting", "queued"].includes(state)).length;
-      this.taskLabel = children.size ? t(`子任务 · 活动 ${active}/${children.size}`, `Subtasks · ${active}/${children.size} active`) : "";
+      this.taskLabel = children.size ? t(`活动 ${active}/${children.size}`, `${active}/${children.size} active`) : "";
     }
     const label = root.cancelRequests?.has(root.tree_id) ? t("正在取消", "Cancelling")
       : root.pending.length ? t("等待你处理", "Waiting for you")
       : root.handoff_state === "pending" ? t("交接中", "Handing off")
       : this.phase || t("执行中", "Working");
-    const text = [label, this.taskLabel].filter(Boolean).join(" · ");
-    if (this.label.textContent !== text) this.label.textContent = text;
+    const unit = this.taskLabel && t(" · 子任务 · ", " · Subtasks · ");
+    if (this.label.textContent !== label + unit + this.taskLabel) {
+      this.label.textContent = label;
+      if (this.taskLabel) this.label.append(element("span", unit, "visual-label"), starIcon("workflow"), this.taskLabel);
+      this.updateTitle();
+    }
     if (!this.row.hidden) return;
     this.turn.observed ??= Date.now();
     this.tick();

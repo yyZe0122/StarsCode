@@ -6,16 +6,7 @@ import type { ThreadSession } from "./session";
 import { element } from "./turn";
 import type { BridgeError, ModelUsage, ModelUsageParams, UsageIdentity, UsagePurpose } from "./types";
 import { counts, purposes, tokens, usageKey } from "./usage-wire";
-
-const purposeLabels = {
-  chat: t("对话", "Chat"), role: t("角色", "Role"), subtask: t("子任务", "Subtask"), workflow: t("工作流", "Workflow"),
-  compact: t("压缩", "Compaction"), handoff: t("交接", "Handoff"), drawing: t("绘图", "Drawing"), routing: t("自动选模", "Routing"),
-};
-const tokenLabels = {
-  uncached_input_tokens: t("非缓存输入", "Uncached input"), cache_read_tokens: t("缓存读", "Cache read"),
-  cache_write_tokens: t("缓存写", "Cache write"), output_tokens: t("输出", "Output"),
-  reasoning_tokens: t("推理（含在输出中）", "Reasoning (within output)"), total_tokens: t("总 Token", "Total tokens"),
-};
+import { percent, purposeLabels, tokenLabels, usageChart, usageRates, visualHint } from "./usage-display";
 
 type Totals = Record<typeof counts[number], bigint> & Partial<Record<typeof tokens[number], bigint>>
   & { costs: Map<string, bigint> };
@@ -35,32 +26,47 @@ function add(target: Totals, row: ModelUsage) {
   }
 }
 
-function percent(n: bigint, d: bigint) {
-  if (!d) return "—";
-  const hundredths = (10000n * n + d / 2n) / d;
-  if (n && !hundredths) return "<0.01%";
-  if (n < d && hundredths === 10000n) return ">99.99%";
-  return (Number(hundredths) / 100).toLocaleString(locale) + "%";
-}
-
 function money(unit: string, micros: bigint) {
   const fraction = (micros % 1000000n).toString().padStart(6, "0").replace(/0+$/, "");
   return (unit === "USD" ? "$" : unit + " ") + (micros / 1000000n).toLocaleString(locale) + (fraction ? "." + fraction : "");
 }
 
-function metrics(total: Totals) {
-  const stats = element("dl", "", "model-metrics");
-  const coverage = (name: string, n: bigint, d: bigint) =>
-    metric(name, percent(n, d), n.toLocaleString(locale) + " / " + d.toLocaleString(locale));
-  stats.append(metric(t("总调用", "Calls"), total.calls.toLocaleString(locale)),
-    metric(tokenLabels.total_tokens, total.total_tokens?.toLocaleString(locale) ?? "—"),
-    coverage(t("加权缓存命中率", "Weighted cache hit rate"), total.cache_sample_read_tokens, total.cache_sample_denominator_tokens),
-    coverage(t("用量上报覆盖率", "Usage coverage"), total.usage_reported_calls, total.calls),
-    coverage(t("缓存样本覆盖率", "Cache coverage"), total.cache_sample_calls, total.calls));
-  for (const k of tokens) if (k !== "total_tokens") stats.append(metric(tokenLabels[k], total[k]?.toLocaleString(locale) ?? "—"));
+function costsMetric(total: Totals) {
   const costs = [...total.costs].sort(([a], [b]) => a.localeCompare(b)).map(([unit, amount]) => money(unit, amount));
-  stats.append(metric(t("费用", "Costs"), costs.join(" · ") || "—"));
-  return stats;
+  return metric(t("费用", "Costs"), costs.join(" · ") || "—");
+}
+
+function tokenFields(total: Totals) {
+  const fields = element("dl", "", "model-metrics");
+  for (const k of tokens) fields.append(metric(tokenLabels[k], total[k]?.toLocaleString(locale) ?? "—"));
+  return fields;
+}
+
+function overview(total: Totals) {
+  const stats = element("dl", "", "model-metrics");
+  stats.append(metric(t("总调用", "Calls"), total.calls.toLocaleString(locale)),
+    metric(t("已报总 Token", "Reported total tokens"), total.total_tokens?.toLocaleString(locale) ?? "—"),
+    costsMetric(total));
+  const detail = element("div", "", "model-breakdown");
+  detail.append(tokenFields(total), element("p", t("仅累加已上报字段。— 表示未知。命中率按有效样本的缓存读量和输入总量计算。",
+    "Only reported values are summed. — means unknown. The hit rate uses cache reads and total input across valid samples."), "usage-note"));
+  return [stats, usageChart(usageRates(total, true), detail), detail];
+}
+
+function modelDetail(row: UsageIdentity & Totals) {
+  const details = element("details", "", "model-detail");
+  const summary = element("summary");
+  const rates = usageRates(row, true);
+  const hit = percent(row.cache_sample_read_tokens, row.cache_sample_denominator_tokens);
+  const calls = row.calls.toLocaleString(locale) + t(" 次调用", " calls");
+  const total = t("已报总 Token ", "Reported total tokens ") + (row.total_tokens?.toLocaleString(locale) ?? "—");
+  summary.append(element("strong", row.model_id), element("span", " · " + purposeLabels[row.purpose] + " · " + calls),
+    element("span", t("缓存命中 ", "Cache hit ") + hit, "model-hit"), element("code", row.model_ref));
+  visualHint(summary, [calls + " · " + total, rates.text].join("\n"));
+  const fields = tokenFields(row);
+  fields.append(costsMetric(row));
+  details.append(summary, rates.bars, fields);
+  return details;
 }
 
 function field(title: string, control: HTMLInputElement | HTMLSelectElement) {
@@ -119,6 +125,7 @@ export function createModelUsage(session: ThreadSession, panel: HTMLElement) {
   const projectNote = element("p", "", "usage-note");
   projectNote.hidden = true;
   const body = element("div", "", "usage-results");
+  const snapshot = () => body.childElementCount ? t(" 仍显示上次查询结果。", " Showing the previous query results.") : "";
   panel.append(form, projectNote, note, body);
   let active: (() => boolean) | undefined;
   let generation = 0;
@@ -207,7 +214,7 @@ export function createModelUsage(session: ThreadSession, panel: HTMLElement) {
   provider.input.oninput = model.input.oninput = () => changed(true);
   form.onsubmit = event => { event.preventDefault(); void read(); };
   const stopped = t("查询已停止。", "Query stopped.");
-  cancel.onclick = () => { stop(stopped); apply.focus(); };
+  cancel.onclick = () => { stop(stopped + snapshot()); apply.focus(); };
 
   async function read() {
     stop();
@@ -219,6 +226,7 @@ export function createModelUsage(session: ThreadSession, panel: HTMLElement) {
     initialized = true;
     note.hidden = false;
     if (connection.status !== "connected" || !available(session, "profiles")) {
+      body.replaceChildren();
       note.textContent = t("当前连接无法读取模型用量。", "Model usage is unavailable on this connection.");
       return;
     }
@@ -228,7 +236,7 @@ export function createModelUsage(session: ThreadSession, panel: HTMLElement) {
     const pageKeys = new Set<string>();
     let partial = false;
     cancel.hidden = false;
-    note.textContent = t("正在汇总本机记录…", "Reading local records…");
+    note.textContent = t("正在汇总本机记录…", "Reading local records…") + snapshot();
     try {
       for (;;) {
         const page = await model_usage({ ack: connection.negotiated, current, params });
@@ -254,30 +262,20 @@ export function createModelUsage(session: ThreadSession, panel: HTMLElement) {
         renderProjects();
       }
       const result = document.createDocumentFragment();
-      const coverage = element("p", "", "usage-note");
-      coverage.classList.toggle("usage-warning", partial);
-      coverage.textContent = partial ? t("统计不完整，部分记录无法读取。以下汇总仅包含可读记录。",
-        "Partial results. Totals include only the records that could be read.") :
-        t("仅累加已上报字段。— 表示未知或没有有效样本。", "Only reported values are summed. — means unknown or no valid sample.");
-      result.append(coverage, metrics(total));
+      if (partial) result.append(element("p", t("统计不完整，部分记录无法读取。以下汇总仅包含可读记录。",
+        "Partial results. Totals include only the records that could be read."), "usage-note usage-warning"));
+      result.append(...overview(total));
       if (!rows.length) result.append(element("p", t("没有匹配的调用。", "No matching calls.")));
-      for (const row of rows) {
-        const details = element("details", "", "model-detail");
-        const summary = element("summary");
-        const hit = percent(row.cache_sample_read_tokens, row.cache_sample_denominator_tokens);
-        summary.append(element("strong", row.model_id), element("span", " · " + purposeLabels[row.purpose] + " · " +
-          row.calls.toLocaleString(locale) + t(" 次调用", " calls") + " · " + (row.total_tokens?.toLocaleString(locale) ?? "—") +
-          t(" Token · 缓存命中率 ", " tokens · Cache hit rate ") + hit), element("code", row.model_ref));
-        details.append(summary, metrics(row));
-        result.append(details);
-      }
+      for (const row of rows) result.append(modelDetail(row));
       body.replaceChildren(result);
       note.textContent = t("查询完成。", "Query complete.");
     } catch (error) {
       if (!current()) return;
+      if ((error as BridgeError)?.code === "forbidden" || !available(session, "profiles")) body.replaceChildren();
       note.textContent = (error as BridgeError)?.code === "invalid_argument"
         ? t("请检查日期范围和筛选条件。", "Check the date range and filters.")
         : t("读取模型用量失败，请重新查询。", "Could not read model usage. Try again.");
+      note.textContent += snapshot();
     } finally {
       if (current()) {
         if (document.activeElement === cancel) apply.focus({ preventScroll: true });
@@ -295,7 +293,7 @@ export function createModelUsage(session: ThreadSession, panel: HTMLElement) {
 
   function hide() {
     active = undefined;
-    if (!cancel.hidden || debounce) stop(stopped);
+    if (!cancel.hidden || debounce) stop(stopped + snapshot());
   }
   function reset() {
     active = undefined;

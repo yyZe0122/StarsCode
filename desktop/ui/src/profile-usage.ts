@@ -8,6 +8,7 @@ import type { ThreadSession } from "./session";
 import { starIcon } from "./star-icons";
 import { element } from "./turn";
 import type { ProfileKind, ProfileScope, ProfileSummary, ProfileUsage } from "./types";
+import { meter, percent, visualHint } from "./usage-display";
 
 type Identity = Pick<ProfileUsage, "kind" | "scope" | "profile_id" | "workspace_key">;
 type Configured = { summary: ProfileSummary; kind: ProfileKind };
@@ -112,14 +113,6 @@ async function configuredRoles(session: ThreadSession, current: () => boolean) {
   return { configured, incomplete };
 }
 
-function share(calls: bigint, total: bigint) {
-  if (!total) return "—";
-  const tenths = (calls * 1000n + total / 2n) / total;
-  if (calls && !tenths) return "<0.1%";
-  if (calls < total && tenths === 1000n) return ">99.9%";
-  return (Number(tenths) / 10).toLocaleString(locale) + "%";
-}
-
 function tokens(counts?: Counts) {
   return counts?.reported ? number(counts.tokens) : "—";
 }
@@ -157,9 +150,17 @@ export function createProfileUsage(session: ThreadSession, manage: (target?: Pro
     info.append(name, source);
     if (summary && summary.display_name !== profile_id) info.append(element("code", profile_id));
     identity.append(starIcon(kind), info);
+    const share = counts && total?.calls ? percent(counts.calls, total.calls) : "—";
+    const shareName = t("占全部角色调用", "Share of all role calls");
+    const shareText = counts && total?.calls ? share + " · " + number(counts.calls) + " / " + number(total.calls) + t(" 次", " calls")
+      : t("未知", "Unknown");
+    const reading = [shareName + " " + shareText, t("已上报 Token ", "Reported tokens ") + tokens(counts),
+      counts && coverage(counts)].filter(Boolean).join("\n");
     if (canOpen) {
       const owner = session.connection;
-      row.title = session.allows("profile_save") ? t("编辑角色", "Edit role") : t("查看角色", "View role");
+      const action = session.allows("profile_save") ? t("编辑角色", "Edit role") : t("查看角色", "View role");
+      row.setAttribute("aria-label", Array.from(info.children, part => part.textContent).join(" · "));
+      visualHint(row, action + "\n" + reading);
       row.setAttribute("aria-haspopup", "dialog");
       row.ariaDisabled = String(busy);
       row.onclick = event => {
@@ -167,25 +168,25 @@ export function createProfileUsage(session: ThreadSession, manage: (target?: Pro
           || owner !== session.connection || !available(session, "profiles")) return;
         manage(summary);
       };
-    }
+    } else row.title = reading;
     const calls = element("span", "", "call-share");
     const line = element("span", "", "line");
-    line.append(element("strong", counts ? number(counts.calls) : "—"),
-      element("span", counts && total ? share(counts.calls, total.calls) : "—"));
-    const track = element("span", "", "share-track");
-    const bar = element("span");
-    if (counts?.calls && total?.calls) {
-      bar.style.width = (Number(counts.calls * 10000n / total.calls) / 100) + "%";
-      bar.style.minWidth = "2px";
+    line.append(element("strong", counts ? number(counts.calls) : "—"), element("span", share));
+    calls.append(line);
+    if (counts && total?.calls) {
+      const track = meter(shareName, Number(counts.calls) / Number(total.calls) * 100, shareText);
+      track.classList.add("share-track");
+      calls.append(track);
     }
-    track.append(bar);
-    calls.append(line, track);
     const reported = element("span", "", "reported");
-    reported.append(element("strong", tokens(counts)), element("span", counts ? coverage(counts) : "—"));
+    reported.append(element("strong", tokens(counts)));
+    if (counts?.reported && counts.reported < counts.calls) reported.append(element("span", t("部分上报", "Partial")));
     row.append(identity, calls, reported);
     if (canOpen) row.append(starIcon("chevron"));
     const details = element("details", "", "role-identifiers");
-    details.append(element("summary", t("角色标识与来源", "Role identity and source")));
+    const label = element("summary", t("用量与来源", "Usage and source"));
+    visualHint(label, reading);
+    details.append(label, element("p", reading, "usage-reading"));
     for (const [label, value] of [[t("角色 ID", "Role ID"), profile_id], [t("路径", "Path"), path],
       [t("工作区键", "Workspace key"), workspace_key], [t("版本", "Revision"), summary?.revision]]) {
       if (value) {

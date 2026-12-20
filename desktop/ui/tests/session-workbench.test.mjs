@@ -14,8 +14,10 @@ const controllers = [
   'export { createWorkflowRuns } from "./workflow-runs";',
   'export { createMCPSettings } from "./mcp-settings";',
   'export { createHttpModels } from "./provider-inspection";',
-  'export { httpCredentialsReady, inspectionSlot } from "./discovery-cache";',
+  'export { clearInspections, httpCredentialsReady, inspectionSlot } from "./discovery-cache";',
   'export { createSessionQuota, mountQuotas } from "./official-quotas";',
+  'export { createModelUsage } from "./model-usage";',
+  'export { createProfileUsage } from "./profile-usage";',
   'export { validMainConnection, supportsMethod } from "./protocol-helpers";',
   'export { capabilityGroups } from "./types";',
 ].join("\n");
@@ -911,7 +913,8 @@ test("docked overview shows current project, tools, tasks, workflow, quota and c
     [...quotaAccess, "workflows"]);
   const stats = { head_state: "branch", branch: "main", short_sha: "abc1234", additions: 5, deletions: 2,
     untracked_count: 1, incomplete: false, incomplete_reasons: [] };
-  handlers.workspace_git_summary = () => ({ ...stats, subrepos: [{ ...stats, branch: "feature", path: "child" }] });
+  handlers.workspace_git_summary = () => ({ ...stats, subrepos: [{ ...stats, branch: "feature", path: "child",
+    incomplete: true, incomplete_reasons: ["binary", "truncated"] }] });
   handlers.workspace_diff = () => ({ staged: [], unstaged: [], untracked: [], truncated: false });
   handlers.list_external_editors = () => [{ id: "vscode", label: "VS Code" }];
   quotaResponses(handlers);
@@ -988,6 +991,9 @@ test("docked overview shows current project, tools, tasks, workflow, quota and c
   const [root, child] = get("git-summary").querySelectorAll(".git-row");
   assert.match(root.textContent, /main\+5−2/);
   assert.match(child.textContent, /child · feature/);
+  assert.match(child.textContent, /1 未跟踪.*不完整.*二进制文件.*截断/);
+  assert.match(child.title, /child · feature.*净增删.*二进制文件.*截断/);
+  assert.doesNotMatch(root.title, /不完整/);
   child.events.contextmenu({ target: child, preventDefault() {} });
   assert.deepEqual(requests("workspace_diff"), []);
   const menu = document.body.querySelector(".context-menu");
@@ -1046,6 +1052,9 @@ test("quota refreshes only when due, clears former targets and rechecks saved ac
   for (const tick of [...timers]) tick();
   await settle();
   assert.doesNotMatch(quota.textContent, /70%/);
+  assert.equal(quota.querySelector(".usage-meter"), undefined);
+  assert.doesNotMatch(quota.querySelector(".usage-toggle").title, /70%/);
+  assert.match(quota.querySelector(".usage-toggle").title, /已到重置时间/);
   assert.equal(get("workspace-status").querySelector(".status-remaining").textContent, "");
   assert.deepEqual(reads(), [["alpha", false]]);
 
@@ -1061,6 +1070,7 @@ test("quota refreshes only when due, clears former targets and rechecks saved ac
   await sync("alpha");
   assert.match(quota.textContent, /允许用量访问/);
   assert.doesNotMatch(quota.textContent, /70%/);
+  assert.equal(quota.querySelector(".usage-toggle"), undefined);
   refresh.click();
   await settle();
   assert.deepEqual(reads(), [["alpha", false], ["beta", false], ["alpha", false], ["alpha", true]]);
@@ -1160,6 +1170,71 @@ test("quota revocation while queued or in flight cannot publish a stale account 
   session.connection = { status: "disconnected", error: null };
   overview.update();
   assert.ok(get("quota-refresh").disabled);
+});
+
+test("model graphs weight cache hits across pages and keep costs and missing token counts distinct", async ctx => {
+  const { ui, session, get, handlers, requests } = await setup(ctx, quotaAccess);
+  const sample = { provider_id: "alpha", model_ref: "alpha/model", model_id: "model", purpose: "chat", calls: "1",
+    usage_reported_calls: "1", cache_sample_calls: "1", cache_sample_read_tokens: "8", cache_sample_denominator_tokens: "10",
+    uncached_input_tokens: "2", cache_read_tokens: "8", cache_write_tokens: "0", output_tokens: "0", reasoning_tokens: null,
+    total_tokens: "10", costs_micros: { USD: "100001" } };
+  const cursor = "r" + tree_id;
+  handlers.model_usage = ({ after_id }) => after_id
+    ? { model_usage: [{ ...sample, cache_sample_read_tokens: "0", cache_sample_denominator_tokens: "90", uncached_input_tokens: "90",
+      cache_read_tokens: "0", total_tokens: "90", costs_micros: { CNY: "700000" } }], partial: true }
+    : { model_usage: [sample], partial: false, next_after_id: cursor };
+  const host = get("models-home");
+  const models = ui.createModelUsage(session, host);
+  models.open(() => true);
+  await settle();
+  const chart = host.querySelector(".usage-chart");
+  const detail = host.querySelector(".model-breakdown");
+  assert.ok(detail.hidden);
+  assert.match(host.textContent, /统计不完整/);
+  assert.match(host.querySelector(".model-metrics").textContent, /CNY 0\.7 · \$0\.100001/);
+  assert.equal(chart.querySelectorAll(".usage-meter")[2].getAttribute("aria-valuenow"), "8");
+  assert.match(chart.title, /加权缓存命中率 8% · 8 \/ 100 Token/);
+  chart.click();
+  assert.equal(detail.hidden, false);
+  assert.match(detail.textContent, /缓存写0输出0推理（含在输出中）—总 Token100/);
+  assert.deepEqual(requests("model_usage"), [{}, { after_id: cursor }]);
+  const refresh = () => host.querySelector("form").onsubmit({ preventDefault() {} });
+  handlers.model_usage = () => { throw { code: "command_failed" }; };
+  refresh();
+  await settle();
+  assert.match(host.textContent, /仍显示上次查询结果/);
+  assert.equal(host.querySelector(".usage-chart"), chart);
+  handlers.model_usage = () => { throw { code: "forbidden" }; };
+  refresh();
+  await settle();
+  assert.equal(host.querySelector(".usage-chart"), undefined);
+  models.reset();
+  assert.equal(host.querySelector(".usage-chart"), undefined);
+});
+
+test("role share uses all recorded calls, leaves a zero denominator blank and preserves the edit action", async ctx => {
+  const { ui, session, get, handlers } = await setup(ctx, quotaAccess, "en");
+  const role = { scope: "global", profile_id: "writer", kind: "star", state: "active", display_name: "Writer" };
+  handlers.profiles_list = ({ scope }) => ({ profiles: scope === "global" ? [role] : [], truncated: false });
+  handlers.profile_usage = () => ({ usage: [], partial: false });
+  const visits = [];
+  const roles = ui.createProfileUsage(session, target => visits.push(target));
+  const host = get("profile-home");
+  await roles.reload();
+  assert.equal(host.querySelector(".share-track"), undefined);
+  handlers.profile_usage = () => ({ usage: [
+    { ...role, calls: "3", reported_calls: "2", total_tokens: "0" },
+    { ...role, profile_id: "helper", calls: "1", reported_calls: "0" },
+  ], partial: false });
+  await roles.reload();
+  const writer = host.querySelector(".role-identity").parentElement;
+  assert.equal(writer.querySelector(".share-track").getAttribute("aria-valuenow"), "75");
+  assert.match(writer.getAttribute("aria-label"), /^Writer · .+ · writer$/);
+  assert.match(writer.textContent, /0Partial/);
+  assert.match(writer.title, /3 \/ 4 calls\nReported tokens 0\nCoverage 2 \/ 3 calls/);
+  assert.match(host.querySelector("summary").title, /75%/);
+  writer.click();
+  assert.deepEqual(visits, [role]);
 });
 
 test("English Archive action keeps conversations indefinitely and permanent deletion separate", async ctx => {

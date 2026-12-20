@@ -16,6 +16,7 @@ const paths = {
   undo: "M9 3 3 9l6 6M4 9h10a6 6 0 0 1 0 12H9",
   trash: "M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7",
   terminal: "M4 6l6 6-6 6m9-1h7",
+  key: "M14 12a6 6 0 1 0-3-3l-8 8v4h4v-3h3v-3zM17 7h.1",
   tool: "M3 19l9-9 3 3-9 9-3-3zM7 7l4-4 5 1 5 5-3 3-4-4-2 2-5-3z",
   question: "M5 18a9 9 0 1 1 4 2L3 21l2-3zM9 9a3 3 0 1 1 5 2.2c-1.3 1-2 1.2-2 2.3M12 16.5v.1",
   clock: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 6v6l4 2",
@@ -85,13 +86,13 @@ export function iconReason(button: HTMLButtonElement, reason: string) {
   else button.removeAttribute("aria-description");
 }
 
-// Pointer users get the native title. Keep the keyboard hint outside clipped
-// lists and toolbars, in the active layer without opening a second popover.
+// Keep title intact for native pointer hints and for controls that read it
+// when opened. Mirror it for keyboard users in the current top layer.
 export function installIconHints() {
   const hint = document.createElement("div");
   hint.className = "icon-hint";
   hint.setAttribute("aria-hidden", "true");
-  let source: HTMLButtonElement | undefined;
+  let source: HTMLElement | undefined;
   function hide() {
     observer.disconnect();
     size.disconnect();
@@ -99,9 +100,14 @@ export function installIconHints() {
     source = undefined;
   }
   function show() {
-    if (!source || source !== document.activeElement || source.disabled || !source.matches(":focus-visible") || !source.title) return hide();
+    if (!source || !source.isConnected || source !== document.activeElement || source.matches(":disabled")
+      || !source.matches(":focus-visible")) return hide();
+    // A focused control may lose its value, then receive a fresh one.
+    if (!source.title) return hint.remove();
     const rect = source.getBoundingClientRect();
-    if (rect.bottom <= 0 || rect.top >= innerHeight || rect.right <= 0 || rect.left >= innerWidth || !rect.width) return hide();
+    if (rect.bottom <= 0 || rect.top >= innerHeight || rect.right <= 0 || rect.left >= innerWidth || !rect.width) return hint.remove();
+    const layer = source.closest("dialog:modal, :popover-open") ?? document.body;
+    if (hint.parentElement !== layer) layer.append(hint);
     if (hint.textContent !== source.title) hint.textContent = source.title;
     const { width, height } = hint.getBoundingClientRect();
     const left = rect.left + (rect.width - width) / 2;
@@ -113,17 +119,23 @@ export function installIconHints() {
   const size = new ResizeObserver(show);
   document.addEventListener("focusin", event => {
     if (source) hide();
-    const button = event.target as HTMLElement;
-    if (!button.matches("button.icon:focus-visible, #connection:focus-visible, .actions .send:focus-visible, .actions .stop:focus-visible")) return;
-    source = button as HTMLButtonElement;
-    (button.closest("dialog:modal, :popover-open") ?? document.body).append(hint);
-    observer.observe(button, { attributeFilter: ["title", "disabled"] });
-    size.observe(button);
+    const control = event.target as HTMLElement;
+    if (!control.matches("button, summary") || !control.matches(":focus-visible")) return;
+    if (control.dataset.visualHint === undefined
+      && !control.matches(".icon, #connection, .actions .send, .actions .stop, .output-tools > summary")) return;
+    source = control;
+    observer.observe(control, { attributeFilter: ["title", "disabled", "hidden"] });
+    size.observe(control);
     show();
   });
   document.addEventListener("focusout", () => { if (source) hide(); });
+  document.addEventListener("pointermove", event => {
+    if (source && (event.target as Element).closest("[title]")) hide();
+  }, true);
   document.addEventListener("pointerdown", () => { if (source) hide(); }, true);
-  document.addEventListener("keydown", event => { if (source && event.key === "Escape") hide(); }, true);
+  document.addEventListener("keydown", event => {
+    if (source && (event.key === "Escape" || event.key === "Enter" || event.key === " ")) hide();
+  }, true);
   document.addEventListener("scroll", event => { if (source && (event.target as Node).contains(source)) show(); }, true);
   window.addEventListener("resize", () => { if (source) show(); });
   window.addEventListener("blur", hide);

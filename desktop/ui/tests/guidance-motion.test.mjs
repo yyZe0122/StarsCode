@@ -730,6 +730,8 @@ test("one live row spans the first word, tools, questions and cancellation witho
   env.paint();
   await settle();
   assert.equal(row.querySelector(".tool-count").textContent, "工具 1");
+  assert.equal(row.querySelector(".tool-count").querySelector("svg").getAttribute("aria-hidden"), "true");
+  assert.match(row.querySelector("summary").title, /调用 1 · 进度 1 · 结果 0/);
   driver("tool_end", { tool: "read", text: "error: unavailable" });
   assert.equal(label.textContent, "工具结果 · read");
   env.paint();
@@ -767,6 +769,7 @@ test("one live row spans the first word, tools, questions and cancellation witho
   assert.equal(body.querySelectorAll(".tool-failed").length, 1);
   await settle();
   assert.ok(row.querySelector(".tool-count").hidden && row.querySelector(".tool-failures").hidden);
+  assert.equal(row.querySelector("summary").title, "");
   assert.equal(env.calls.length, 0);
 });
 
@@ -1657,6 +1660,10 @@ test("inline subtasks use the public admission, current status and original call
   push("driver.event", { event: { type: "task_end", task_id, state: "completed", text: "private result" } }, 473);
   assert.equal(first.querySelector("time").textContent, "06:13");
   assert.equal(first.querySelector(".state").textContent, "Completed");
+  assert.equal(first.querySelector(".state").querySelector(".visual-label").textContent, "Completed");
+  assert.equal(first.querySelector(".state").querySelector("svg").getAttribute("aria-hidden"), "true");
+  assert.match(first.title, /Completed · 06:13/);
+  assert.equal(first.getAttribute("aria-label"), first.title);
   assert.doesNotMatch(body.textContent + first.title, /private|secret/);
   assert.equal(env.calls.length, 1);
   first.click();
@@ -1678,6 +1685,7 @@ test("inline subtasks use the public admission, current status and original call
   assert.equal(child().querySelector("strong").textContent, "Explore");
   assert.equal(child().querySelector(".task-snippet").textContent, "");
   assert.equal(child().querySelector(".state").textContent, "Failed before start");
+  assert.equal(child().querySelector(".state").querySelector(".visual-label"), null);
   assert.equal(child().querySelector("time").textContent, "00:01");
   assert.doesNotMatch(child().textContent, /Reviewer|provider|Codex/);
   first.click();

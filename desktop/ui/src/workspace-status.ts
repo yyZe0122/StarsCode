@@ -1,14 +1,15 @@
 import { list_external_editors, open_in_external_editor, open_workspace_folder, workspace_git_summary } from "./bridge";
-import { iconButton, iconReason } from "./star-icons";
+import { iconButton, iconReason, starIcon } from "./star-icons";
 import { locale, t } from "./i18n";
 import { openEdit } from "./edit-queue";
 import { bindContextMenu, controlItem, copyItem, copyPath } from "./context-menu";
 import type { createInspector } from "./inspector";
 import { projectName } from "./navigation";
-import { createSessionQuota, meter } from "./official-quotas";
+import { createSessionQuota } from "./official-quotas";
 import { cleanedWorktreeHint, type ThreadSession } from "./session";
 import { element } from "./turn";
 import type { BridgeError, GitStats } from "./types";
+import { meter, percent, usageToggle, visualHint } from "./usage-display";
 
 const reason = {
   conflicts: t("冲突", "conflicts"), binary: t("二进制文件", "binary files"), truncated: t("截断", "truncated"),
@@ -34,16 +35,15 @@ function gitRow(data: GitStats, path: string, repo: string, current: () => boole
   const label = element("span", "", "git-name");
   if (path) label.append(element("bdi", path), " · ");
   label.append(element("bdi", headName(data)));
-  label.title = label.textContent!;
-  row.append(label, element("span", "+" + data.additions.toLocaleString(locale), "git-add"),
-    element("span", "−" + data.deletions.toLocaleString(locale), "git-delete"));
-  const count = data.untracked_count.toLocaleString(locale);
-  row.append(element("span", count + t(" 未跟踪", " untracked"), "git-untracked"));
+  const changes = [element("span", "+" + data.additions.toLocaleString(locale), "git-add"),
+    element("span", "−" + data.deletions.toLocaleString(locale), "git-delete")];
+  if (data.untracked_count) changes.push(element("span", data.untracked_count.toLocaleString(locale) + t(" 未跟踪", " untracked"), "git-untracked"));
   if (data.incomplete) {
-    const warning = element("span", t("不完整", "Partial"), "git-incomplete");
-    warning.title = data.incomplete_reasons.map(r => reason[r]).join(", ");
-    row.append(warning);
+    changes.push(element("span", t("不完整 · ", "Partial · ") + data.incomplete_reasons.map(r => reason[r]).join(", "), "git-incomplete"));
   }
+  row.append(starIcon(data.head_state === "detached" ? "diff" : "branch"), label, ...changes);
+  visualHint(row, [t("查看项目改动", "View project changes"), label.textContent,
+    t("已跟踪文件净增删", "Net line changes in tracked files"), ...changes.map(item => item.textContent)].join(" · "));
   return row;
 }
 
@@ -66,20 +66,21 @@ async function editors(host: HTMLElement, session: ThreadSession, tree_id: strin
   const failure = t("无法核实本机编辑器路径，仍可直接打开。", "Could not verify the local editor path. You can still open it.");
   let saved = "", error = "";
   try { saved = localStorage.getItem(storage) ?? ""; } catch { error = failure; }
-  path.value = edit.read()?.raw.path ?? saved;
+  const draft = edit.read();
+  path.value = draft?.raw.path ?? saved;
   const options = tree_id ? await list_external_editors(current).catch(() => undefined) : [];
   if (!current()) return;
   for (const editor of options ?? []) select.append(new Option(editor.label, editor.id));
   select.append(new Option(t("自定义编辑器…", "Custom editor…"), "custom"),
     new Option(t("打开文件夹", "Open folder"), "folder"));
-  select.value = !tree_id ? "folder" : path.value || !options?.length ? "custom"
-    : options.find(item => item.id === "vscode")?.id ?? options[0].id;
+  select.value = !tree_id ? "folder" : draft || path.value ? "custom"
+    : options?.find(item => item.id === "vscode")?.id ?? options?.[0]?.id ?? "folder";
   host.classList.add("editor-menu");
   host.replaceChildren(select, open, path, status);
   function update() {
     path.hidden = select.value !== "custom";
     open.disabled = !tree_id && select.value !== "folder";
-    status.textContent = !path.hidden && (edit.read()?.reason || error) || (open.disabled ? t("同步会话后即可使用编辑器。", "Sync a conversation to open an editor.")
+    status.textContent = !path.hidden && edit.read()?.reason || error || (open.disabled ? t("同步会话后即可使用编辑器。", "Sync a conversation to open an editor.")
       : !options ? t("无法读取已安装的编辑器，可输入路径或打开文件夹。", "Could not detect editors. Enter a path or open the folder.") : "");
   }
   function executable(focus = true) {
@@ -138,16 +139,9 @@ async function editors(host: HTMLElement, session: ThreadSession, tree_id: strin
   };
 }
 
-function tokenCount(n: bigint) {
-  if (n < 10000n) return n.toLocaleString(locale);
-  const unit = n >= 1000000n ? 1000000n : 1000n;
-  const tenths = (10n * n + unit / 2n) / unit;
-  return (tenths / 10n).toString() + (tenths % 10n ? "." + tenths % 10n : "") + (unit === 1000n ? "k" : "m");
-}
-
-function currentContext(session: ThreadSession) {
+export function currentContext(session: ThreadSession) {
   const root = session.root;
-  if (!root || !session.caughtUp) return;
+  if (!root || !session.caughtUp || !session.bindingSeq || root.handoff_state === "pending" || root.handoff_state === "unconfirmed") return;
   const reading = root.snapshots?.get(root.tree_id)?.context_usage;
   if (!reading || reading.run_id !== root.run_id || reading.binding_seq !== session.bindingSeq || reading.estimated) return;
   const used = BigInt(reading.used_tokens);
@@ -156,19 +150,33 @@ function currentContext(session: ThreadSession) {
   return { used, windowSize, at: reading.at };
 }
 
-function contextBar(session: ThreadSession, host: HTMLElement) {
-  host.replaceChildren();
+function contextBar(session: ThreadSession, host: HTMLElement, note: HTMLElement) {
   const value = currentContext(session);
+  if (!value && host.contains(document.activeElement)) document.getElementById("all-quotas")!.focus({ preventScroll: true });
+  host.hidden = !value;
+  note.textContent = !value && session.root ? t("暂无上下文数据。", "No context data yet.") : "";
   if (!value) {
-    host.textContent = t("暂无上下文数据", "No context data yet");
+    host.replaceChildren();
     return;
   }
   const { used, windowSize, at } = value;
   const name = t("上下文已用", "Context used");
-  const label = element("div", "", "quota-label");
-  label.append(element("span", name), element("strong", tokenCount(used) + " / " + tokenCount(windowSize)));
-  label.title = used.toLocaleString(locale) + " / " + windowSize.toLocaleString(locale) + " · " + new Date(at).toLocaleString(locale);
-  host.append(label, meter(name, Math.min(100, Number(10000n * used / windowSize) / 100), true));
+  const exact = used.toLocaleString(locale) + " / " + windowSize.toLocaleString(locale) + t(" Token", " tokens");
+  const label = element("span", "", "quota-label");
+  const rate = percent(used, windowSize);
+  label.append(element("span", name), element("strong", rate));
+  const track = meter(name, Math.min(100, Number(used) / Number(windowSize) * 100), exact);
+  track.classList.add("context-meter");
+  let detail = host.querySelector("p");
+  if (!detail) {
+    detail = element("p", "", "usage-reading");
+    host.append(usageToggle(detail), detail);
+  }
+  const toggle = host.querySelector("button")!;
+  toggle.setAttribute("aria-label", name + " " + rate);
+  toggle.replaceChildren(starIcon("chevron"), label, track);
+  detail.textContent = name + " " + exact + "\n" + t("采样于 ", "Sampled ") + new Date(at).toLocaleString(locale);
+  visualHint(toggle, detail.textContent);
 }
 
 export function createWorkspaceStatus(session: ThreadSession, inspector: ReturnType<typeof createInspector>, quotas: () => void) {
@@ -186,21 +194,39 @@ export function createWorkspaceStatus(session: ThreadSession, inspector: ReturnT
   refresh.before(baseline);
   const tasks = document.getElementById("status-tasks")!;
   const context = document.getElementById("status-context")!;
+  const notes = element("details", "", "overview-notes");
+  const editorNote = element("p"), gitNote = element("p"), quotaNote = element("p"), contextNote = element("p");
+  notes.append(element("summary", t("状态说明", "Status details")), editorNote, gitNote, quotaNote, contextNote);
+  context.after(notes);
   const branch = element("span", "", "status-branch");
   const pending = element("span", "", "status-pending");
   const count = element("span", "", "status-count");
   const failure = element("strong", "", "status-failed");
   const remaining = element("span", "", "status-remaining");
-  const quota = createSessionQuota(session, remaining);
+  const quota = createSessionQuota(session, remaining, quotaNote);
   trigger.append(element("strong", t("概览 ›", "Overview ›")), branch, count, pending, failure, remaining);
   document.getElementById("all-quotas")!.onclick = quotas;
   const tree = element("button", "", "quiet");
   const failed = element("button", "", "quiet");
+  const waiting = element("button", "", "quiet status-pending");
   tree.setAttribute("aria-controls", "task-card");
   failed.setAttribute("aria-controls", "task-card");
+  waiting.setAttribute("aria-controls", "pending-view");
   tree.onclick = () => inspector.showTree(tree);
   failed.onclick = () => inspector.showFailure(failed);
-  tasks.append(tree, failed);
+  waiting.onclick = () => {
+    const panel = document.getElementById("pending-view")!;
+    if (panel.hidden) document.getElementById("inspect-pending")!.click();
+    else panel.focus({ preventScroll: true });
+  };
+  tasks.append(tree, failed, waiting);
+  const details = element("button", "", "quiet turn-review-link");
+  details.append(starIcon("usage"), t("模型、用量与规则", "Model, usage and rules"), starIcon("next"));
+  details.setAttribute("aria-label", t("本轮模型、用量与规则", "Turn model, usage and rules"));
+  visualHint(details, t("查看本轮生效模型、逐轮用量与规则来源", "Inspect the active model, turn usage and rule sources"));
+  details.setAttribute("aria-controls", "task-card");
+  details.onclick = () => { if (session.root) inspector.showTurn(details); };
+  tasks.after(details);
 
   let project = "";
   let cleaned = false;
@@ -217,16 +243,18 @@ export function createWorkspaceStatus(session: ThreadSession, inspector: ReturnT
       .map(node => [node.task_id, node.state]));
     const states = [...children.values()];
     const running = states.filter(s => s === "running").length;
-    const waiting = states.filter(s => s === "waiting" || s === "admitted" || s === "queued").length;
+    const queued = states.filter(s => s === "waiting" || s === "admitted" || s === "queued").length;
     const errors = states.filter(s => s === "failed").length;
     const prefix = session.caughtUp ? "" : t("上次 · ", "Last · ");
-    count.textContent = root ? prefix + t("子任务 ", "Subtasks ") + children.size : "";
+    count.textContent = children.size ? prefix + t("子任务 ", "Subtasks ") + children.size : "";
     failure.textContent = errors ? t("失败 ", "Failed ") + errors : "";
-    tree.disabled = !root;
-    tree.textContent = root ? count.textContent + t(` · 运行中 ${running} · 等待 ${waiting} ›`, ` · Running ${running} · Waiting ${waiting} ›`)
-      : t("暂无本轮任务", "No current tasks");
-    failed.textContent = t("失败 ", "Failed ") + errors;
-    failed.disabled = !errors;
+    details.hidden = tasks.hidden = !root;
+    tree.textContent = [count.textContent || prefix + t("任务树", "Task tree"),
+      running && t(`运行中 ${running}`, `Running ${running}`), queued && t(`等待 ${queued}`, `Waiting ${queued}`)]
+      .filter(Boolean).join(" · ") + " ›";
+    if (!errors && document.activeElement === failed) tree.focus({ preventScroll: true });
+    failed.textContent = failure.textContent;
+    failed.hidden = !errors;
     failed.classList.toggle("status-failed", !!errors);
   }
 
@@ -237,6 +265,8 @@ export function createWorkspaceStatus(session: ThreadSession, inspector: ReturnT
     const supported = !session.worktreeCleaned && session.allows("workspace_git_summary");
     refresh.disabled = !supported;
     refresh.ariaDisabled = "false";
+    gitNote.textContent = "";
+    summary.classList.remove("status-failed");
     branch.replaceChildren();
     if (session.worktreeCleaned) {
       iconReason(refresh, cleanedWorktreeHint);
@@ -245,8 +275,9 @@ export function createWorkspaceStatus(session: ThreadSession, inspector: ReturnT
       return;
     }
     if (!workspace || connection.status !== "connected" || !supported) {
-      summary.textContent = t("当前连接不提供 Git 摘要。", "Git summary unavailable on this connection.");
-      iconReason(refresh, summary.textContent);
+      summary.textContent = "";
+      gitNote.textContent = t("当前连接不提供 Git 摘要。", "Git summary unavailable on this connection.");
+      iconReason(refresh, gitNote.textContent);
       return;
     }
     refresh.ariaDisabled = "true";
@@ -270,7 +301,9 @@ export function createWorkspaceStatus(session: ThreadSession, inspector: ReturnT
       if (data.incomplete) branch.append(t(" 部分", " Partial"));
     } catch (error) {
       if (!current()) return;
-      summary.textContent = (error as BridgeError)?.code === "not_git_root"
+      const missing = (error as BridgeError)?.code === "not_git_root";
+      summary.classList.toggle("status-failed", !missing);
+      summary.textContent = missing
         ? t("当前目录不是 Git 工作树根目录。", "This folder isn’t a Git worktree root.")
         : t("无法读取 Git 摘要，请检查本机 Git 和仓库状态。", "Couldn’t read Git status. Check Git and the repository.");
     } finally {
@@ -361,7 +394,8 @@ export function createWorkspaceStatus(session: ThreadSession, inspector: ReturnT
     shortcut.hidden = !local || session.connection.status !== "connected";
     if (changed || !root || !session.caughtUp || !local) {
       ownsEditor = undefined;
-      external.textContent = cleaned ? "" : !local ? t("仅支持本机目录。", "Local folders only.")
+      external.replaceChildren();
+      editorNote.textContent = cleaned ? "" : !local ? t("编辑器仅支持本机目录。", "Editors require a local folder.")
         : t("同步会话后可用编辑器打开。", "Sync a conversation to open in an editor.");
     }
     if (local && root && session.caughtUp && !ownsEditor?.()) {
@@ -369,13 +403,17 @@ export function createWorkspaceStatus(session: ThreadSession, inspector: ReturnT
       const valid = (): boolean => ownsEditor === valid && session.caughtUp && session.root?.tree_id === tree_id
         && workspace === session.workspace;
       ownsEditor = valid;
+      editorNote.textContent = "";
       void editors(external, session, tree_id, workspace, valid);
     }
     if (changed || root?.tree_state !== previous?.tree_state || synced !== session.caughtUp) updateTasks();
     const items = session.caughtUp ? root!.pending.length : 0;
     pending.textContent = items ? t("待处理 ", "Pending ") + items : "";
-    if (changed || root?.snapshots !== previous?.snapshots || root?.run_id !== previous?.run_id
-      || synced !== session.caughtUp || binding !== session.bindingSeq) contextBar(session, context);
+    if (!items && document.activeElement === waiting) tree.focus({ preventScroll: true });
+    waiting.hidden = !items;
+    waiting.textContent = pending.textContent;
+    if (changed || root?.snapshots !== previous?.snapshots || root?.run_id !== previous?.run_id || root?.handoff_state !== previous?.handoff_state
+      || synced !== session.caughtUp || binding !== session.bindingSeq) contextBar(session, context, contextNote);
     quota.update();
     previous = root;
     synced = session.caughtUp;

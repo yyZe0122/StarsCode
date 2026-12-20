@@ -18,11 +18,12 @@ const states: Record<string, string> = {
   cancelled: t("已取消", "Cancelled"),
 };
 
-export function showState(element: HTMLElement, state: string, failedBeforeStart = false) {
+export function showState(target: HTMLElement, state: string, failedBeforeStart = false, compact = false) {
   const label = failedBeforeStart ? t("启动前失败", "Failed before start") : states[state] ?? state;
-  if (element.dataset.state === state && element.textContent === label) return;
-  element.dataset.state = state;
-  element.textContent = label;
+  if (target.dataset.state === state && target.textContent === label) return;
+  target.dataset.state = state;
+  if (compact && state === "completed") target.replaceChildren(element("span", label, "visual-label"));
+  else target.textContent = label;
 }
 
 const tasks = document.querySelector("#tasks")!;
@@ -82,7 +83,7 @@ function addTask(node: TreeNode) {
   row.className = "task";
   const name = node.parent_task_id ? t("子任务 ", "Subtask ") + branches.size : t("根任务", "Root task");
   label.append(starIcon("agent"), element("strong", name), agent);
-  label.title = t("查看完整任务 ID", "Show full task ID");
+  label.dataset.visualHint = "";
   id.textContent = node.task_id;
   id.tabIndex = 0;
   identity.append(label, id);
@@ -132,7 +133,7 @@ function addTask(node: TreeNode) {
   snapshots.append(element("summary", t("程序动态", "Agent updates")), element("div"));
   row.append(toggle, identity, state, actions, snapshots);
   item.append(row, children);
-  return { item, row, children, state, history, agent, snapshots };
+  return { item, row, children, state, label, history, agent, snapshots };
 }
 
 export function renderTree(root: ProjectedRoot | null, previous: ProjectedRoot | null,
@@ -143,6 +144,9 @@ export function renderTree(root: ProjectedRoot | null, previous: ProjectedRoot |
     tasks.replaceChildren();
     if (!root) {
       summary.hidden = true;
+      summary.title = "";
+      summary.removeAttribute("aria-label");
+      taskTotal.textContent = taskCount.textContent = taskActive.textContent = taskFailed.textContent = "";
       return;
     }
   }
@@ -154,6 +158,7 @@ export function renderTree(root: ProjectedRoot | null, previous: ProjectedRoot |
   let active = 0;
   let failed = 0;
   let beforeStart = 0;
+  let completed = 0;
   // A resumed node replaces its prior call in the current tree. Count each
   // child once, and leave the earlier calls in the read-only history.
   for (const node of root.tree_state) {
@@ -165,14 +170,17 @@ export function renderTree(root: ProjectedRoot | null, previous: ProjectedRoot |
       parent.append(branch.item);
     }
     const early = node.state === "failed" && root.failedBeforeStart?.has(node.task_id) === true;
-    showState(branch.state, node.state, early);
     const child = !!node.parent_task_id;
+    showState(branch.state, node.state, early, child);
+    branch.label.title = [branch.state.textContent, t("查看完整任务 ID", "Show full task ID")].join(" · ");
+    branch.state.title = branch.state.textContent!;
     const driver = root.taskDrivers?.get(node.task_id);
     showAgent(branch.agent, !child ? currentAgent : driver ? driverAgent(driver) : undefined);
     if (child) {
       branch.history.dataset.admission = admissions?.get(node.task_id) ?? "";
       if (["admitted", "queued", "running", "waiting"].includes(node.state)) active++;
       if (node.state === "failed") failed++;
+      if (node.state === "completed") completed++;
       if (early) beforeStart++;
     }
     const action = !child ? t("历轮记录", "Turn history") : admissions?.has(node.task_id)
@@ -196,14 +204,19 @@ export function renderTree(root: ProjectedRoot | null, previous: ProjectedRoot |
   }
 
   const total = branches.size - 1;
-  if (!total && document.activeElement === summary) document.getElementById("inspect")!.focus({ preventScroll: true });
+  if (!total && document.activeElement === summary) document.getElementById("output-scroll")!.focus({ preventScroll: true });
   summary.hidden = !total;
-  taskCount.textContent = t(`本轮子任务 ${total}`, total === 1 ? "1 subtask this turn" : `${total} subtasks this turn`);
-  taskActive.textContent = t(`活动 ${active}`, `${active} active`);
-  const failure = failed && beforeStart === failed ? t(`启动前失败 ${failed}`, `${failed} failed before start`)
+  summary.dataset.visualHint = "";
+  summary.classList.toggle("all-completed", !!total && completed === total);
+  const count = t(`本轮子任务 ${total}`, total === 1 ? "1 subtask this turn" : `${total} subtasks this turn`);
+  taskCount.replaceChildren(element("span", t("子任务 ", "Subtasks "), "task-unit"), String(total));
+  taskActive.textContent = active ? t(`活动 ${active}`, `${active} active`) : "";
+  const failure = !failed ? "" : beforeStart === failed ? t(`启动前失败 ${failed}`, `${failed} failed before start`)
     : t(`失败 ${failed}`, `${failed} failed`);
   if (taskFailed.textContent !== failure) taskFailed.textContent = failure;
-  summary.title = [taskCount.textContent, taskActive.textContent, failure].join(" · ");
+  const open = failed ? t("定位首个失败子任务", "Go to first failed subtask") : t("打开任务树", "Open task tree");
+  summary.title = total ? [open, count, taskActive.textContent, failure].filter(Boolean).join(" · ") : "";
+  summary.setAttribute("aria-label", summary.title);
   summary.classList.toggle("has-failures", !!failed);
-  taskTotal.textContent = total ? " · " + (failed ? failure : taskCount.textContent) : "";
+  taskTotal.textContent = total ? " · " + (failed ? failure : count) : "";
 }
