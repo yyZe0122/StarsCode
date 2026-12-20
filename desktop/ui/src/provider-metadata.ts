@@ -1,4 +1,5 @@
 import { t } from "./i18n";
+import { draftFields } from "./settings-draft";
 import { element } from "./turn";
 import type { OfficialDriver, ProviderMetadata } from "./types";
 
@@ -33,6 +34,7 @@ export function providerMetadata(saved: ProviderMetadata & { id?: string; driver
     t("读取官方配额与用量", "Read official quotas and usage"), saved.usage_access ?? true);
   if (usage) usage.title = t("打开配额或会话状态时，允许本机官方程序查询。", "Allow the official program to query usage when you open quotas or session status.");
 
+  draftFields({ display_name: name, enabled, ...(usage && { usage_access: usage }) });
   function read(): ProviderMetadata {
     const patch: ProviderMetadata = {};
     if (name.value.trim() !== name.defaultValue) patch.display_name = name.value.trim();

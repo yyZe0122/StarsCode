@@ -20,7 +20,6 @@
 #providers-tools button { color: var(--muted); }
 #providers-tools button:hover { color: var(--accent); }
 #provider-check-all { font-size: 0.75rem; font-variant-numeric: tabular-nums; }
-#provider-check-all > span:first-child { font-size: 1rem; }
 #settings-body button.mini-action, button.provider-upgrade {
   width: 28px;
   height: 28px;
@@ -32,8 +31,8 @@
 #settings-body button.mini-action.quiet { color: var(--muted); }
 #settings-body button.mini-action.quiet:hover { color: var(--accent); }
 @media (prefers-reduced-motion: no-preference) {
-  #provider-check-all[aria-busy=true] > span:first-child,
-  #provider-management .mini-action[aria-busy=true] { animation: checking 1.2s linear infinite; }
+  #provider-check-all[aria-busy=true] > svg,
+  #provider-management .mini-action[aria-busy=true] > svg { animation: checking 1.2s linear infinite; }
   @keyframes checking { to { transform: rotate(360deg); } }
 }
 #settings-body #settings-directory {

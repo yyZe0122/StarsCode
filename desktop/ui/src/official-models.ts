@@ -1,5 +1,6 @@
 import { agentCapabilities } from "./agent-capabilities";
 import { commandModels } from "./acp-models";
+import { offlineEffort } from "./effort";
 import { t } from "./i18n";
 import { invalid, officialModelError, officialPermissions } from "./first-setup";
 import { localModels, productFor } from "./model-presets";
@@ -71,13 +72,13 @@ export function createOfficialModels(provider: ProviderView, view: ConfigView,
     canReuseEffort = canDiscover(connection());
     info.models(live.result());
     const available = new Map(models.map(model => [model.id, model]));
-    const ids = new Set([...saved, ...bound.keys(), ...checked, ...available.keys(), ...local]);
+    const ids = new Set([...available.keys(), ...saved, ...bound.keys(), ...checked, ...local]);
     const report = live.result();
     const reported = report?.state === "ok" || report?.state === "empty";
     entries.clear();
     list.replace(officialRows({
       driver: provider.driver!, models: Array.from(ids, id => available.get(id) ?? {
-        id, efforts: !reported && canReuseEffort ? supported.get(id) ?? [] : [],
+        id, efforts: !reported && canReuseEffort ? supported.get(id)?.filter(level => offlineEffort(provider.driver!, level)) ?? [] : [],
       }), efforts,
       row(model) {
         const { id } = model;
@@ -99,7 +100,7 @@ export function createOfficialModels(provider: ProviderView, view: ConfigView,
         const source = kind === "reported" ? t("官方发现", "Reported") : kind === "saved" ? t("已保存", "Saved")
           : kind === "offline" ? t("离线建议", "Offline") : t("草稿", "Draft");
         const makeMain = !main && (added || assigned) && provider.enabled !== false ? ui?.makeMain(id) : undefined;
-        return catalogRow(model, toggle, source, role, kind, makeMain);
+        return catalogRow(model, toggle, source, role, kind, prefix + id, makeMain);
       },
       change(id, value) {
         if (value) {
@@ -112,13 +113,12 @@ export function createOfficialModels(provider: ProviderView, view: ConfigView,
   }
 
   function operations(): ConfigOperation[] | undefined {
-    const next: string[] = [];
+    // Report order is for display. A refresh never reorders the saved IDs.
+    const next = saved.filter(id => entries.get(id)!.checked);
     for (const [id, toggle] of entries) {
-      if (!toggle.checked) continue;
-      if (!saved.includes(id)) {
-        const error = officialModelError(provider.driver!, id);
-        if (error) return invalid(toggle, error);
-      }
+      if (!toggle.checked || saved.includes(id)) continue;
+      const error = officialModelError(provider.driver!, id);
+      if (error) return invalid(toggle, error);
       next.push(id);
     }
     if (custom.value) {
@@ -132,14 +132,19 @@ export function createOfficialModels(provider: ProviderView, view: ConfigView,
     const patch: OfficialProviderFields | undefined = runtime ? runtime.read() : permissions!.read();
     if (!patch) return;
     if (next.length !== saved.length || next.some((id, i) => id !== saved[i])) patch.model_ids = next;
+    const report = live.result();
+    const sameSource = !patch.driver && !patch.executable && !patch.auth_mode;
+    const current = sameSource && report?.provider_id === provider.id && report.expected_revision === view.saved_revision
+      && report.product === provider.driver ? report : undefined;
     const preferences = new Map([...efforts].filter(([id]) => next.includes(id)));
     if (preferences.size !== original.size || [...preferences].some(([id, value]) => original.get(id) !== value)) {
       if (!canDiscover(connection())) return form.inform(t("本次连接无法保存推理强度，请重新连接后再保存。",
         "This connection can’t save reasoning effort. Reconnect before saving."));
-      const report = live.result();
       for (const [id, value] of preferences) {
-        if (value !== original.get(id) && (report?.state === "ok" || report?.state === "empty")
-          && !report.models.some(model => model.id === id && model.efforts?.includes(value))) {
+        if (value === original.get(id)) continue;
+        const offline = sameSource && offlineEffort(provider.driver!, value) && supported.get(id)?.includes(value);
+        if (!(current?.state === "ok" || current?.state === "empty"
+          ? current.models.some(model => model.id === id && model.efforts?.includes(value)) : offline)) {
           return form.inform(id + t(" 未列出这个档位，请重新选择推理强度或沿用官方设置。",
             " didn’t list this reasoning level. Choose another level or use the program default."));
         }
@@ -149,7 +154,8 @@ export function createOfficialModels(provider: ProviderView, view: ConfigView,
     // A permissions-only edit must not replace saved levels with a discovery result.
     Object.assign(patch, metadata.read());
     if (patch.model_ids || patch.model_efforts) {
-      const levels = discoveredEfforts(connection(), live.result(), next, Object.fromEntries(supported));
+      const edited = next.filter(id => !saved.includes(id) || preferences.get(id) !== original.get(id));
+      const levels = discoveredEfforts(connection(), current, next, Object.fromEntries(supported), edited);
       if (levels) patch.supported_efforts = levels;
     }
     if (!Object.keys(patch).length) return form.inform();
@@ -159,7 +165,10 @@ export function createOfficialModels(provider: ProviderView, view: ConfigView,
     metadata.stage();
     permissions?.stage();
     const op = ops[0];
-    if (op.op === "put_provider") runtime?.stage(op.fields as OfficialProviderFields);
+    if (op.op === "put_provider") {
+      runtime?.stage(op.fields as OfficialProviderFields);
+      if (op.fields.driver || op.fields.executable || op.fields.auth_mode) supported.clear();
+    }
     models.stage(ops);
   }
   let lastAccount: OfficialAccountReport | undefined;

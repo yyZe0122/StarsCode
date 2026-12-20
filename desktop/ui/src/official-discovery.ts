@@ -1,7 +1,9 @@
 import { t, locale } from "./i18n";
 import { failureOf, failureSlot, programRepair } from "./failure";
 import { official_models_discover } from "./bridge";
-import { canDiscover, discoverSaved, localProduct, officialSlot } from "./discovery-cache";
+import { reselectProgram } from "./cli-verification";
+import { canDiscover, discoveryState, localProduct, officialSlot } from "./discovery-cache";
+import { watchInspection } from "./foreground-inspections";
 import { officialPrograms } from "./model-presets";
 import { checking, failed, offline, rejected, unsupported, verificationCause, verificationFailure, type ProviderConsole } from "./provider-console";
 import { inspectionProblem } from "./provider-inspection";
@@ -16,12 +18,14 @@ export { canDiscover, localProduct, officialSlot };
 // A successful report replaces evidence only for the IDs being saved.
 // On failure or offline edits Core keeps the surviving keys of the original.
 export function discoveredEfforts(ack: Negotiated | undefined, report: OfficialModelsDiscoverReport | undefined,
-  ids: string[], saved: Record<string, string[]> = {}) {
+  ids: string[], saved: Record<string, string[]> = {}, edited = ids) {
   if (!canDiscover(ack) || !ack?.capabilities.includes("core") || !report
-      || report.product === "antigravity" || (report.state !== "ok" && report.state !== "empty")) return;
-  const next = new Map<string, string[]>();
+      || report.product === "antigravity" || report.state !== "ok" || !edited.length) return;
+  const next = new Map(Object.entries(saved).filter(([id]) => ids.includes(id)));
   for (const model of report.models) {
-    if (ids.includes(model.id) && model.efforts?.length) next.set(model.id, model.efforts);
+    if (!edited.includes(model.id) || !ids.includes(model.id)) continue;
+    if (model.efforts?.length) next.set(model.id, model.efforts);
+    else next.delete(model.id);
   }
   if (next.size === Object.keys(saved).length && Object.entries(saved).every(([id, levels]) => {
     const values = next.get(id);
@@ -35,9 +39,9 @@ function version(program: OfficialProgram) {
     path: "PATH", desktop: t("桌面版", "Desktop"), npm: "npm", standalone: t("独立安装", "Standalone"), configured: t("已保存路径", "Saved path"),
   }[program.source];
   const status = {
-    verified: t("已校验", "Verified"), gui_only: t("仅图形界面", "GUI only"), unverified: t("未通过校验", "Unverified"), unsafe: t("位置不安全", "Unsafe location"),
+    verified: t("已校验", "Verified"), gui_only: t("仅图形界面", "GUI only"), unverified: t("未通过校验", "Unverified"), unsafe: t("文件或路径被拒绝", "File or path rejected"),
   }[program.state];
-  return [source, program.app_version, program.version && "CLI " + program.version, status].filter(Boolean).join(" · ");
+  return [source, program.app_version && t("应用 ", "App ") + program.app_version, program.version && "CLI " + program.version, status].filter(Boolean).join(" · ");
 }
 
 export function officialSummary(report: OfficialModelsDiscoverReport, showVersion = true) {
@@ -46,9 +50,9 @@ export function officialSummary(report: OfficialModelsDiscoverReport, showVersio
     ok: locale === "zh-CN"
       ? `程序返回 ${report.models.length.toLocaleString(locale)} 项，可能含缓存，不保证账号权限`
       : `Results returned · ${report.models.length.toLocaleString(locale)} (may include cached results, access not guaranteed)`,
-    missing: t("未找到所选 CLI，请核对安装", "Selected CLI not found. Check the installation"),
-    unverified: t("所选程序未通过校验，请核对版本",
-      "The selected program failed verification. Check the version"),
+    missing: t("未找到所选 CLI，请检查安装并重选已校验的原生 CLI", "Selected CLI not found. Check the installation and choose a verified native CLI"),
+    unverified: t("所选程序未通过校验，请重选已校验的原生 CLI",
+      "The selected program failed verification. Choose a verified native CLI"),
     signed_out: t("请先在官方程序登录", "Sign in to the official program first"),
     blocked: t("程序或本机设置未通过检查", "The program or local settings failed validation"),
     empty: t("程序未返回模型", "The program returned no models"),
@@ -86,6 +90,8 @@ export function officialDiscovery({ connection, product, saved, program, models,
   root.append(label, line, problem.host);
   root.hidden = label.hidden = browse.hidden = true;
   let pending: AbortController | undefined;
+  let inspection: ReturnType<typeof watchInspection> | undefined;
+  let checkingSaved = false;
   let report: OfficialModelsDiscoverReport | undefined;
   let selected: string | undefined;
   let programs: OfficialProgram[] = [];
@@ -94,7 +100,22 @@ export function officialDiscovery({ connection, product, saved, program, models,
     const driver = product();
     return !pending && !!driver && program?.value === officialPrograms[driver];
   };
+  let paused = false;
+  function pause() {
+    paused = true;
+    inspection?.dispose();
+    inspection = undefined;
+    if (checkingSaved) {
+      retry.textContent = t("获取模型", "Fetch models");
+      browse.disabled = false;
+      ui?.status("models", offline);
+      status.textContent = "";
+    }
+    checkingSaved = false;
+  }
   function clear(switched = false) {
+    pause();
+    paused = false;
     pending?.abort();
     pending = undefined;
     const hadReport = !!report;
@@ -156,13 +177,32 @@ export function officialDiscovery({ connection, product, saved, program, models,
     } else problem.show(result.failure);
     status.classList.toggle("warning", !browsing && result.state !== "ok");
     status.textContent = browsing ? programs.some(item => item.state === "verified")
-      ? t("请选择要保存的版本，原路径尚未更改。",
-        "Select a version to save. The original path hasn’t changed.") : t("未找到已校验的 CLI，原路径尚未更改。",
+      ? t("请在「安装版本」中选择已校验的 CLI，原路径尚未更改。",
+        "Choose a verified CLI under Installed version. The original path hasn’t changed.") : t("未找到已校验的 CLI，原路径尚未更改。",
         "No verified CLI found. The original path hasn’t changed.")
       : blocked ? ui ? "" : (verificationCause(result.failure, result.state)
         ?? officialSummary(result, !selected) + t("。可离线填写。", ". You can enter a model offline."))
       : officialSummary(result, !selected) + (result.state === "ok" ? t("。", ".") : t("。可离线填写。", ". You can enter a model offline."));
+    if (!browsing && (blocked || result.state === "missing" || result.failure?.code === "executable_unsafe")) {
+      if (!label.hidden && programs.some(item => item.state === "verified")) {
+        status.textContent += t(" 可在「安装版本」中重选已校验的 CLI，程序不会自动切换。",
+          " Choose a verified CLI under Installed version. The program won’t switch automatically.");
+      } else if (result.failure?.code === "executable_unsafe" || ui && result.failure?.code === "verification_unknown") {
+        status.textContent += " " + reselectProgram;
+      }
+    }
     if (!browsing) models?.(result.models, false);
+  }
+
+  function showError(error: unknown, browsing: boolean) {
+    status.classList.add("warning");
+    status.textContent = inspectionProblem(error) + t("。可离线填写。", ". You can enter a model offline.");
+    const failure = failureOf(error);
+    if (ui && !browsing) {
+      const blocked = verificationFailure(failure);
+      ui.status("models", blocked ? rejected : failed, blocked ? "warn" : "error");
+      ui.issue("discovery", failure ?? inspectionProblem(error), blocked);
+    } else problem.show(failure);
   }
 
   async function fetchModels(force = false, browsing = false) {
@@ -172,14 +212,14 @@ export function officialDiscovery({ connection, product, saved, program, models,
     if (attempted && attempted !== ack) stop();
     root.hidden = false;
     const available = canDiscover(ack);
-    if (pending && available) return;
+    if ((pending || checkingSaved) && available) return;
     const original = saved && saved.provider.driver === driver && localProduct(driver, saved.provider.auth_mode)
       && (!program || program.value === saved.provider.executable);
     const manual = !selected && !original && program && program.value !== officialPrograms[driver];
     retry.hidden = !available || !!manual;
     browse.hidden = !available || !program || !saved || !manual && (!original || program.value === officialPrograms[driver]);
     if (!available) {
-      if (pending || report || programs.length) stop();
+      if (pending || inspection || report || programs.length) stop();
       root.hidden = false;
       ui?.status("models", unsupported);
       status.textContent = t("本次连接不支持查询官方模型或保存强度，可离线填写模型名。",
@@ -187,20 +227,52 @@ export function officialDiscovery({ connection, product, saved, program, models,
       return;
     }
     if (manual && !browsing) {
-      if (label.hidden) status.textContent = t("手填路径请保存后查询。", "Save the custom path before querying.");
+      if (label.hidden) status.textContent = t("自定义路径生效后可查询模型。", "Models can be queried once the custom path takes effect.");
       return;
     }
-    if (!force && attempted === ack) return;
-    // A changed saved declaration must be confirmed before a new lookup.
-    if (!force && saved && !original && !selected) return;
+    if (!force && attempted === ack && !paused) return;
+    // Drafts and installation previews require an explicit request.
+    if (!force && (!original || selected)) return;
     attempted = ack;
     clear();
     const path = program?.value;
+    const sameTarget = () => connection() === ack && canDiscover(ack) && product() === driver
+      && program?.value === path && root.isConnected && !root.hidden;
+    if (original && saved && !browsing && !selected) {
+      inspection = watchInspection({ ack, driver, id: saved.provider.id, revision: saved.revision, current: sameTarget }, "models", state => {
+        checkingSaved = state.status === "pending";
+        browse.disabled = checkingSaved;
+        retry.textContent = checkingSaved ? t("取消查询", "Cancel query") : t("重新获取", "Fetch again");
+        ui?.issue("discovery");
+        status.classList.remove("warning");
+        status.textContent = "";
+        problem.show();
+        if (state.status === "ready" && "models" in state.report) return show(state.report, false);
+        if (report) {
+          report = undefined;
+          models?.([], false);
+        }
+        programs = [];
+        choices.replaceChildren();
+        label.hidden = true;
+        if (state.status === "failed") return showError(state.error, false);
+        ui?.status("models", checkingSaved ? checking : offline, checkingSaved ? "running" : "muted");
+        if (checkingSaved) status.textContent = t("正在获取模型…", "Fetching models…");
+      });
+      return inspection.refresh(force);
+    }
     const controller = new AbortController();
     pending = controller;
+    // A dirty editor deliberately skips updates on visibility changes.
+    // The manual preview still owns its ticket until it settles or is hidden.
+    const hide = () => {
+      if (!document.hidden || pending !== controller) return;
+      clear();
+      retry.hidden = !!manual;
+    };
+    document.addEventListener("visibilitychange", hide, { signal: controller.signal });
     if (!browsing) ui?.status("models", checking, "running");
-    const current = () => pending === controller && !controller.signal.aborted && connection() === ack && canDiscover(ack)
-      && product() === driver && program?.value === path && root.isConnected && !root.hidden && !document.hidden;
+    const current = () => pending === controller && !controller.signal.aborted && sameTarget() && !document.hidden;
     const installation_id = browsing ? undefined : selected;
     retry.hidden = false;
     retry.textContent = t("取消查询", "Cancel query");
@@ -210,25 +282,13 @@ export function officialDiscovery({ connection, product, saved, program, models,
       "Querying the local program. This may use the network. No chat messages will be sent…");
     let result: OfficialModelsDiscoverReport | undefined;
     try {
-      if (original && saved && !browsing && !installation_id) {
-        const target = { ack, provider: saved.provider, saved_revision: saved.revision, signal: controller.signal, current };
-        const found = await discoverSaved(target, force);
-        if (!("models" in found) || found.product !== driver) throw { code: "protocol_error" };
-        result = found;
-      } else {
-        result = await officialSlot(driver, () => official_models_discover({ ack, current, signal: controller.signal,
-          params: { product: driver, timeout_ms: 10000, ...(installation_id && { installation_id }) } }), saved?.provider.id);
-      }
+      result = await officialSlot(driver, () => official_models_discover({ ack, current, signal: controller.signal,
+        params: { product: driver, timeout_ms: 10000, ...(installation_id && { installation_id }) } }), saved?.provider.id);
     } catch (error) {
       if (!current()) return;
-      status.classList.add("warning");
-      status.textContent = inspectionProblem(error) + t("。可离线填写。", ". You can enter a model offline.");
-      const failure = failureOf(error);
-      if (ui && !browsing) {
-        const blocked = verificationFailure(failure);
-        ui.status("models", blocked ? rejected : failed, blocked ? "warn" : "error");
-        ui.issue("discovery", failure ?? inspectionProblem(error), blocked);
-      } else problem.show(failure);
+      showError(error, browsing);
+    } finally {
+      document.removeEventListener("visibilitychange", hide);
     }
     if (!current()) return;
     pending = undefined;
@@ -254,9 +314,17 @@ export function officialDiscovery({ connection, product, saved, program, models,
   };
   retry.onclick = event => {
     if (!event.isTrusted || event.detail > 1) return;
-    if (!pending) return void fetchModels(true);
+    if (!pending && !checkingSaved) return void fetchModels(true);
     clear();
     status.textContent = t("已取消，仍可离线填写。", "Canceled. You can still enter a model offline.");
   };
-  return { root, update: (force = false) => fetchModels(force), stop, reset, isDefault, result: () => report };
+  function result() {
+    if (!report || !attempted || attempted !== connection() || report.product !== product() || !canDiscover(attempted)) return;
+    if (saved && report.provider_id) {
+      const cached = discoveryState({ ack: attempted, provider: saved.provider, saved_revision: saved.revision });
+      if (cached.status !== "ready" || cached.report !== report) return;
+    }
+    return report;
+  }
+  return { root, update: (force = false) => fetchModels(force), stop, pause, reset, isDefault, result };
 }

@@ -4,9 +4,13 @@ import { createModelPrompts } from "./model-prompts";
 import { createAppearance } from "./appearance";
 import { permissionNames } from "./profile-presets";
 import { createSettingsSaves } from "./settings-autosave";
+import { editConnection, retainedEdits } from "./edit-queue";
+import { completedConflict, editReceipt, readConfigReceipt } from "./edit-receipt";
+import { bindContextMenu, controlItem, copyItem } from "./context-menu";
+import { supportsMethod } from "./protocol-helpers";
 import { createSettings } from "./settings";
 import { modelActions, modelClose } from "./choice";
-import { registerModelCreator } from "./model-choice";
+import { registerModelCreator, registerModelPromptEditor } from "./model-choice";
 import { element, permissionSummary } from "./turn";
 import { createAbout } from "./about";
 import { createMCPSettings } from "./mcp-settings";
@@ -34,10 +38,12 @@ export function createControlCenter(session: ThreadSession, composer: ReturnType
   const saves = createSettingsSaves();
   const bindings = byId<HTMLButtonElement>("settings-edit-bindings");
   const prompts = createModelPrompts(saves);
-  byId("prompts-page").append(prompts.element);
+  const promptButton = byId<HTMLButtonElement>("settings-prompts");
+  const promptPage = byId("prompts-page");
+  promptPage.append(prompts.element);
   const appearance = createAppearance(byId("appearance-page"), error => {
     if (panel.open && active?.id === "settings-appearance" && !saves.blocked()) saves.status(error);
-  });
+  }, session.notifications?.settings);
   const links = composer.modelLinks;
   const models = createSettings(links, composer.refreshModels, () => show(manage),
     (text, assigned) => select(assigned ? bindings : manage, text), () => session.workspace, saves);
@@ -56,6 +62,55 @@ export function createControlCenter(session: ThreadSession, composer: ReturnType
     active = button;
     active.setAttribute("aria-current", "page");
     title.textContent = heading;
+  }
+
+  function drafts() {
+    const root = byId("settings-drafts-page");
+    root.replaceChildren();
+    const entries = retainedEdits();
+    if (!entries.length) root.append(element("p", t("没有未生效的草稿。", "No unapplied drafts.")));
+    for (const item of entries) {
+      const row = element("section", "", "settings-retained");
+      const owner = session.connection;
+      const actions = [copyItem(t("复制保留原因", "Copy reason"), item.reason)];
+      if (item.ticket) actions.push(copyItem(t("复制请求编号", "Copy request ID"), item.ticket));
+      const remove = element("button", t("放弃此稿", "Discard this draft"), "danger-outline");
+      remove.disabled = item.locked;
+      const discard = (event: MouseEvent | KeyboardEvent) => {
+        if (!event.isTrusted || event.detail > 1) return;
+        item.discard();
+        drafts();
+      };
+      remove.onclick = discard;
+      if (!item.locked) actions.push({ ...controlItem(remove, undefined, discard), separator: true, danger: true });
+      row.append(element("strong", item.location), element("p", item.reason), remove);
+      const verify = item.verify;
+      if (verify) {
+        const check = element("button", t("核实原回执", "Check original receipt"));
+        check.disabled = owner.status !== "connected" || !supportsMethod(owner.negotiated, "config_get");
+        const confirm = (event: MouseEvent | KeyboardEvent) => {
+          if (!event.isTrusted || event.detail > 1 || owner !== session.connection) return;
+          check.disabled = true;
+          verify(async (ctx, ticket, target) => {
+            const reply = await editReceipt(ticket);
+            const current = reply?.config && await readConfigReceipt(reply.config, target);
+            if (owner !== session.connection) return;
+            if (reply?.error) ctx.fail(t("原请求未生效。请修正或放弃此稿。", "Request rejected. Correct or discard this draft."));
+            else if (current === "conflict") ctx.fail(completedConflict);
+            else if (current) ctx.applied(current.saved_revision);
+            else ctx.unknown(t("无法核实原回执与对应配置版本。", "Could not verify the original receipt and settings revision."));
+            window.setTimeout(() => { if (active?.id === "settings-drafts") drafts(); }, 0);
+          });
+        };
+        check.onclick = confirm;
+        actions.unshift(controlItem(check, undefined, confirm));
+        row.append(check);
+      }
+      if (item.locked) row.tabIndex = 0;
+      bindContextMenu(row, () => ({ items: actions, current: () => panel.open && owner === session.connection
+        && active?.id === "settings-drafts" && root.contains(row) }));
+      root.append(row);
+    }
   }
 
   function permissions() {
@@ -136,6 +191,7 @@ export function createControlCenter(session: ThreadSession, composer: ReturnType
     page.hidden = false;
     page.scrollTop = 0;
     switch (button.id) {
+      case "settings-drafts": drafts(); break;
       case "settings-diagnostics": diagnostics.open(); break;
       case "settings-prompts": prompts.open(session.connection, session.workspace); break;
       case "settings-permissions": permissions(); mcp.open(); break;
@@ -144,14 +200,13 @@ export function createControlCenter(session: ThreadSession, composer: ReturnType
     }
   }
 
-  registerModelCreator(request => {
-    if (returnToSource || isModels() || saves.pending() || saves.blocked() || !request.current()) return request.onCancel();
+  function fromModelChoice(label: string, done: (model?: string) => void) {
     // Keep a source inside Settings (e.g. model prompts) mounted and retain
     // its draft. Other editors remain in their own dialog underneath.
     const previous = active;
     const heading = title.textContent!;
     const closeLabel = closeButton.title;
-    closeButton.title = t("关闭添加模型", "Close model creation");
+    closeButton.title = label;
     closeButton.setAttribute("aria-label", closeButton.title);
     if (previous) byId(previous.getAttribute("aria-controls")!).hidden = true;
     if (!panel.open) panel.showModal();
@@ -163,16 +218,49 @@ export function createControlCenter(session: ThreadSession, composer: ReturnType
       closeButton.setAttribute("aria-label", closeLabel);
       nav.inert = false;
       if (isModels()) models.leave();
+      else if (active === promptButton && active !== previous) {
+        prompts.close(true);
+        promptPage.hidden = true;
+      }
       active?.removeAttribute("aria-current");
       active = undefined;
       if (previous) {
         select(previous, heading);
         byId(previous.getAttribute("aria-controls")!).hidden = false;
-      } else panel.close();
-      if (model && request.current()) request.onSaved(model);
-      else request.onCancel();
+      } else if (panel.open) panel.close();
+      done(model);
     };
     returnToSource = finish;
+    return finish;
+  }
+
+  registerModelPromptEditor(request => {
+    const owner = session.connection, path = session.workspace;
+    const current = () => owner === session.connection && owner.status === "connected" && owner.negotiated === request.ack
+      && path === session.workspace && supportsMethod(request.ack, "model_rule_save") && request.current();
+    if (!current() || saves.pending() || saves.blocked()) return;
+    if (active === promptButton && prompts.element.contains(request.trigger)) {
+      prompts.selectModel(request.selection, request.revision);
+      return;
+    }
+    if (panel.open || returnToSource) return;
+    fromModelChoice(t("返回模型选择入口", "Back to model selector"), () => {
+      if (current()) request.trigger.focus({ preventScroll: true });
+    });
+    select(promptButton, promptButton.textContent!.trim());
+    saves.status();
+    promptPage.hidden = false;
+    promptPage.scrollTop = 0;
+    title.focus();
+    prompts.open(owner, path, { ...request, current });
+  });
+
+  registerModelCreator(request => {
+    if (returnToSource || isModels() || saves.pending() || saves.blocked() || !request.current()) return request.onCancel();
+    const finish = fromModelChoice(t("关闭添加模型", "Close model creation"), model => {
+      if (model && request.current()) request.onSaved(model);
+      else request.onCancel();
+    });
     if (!models.create(request, finish)) {
       finish();
       const notice = element("dialog", "", "settings-conflict");
@@ -219,6 +307,7 @@ export function createControlCenter(session: ThreadSession, composer: ReturnType
   // Manual ACP checks can change attachment limits without a config edit.
   panel.onclose = () => {
     if (panel.open) return;
+    if (active === promptButton) returnToSource?.();
     models.closed();
     composer.update();
   };
@@ -243,12 +332,14 @@ export function createControlCenter(session: ThreadSession, composer: ReturnType
     const moved = workspace !== session.workspace;
     workspace = session.workspace;
     connection = session.connection;
-    if (changed || moved) returnToSource?.();
+    if (changed || moved || !prompts.currentSource()) returnToSource?.();
     if (changed) {
+      editConnection(connection.status === "connected" ? connection.negotiated.mode : undefined);
       if (connection.status === "closed" && active?.id === "settings-diagnostics") close();
       diagnostics.connectionChanged(connection);
       models.update(connection);
     } else if (moved) models.workspaceChanged();
+    if (changed && active?.id === "settings-drafts") drafts();
     if (active?.id === "settings-permissions") {
       permissions();
       if (changed || moved) mcp.update();

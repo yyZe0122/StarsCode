@@ -1,5 +1,6 @@
 import { supportsMethod } from "./protocol-helpers";
 import { t } from "./i18n";
+import { draftSection } from "./settings-draft";
 import { providerMetadata } from "./provider-metadata";
 import { failureOf, failureSlot } from "./failure";
 import { acp_inspect, canConfigureACP, config_get, observeACPImages } from "./bridge";
@@ -58,7 +59,7 @@ function showReport(details: HTMLDetailsElement, report?: ACPInspectReport) {
 
 export function commandModels(provider: ProviderView, view: ConfigView, connection: () => Negotiated | undefined,
   workspace: () => string, requested = "", ui?: ProviderConsole) {
-  const form = editorForm(t("本机 ACP 程序", "Local ACP program"), provider.id);
+  const form = editorForm(t("本机 ACP 程序", "Local ACP program"), provider.id, commit);
   const info = agentCapabilities(provider, connection);
   const check = element("button", t("检查程序", "Check program"), "primary");
   check.type = "button";
@@ -199,7 +200,7 @@ export function commandModels(provider: ProviderView, view: ConfigView, connecti
         const source = kind === "reported" ? model?.current_value === id ? t("程序当前", "Current") : t("程序报告", "Reported")
           : kind === "saved" ? t("已保存", "Saved") : kind === "offline" ? t("默认", "Default") : t("草稿", "Draft");
         const makeMain = view.main !== prefix + id && (added || assigned) && provider.enabled !== false ? ui?.makeMain(id) : undefined;
-        return catalogRow(item, toggle, source, assigned?.map(slot => slotNames[slot]).join(" · ") ?? "", kind, makeMain);
+        return catalogRow(item, toggle, source, assigned?.map(slot => slotNames[slot]).join(" · ") ?? "", kind, prefix + id, makeMain);
       },
       change(id, value) {
         if (value) {
@@ -213,6 +214,7 @@ export function commandModels(provider: ProviderView, view: ConfigView, connecti
       },
     }));
   }
+  draftSection(mode, "mode", () => selectedMode, value => { selectedMode = value; render(); }, false);
   mode.oninput = () => { selectedMode = mode.value; };
 
   function stop() {
@@ -374,20 +376,21 @@ export function commandModels(provider: ProviderView, view: ConfigView, connecti
     return [{ op: "put_provider", provider_id: provider.id, fields: patch }];
   }
   render();
-  function stage(ops: ConfigOperation[]) {
-    metadata.stage();
-    previousMode = selectedMode;
-    models.stage(ops);
+  function commit(ops: ConfigOperation[]) {
     const op = ops[0];
-    if (op.op === "put_provider" && op.fields.acp_args) {
-      command!.stage();
+    if (op.op !== "put_provider" || op.provider_id !== provider.id) return;
+    metadata.stage(op.fields);
+    previousMode = op.fields.acp_mode ?? previousMode;
+    models.stage(ops);
+    command?.confirmed(op.fields);
+    if (op.fields.acp_args) {
       supported.clear();
       efforts.clear();
       original.clear();
       stop();
       render();
     }
-    if (publishFor) {
+    if (op.fields.supported_efforts && publishFor) {
       publishFor = undefined;
       levels.defaultChecked = levels.checked = false;
     }
@@ -403,7 +406,7 @@ export function commandModels(provider: ProviderView, view: ConfigView, connecti
       cancel() { command!.reset(provider.acp_args ?? []); catalog?.cancel(); },
     };
   }
-  return { ...form, operations, stage, removal, permissionBlocked: () => !canConfigureACP(connection()),
+  return { ...form, operations, removal, authorizeCommand: command?.authorized, permissionBlocked: () => !canConfigureACP(connection()),
     modelIds: () => [...checked, ...(custom.value ? [custom.value] : [])],
     live: { stop, update, result: () => undefined } };
 }

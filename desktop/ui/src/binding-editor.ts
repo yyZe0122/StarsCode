@@ -1,4 +1,5 @@
 import { t } from "./i18n";
+import { draftFields } from "./settings-draft";
 import { invalid } from "./first-setup";
 import { credentialRemovalHint, editorForm, input, label } from "./provider-editor";
 import { httpProtocol, modelBindings, offer, type SavedCatalog } from "./settings-choices";
@@ -99,6 +100,7 @@ export function bindingFields(root: HTMLElement, view: ConfigView, catalog?: Sav
     const field = input(ref, slot === "main" ? t("实例 ID/模型键", "Instance ID/model key")
       : slot === "compact" ? t("留空时交接资料在本地精简", "Leave blank to compact handoffs locally")
       : slot === "image" ? t("留空仅用当前模型", "Leave blank for current model only") : t("留空使用回退模型", "Leave blank for fallback"));
+    draftFields({ ["binding." + slot]: field });
     field.required = slot === "main";
     if (field.required && mainModel) field.value = mainModel;
     const group = label(names[slot] + (field.required ? t(" · 必填", " · Required") : ""), field);

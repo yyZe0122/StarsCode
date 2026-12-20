@@ -82,8 +82,9 @@ export function setupModels(
     changed();
   };
 
-  function official(models: OfficialModel[], switched = false) {
-    if (switched) efforts.clear();
+  function official(models: OfficialModel[]) {
+    // Keep the draft when this program is rechecked or its login changes.
+    // first-setup verifies the selected level against the new result.
     if (list.hidden || !product) return;
     const items = new Map(models.map(model => [model.id, model]));
     const entries = new Map(items);
@@ -268,9 +269,20 @@ export function setupModels(
   });
   return {
     password, reset, clear, official, effort: () => efforts.get(field.value),
+    restore(value: string, effort?: string) {
+      if (list.hidden) manual.selected = true;
+      field.value = value;
+      if (effort) efforts.set(value, effort);
+      if (!list.hidden) official([]);
+      sync();
+    },
     retarget(next?: PresetId) {
       preset = next;
       clear();
+    },
+    restorePreset(next?: PresetId) {
+      invalidate();
+      preset = next;
     },
     model() {
       if (!manualEntry()) return choices.value;

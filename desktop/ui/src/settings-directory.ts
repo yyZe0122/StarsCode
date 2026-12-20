@@ -1,4 +1,6 @@
 import { supportsMethod } from "./protocol-helpers";
+import { iconButton } from "./star-icons";
+import { bindContextMenu, controlItem, copyItem, copyModel } from "./context-menu";
 import { t } from "./i18n";
 import { agentNames, driverAgent, markModel, type Agent } from "./agent-mark";
 import { readCatalog } from "./model-candidates";
@@ -124,7 +126,7 @@ export function createSettingsDirectory(root: HTMLFieldSetElement, open: (params
         button.disabled = current === "readonly";
         button.onclick = () => open({ provider_id }, false);
         const row = element("div", "", "provider-entry");
-        const upgrade = element("button", "↑", "quiet provider-upgrade");
+        const upgrade = iconButton(element("button", "", "quiet provider-upgrade"), "up", t("预览更新", "Preview update"));
         upgrade.onclick = event => { if (event.isTrusted && event.detail <= 1) update(provider_id); };
         const box = element("input");
         box.type = "checkbox";
@@ -136,9 +138,20 @@ export function createSettingsDirectory(root: HTMLFieldSetElement, open: (params
           updateRow(provider_id);
         };
         row.append(button, upgrade, box);
+        const catalog = page;
+        bindContextMenu(row, () => ({
+          current: () => !!catalog && catalog === page && buttons.get(provider_id) === button,
+          items: [controlItem(button, t("查看实例详情", "View instance details")),
+            copyItem(t("复制实例 ID", "Copy instance ID"), provider_id)],
+        }));
         section.append(row);
         if (current === "readonly") for (const item of items) {
-          if (item.model) section.append(element("bdi", item.model, "readonly-model"));
+          if (!item.model) continue;
+          const ref = item.model;
+          const model = element("bdi", ref, "readonly-model");
+          model.tabIndex = 0;
+          bindContextMenu(model, () => ({ current: () => catalog === page, items: [copyModel(ref)] }));
+          section.append(model);
         }
         buttons.set(provider_id, button);
         updateRow(provider_id);
@@ -173,6 +186,13 @@ export function createSettingsDirectory(root: HTMLFieldSetElement, open: (params
       const info = [item.name, ...purposes.map(slot => slotNames[slot])].filter(Boolean).join(" · ");
       if (info) label.append(element("small", info));
       line.append(label);
+      const catalog = page;
+      bindContextMenu(line, () => {
+        const choose = line.querySelector<HTMLButtonElement>(".default-model");
+        const items = [copyModel(ref)];
+        if (choose) items.push(controlItem(choose));
+        return { current: () => catalog === page && provider === selected, items };
+      });
       if (ref !== page.main && item.enabled !== false) {
         const choose = element("button", t("设为主模型", "Set as main"), "quiet default-model");
         choose.setAttribute("aria-label", t("设为默认主模型 · ", "Set as default main model · ") + ref);
@@ -181,7 +201,7 @@ export function createSettingsDirectory(root: HTMLFieldSetElement, open: (params
           setMain(ref);
         };
         line.append(choose);
-      }
+      } else line.tabIndex = 0;
       models.append(line);
     }
     if (!models.childElementCount) return;

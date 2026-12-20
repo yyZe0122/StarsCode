@@ -2,6 +2,7 @@ import { supportsMethod } from "./protocol-helpers";
 import { t, locale } from "./i18n";
 import { failureOf, failureSlot, programRepair } from "./failure";
 import { official_setup_check } from "./bridge";
+import { programCheckScope, programVerification, reselectProgram } from "./cli-verification";
 import { officialPrograms } from "./model-presets";
 import { officialSlot } from "./official-discovery";
 import { inspectionProblem } from "./provider-inspection";
@@ -23,8 +24,10 @@ const policies = {
     "The default full access check found a local configuration or policy conflict. Check the program settings or choose Ask for approval."),
 };
 
-function describe({ local, product, verified_version, policy }: OfficialSetupCheckReport) {
+function describe({ local, product, policy }: OfficialSetupCheckReport) {
   const program = officialPrograms[product];
+  const verification = programVerification(local, product);
+  if (local.sha256 !== "match") return local.state === "unsupported" ? verification : [verification, reselectProgram].join(" ");
   let message = policies[policy];
   if (product === "codex" && policy === "provider_conflict") {
     message = t("请核对服务商与机器策略。自定义服务商须设 requires_openai_auth=true，不能用认证命令、请求头或独立凭据覆盖官方登录。",
@@ -34,25 +37,9 @@ function describe({ local, product, verified_version, policy }: OfficialSetupChe
     message = t("请核对集成的执行入口与安全策略。可以保留插件和 MCP 声明，危险钩子和执行规则会阻止启动。",
       "Check integration entry points and security policies. Plugins and MCP declarations can stay. Unsafe hooks and execution rules block startup.");
   }
-  if (local.sha256 === "mismatch") return (locale === "zh-CN"
-    ? `已找到 ${program}，文件与已验证版本不匹配。请核对版本和原生程序路径。`
-    : `Found ${program}, but the file doesn’t match the verified version. Check the version and native executable path.`);
-  switch (local.state) {
-    case "missing": return (locale === "zh-CN"
-      ? `未找到 ${program}。请确认已安装 CLI，或填写原生程序的绝对路径。`
-      : `Couldn’t find ${program}. Make sure the CLI is installed or enter the absolute path to its native executable.`);
-    case "unsafe": return t("程序位置未通过安全检查，请核对原生程序路径。",
-      "The program location failed a safety check. Verify the native executable path.");
-    case "unsupported": return t("当前平台不支持验证此程序。", "This platform can’t verify the program.");
-    case "unknown": return t("无法核实本机程序或版本。", "Couldn’t verify the local program or version.");
-    case "detected":
-      if (local.sha256 !== "match" || local.version !== verified_version) {
-        return locale === "zh-CN" ? `已找到 ${program}，版本未通过验证。` : `Found ${program}, but its version is unverified.`;
-      }
-      return (locale === "zh-CN"
-        ? `默认程序 ${program} ${local.version}。${message}`
-        : `Default program ${program} ${local.version}. ${message}`);
-  }
+  return locale === "zh-CN"
+    ? `默认程序 ${program} ${local.version}。${verification}${message}${programCheckScope}`
+    : `Default program ${program} ${local.version}. ${verification} ${message} ${programCheckScope}`;
 }
 
 export function officialSetup(root: HTMLElement, connection: () => Negotiated | undefined,
@@ -106,8 +93,10 @@ export function officialSetup(root: HTMLElement, connection: () => Negotiated | 
       status.classList.toggle("warning", report.policy !== "compatible");
     } catch (error) {
       if (!current()) return;
-      status.textContent = inspectionProblem(error) + t("。可离线保存。", ". You can save offline.");
-      problem.show(failureOf(error));
+      const failure = failureOf(error);
+      status.textContent = failure?.code === "version_mismatch" ? reselectProgram
+        : inspectionProblem(error) + t("。可离线保存。", ". You can save offline.");
+      problem.show(failure);
       status.classList.add("warning");
     } finally {
       if (current()) {

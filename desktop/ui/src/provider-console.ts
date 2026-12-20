@@ -13,10 +13,10 @@ export const unsupported = t("不支持", "Unsupported");
 export const checking = t("检查中…", "Checking…");
 export const failed = t("检查失败", "Check failed");
 export const offline = t("离线目录", "Offline catalog");
-export const verificationFailed = t("本地程序未通过校验，本次未启动 CLI，仍可离线编辑模型目录。",
-  "The local program failed verification. The CLI was not started. You can still edit the model catalog offline.");
-export const incompatibleVersion = t("本地程序版本不符合兼容要求，请核对版本或路径。仍可离线编辑模型目录。",
-  "The local program version is incompatible. Check the version or executable path. You can still edit the model catalog offline.");
+export const verificationFailed = t("本地程序未通过校验，本次未启动 CLI 会话。请重选已校验的原生 CLI，或离线编辑模型目录。",
+  "Program verification failed. No CLI session was started. Choose a verified native CLI or edit the catalog offline.");
+export const incompatibleVersion = t("本地程序版本不符合兼容要求，请重选已校验的原生 CLI。仍可离线编辑模型目录。",
+  "The local version failed the compatibility check. Choose a verified native CLI or edit the catalog offline.");
 
 export function prelaunchVerificationFailure(f?: Failure) {
   return f?.code === "digest_mismatch" || f?.code === "installation_changed";
@@ -27,7 +27,11 @@ export function verificationFailure(f?: Failure) {
 }
 
 export function verificationCause(f?: Failure, state?: string) {
-  if (prelaunchVerificationFailure(f)) return verificationFailed;
+  if (f?.code === "installation_changed") return t("所选安装已变化。本地程序未通过校验，本次未启动 CLI 会话。请重新查询并选择已校验的 CLI。",
+    "The selected installation changed. No CLI session was started. Check again and choose a verified CLI.");
+  if (f?.code === "digest_mismatch") return t("未能核实程序来源或 CLI 身份。", "Couldn’t verify the program’s origin or CLI identity. ") + verificationFailed;
+  if (state === "package") return t("安装包声明的版本与基准不同，尚未核实程序。请重选已校验的原生 CLI。",
+    "The package version differs from the baseline. The executable is unverified. Choose a verified native CLI.");
   if (f?.code === "version_mismatch") return f.source === "agentenv" ? incompatibleVersion : undefined;
   if (!f && state === "unverified") return verificationFailed;
   return undefined;
@@ -52,8 +56,8 @@ export function createProviderConsole(provider: ProviderView, setMain: (ref: str
     advanced: element("div", "", "provider-panel provider-advanced-panel"),
   };
   if (provider.options) {
-    panes.catalog.append(element("p", t("请先保存或恢复连接设置，再管理模型目录。",
-      "Save or restore connection settings before managing the model catalog."), "setup-hint catalog-pending"));
+    panes.catalog.append(element("p", t("连接更改生效后即可管理模型目录。请检查未完成的字段。",
+      "Review incomplete fields. The catalog will be available once connection changes take effect."), "setup-hint catalog-pending"));
   }
   const sections: Section[] = ["catalog", "connection", "advanced"];
   const titles = [t("模型目录", "Model catalog"), t("连接与权限", "Connection & permissions"), t("高级设置", "Advanced")];

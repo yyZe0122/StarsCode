@@ -38,7 +38,7 @@ function preferences(data: unknown) {
   };
 }
 
-export function createAppearance(page: HTMLElement, saved: (error?: string) => void) {
+export function createAppearance(page: HTMLElement, saved: (error?: string) => void, notifications?: HTMLFieldSetElement) {
   const root = document.documentElement;
   const system = matchMedia("(prefers-color-scheme: dark)");
   const status = element("p");
@@ -124,6 +124,7 @@ export function createAppearance(page: HTMLElement, saved: (error?: string) => v
   page.append(languageStatus);
   const density = select(t("界面密度", "Interface density"), densities, value.density, page);
   density.id = "interface-density";
+  if (notifications) page.append(notifications);
   const ui = select(t("界面字体", "Interface font"), uiFonts, value.ui);
   const code = select(t("代码字体", "Code font"), codeFonts, value.code);
   const size = select(t("基础字号", "Text size"), Object.fromEntries(sizes.map(n => [n, n + " px"])), value.size);
@@ -140,6 +141,7 @@ export function createAppearance(page: HTMLElement, saved: (error?: string) => v
     apply();
     try {
       localStorage.setItem(key, JSON.stringify(value));
+      if (localStorage.getItem(key) !== JSON.stringify(value)) throw new Error();
       status.textContent = "";
       saved();
     } catch {
@@ -153,6 +155,7 @@ export function createAppearance(page: HTMLElement, saved: (error?: string) => v
       if (selected !== "system" && selected !== "zh" && selected !== "en") return;
       try {
         localStorage.setItem(languageKey, selected);
+        if (localStorage.getItem(languageKey) !== selected) throw new Error();
         savedLanguage = selected;
         saved();
         languageStatus.textContent = t("语言偏好已保存。", "Language saved. ") + reminder;

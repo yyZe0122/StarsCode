@@ -1,9 +1,13 @@
 import { supportsMethod } from "./protocol-helpers";
+import { iconButton, iconReason } from "./star-icons";
 import { failureOf, failureSlot } from "./failure";
+import { openEdit, type Edit, type EditContext } from "./edit-queue";
+import { sensitiveText } from "./settings-draft";
+import { completedConflict, editReceipt } from "./edit-receipt";
 import type { SettingsSaves } from "./settings-autosave";
 import { t, locale } from "./i18n";
-import { model_rule_get, model_rule_preview, model_rule_save, profiles_list } from "./bridge";
-import { createModelChoice, type ModelSelection } from "./model-choice";
+import { config_get, model_rule_get, model_rule_preview, model_rule_save, profiles_list } from "./bridge";
+import { createModelChoice, type ModelPromptRequest, type ModelSelection } from "./model-choice";
 import { readCatalog, resolveCatalogItem } from "./model-candidates";
 import { element } from "./turn";
 import type {
@@ -111,8 +115,8 @@ export function createModelPrompts(saves: SettingsSaves) {
   body.setAttribute("aria-label", t("当前模型提示词", "Current model prompt"));
   body.setAttribute("autocomplete", "off");
   body.spellcheck = false;
-  body.placeholder = t("填写这个模型的专属指令。留空并保存可清空此层的内容。",
-    "Enter instructions for this model. Save an empty prompt to clear this layer.");
+  body.placeholder = t("填写这个模型的专属指令。留空后需确认清空。",
+    "Enter instructions for this model. Clearing this layer needs confirmation.");
   const count = element("span");
   const help = element("details");
   help.append(element("summary", t("如何覆盖同名规则", "How to override named rules")),
@@ -122,7 +126,7 @@ export function createModelPrompts(saves: SettingsSaves) {
       "<!-- starscode:block style -->\nPlease reply in Chinese.\n<!-- starscode:end -->")));
   const profile = element("select");
   const profileLabel = field(t("搭配恒星或行星预览", "Preview with a star or planet"), profile);
-  const preview = element("button", t("预览", "Preview"));
+  const preview = iconButton(element("button"), "preview", t("预览合成提示词", "Preview combined prompt"));
   const save = element("button", t("确认清空正文", "Confirm clear prompt"), "danger");
   const actions = element("div", "", "mp-row");
   actions.append(profileLabel, preview, save);
@@ -150,18 +154,16 @@ export function createModelPrompts(saves: SettingsSaves) {
   const keep = element("button", t("保留草稿，基于新版本编辑", "Keep draft and edit against the new version"));
   const accept = element("button", t("放弃草稿，采用已保存内容", "Discard draft and use saved content"), "warning");
   compare.append(field(t("重新读取的正文", "Reloaded content"), disk), keep, accept);
-  const confirm = element("dialog", "", "prompt-discard");
-  confirm.setAttribute("aria-label", t("放弃草稿", "Discard draft"));
-  const discard = element("button", t("放弃草稿", "Discard draft"), "danger");
-  const cancel = element("button", t("继续编辑", "Keep editing"));
-  cancel.autofocus = true;
-  confirm.append(element("strong", t("尚有未保存的编辑", "Unsaved changes")), cancel, discard);
-  root.append(pending, controls, context, location, catalogNote, edit, status, failure.host, confirm, compare, summary);
+  const discard = element("button", t("放弃此稿", "Discard draft"), "danger-outline");
+  actions.append(discard);
+  root.append(pending, controls, context, location, catalogNote, edit, status, failure.host, compare, summary);
 
   let ack: Negotiated | undefined;
   let workspace = "";
   let generation = 0;
   let modelEdited = false;
+  let origin: ModelPromptRequest | undefined;
+  let catalogRevision: string | undefined;
   let picked: ModelSelection | undefined;
   let picker: ReturnType<typeof createModelChoice> | undefined;
   let target: ModelRuleTarget | undefined;
@@ -171,14 +173,18 @@ export function createModelPrompts(saves: SettingsSaves) {
   let busy = false;
   let autosaving = false;
   let inFlight: ModelRuleDraft | undefined;
-  let manualSave = false;
+  type Prompt = { text: string; driver: ModelRuleView["driver"]; profile?: ProfileRef };
+  let local: Edit<Prompt> | undefined;
+  let savedProfile: ProfileRef | undefined;
+  let composing = false;
   let verify = false;
   let ticket = "";
   let profiles: ProfileRef[] = [];
   const normalize = (text: string) => text.replace(/\r\n?/g, "\n");
   const dirty = () => !!view && (body.value !== normalize(view.text) || !!inFlight && body.value !== inFlight.text);
   const empty = () => !body.value.replace(/^\uFEFF/, "").trim();
-  const online = () => supportsMethod(ack, "model_rule_get");
+  const currentSource = () => !origin || origin.current();
+  const online = () => currentSource() && supportsMethod(ack, "model_rule_get");
 
   function message(text = "", warn = false) {
     status.textContent = text + (ticket ? t(" 请求编号 ", " Request ID ") + ticket : "");
@@ -202,7 +208,7 @@ export function createModelPrompts(saves: SettingsSaves) {
       || (!!target?.workspace && target.workspace !== workspace);
     reset.hidden = edit.hidden = !view;
     reset.disabled = busy;
-    body.readOnly = busy && !autosaving || verify || !!saves.blocked();
+    body.readOnly = !online() || busy && !autosaving || verify || !!saves.blocked();
     profileLabel.hidden = !target?.workspace;
     profile.disabled = busy || verify || profiles.length === 0;
     const bytes = new TextEncoder().encode(body.value).length;
@@ -211,10 +217,14 @@ export function createModelPrompts(saves: SettingsSaves) {
       + bytes.toLocaleString(locale) + " / " + (131072).toLocaleString(locale) + t(" 字节", " bytes");
     count.classList.toggle("mp-warning", invalid);
     body.setAttribute("aria-invalid", String(invalid));
-    preview.disabled = busy || !view || !online() || invalid || verify;
-    save.hidden = !dirty() || !empty() && !manualSave;
-    save.textContent = empty() ? t("确认清空正文", "Confirm clear prompt") : t("保存草稿", "Save draft");
-    save.className = empty() ? "danger" : "primary";
+    const blocked = busy ? t("正在处理…", "Working…") : verify ? t("请先核对保存结果。", "Verify the save first.")
+      : !online() ? t("模型提示词不可用。", "Model prompts unavailable.") : !view ? t("请先读取正文。", "Load the prompt first.")
+      : invalid ? t("请检查正文内容和长度。", "Check prompt content and size.") : "";
+    preview.disabled = !!blocked;
+    iconReason(preview, blocked);
+    save.hidden = !dirty() || !empty() || composing;
+    discard.hidden = !local?.read() || !!latest;
+    discard.disabled = busy || !!local?.read()?.receipt;
     save.disabled = preview.disabled || !dirty() || !!saves.blocked();
     compare.hidden = !latest;
     summary.hidden = !result;
@@ -227,14 +237,14 @@ export function createModelPrompts(saves: SettingsSaves) {
   function clearPreview() {
     result = undefined;
     summary.replaceChildren();
-    confirm.close();
   }
 
   function clearEditor() {
     failure.show();
     clearPreview();
     target = view = latest = undefined;
-    verify = manualSave = false;
+    verify = composing = false;
+    local = savedProfile = undefined;
     ticket = disk.value = body.value = "";
     mapping.textContent = "";
     message();
@@ -243,8 +253,8 @@ export function createModelPrompts(saves: SettingsSaves) {
   }
 
   async function loadOptions(session: Negotiated, epoch: number) {
-    const current = () => generation === epoch && ack === session;
-    if (session.capabilities.includes("profiles")) {
+    const current = () => generation === epoch && ack === session && online();
+    if (!origin && session.capabilities.includes("profiles")) {
       const catalog = await readCatalog("saved", current).catch(() => undefined);
       if (!current()) return;
       if (!catalog) {
@@ -261,8 +271,7 @@ export function createModelPrompts(saves: SettingsSaves) {
         }
       }
     }
-    if (!current() || !workspace || !session.capabilities.includes("profiles")
-        || !session.capabilities.includes("profiles")) return;
+    if (!current() || !workspace || !session.capabilities.includes("profiles")) return;
     try {
       let after: string | undefined;
       do {
@@ -270,8 +279,10 @@ export function createModelPrompts(saves: SettingsSaves) {
         if (!current()) return;
         for (const item of page.profiles) {
           if (item.state !== "active") continue;
-          profiles.push({ profile_id: item.profile_id, scope: item.scope, revision: item.revision });
+          const ref = { profile_id: item.profile_id, scope: item.scope, revision: item.revision };
+          profiles.push(ref);
           profile.append(new Option(item.display_name + " · " + item.profile_id, String(profiles.length)));
+          if (savedProfile && JSON.stringify(savedProfile) === JSON.stringify(ref)) profile.selectedIndex = profiles.length;
         }
         after = page.next_after_id;
         refresh();
@@ -280,6 +291,18 @@ export function createModelPrompts(saves: SettingsSaves) {
       if (current()) catalogNote.textContent += t(" 恒星与行星模板目录暂不可用。",
         " Star and planet profiles are temporarily unavailable.");
     }
+  }
+
+  function selectModel(next: ModelSelection, revision?: string) {
+    modelEdited = true;
+    picked = next;
+    catalogRevision = revision;
+    model.value = next.model;
+    manual.open = false;
+    clearPreview();
+    message();
+    refresh();
+    loadModel();
   }
 
   function mountPicker() {
@@ -291,7 +314,7 @@ export function createModelPrompts(saves: SettingsSaves) {
     if (manual.open || !session) return;
     const epoch = generation;
     picker = createModelChoice({
-      ack: session, view: "saved", effortMode: "inherit", canCreate: true,
+      ack: session, view: "saved", effortMode: "inherit", canCreate: !origin,
       label: t("选择已配置模型", "Choose configured model"),
       current: () => ack === session && generation === epoch && !busy && !view && !!online(),
       value: () => picked ?? (model.value ? { model: model.value } : {}),
@@ -299,16 +322,7 @@ export function createModelPrompts(saves: SettingsSaves) {
       // below still allows Core to check an open model table.
       allow: item => item.configured !== false,
       describe: item => item.configured === false ? t("尚未配置", "Not configured") : "",
-      onPick(next) {
-        modelEdited = true;
-        picked = next;
-        model.value = next.model;
-        manual.open = false;
-        clearPreview();
-        message();
-        refresh();
-        loadModel();
-      },
+      onPick(next) { selectModel(next); },
     });
     picker.menu.addEventListener("beforetoggle", event => {
       if (event.newState === "open") modelEdited = true;
@@ -316,68 +330,101 @@ export function createModelPrompts(saves: SettingsSaves) {
     selector.prepend(picker.root);
   }
 
-  function update(connection: ConnectionState, path: string) {
+  function update(connection: ConnectionState, path: string, request?: ModelPromptRequest) {
     if (view && connection.status === "connected" && connection.negotiated === ack && workspace === path) {
       if (dirty() && !saves.blocked()) saves.draft();
       refresh();
       return;
     }
-    if (view) saves.cancel();
+    if (view) {
+      saves.cancel();
+      clearEditor();
+    }
     ++generation;
+    inFlight = undefined;
+    busy = autosaving = false;
     ack = connection.status === "connected" ? connection.negotiated : undefined;
+    origin = request;
+    catalogRevision = undefined;
     workspace = path;
     profiles = [];
     profile.replaceChildren(new Option(t("不使用模板", "No profile"), "0"));
     picked = undefined;
     catalogNote.textContent = "";
     updatePending();
-    if (view) {
-      clearPreview();
-      latest = undefined;
-      disk.value = "";
-      verify = true;
-      message(target?.workspace && target.workspace !== workspace
-        ? t("项目已切换。这里仍是原项目的草稿。请返回原项目核实，或放弃草稿后更换目标。",
-          "You switched projects. This draft still belongs to the previous project. Return there to verify it, or discard the draft before switching targets.")
-        : t("连接或项目已变更。请重新读取核实。", "Connection or project changed. Reload to verify."), true);
-    } else {
-      scope.value = "global";
-      includeProject.checked = !!workspace;
-      model.value = "";
-      modelEdited = false;
-      message();
-    }
+    scope.value = "global";
+    includeProject.checked = !!workspace;
+    model.value = "";
+    modelEdited = false;
+    message();
     mountPicker();
     if (!online()) message(ack ? t("当前 Core 未提供模型提示词功能。", "This Core doesn’t support model prompts.") : t("请先连接 Core。", "Connect to Core first."), true);
-    else if (ack) void loadOptions(ack, generation);
+    else if (ack) {
+      if (request) selectModel(request.selection, request.revision);
+      void loadOptions(ack, generation);
+    }
     refresh();
   }
 
   function useLatest(saved: ModelRuleView, retain: boolean) {
     view = saved;
-    for (const [id, selection] of unresolved) {
-      if (selection.model === target?.model && selection.scope === target.scope && selection.workspace === target.workspace) {
-        unresolved.delete(id);
-      }
-    }
-    updatePending();
-    if (!unresolved.size) saves.verified("prompt");
     failure.show();
     if (!retain) body.value = saved.text;
     latest = undefined;
     disk.value = ticket = "";
     verify = false;
-    manualSave = retain && dirty();
     clearPreview();
     message(retain ? t("草稿已保留。继续编辑后才会自动保存。", "Draft retained. Edit it to resume autosaving.") : t("已读取。", "Loaded."));
-    if (manualSave) saves.draft();
     refresh();
   }
 
-  async function run(action: "read" | "preview" | "save", clearConfirmed = false): Promise<void> {
+  function compareCompleted(saved: ModelRuleView, ctx: EditContext) {
+    ctx.fail(completedConflict);
+    local!.pause(completedConflict);
+    unresolved.delete(ticket);
+    updatePending();
+    ticket = "";
+    latest = saved;
+    disk.value = saved.text;
+    verify = true;
+    clearPreview();
+    message(completedConflict, true);
+    saves.fail(completedConflict);
+    refresh();
+  }
+
+  function attach(saved: ModelRuleView) {
+    const selection = target!;
+    const handle = local = openEdit<Prompt>({
+      workspace, scope: selection.scope, kind: "prompt", id: selection.model,
+      draftId: selection.workspace ? "project-preview" : "global-preview",
+      persistent: ack!.mode === "persistent", location: [workspace, selection.scope, selection.model].filter(Boolean).join(" · "),
+    }, saved.revision);
+    const draft = handle.read();
+    if (!draft) return;
+    if (typeof draft.raw.text === "string") body.value = draft.raw.text;
+    savedProfile = draft.raw.profile;
+    if (savedProfile) profile.selectedIndex = profiles.findIndex(ref => JSON.stringify(ref) === JSON.stringify(savedProfile)) + 1;
+    if (draft.receipt) {
+      ticket = draft.receipt.request_id;
+      unresolved.set(ticket, selection);
+      updatePending();
+      verify = true;
+    } else if (draft.base !== saved.revision || draft.raw.driver !== saved.driver) {
+      latest = saved;
+      disk.value = saved.text;
+      verify = true;
+    }
+    message(draft.reason, true);
+    saves.draft();
+    refresh();
+  }
+
+  async function run(action: "read" | "preview" | "save", clearConfirmed = false, ctx?: EditContext): Promise<void> {
     if (!ack || busy || !online()) return;
     const epoch = generation;
-    const current = () => epoch === generation;
+    const owner = ack;
+    const current = () => epoch === generation && ack === owner && online();
     const selection: ModelRuleTarget = target ?? {
       scope: scope.value === "project" ? "project" : "global", model: model.value,
       ...(workspace && (scope.value === "project" || includeProject.checked) ? { workspace } : {}),
@@ -391,13 +438,20 @@ export function createModelPrompts(saves: SettingsSaves) {
     autosaving = write;
     failure.show();
     busy = true;
-    confirm.close();
     message(action === "save" ? t("正在保存…", "Saving…") : action === "read" ? t("正在读取…", "Reading…") : t("正在合成…", "Combining rules…"));
     refresh();
     try {
       if (action === "read") {
         const saved = await model_rule_get({ params: selection, ack, current });
         if (!current()) return;
+        if (catalogRevision) {
+          const config = await config_get({ params: {} });
+          if (!current()) return;
+          if (config.state !== "editable" || config.saved_revision !== catalogRevision) {
+            message(t("目录已变化，请重新选择模型。", "Catalog changed. Choose the model again."), true);
+            return;
+          }
+        }
         if (!view && picked && picked.driver !== saved.driver) {
           message(t("模型后端已变化，请重新选择并核对。", "The model driver changed. Choose and review the model again."), true);
           return;
@@ -412,7 +466,10 @@ export function createModelPrompts(saves: SettingsSaves) {
           const reason = unresolved.has(ticket) ? t("保存结果未知。", "Save outcome unknown. ") : "";
           message(reason + t("请核对已保存的正文，再决定如何处理当前草稿。原请求不会重发。",
             "Compare your draft with the saved content. The original request will not be resent."), true);
-        } else useLatest(saved, false);
+        } else {
+          useLatest(saved, false);
+          attach(saved);
+        }
         return;
       }
       if (!view || verify) return;
@@ -428,40 +485,45 @@ export function createModelPrompts(saves: SettingsSaves) {
       renderSummary(summary, next);
       message(next.blocked ? t("当前驱动限制了保存。", "The current driver restricts saving.") : t("已生成预览。", "Preview ready."), next.blocked);
       if (write && next.blocked) {
-        manualSave = true;
+        ctx?.fail(status.textContent!);
         saves.fail(status.textContent!);
       }
       if (write && !result.blocked && dirty()) {
         inFlight = draft;
-        const saved = await model_rule_save({ params: { draft, preview_revision: result.preview_revision }, ack, current });
-        if (!current()) return;
-        view = { ...view, revision: saved.revision, text: draft.text.replace(/^\uFEFF/, ""), shared: false, mapped: true };
+        const preview_revision = result.preview_revision;
+        const receipt = await model_rule_save({ params: { draft, preview_revision }, ack,
+          current: () => current() && ctx!.current() && body.value === text && view?.revision === draft.expected_revision,
+          remember: params => ctx!.remember(params, preview_revision) });
+        const saved = await model_rule_get({ params: selection, ack, current }).catch(() => undefined);
+        if (current() && saved?.revision && saved.revision !== receipt.revision) return compareCompleted(saved, ctx!);
+        if (!current() || !saved?.revision || saved.driver !== view.driver
+          || normalize(saved.text) !== text.replace(/^\uFEFF/, "")) throw { code: "run_unresolved" };
+        ctx!.applied(saved.revision);
+        view = saved;
         inFlight = undefined;
         if (body.value === draft.text && body.value !== view.text) body.value = view.text;
-        manualSave = false;
         if (dirty()) {
           message(t("上一版已保存。当前修改尚未保存。", "Previous version saved. Current edits are unsaved."));
           if (!saves.more()) saves.draft();
         } else message(t("已保存。下次调用将重新读取规则。", "Saved. Rules will be reloaded on the next call."));
       }
     } catch (error) {
-      if (!current() && !inFlight) return;
+      if (!current()) return;
       failure.show(failureOf(error));
       const failureInfo = error as BridgeError | null;
       const code = failureInfo?.code ?? (inFlight ? "run_unresolved" : "");
       if (code === "run_unresolved" || code === "config_conflict" || code === "instance_changed" || code === "profile_conflict") {
         verify = true;
         clearPreview();
-        readBack = action !== "read" && current() && !!online();
+        readBack = code !== "run_unresolved" && action !== "read" && current() && !!online();
         if (code === "profile_conflict" && ack && current()) {
           profiles = [];
           profile.replaceChildren(new Option(t("不使用模板", "No profile"), "0"));
-          generation++;
           mountPicker();
           void loadOptions(ack, generation);
         }
         if (inFlight) {
-          ticket = failureInfo?.request_id ?? t("编号未知", "ID unavailable");
+          ticket = failureInfo?.request_id ?? local?.read()?.receipt?.request_id ?? t("编号未知", "ID unavailable");
           if (code === "run_unresolved") {
             unresolved.set(ticket, selection);
             updatePending();
@@ -471,10 +533,13 @@ export function createModelPrompts(saves: SettingsSaves) {
       message(messages.get(code) || t("操作未完成，请检查连接、目录和配置后重新读取。",
         "Operation incomplete. Check the connection, directory and configuration, then reload."), true);
       if (write) {
-        manualSave = true;
-        saves.fail(status.textContent!, verify ? "prompt" : undefined);
+        const reason = status.textContent!;
+        if (code === "run_unresolved" && inFlight) ctx?.unknown(reason);
+        else ctx?.fail(reason);
+        saves.fail(reason);
       }
     } finally {
+      if (!current()) return;
       inFlight = undefined;
       autosaving = busy = false;
       refresh();
@@ -486,6 +551,7 @@ export function createModelPrompts(saves: SettingsSaves) {
   model.oninput = () => {
     picker?.close();
     picked = undefined;
+    catalogRevision = undefined;
     modelEdited = true;
     clearPreview();
     refresh();
@@ -496,49 +562,80 @@ export function createModelPrompts(saves: SettingsSaves) {
     refresh();
     if (picked) loadModel();
   };
-  function schedule() {
-    if (verify || saves.blocked() || !view) return;
-    if (body.getAttribute("aria-invalid") === "true" || empty()) {
-      saves.discardText(body);
-      saves.status(!dirty() ? "" : !empty() ? t("请检查正文长度与字符。", "Check prompt size and characters.") : t("请确认清空正文。", "Confirm clearing this prompt."));
+  function schedule(immediate = false, clear = false, retain = false) {
+    if (verify || !local || !view || saves.blocked()) return;
+    if (!dirty() && !inFlight) {
+      local.discard();
+      saves.cancel();
+      saves.status();
       return;
     }
-    const text = body.value;
-    const epoch = generation;
-    saves.schedule(body, async () => {
-      if (epoch !== generation || text !== body.value) return;
-      await run("save");
-    }, false);
+    const text = body.value, epoch = generation;
+    const selected = profiles[profile.selectedIndex - 1];
+    const ref = selected ?? savedProfile;
+    const raw: Prompt = { text, driver: view.driver, ...(ref && { profile: ref }) };
+    const reason = body.getAttribute("aria-invalid") === "true" ? t("请检查正文长度与字符。", "Check prompt size and characters.")
+      : empty() && !clear ? t("请确认清空正文。", "Confirm clearing this prompt.")
+      : ref && !selected ? t("请重新选择预览角色。", "Reselect the preview profile.") : "";
+    const sensitive = sensitiveText(text) || !!ref && sensitiveText(ref.profile_id);
+    saves.schedule(local, raw, sensitive ? undefined : raw, sensitive, immediate,
+      composing || retain || reason ? undefined : async ctx => {
+        if (epoch !== generation || text !== body.value || ctx.base !== view?.revision
+          || JSON.stringify(ref) !== JSON.stringify(profiles[profile.selectedIndex - 1])) return;
+        await run("save", clear, ctx);
+      }, reason);
+    if (reason || local.problem()) message(reason || local.problem(), true);
+    refresh();
   }
   body.oninput = event => {
+    composing = !!(event as InputEvent).isComposing;
     clearPreview();
     if (!verify) message();
     refresh();
-    if (event instanceof InputEvent && event.isComposing) {
-      saves.discardText(body);
-      saves.draft();
-    }
-    else schedule();
+    schedule();
   };
-  function pauseForPreview() {
-    saves.discardText(body);
-    if (dirty()) {
-      manualSave = true;
-      saves.draft();
-      refresh();
-    }
-  }
+  body.addEventListener("compositionend", () => {
+    if (!composing) return;
+    composing = false;
+    schedule();
+  });
   body.onblur = event => {
-    if (event.relatedTarget === profile || event.relatedTarget === preview || event.relatedTarget === read) pauseForPreview();
-    else saves.flush();
+    if (event.relatedTarget !== profile && event.relatedTarget !== preview && event.relatedTarget !== read) saves.flush();
   };
   profile.onchange = () => {
-    pauseForPreview();
+    savedProfile = undefined;
     clearPreview();
-    if (!preview.disabled && !saves.pending()) void run("preview");
+    if (dirty() && local?.pending()) schedule();
+    else if (!preview.disabled && !saves.pending()) void run("preview");
   };
   function loadModel() {
-    if (!read.disabled && !saves.pending()) void run("read");
+    if (read.disabled || saves.pending()) return;
+    const handle = local;
+    const original = handle?.read();
+    if (!handle || !original?.receipt) return void run("read");
+    const key = original.receipt, selection = target!, owner = ack!;
+    const current = () => local === handle && ack === owner && target === selection && online();
+    handle.verify(async ctx => {
+      const result = await editReceipt(key);
+      if (!current()) return;
+      if (result?.error) {
+        ctx.fail(messages.get(result.error) ?? t("原请求失败。", "Original request rejected."));
+      } else {
+        if (!result?.rule || result.rule.preview_revision !== original.preview) return ctx.unknown(messages.get("run_unresolved")!);
+        const saved = await model_rule_get({ params: selection, ack: owner, current });
+        if (!current() || !saved.revision) return ctx.unknown(messages.get("run_unresolved")!);
+        if (saved.revision !== result.rule.revision) return compareCompleted(saved, ctx);
+        if (saved.driver !== view?.driver
+          || original.generation === original.receiptGeneration && typeof original.raw.text === "string"
+            && normalize(saved.text) !== normalize(original.raw.text).replace(/^\uFEFF/, "")) return ctx.unknown(messages.get("config_conflict")!);
+        ctx.applied(saved.revision);
+      }
+      unresolved.delete(key.request_id);
+      updatePending();
+      ticket = "";
+      verify = !!handle.read();
+      await run("read");
+    });
   }
   read.onclick = loadModel;
   model.onkeydown = event => {
@@ -548,17 +645,18 @@ export function createModelPrompts(saves: SettingsSaves) {
   };
   preview.onclick = () => { if (!saves.pending()) void run("preview"); };
   save.onclick = event => {
-    if (event.isTrusted && event.detail < 2 && !save.disabled && !save.hidden) {
-      const text = body.value;
-      const clear = empty();
-      saves.enqueue(async () => { if (body.value === text) await run("save", clear); });
-    }
+    if (event.isTrusted && event.detail < 2 && !save.disabled && !save.hidden && empty()) schedule(true, true);
   };
-  keep.onclick = () => { if (latest) useLatest(latest, true); };
-  accept.onclick = () => { if (latest) useLatest(latest, false); };
-  cancel.onclick = () => { confirm.close(); body.focus(); };
+  function compareWithLatest(retain: boolean) {
+    if (!latest || !local?.discard()) return;
+    useLatest(latest, retain);
+    attach(view!);
+    if (retain) schedule(false, false, true);
+  }
+  keep.onclick = () => compareWithLatest(true);
+  accept.onclick = () => compareWithLatest(false);
   function resetTarget() {
-    saves.discardText(body);
+    saves.cancel();
     saves.status();
     clearEditor();
     if (!workspace) scope.value = "global";
@@ -567,26 +665,23 @@ export function createModelPrompts(saves: SettingsSaves) {
     if (picker) picker.focus();
     else model.focus();
   }
-  reset.onclick = () => {
-    if (busy) return;
-    if (dirty() || verify || ticket) confirm.showModal();
-    else resetTarget();
-  };
+  reset.onclick = () => { if (!busy) resetTarget(); };
   discard.onclick = event => {
-    if (!event.isTrusted || event.detail > 1 || !confirm.open) return;
-    confirm.close();
-    if (!unresolved.size) saves.verified("prompt");
-    resetTarget();
+    if (event.isTrusted && event.detail <= 1 && !discard.disabled && view && local?.discard()) {
+      saves.cancel();
+      useLatest(view, false);
+      saves.status();
+    }
   };
-  function close() {
-    if (busy) return false;
-    saves.discardText(body);
+  function close(interrupted = false) {
+    if (busy && autosaving && !interrupted) return false;
+    if (interrupted) saves.cancel();
+    local?.pause(t("草稿已保留。", "Draft retained."));
     picker?.close();
-    // Keep the live target and its comparison in memory across settings
-    // pages. Only an explicit discard or an accepted read can replace them.
-    if (dirty() || verify || ticket) return true;
     ++generation;
     ack = undefined;
+    origin = undefined;
+    catalogRevision = undefined;
     workspace = model.value = catalogNote.textContent = location.textContent = mapping.textContent = "";
     profiles = [];
     picker?.root.remove();
@@ -597,5 +692,5 @@ export function createModelPrompts(saves: SettingsSaves) {
     clearEditor();
     return true;
   }
-  return { element: root, open: update, update, close };
+  return { element: root, open: update, update, close, currentSource, selectModel };
 }

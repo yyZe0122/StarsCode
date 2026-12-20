@@ -1,5 +1,6 @@
 import { t, locale } from "./i18n";
-import { credential_delete, credential_set, type WriteGuard } from "./bridge";
+import { validSecret } from "./setup-models";
+import { config_get, credential_delete, credential_set, type WriteGuard } from "./bridge";
 import { credentialStatus, label } from "./provider-editor";
 import { element } from "./turn";
 import type {
@@ -7,7 +8,7 @@ import type {
   OptionsFields, OptionsView,
 } from "./types";
 
-interface Binding {
+export interface Binding {
   target: CredentialTarget;
   key: string;
 }
@@ -40,7 +41,8 @@ function fieldName(target: CredentialTarget) {
 }
 
 export function createCredentialEditor(bindings: Binding[], revision: string, secondStep: boolean,
-  submit: (deleting: boolean) => void, onCredentialSaved?: CredentialSaved) {
+  submit: (deleting: boolean) => void, onCredentialSaved?: CredentialSaved,
+  selectDraft?: (binding: Binding, value?: string) => string) {
   const provider_id = bindings[0].target.provider_id;
   const fields = element("fieldset", "", "provider-fields credential-fields");
   const heading = element("legend", secondStep ? t("第 2 步 · 本地凭据（可选）", "Step 2 · Local credentials (optional)") : t("管理本地凭据", "Manage local credentials"));
@@ -95,9 +97,10 @@ export function createCredentialEditor(bindings: Binding[], revision: string, se
     selected = choose.selectedIndex;
     const { target, key } = bindings[selected];
     const view = current[selected];
+    password.value = selectDraft?.(bindings[selected]) ?? "";
     state.textContent = fieldName(target) + " · " + credentialStatus(view);
     hint.classList.toggle("warning", view.process_override);
-    hint.textContent = [t("本机 env · ", "Local env · ") + key,
+    hint.textContent = [provider_id + " · " + t("本机 env · ", "Local env · ") + key + " · " + revision.slice(0, 10),
       view.process_override && (view.local_set ? t("本地已设置", "Set locally") : t("本地未设置", "Not set locally")),
       view.process_override && t("更新或清除本地值不会改变优先使用的进程环境变量。",
         "The process override still takes priority after updating or clearing the local value."),
@@ -105,14 +108,17 @@ export function createCredentialEditor(bindings: Binding[], revision: string, se
     password.placeholder = target.field === "headers" ? t("完整请求头值，含所需的认证前缀",
       "Full header value including any required authentication prefix") : t("输入 API 密钥", "Enter API key");
     save.className = view.local_set ? "warning" : "primary";
-    save.textContent = view.local_set ? t("替换本地值", "Replace local value") : t("添加本地值", "Add local value");
+    save.textContent = view.local_set ? t("确认替换本地值", "Confirm replacement") : t("确认添加本地值", "Confirm addition");
+    save.hidden = !password.value;
+    save.title = provider_id + " · " + fieldName(target) + " · " + key + " · " + revision;
+    remove.disabled = !!password.value;
     remove.hidden = !view.local_set;
   }
 
   function invalidate() {
     stale = true;
     pendingSet = undefined;
-    clear();
+    deletion.close();
     controls.disabled = controls.hidden = true;
     notice.hidden = false;
     notice.textContent = t("版本、连接或凭据目标已变化。请返回目录，重新打开实例并核对引用。",
@@ -137,18 +143,17 @@ export function createCredentialEditor(bindings: Binding[], revision: string, se
 
   choose.oninput = choose.onchange = showSelection;
   remove.onclick = () => {
-    clear();
+    deletion.close();
     warning.textContent = (locale === "zh-CN"
       ? `只删除本机 env 中的 ${bindings[selected].key}，不会解除引用，也不影响进程环境覆盖。`
       : `Only ${bindings[selected].key} will be removed from the local env file. References and process environment overrides will remain.`);
     deletion.showModal();
   };
   cancel.onclick = () => deletion.close();
-  save.onclick = (event) => { if (event.detail <= 1) submit(false); };
-  confirm.onclick = (event) => { if (event.detail <= 1) submit(true); };
+  save.onclick = (event) => { if (event.isTrusted && event.detail <= 1 && !save.hidden) submit(false); };
+  confirm.onclick = (event) => { if (event.isTrusted && event.detail <= 1 && deletion.open) submit(true); };
 
   function rejectValue() {
-    clear();
     password.setCustomValidity((secondStep ? t("配置已保存，凭据未保存。", "Configuration saved. Credentials not saved. ") : "") + t("请重新输入非空单行值，不含首尾空白或空字符。",
       "Enter a nonempty single line without leading or trailing whitespace or NUL characters."));
     password.reportValidity();
@@ -167,31 +172,50 @@ export function createCredentialEditor(bindings: Binding[], revision: string, se
     if (selected !== choose.selectedIndex) return showSelection();
     const binding = bindings[selected];
     const { target, key } = binding;
-    const current = () => guard.current() && !stale && bindings[choose.selectedIndex] === binding;
+    const before = current[selected];
+    const valid = () => guard.current() && !stale && bindings[choose.selectedIndex] === binding;
+    async function preflight() {
+      const latest = await config_get({ params: { provider_id } });
+      const options = latest.provider?.options;
+      const ref = target.field === "apiKey" ? options?.apiKey : options?.headers?.[target.header];
+      if (!valid() || latest.state !== "editable" || latest.saved_revision !== revision || latest.provider?.id !== provider_id
+        || ref?.source !== "env" || ref.key !== key || ref.local_set !== before.local_set
+        || ref.process_override !== before.process_override) throw { code: "config_conflict" };
+    }
     const params = { expected_revision: revision, target, key };
     const name = fieldName(target) + " · " + key;
     if (deleting) {
       pendingSet = undefined;
-      clear();
+      deletion.close();
       state.textContent = fieldName(target) + t(" · 删除结果待核实", " · Deletion unconfirmed");
-      return { binding, name, pending: credential_delete({ params, ack: guard.ack, current }) };
+      return { binding, name, pending: preflight().then(() => credential_delete({ ...guard, params, current: valid })) };
     }
     const value = password.value;
-    if (!value || value.trim() !== value || /[\0\r\n]/.test(value)) return rejectValue();
-    clear();
-    pendingSet = current;
+    if (!validSecret(value)) return rejectValue();
+    pendingSet = valid;
     state.textContent = fieldName(target) + t(" · 保存结果待核实", " · Save unconfirmed");
-    return { binding, name, pending: credential_set({ params: { ...params, value }, ack: guard.ack, current }) };
+    return { binding, name, pending: preflight().then(() => credential_set({ ...guard, params: { ...params, value },
+      current: () => valid() && password.value === value })) };
   }
-  password.oninput = () => password.setCustomValidity("");
+  password.oninput = event => {
+    deletion.close();
+    selectDraft?.(bindings[selected], password.value);
+    password.setCustomValidity("");
+    save.hidden = !password.value || !!(event as InputEvent)?.isComposing;
+    remove.disabled = !!password.value;
+  };
   controls.disabled = controls.hidden = true;
   return {
     fields, heading, params: { provider_id }, secondStep, clear, verify, invalidate, write,
+    suspend: () => deletion.close(),
+    binding: () => bindings[selected],
+    value: () => password.value,
     ready: () => !stale && !controls.disabled && !password.value && !deletion.open,
     hasSecret: () => !!password.value,
     // Called only on a write receipt. Never infer a successful replacement
     // from local_set on a later verification read.
     saved(next: string) {
+      clear();
       revision = next;
       const accepted = pendingSet?.();
       pendingSet = undefined;

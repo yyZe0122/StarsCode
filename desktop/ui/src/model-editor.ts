@@ -1,4 +1,5 @@
 import { t, locale } from "./i18n";
+import { draftFields } from "./settings-draft";
 import { config_get } from "./bridge";
 import { bindingFields } from "./binding-editor";
 import { invalid } from "./first-setup";
@@ -10,10 +11,8 @@ import type { ConfigOperation, ConfigView, ModelFields } from "./types";
 
 function numeric(value?: number, temperature = false) {
   const field = input(value?.toString(), temperature ? "0–2" : t("填 0 恢复默认", "Enter 0 to restore default"));
-  field.type = "number";
-  field.min = "0";
-  field.step = temperature ? "any" : "1";
-  if (temperature) field.max = "2";
+  // Number inputs turn incomplete text (e.g. "1e") into an empty value.
+  field.inputMode = temperature ? "decimal" : "numeric";
   return field;
 }
 
@@ -81,6 +80,7 @@ export function createModelEditor(id: string, key: string, view: ConfigView, cat
     nativeCompaction: capability(saved?.nativeCompaction), imageInput: capability(saved?.imageInput),
     imageOutput: capability(saved?.imageOutput), videoInput: capability(saved?.videoInput),
   };
+  draftFields({ ...text, ...numbers, ...flags, format, main });
   advanced.append(row(label(t("显示名", "Display name"), text.name), label(t("API 模型 ID", "API model ID"), text.id)),
     label(t("温度", "Temperature"), numbers.temperature),
     row(label(t("上下文窗口", "Context window"), numbers.contextWindow), label(t("输出上限", "Output limit"), numbers.maxTokens)));
@@ -202,8 +202,8 @@ export function createModelEditor(id: string, key: string, view: ConfigView, cat
     if (format.value !== (saved?.responseFormat ?? "")) patch.responseFormat = format.value;
     for (const name of Object.keys(numbers) as (keyof typeof numbers)[]) {
       const field = numbers[name];
-      if (!field.validity.badInput && field.value === field.defaultValue) continue;
-      const value = field.valueAsNumber;
+      if (field.value === field.defaultValue) continue;
+      const value = /^(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(field.value) ? Number(field.value) : NaN;
       if (name === "temperature") {
         if (!Number.isFinite(value) || value < 0 || value > 2) return invalid(field, t("请输入 0 到 2 之间的温度，已设置的温度不能直接清空。",
           "Enter a temperature from 0 to 2. Once set, it can’t be cleared."));

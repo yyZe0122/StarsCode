@@ -3,6 +3,7 @@ import { official_cli_update_apply, official_cli_update_preview } from "./bridge
 import { failureCapsule, failureOf } from "./failure";
 import { t } from "./i18n";
 import { officialProducts } from "./model-presets";
+import { rememberOperation } from "./operation-receipts";
 import { inspectionProblem } from "./provider-inspection";
 import { element } from "./turn";
 import type { BridgeError, CLIUpdateItem, Negotiated, OfficialCLIUpdateReport } from "./types";
@@ -45,8 +46,15 @@ function installation(item: CLIUpdateItem, receipt: boolean) {
   return card;
 }
 
-// The dialog owns the confirmation and the submitted receipt. A disconnected
-// editor can never reuse the plan or publish its results into another detail.
+function rememberInstallation(item: CLIUpdateItem, request?: string) {
+  const product = item.product === "acp" ? "ACP" : officialProducts[item.product];
+  rememberOperation([t("官方 CLI 更新", "Official CLI update"), product, item.provider_ids.join(", "), item.target_version].join(" · "),
+    t("结果未确认。请在设置中核对这些实例的已安装版本，勿重复更新。",
+      "Outcome unknown. Check the installed version for these instances in Settings. Do not repeat the update."), request);
+}
+
+// The dialog owns the confirmation. An expired editor must still account for
+// the original receipt without publishing into a different provider's detail.
 export function previewUpdates(ack: Negotiated, expected_revision: string, provider: string | undefined,
   current: () => boolean, publish: (report: OfficialCLIUpdateReport, receipt: boolean) => void) {
   const dialog = element("dialog", "", "provider-dialog");
@@ -100,9 +108,8 @@ export function previewUpdates(ack: Negotiated, expected_revision: string, provi
     if (receipt || !count || !supportsMethod(ack, "official_cli_update_apply")) finish();
     else confirm.hidden = false;
   }
-  function failed(error: unknown) {
+  function failed(error: unknown, unresolved = false) {
     const failure = failureOf(error);
-    const unresolved = applying && (!current() || (error as BridgeError)?.code === "run_unresolved");
     message.textContent = unresolved ? t("更新结果未知。请重新检查已安装版本，切勿重复执行。不会自动重试。",
       "Update outcome unknown. Check the installed version again before taking further action. No automatic retry.")
       : inspectionProblem(error);
@@ -125,14 +132,33 @@ export function previewUpdates(ack: Negotiated, expected_revision: string, provi
         heading.textContent = t("官方 CLI 更新结果", "Official CLI update results");
         message.textContent = t("正在更新，请等待执行回执…", "Updating. Waiting for the receipt…");
         list.replaceChildren();
+        const submitted = plan.items.filter(item => item.state === "updatable");
+        let report: OfficialCLIUpdateReport;
         try {
-          const report = await official_cli_update_apply({ ...call, params: { expected_revision, plan_id: plan.plan_id } });
-          if (settled) return;
-          if (!active() || report.provider_id !== plan.provider_id) throw { code: "run_unresolved" };
-          show(report, true);
+          report = await official_cli_update_apply({ ...call, params: { expected_revision, plan_id: plan.plan_id } });
+          if (report.provider_id !== plan.provider_id) throw { code: "run_unresolved" };
         } catch (error) {
-          if (!settled) failed(error);
+          const { code, request_id } = error as BridgeError;
+          const unresolved = code === "run_unresolved" || !!request_id && ["invalid_result", "response_invalid", "receipt_too_large"].includes(code);
+          if (unresolved) {
+            for (const item of submitted) rememberInstallation(item, request_id);
+          }
+          if (!active()) return dialog.close();
+          return failed(error, unresolved);
         }
+        const results = new Map(report.items.map(item => [item.installation_key, item]));
+        let mismatch = false;
+        for (const item of submitted) {
+          const result = results.get(item.installation_key);
+          if (!result || result.target_version !== item.target_version || result.product !== item.product
+              || result.provider_ids.join(",") !== item.provider_ids.join(",")) {
+            mismatch = true;
+            rememberInstallation(item);
+          } else if (result.state === "unverified") rememberInstallation(item);
+        }
+        if (!active()) return dialog.close();
+        if (mismatch) return failed({ code: "invalid_result" }, true);
+        show(report, true);
       };
     } catch (error) {
       if (active() && !controller.signal.aborted) failed(error);
@@ -141,9 +167,7 @@ export function previewUpdates(ack: Negotiated, expected_revision: string, provi
   void preview();
   return () => {
     if (!dialog.open || settled) return;
-    if (applying) {
-      controller.abort();
-      failed({ code: "run_unresolved" });
-    } else cancel();
+    // Cancellation may precede dispatch. Only the original promise can tell.
+    cancel();
   };
 }

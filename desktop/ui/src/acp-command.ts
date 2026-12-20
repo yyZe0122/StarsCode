@@ -1,9 +1,10 @@
 import { canConfigureACP } from "./bridge";
 import { invalid, validProgram } from "./first-setup";
 import { t } from "./i18n";
+import { draftSection } from "./settings-draft";
 import { filePicker } from "./path-picker";
 import { element } from "./turn";
-import type { Negotiated, OfficialProviderFields, ProviderView } from "./types";
+import type { Negotiated, OfficialProviderFields, ProviderFields, ProviderView } from "./types";
 
 export const commandPresets = {
   opencode: { name: "OpenCode", args: ["acp"] },
@@ -48,6 +49,7 @@ export function commandFields(connection: () => Negotiated | undefined, saved?: 
       "The program manages sign-in and permissions. Checks and chats run as your OS user and may read local sign-in and project settings. Arguments are stored locally. Keep secrets out."), "warning"),
     confirm, warning);
   let trusted = "";
+  let owner: Negotiated | undefined;
   let original = saved && commandPreview(saved.executable!, saved.acp_args ?? []);
   // Preserve saved CRLF in untouched entries despite textarea newline normalization.
   const values = new Map<HTMLTextAreaElement, { value: string; file: typeof picker; remove: HTMLButtonElement }>();
@@ -62,6 +64,7 @@ export function commandFields(connection: () => Negotiated | undefined, saved?: 
   }
   function changed() {
     trusted = "";
+    owner = undefined;
     trust.checked = false;
     trust.setCustomValidity("");
     const text = signature();
@@ -72,6 +75,7 @@ export function commandFields(connection: () => Negotiated | undefined, saved?: 
   program.oninput = changed;
   trust.oninput = event => {
     trusted = event.isTrusted && trust.checked && preview.textContent === signature() ? signature() : "";
+    owner = trusted ? connection() : undefined;
     trust.checked = !!trusted;
   };
   function append(value: string) {
@@ -123,7 +127,17 @@ export function commandFields(connection: () => Negotiated | undefined, saved?: 
     changed();
   }
   reset(saved?.acp_args ?? []);
+  draftSection(root, "command", () => signature() === original ? "" : signature(), data => {
+    const [path, ...items] = JSON.parse(data);
+    reset(items);
+    program.value = path;
+    changed();
+  });
 
+  function authorized(ack: Negotiated | undefined, program: string, args: string[]) {
+    return !!ack && ack === owner && trust.checked && trusted === commandPreview(program, args)
+      && trusted === preview.textContent && trusted === signature();
+  }
   function read(): OfficialProviderFields | undefined {
     if (!canConfigureACP(connection())) return invalid(program, commandUnavailable);
     if (!validProgram("acp", program.value) || !/\.exe$/i.test(program.value) || /[\0\p{Cs}]/u.test(program.value)) {
@@ -135,11 +149,17 @@ export function commandFields(connection: () => Negotiated | undefined, saved?: 
     }
     const text = commandPreview(program.value, literal);
     if (text === original) return {};
-    if (text !== trusted || !trust.checked) {
+    if (!authorized(connection(), program.value, literal)) {
       changed();
       return invalid(trust, t("请核对并勾选信任这组程序和参数。", "Review and confirm trust in this program and its arguments."));
     }
     return { driver: "acp", acp_profile: "local-command", auth_mode: "local", executable: program.value, acp_args: literal };
   }
-  return { root, program, reset, sync, read, stage() { original = signature(); } };
+  function confirmed(fields: ProviderFields) {
+    if (fields.acp_args) original = commandPreview(fields.executable!, fields.acp_args);
+    // An acknowledgement covers its submitted command only. In-flight edits
+    // must be reviewed against the newly verified configuration.
+    changed();
+  }
+  return { root, program, reset, sync, read, authorized, confirmed, revoke: changed };
 }

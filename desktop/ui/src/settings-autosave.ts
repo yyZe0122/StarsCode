@@ -1,124 +1,83 @@
+import { isFrozen, type Edit, type EditContext } from "./edit-queue";
 import { t } from "./i18n";
 
 export type SettingsSaves = ReturnType<typeof createSettingsSaves>;
-type Domain = "config" | "prompt";
-type Job = () => Promise<void>;
-type Save = { run: Job; target?: object };
 
-// A running write owns its snapshot. Only the latest unsent edit for its
-// target is needed, and it must read the baseline *after* the previous receipt.
+// Display and navigation for the Settings panel. Serialization, draft ownership
+// and receipt locks belong to the window-wide editor queue.
 export function createSettingsSaves() {
   const badge = document.getElementById("settings-save-status")!;
-  const queue: Save[] = [];
-  let running = false;
   let manual = false;
-  let timer: number | undefined;
-  let deferred: Save | undefined;
+  let scheduled: Pick<Edit<unknown>, "pause" | "flush" | "pending"> | undefined;
+  let running = false;
   let continuation: (() => void) | undefined;
-  let frozen: Domain | undefined;
-  let error = "";
-  let draft = false;
+  let failed = false;
+  let generation = 0;
 
-  function paint() {
-    const saving = manual || running || !!deferred;
-    badge.dataset.state = frozen || error ? "error" : saving ? "saving" : draft ? "draft" : "saved";
-    badge.title = error;
-    badge.textContent = frozen === "config" ? t("请核实配置", "Verify settings")
-      : frozen === "prompt" ? t("请核实提示词", "Verify prompt")
-      : error ? t("未保存", "Not saved") : saving ? t("保存中…", "Saving…")
-      : draft ? t("草稿", "Draft") : t("已保存", "Saved");
+  function paint(state: string, text: string) {
+    badge.dataset.state = state;
+    badge.title = text;
+    badge.textContent = state === "error" ? t("未生效", "Not applied") : text;
   }
-
+  function status(error = "") {
+    failed = !!error;
+    if (error) paint("error", error);
+    else if (manual || running || scheduled) paint("saving", t("写入中…", "Writing…"));
+    else paint("saved", t("已生效", "Applied"));
+  }
+  function draft(text = t("草稿", "Draft")) { paint("draft", text); }
   function cancel() {
-    window.clearTimeout(timer);
-    deferred = undefined;
-    queue.length = 0;
+    scheduled?.pause(t("已保留草稿，请继续编辑。", "Draft retained. Edit to resume."));
+    scheduled = continuation = undefined;
+  }
+  function pending() { return manual || running || !!scheduled?.pending(); }
+  function schedule<T>(edit: Edit<T>, raw: T, safe: Partial<T> | undefined, missing: boolean,
+    immediate: boolean, run?: (ctx: EditContext) => Promise<void>, reason?: string) {
+    const token = ++generation;
+    failed = false;
     continuation = undefined;
-    paint();
+    scheduled = run ? edit : undefined;
+    edit.change(raw, safe, { missing, immediate, ...(reason && { reason }),
+      ...(run && { cancelled() {
+        if (token !== generation) return;
+        scheduled = continuation = undefined;
+        draft(t("草稿已保留，请核实后继续编辑。", "Draft retained. Review it before continuing."));
+      }, async run(ctx) {
+        if (scheduled === edit) scheduled = undefined;
+        running = true;
+        status();
+        try { await run(ctx); }
+        finally {
+          running = false;
+          if (!failed) {
+            const retained = edit.read();
+            if (retained && !scheduled) draft(retained.reason);
+            else status();
+          }
+          const next = continuation;
+          if (next && !pending()) {
+            continuation = undefined;
+            queueMicrotask(next);
+          }
+        }
+      } }),
+    });
+    if (edit.problem()) status(edit.problem());
+    if (!run || scheduled === edit && !edit.pending()) {
+      scheduled = undefined;
+      draft(edit.read()?.reason);
+    } else if (scheduled) status();
   }
-  function fail(reason: string, lock?: Domain) {
-    error = reason;
-    if (lock) frozen = lock;
-    cancel();
-  }
-  function verified(domain: Domain) {
-    if (frozen && frozen !== domain) return;
-    if (frozen === domain) frozen = undefined;
-    draft = false;
-    error = "";
-    paint();
-  }
-
-  function enqueue(save: Save) {
-    if (frozen) return;
-    queue.push(save);
-    draft = false;
-    error = "";
-    if (!running && !manual) void drain();
-  }
-  function flush() {
-    window.clearTimeout(timer);
-    const save = deferred;
-    deferred = undefined;
-    if (save) enqueue(save);
-    paint();
-  }
-  function unschedule(target: object) {
-    if (deferred?.target === target) {
-      window.clearTimeout(timer);
-      deferred = undefined;
-    }
-    const index = queue.findIndex(save => save.target === target);
-    if (index >= 0) queue.splice(index, 1);
-  }
-  function schedule(target: object, run: Job, immediate: boolean) {
-    if (frozen) return;
-    if (deferred && deferred.target !== target) flush();
-    unschedule(target);
-    deferred = { target, run };
-    draft = false;
-    error = "";
-    if (immediate) flush();
-    else {
-      timer = window.setTimeout(flush, 450);
-      paint();
-    }
-  }
-
-  async function drain() {
-    running = true;
-    paint();
-    try {
-      while (queue.length) {
-        await queue.shift()!.run();
-        if (continuation && deferred) flush();
-      }
-    } finally {
-      running = false;
-      paint();
-      const next = continuation;
-      continuation = undefined;
-      if (next && !frozen && !error) next();
-    }
-  }
-
   return {
-    schedule, flush, cancel, fail, verified,
-    discardText(target: object) { unschedule(target); paint(); },
-    blocked: () => frozen,
-    pending: () => running || !!deferred || !!queue.length,
-    more: () => !!deferred || !!queue.length,
-    manual(active: boolean) {
-      manual = active;
-      if (!active && !running && queue.length) void drain();
-      else paint();
-    },
-    draft() { draft = true; error = ""; paint(); },
-    status(reason = "") { draft = false; error = reason; paint(); },
-    enqueue(run: Job) { enqueue({ run }); },
+    schedule, cancel, status, draft, pending,
+    flush() { scheduled?.flush(); },
+    more: () => !!scheduled?.pending(),
+    manual(value: boolean) { manual = value; if (manual) status(); },
+    blocked: isFrozen,
+    fail: status,
     beforeLeave(next: () => void) {
-      flush();
-      if (!running && !queue.length) return false;
+      scheduled?.flush();
+      if (!running && !scheduled?.pending()) return false;
       continuation = next;
       return true;
     },

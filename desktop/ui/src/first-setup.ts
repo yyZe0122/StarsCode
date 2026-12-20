@@ -1,4 +1,5 @@
 import { t, locale } from "./i18n";
+import { draftFields, draftSection } from "./settings-draft";
 import { markModel } from "./agent-mark";
 import { commandFields, commandPresets } from "./acp-command";
 import { canConfigureACP, type WriteGuard } from "./bridge";
@@ -89,6 +90,7 @@ export const permissionNames: Record<PermissionMode, string> = {
 export function officialPermissions(connection: () => Negotiated | undefined, saved?: ProviderView) {
   const label = element("label", t("连接权限", "Connection permissions"));
   const mode = element("select", "", "provider-permission");
+  draftFields({ permission: mode });
   const help = element("span", "?", "setting-help");
   if (saved) {
     const title = element("span", label.textContent!);
@@ -146,6 +148,7 @@ export function officialPermissions(connection: () => Negotiated | undefined, sa
 export function officialConnection(root: HTMLElement, connection: () => Negotiated | undefined, saved?: ProviderView) {
   const label = element("label", t("接入账号 · 登录范围", "Account · Sign-in scope"));
   const mode = element("select", "", "provider-login");
+  draftFields({ auth: mode });
   const local = new Option(t("本机官方登录", "Local official sign-in"), "local");
   const isolated = new Option(t("按实例隔离", "Isolate by instance"), "isolated");
   mode.append(local, isolated);
@@ -318,6 +321,12 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
   const headers = get("headers");
   const save = document.getElementById("settings-save") as HTMLButtonElement;
   const models = setupModels(form, connection, update, sourceOf);
+  draftFields({ id, main, protocol, format, version },
+    { url, key, path, program, lang: input("lang"), lc: input("lc"), password: models.password });
+  draftSection(get("model-fields"), "model", () => JSON.stringify([models.modelInput().value, models.effort()]), data => {
+    const [value, effort] = JSON.parse(data);
+    models.restore(value, effort);
+  }, false);
   let readHeaders: ReturnType<typeof buildHeaders>;
   let driver: OfficialDriver | "native" = "native";
   let preset: PresetId | undefined;
@@ -368,11 +377,11 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
     sources.append(section);
   }
   const { "local-command": other, ...builtins } = officialProducts;
-  sourceGroup(t("官方 Agent", "Official agents"), t("选择后可能通过本机程序联网查询模型。Gemini CLI 仅预填 ACP 参数，需单独确认信任。",
-    "Selecting an agent may query models online through the local program. Gemini CLI only prefills ACP arguments and requires explicit trust."),
+  sourceGroup(t("官方 Agent", "Official agents"), t("可通过本机程序手动联网查询模型。Gemini CLI 仅预填 ACP 参数，需单独确认信任。",
+    "You can request models online through the local program. Gemini CLI only prefills ACP arguments and requires explicit trust."),
     { ...builtins, "gemini-cli": "Gemini CLI (ACP)" });
-  sourceGroup(other, t("预设只填入启动参数。请自行安装程序，保存后在「提供方」中手动检查。",
-    "Presets only fill in arguments. Install the program separately. Check it manually under Providers after saving."),
+  sourceGroup(other, t("预设只填入启动参数。请自行安装程序，添加连接后可在「提供方」中检查。",
+    "Presets only fill in arguments. Install the program separately. Once connected, you can check it under Providers."),
     Object.fromEntries(Object.entries(commandPresets).filter(([id]) => id !== "gemini-cli").map(([id, preset]) => [id, preset.name])));
   sourceGroup(t("API 直连", "Direct API"), t("使用账号密钥接入服务，也可填写自定义地址。",
     "Connect with an API key or enter a custom URL."), {
@@ -405,8 +414,8 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
       get("program-hint").textContent = driver === "acp" ? t("请选择官方 .exe 或填写绝对路径。",
         "Choose the official .exe or enter its absolute path.")
         : locale === "zh-CN"
-          ? `可选择可信的 .exe，也可填写 ${officialPrograms[driver]} 或绝对路径。自选路径请保存后再查询。`
-          : `Choose a trusted .exe or enter ${officialPrograms[driver]} or an absolute path. Save a custom path before querying.`;
+          ? `可选择可信的 .exe，也可填写 ${officialPrograms[driver]} 或绝对路径。`
+          : `Choose a trusted .exe or enter ${officialPrograms[driver]} or an absolute path.`;
     }
     if (document.hidden || document.activeElement !== program) {
       void live.update();
@@ -424,7 +433,7 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
         ? "warning" : "primary";
       if (ack) save.disabled = adapter ? !canConfigureACP(ack) : !official.hidden && login.permissions.blocked();
     }
-    save.textContent = selecting() ? t("保存并选用", "Save and use")
+    save.textContent = selecting() ? t("创建并选用", "Create and use")
       : !bind && !segment ? t("仅添加连接", "Add connection only")
       : mainOnly ? t("仅设为主模型", "Set as main model only")
       : bind ? t("添加并设为主模型", "Add and set as main model") : t("添加模型", "Add model");
@@ -442,12 +451,12 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
       : segment ? (locale === "zh-CN"
         ? `将添加 ${ref}，原主模型不变。此连接仅接受已添加的模型。`
         : `Add ${ref} and keep the current main model. This connection accepts only saved models.`)
-      : selecting() ? t("请选择要保存并选用的模型。", "Choose a model to save and use.")
+      : selecting() ? t("请选择要创建并选用的模型。", "Choose a model to create and use.")
       : t("不选模型时只添加连接，保留模型名透传。原主模型不变。",
         "Leave the model blank to add just the connection. Model names will pass through and the main model will stay the same.");
     const fetch = automatic() ? t("输入密钥后，点「获取账号模型」向上方地址查询。",
-      "After entering your key, click Fetch account models to query the URL above.") : t("自定义配置请保存后按需联网发现。",
-      "For custom settings, save first, then discover models online as needed.");
+      "After entering your key, click Fetch account models to query the URL above.") : t("自定义配置生效后可按需联网发现。",
+      "Once the custom configuration is active, you can request model discovery.");
     get("key-hint").textContent = fetch + (secret
       ? t("确认添加后再保存本地密钥，不覆盖已有值。",
         " The local key will be saved after you confirm the addition. Existing values won’t be overwritten.")
@@ -496,12 +505,14 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
     advanced.open = false;
     get("custom").hidden = !!preset;
     url.value = preset ? presets[preset].baseURL : "";
+    url.defaultValue = url.value;
     protocol.value = preset ? presets[preset].protocol : "openai-chat";
     path.value = format.value = version.value = input("lang").value = input("lc").value = "";
     headers.replaceChildren();
     readHeaders = buildHeaders(headers, sourceOf);
     for (const field of [key, url, path, version, input("lang"), input("lc")]) field.hidden = true;
     newKey();
+    key.defaultValue = key.value;
     showProtocol();
     login.reset();
     picker.status.textContent = "";
@@ -512,8 +523,8 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
       get("first-turn").hidden = !initial && driver !== "antigravity";
       get("first-turn").textContent = firstTurnHint(driver);
     }
-    get("endpoint").textContent = adapter ? t("先使用程序默认模型（@default）。保存后可选择模型、模式和推理强度。",
-      "Start with the program default (@default). Choose models, mode and effort after saving.") : preset ? presets[preset].baseURL : "";
+    get("endpoint").textContent = adapter ? t("先用程序默认模型（@default）。添加连接并检查后，可选择程序提供的模型、模式和推理强度。",
+      "Start with the program default (@default). Add and check the connection to see available models, modes and reasoning levels.") : preset ? presets[preset].baseURL : "";
     models.reset(product ?? preset, automatic());
   }
 
@@ -591,7 +602,7 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
       "Can’t save reasoning effort on this connection. Reconnect or clear the preference."));
     const current = live.result();
     const supported = segment && list && discoveredEfforts(connection(), current, [segment]);
-    if (effort && current?.state === "ok" && !current.models.some(m => m.id === segment && m.efforts?.includes(effort))) {
+    if (effort && (current?.state !== "ok" || !current.models.some(m => m.id === segment && m.efforts?.includes(effort)))) {
       return invalid(models.modelInput(), t("当前程序未列出这个档位，请重新选择推理强度或沿用官方设置。",
         "This program didn’t list that level. Choose another reasoning level or use the program default."));
     }
@@ -636,14 +647,30 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
   return {
     read, focus: () => (provider ? change : reusePicker.root.hidden ? sources.querySelector("button")! : reusePicker.trigger).focus(),
     dirty: () => dirty || !http.hidden && !!models.password.value, update,
+    source: () => provider, authorizeCommand: command.authorized,
+    generatedKey: () => generatedKey,
+    restored(original?: string) {
+      dirty = true;
+      if (adapter) command.revoke();
+      if (original) generatedKey = original;
+      models.restorePreset(automatic());
+      showProtocol();
+      update();
+    },
+    restoreSecret(value: string, original: string) {
+      if (key.value === generatedKey) key.value = original;
+      generatedKey = original;
+      models.password.value = value;
+      update();
+    },
+    detachSecret() {
+      models.password.value = "";
+      update();
+    },
+    secret: () => models.password.value,
     clear() { live.stop(); models.clear(); },
     stop() { live.stop(); models.stop(); },
     hasSecret: () => !http.hidden && !!models.password.value,
-    takeSecret() {
-      const value = models.password.value;
-      models.clear();
-      return value;
-    },
     // The setting owner calls this only with the second (credential_set)
     // receipt, before it closes the setup form or changes the active view.
     credentialSaved(guard: WriteGuard, receipt: ConfigWriteReceipt) {

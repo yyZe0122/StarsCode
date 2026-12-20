@@ -1,4 +1,7 @@
 import { t } from "./i18n";
+import { draftSection } from "./settings-draft";
+import { effortLabel } from "./effort";
+import { bindContextMenu, controlItem, copyModel } from "./context-menu";
 import { element } from "./turn";
 import type { Removal } from "./provider-editor";
 import type { ConfigOperation, OfficialModel, ProviderView } from "./types";
@@ -12,6 +15,15 @@ export function modelCatalog(provider: ProviderView, custom: HTMLInputElement, r
   const original = new Map(Object.entries(provider.model_efforts ?? {}));
   const efforts = new Map(original);
   const supported = new Map(Object.entries(provider.supported_efforts ?? {}));
+  draftSection(custom, "catalog", () => JSON.stringify([[...checked], [...efforts], custom.value]), value => {
+    const [ids, levels, manual] = JSON.parse(value);
+    checked.clear();
+    efforts.clear();
+    for (const id of ids) checked.add(id);
+    for (const [id, level] of levels) efforts.set(id, level);
+    custom.value = manual;
+    render();
+  }, false);
 
   function removal(ops: ConfigOperation[]): Removal | undefined {
     const op = ops[0];
@@ -91,6 +103,7 @@ export function catalogTools(http: boolean, state = { query: "", filter: "all" }
   search.value = state.query;
   filter.value = state.filter;
   tools.append(search, filter);
+  for (const type of ["compositionstart", "compositionend", "change"]) tools.addEventListener(type, event => event.stopPropagation());
   tools.addEventListener("input", event => {
     event.stopPropagation();
     state.query = search.value;
@@ -125,7 +138,7 @@ export function catalogTable(state?: { query: string; filter: string }) {
 }
 
 export function catalogRow(model: OfficialModel, toggle: HTMLInputElement, source: string, role: string,
-  kind: "saved" | "reported" | "offline" | "draft", makeMain?: () => void) {
+  kind: "saved" | "reported" | "offline" | "draft", ref: string, makeMain?: () => void) {
   const row = element("div", "", "sc-table-row");
   row.dataset.bound = String(!!role);
   row.dataset.source = kind;
@@ -149,6 +162,21 @@ export function catalogRow(model: OfficialModel, toggle: HTMLInputElement, sourc
   }
   actions.append(label);
   row.append(name, badge, element("span", "—", "catalog-effort"), actions);
+  bindContextMenu(row, () => {
+    const items = [copyModel(ref)];
+    const main = actions.querySelector("button");
+    const effort = row.querySelector("select");
+    if (main) items.push(controlItem(main));
+    if (effort && !effort.matches(":disabled")) items.push({
+      label: t("选择推理强度", "Choose reasoning effort"),
+      run(event) {
+        if (effort.matches(":disabled")) return;
+        effort.focus();
+        if (event.isTrusted) effort.showPicker?.();
+      },
+    });
+    return { items, current: () => row.querySelector("select") === effort };
+  });
   return row;
 }
 
@@ -206,21 +234,23 @@ export function officialRows({ driver, models, row, efforts, change }: OfficialL
     const card = element("div", "", "official-card");
     const details = fold("");
     const title = details.querySelector("summary")!;
-    const caption = (value: string) => {
-      title.textContent = t("推理强度 · ", "Reasoning effort · ") + (value || t("沿用官方设置", "Use program default"));
-    };
     const options = model.efforts ?? [];
-    caption(selected ? selected + (options.includes(selected) ? "" : t(" · 本次未列出", " · Not listed this time")) : "");
+    const label = (value: string) => options.includes(value) ? effortLabel(driver, value, model.default_effort)
+      : value + t(" · 未核实", " · Unverified");
+    const caption = (value: string) => {
+      title.textContent = t("推理强度 · ", "Reasoning effort · ") + (value ? label(value) : t("沿用官方设置", "Use program default"));
+    };
+    caption(selected ?? "");
     if (change) {
       const control = element("select");
       control.setAttribute("aria-label", model.id + t(" 推理强度", " reasoning effort"));
       const table = item.classList.contains("sc-table-row");
       control.add(new Option(table ? t("默认", "Default") : t("沿用官方设置", "Use program default"), ""));
       for (const value of options) {
-        control.add(new Option(value + (value === model.default_effort ? t(" · 程序默认", " · Program default") : ""), value));
+        control.add(new Option(label(value), value));
       }
       if (selected && !options.includes(selected)) {
-        const saved = new Option(selected + t(" · 本次未列出", " · Not listed this time"), selected);
+        const saved = new Option(label(selected), selected);
         saved.disabled = true;
         control.add(saved);
       }
@@ -239,7 +269,7 @@ export function officialRows({ driver, models, row, efforts, change }: OfficialL
       }
       details.append(control);
     } else {
-      const values = options.map(value => value === model.default_effort ? value + t("（程序默认）", " (program default)") : value);
+      const values = options.map(label);
       details.append(element("p", [...values, t("在设置中复用连接可调整", "Adjust by reusing the connection in settings")].join(" · ")));
     }
     card.append(item, details);

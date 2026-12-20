@@ -2,6 +2,9 @@ import { supportsMethod } from "./protocol-helpers";
 import { canManageMCP, config_apply, config_get, mcp_probe } from "./bridge";
 import { validBaseURL } from "./first-setup";
 import { t } from "./i18n";
+import { configEdit, sensitiveText } from "./settings-draft";
+import { completedConflict, editReceipt, readConfigReceipt, type ConfigCheck } from "./edit-receipt";
+import type { Edit, EditContext } from "./edit-queue";
 import { element, permissionSummary } from "./turn";
 import type {
   BridgeError, CredentialRef, CredentialView, MCPConfigView, MCPOperation, MCPProbeReport,
@@ -101,7 +104,7 @@ function credentials(local: boolean, saved: Record<string, CredentialView> = {},
     "Enter an existing environment variable on the right. Include the full authorization prefix in its value.")), rows);
   for (const [name, value] of Object.entries(saved)) add(name, value);
 
-  function read() {
+  function read(focus: boolean) {
     const values: Record<string, CredentialRef> = Object.create(null);
     for (const name of removed) values[name] = "";
     const seen = new Set<string>();
@@ -110,20 +113,36 @@ function credentials(local: boolean, saved: Record<string, CredentialView> = {},
       const ref = key.value.trim();
       const normalized = local ? id : id.toLowerCase();
       if (!(local ? /^[A-Za-z_][A-Za-z0-9_]*$/ : /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/).test(id) || seen.has(normalized)) {
-        name.focus();
+        if (focus) name.focus();
         return undefined;
       }
       seen.add(normalized);
       if (existing && !ref) continue;
       if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(ref)) {
-        key.focus();
+        if (focus) key.focus();
         return undefined;
       }
       values[id] = `{env:${ref}}`;
     }
     return values;
   }
-  return { root, read };
+  function snapshot() {
+    return { removed: [...removed], rows: [...edits.values()].filter(row => !row.existing || row.key.value)
+      .map(row => ({ name: row.name.value, key: row.key.value, existing: row.existing })) };
+  }
+  function restore(data: ReturnType<typeof snapshot>) {
+    for (const [row, item] of edits) if (data.removed.includes(item.name.value)) {
+      row.remove();
+      edits.delete(row);
+      removed.add(item.name.value);
+    }
+    for (const item of data.rows) {
+      if (!item.existing) add(item.name);
+      const row = [...edits.values()].find(row => row.name.value === item.name && row.existing === item.existing);
+      if (row) row.key.value = item.key;
+    }
+  }
+  return { root, read, snapshot, restore };
 }
 
 function toolList(report: MCPProbeReport) {
@@ -153,7 +172,24 @@ export function createMCPSettings(root: HTMLElement, connection: () => Negotiate
   const status = element("p", "", "mcp-status");
   status.setAttribute("role", "status");
   const body = element("fieldset", "", "mcp-body");
-  const reload = button(t("重新读取", "Reload"), () => void load());
+  const reload = button(t("重新读取", "Reload"), () => {
+    const handle = edit;
+    const draft = handle?.read();
+    const key = draft?.receipt;
+    if (!handle || !key) return void load();
+    handle.verify(async ctx => {
+      const result = await editReceipt(key);
+      const latest = result?.config && draft.config && await readConfigReceipt(result.config, draft.config);
+      if (result?.error) ctx.fail(conflict);
+      else if (latest === "conflict") ctx.fail(completedConflict);
+      else if (latest) ctx.applied(latest.saved_revision);
+      else return ctx.unknown(unknown);
+      if (active && handle === edit) {
+        await load();
+        if (active && latest === "conflict") notice(completedConflict, true);
+      }
+    });
+  });
   const header = element("div", "", "mcp-line");
   header.append(element("h3", t("MCP 服务", "MCP servers")), reload);
   panel.append(header, status, body);
@@ -168,6 +204,11 @@ export function createMCPSettings(root: HTMLElement, connection: () => Negotiate
   let busy: "loading" | "writing" | "probing" | undefined;
   let dirty = false;
   let verify = "";
+  const unknown = t("写入结果待核实，请核对原回执。", "Outcome unknown. Check the original receipt.");
+  type Draft = { id: string; enabled: boolean; transport: string; allow: string; deny: string;
+    command?: string; args?: string; replace?: boolean; url?: string; refs?: ReturnType<ReturnType<typeof credentials>["snapshot"]>;
+    missing?: string[] };
+  let edit: Edit<Draft> | undefined;
 
   function notice(text: string, warning = false) {
     status.textContent = text;
@@ -176,7 +217,7 @@ export function createMCPSettings(root: HTMLElement, connection: () => Negotiate
 
   function sync() {
     body.disabled = !!busy || !!verify;
-    reload.disabled = !!busy || dirty && !verify;
+    reload.disabled = !!busy;
     reload.textContent = verify ? t("重新读取并核对", "Reload to verify") : t("重新读取", "Reload");
   }
 
@@ -187,8 +228,9 @@ export function createMCPSettings(root: HTMLElement, connection: () => Negotiate
     sync();
   }
 
-  async function load(savedRevision?: string, probe?: { project: string; server: string }) {
+  async function load(savedRevision?: string) {
     if (!active || busy === "writing") return;
+    edit?.pause(t("草稿已保留。", "Draft retained."));
     const token = ++generation;
     const ack = owner = connection();
     project = workspace();
@@ -202,7 +244,6 @@ export function createMCPSettings(root: HTMLElement, connection: () => Negotiate
     }
     busy = "loading";
     sync();
-    let resume: (() => Promise<void>) | undefined;
     notice(t("正在读取已保存的配置…", "Loading saved settings…"));
     try {
       const next = await config_get({ params: { mcp: true } });
@@ -215,13 +256,10 @@ export function createMCPSettings(root: HTMLElement, connection: () => Negotiate
       }
       view = next;
       verify = "";
-      const runProbe = render();
+      render();
       if (savedRevision && savedRevision !== next.saved_revision) {
         notice(t("保存后配置又有变化。请核对当前内容。", "Settings changed after saving. Review the current values."), true);
-      } else {
-        notice(savedRevision ? t("配置已保存。", "Settings saved.") : "");
-        if (probe && project === probe.project && selected === probe.server) resume = runProbe;
-      }
+      } else if (!dirty && !verify) notice(savedRevision ? t("已生效。", "Applied.") : "");
     } catch {
       if (token === generation) notice(savedRevision
         ? t("已保存，重新读取失败。请检查连接。", "Saved. Reload failed. Check the connection.")
@@ -232,43 +270,55 @@ export function createMCPSettings(root: HTMLElement, connection: () => Negotiate
         sync();
       }
     }
-    if (token === generation && ack === connection()) await resume?.();
   }
 
-  async function save(ops: MCPOperation[], focus?: string, probe = false) {
-    if (!active || busy || verify || !owner) return;
+  async function save(ops: MCPOperation[], ctx: EditContext, handle: Edit<Draft>, focus?: string) {
+    if (!active || busy || verify || !owner || handle !== edit || view.saved_revision !== ctx.base) return ctx.fail(changed);
     const ack = owner;
     const token = generation;
-    const current = () => active && token === generation && ack === connection();
-    if (!current()) return freeze(changed);
+    const current = () => active && token === generation && ack === connection() && workspace() === project && handle === edit;
+    if (!current()) return ctx.fail(changed);
     busy = "writing";
     sync();
-    notice(t("正在保存…", "Saving…"));
+    notice(t("正在写入…", "Writing…"));
     let savedRevision: string;
     try {
-      const receipt = await config_apply({ ack, current, params: { expected_revision: view.saved_revision, ops } });
+      const op = ops[0];
+      const check: ConfigCheck = { file: view.active_file, mcp: true,
+        ...(op.op !== "set_mcp" && { server: op.server_id }),
+        ...(op.op === "delete_mcp_server" ? { absent: true } : { enabled: op.fields.enabled! }) };
+      const receipt = await config_apply({ ack, current: () => current() && ctx.current() && canManageMCP(ack),
+        remember: params => ctx.remember(params, check), params: { expected_revision: ctx.base, ops } });
       savedRevision = receipt.saved_revision;
+      const currentView = await readConfigReceipt(receipt, check);
+      if (!currentView) throw { code: "run_unresolved" };
+      if (currentView === "conflict") {
+        ctx.fail(completedConflict);
+        return freeze(completedConflict);
+      }
     } catch (error) {
       const problem = (error ?? {}) as BridgeError;
-      if (!current()) return freeze(changed);
-      if (problem.code === "config_conflict" || problem.code === "instance_changed") return freeze(conflict);
-      if (!["config_invalid", "credential_invalid", "write_not_submitted", "unsupported_command", "config_in_use"].includes(problem.code)) {
-        const id = problem.request_id && /^[a-f0-9]{32}$/.test(problem.request_id) ? " · " + problem.request_id : "";
-        return freeze(t("保存结果未知，请勿重复提交。重新读取后核对服务配置。", "Save outcome unknown. Reload and check the server before making further changes.") + id);
-      }
+      const uncertain = !!handle.read()?.receipt && (!problem.code || ["run_unresolved", "invalid_result", "storage_error", "protocol_error"].includes(problem.code));
+      const reason = uncertain ? unknown : problem.code === "config_conflict" ? conflict
+        : t("未生效。请检查连接、传输方式、变量名和工具过滤规则。", "Check the connection, transport, variable names and tool filters.");
+      if (uncertain) ctx.unknown(reason);
+      else ctx.fail(reason);
       busy = undefined;
+      if (uncertain) return freeze(reason);
+      notice(reason, true);
       sync();
-      notice(t("未保存。请检查连接、传输配置、变量名和 glob 规则。", "Not saved. Check the connection, transport, variable names and glob patterns."), true);
       return;
     }
-    if (!current()) return freeze(t("原连接已确认保存，请核对当前配置。", "Saved on the previous connection. Review the current settings."));
+    ctx.applied(savedRevision);
     busy = undefined;
+    if (!current()) return freeze(changed);
     selected = focus;
     onSaved?.();
-    await load(savedRevision, probe && focus ? { project, server: focus } : undefined);
+    await load(savedRevision);
   }
 
   function render(adding = false) {
+    edit?.pause(t("草稿已保留。", "Draft retained."));
     const config = view.mcp!;
     const ids = Object.keys(config.servers).sort();
     if (adding) selected = undefined;
@@ -276,8 +326,22 @@ export function createMCPSettings(root: HTMLElement, connection: () => Negotiate
     const id = selected;
     const saved = id ? config.servers[id] : undefined;
     dirty = false;
-    const switchAll = button(config.enabled ? t("停用全部", "Disable MCP") : t("启用 MCP", "Enable MCP"),
-      () => void save([{ op: "set_mcp", fields: { enabled: !config.enabled } }], id));
+    const handle = edit = configEdit<Draft>(owner!, project, view, "mcp", id ?? (adding ? "+new" : "+all"));
+    function action(ops: MCPOperation[], focus?: string) {
+      if (busy || handle !== edit || handle.blocked()) return notice(unknown, true);
+      const op = ops[0];
+      const key = op.op === "set_mcp" ? "+all" : op.server_id;
+      const operation = configEdit<Draft>(owner!, project, view, "mcp-action", key);
+      const raw: Draft = { id: key, enabled: config.enabled, allow: "", deny: "", transport: "" };
+      operation.change(raw, {}, { immediate: true, run: async ctx => {
+        if (handle !== edit || !active) return ctx.fail(changed);
+        edit = operation;
+        await save(ops, ctx, operation, focus);
+        if (edit === operation && !operation.read()?.receipt) edit = handle;
+      } });
+    }
+    const switchAll = button(config.enabled ? t("停用全部", "Disable MCP") : t("确认启用 MCP", "Confirm enabling MCP"),
+      () => action([{ op: "set_mcp", fields: { enabled: !config.enabled } }], id));
     const global = element("div", "", "mcp-line mcp-global");
     const summary = element("div");
     summary.append(element("strong", config.enabled ? t("MCP 已启用", "MCP enabled") : t("MCP 已停用", "MCP disabled")),
@@ -291,14 +355,14 @@ export function createMCPSettings(root: HTMLElement, connection: () => Negotiate
 
     const layout = element("div", "", "mcp-layout");
     const list = element("div", "", "mcp-list");
-    const add = button(t("添加服务", "Add server"), () => { render(true); notice(""); });
+    const add = button(t("添加服务", "Add server"), () => { notice(""); render(true); });
     list.append(add);
     for (const key of ids) {
       const s = config.servers[key];
       const pick = button("", () => {
         selected = key;
-        render();
         notice("");
+        render();
       }, "quiet");
       pick.append(element("strong", key), element("small", (s.type || "—") + " · " +
         (!s.enabled ? t("已停用", "Disabled") : config.enabled ? t("已启用", "Enabled") : t("全局停用", "MCP disabled"))));
@@ -309,8 +373,8 @@ export function createMCPSettings(root: HTMLElement, connection: () => Negotiate
     layout.append(list, editor);
     body.replaceChildren(global, layout);
     if (!saved && !adding) {
-      editor.append(element("p", t("暂无服务。添加本地命令或远程地址，保存后可探测工具。",
-        "No servers yet. Add a local command or remote endpoint, then save to probe its tools.")));
+      editor.append(element("p", t("暂无服务。添加本地命令或远程地址，创建后可探测工具。",
+        "No servers yet. Add a local command or remote endpoint, then create it to probe its tools.")));
       sync();
       return;
     }
@@ -347,15 +411,15 @@ export function createMCPSettings(root: HTMLElement, connection: () => Negotiate
     local.append(field(t("启动命令", "Command"), command), commandWarning, replace.row, argsLabel, env.root);
     command.oninput = () => {
       const program = selectedCommand();
-      if (!saved || program === envCommand) return;
+      if (program === envCommand) return;
       envCommand = program;
       const different = program !== originalCommand;
       commandWarning.hidden = !different;
       args.value = "";
       replace.control.checked = different;
-      replace.row.hidden = different || !saved.args_set;
-      argsLabel.hidden = !different && !!saved.args_set;
-      const next = credentials(true, different ? {} : saved.env, markDraft);
+      replace.row.hidden = different || !saved?.args_set;
+      argsLabel.hidden = !different && !!saved?.args_set;
+      const next = credentials(true, different ? {} : saved?.env, markDraft);
       env.root.replaceWith(next.root);
       env = next;
     };
@@ -401,24 +465,28 @@ export function createMCPSettings(root: HTMLElement, connection: () => Negotiate
       control.placeholder = examples;
       control.value = initial?.join("\n") ?? "";
       patterns.append(field(title, control));
-      return () => control.value.split("\n").map(line => line.trim()).filter(Boolean);
+      return control;
     }
     const allow = rules(t("允许", "Allow"), "read_*\nlist_*", saved?.allow_tools);
     const deny = rules(t("禁用", "Deny"), "*_private", saved?.deny_tools);
     filters.append(patterns);
-    const saveButton = button(t("保存更改", "Save changes"), () => submit(), "primary");
-    const resume = button(t("保存并继续探测", "Save and probe tools"), () => submit(true));
-    const discard = button(t("放弃更改", "Discard changes"), () => { render(); notice(""); }, "quiet");
+    const create = button(t("确认创建服务", "Confirm and create server"), () => markDraft(undefined, true), "primary");
+    const approve = button(t("确认更改", "Confirm changes"), () => markDraft(undefined, true), "warning");
+    approve.hidden = true;
+    create.hidden = !adding;
+    const discard = button(t("放弃更改", "Discard changes"), () => {
+      if (handle.discard()) { notice(""); render(); }
+    }, "quiet");
     const remove = button(t("删除服务", "Delete server"), () => {
       confirm.hidden = false;
       confirmDelete.focus();
     }, "danger-outline");
     const confirm = element("div", "", "mcp-line mcp-warning");
-    const confirmDelete = button(t("确认删除", "Confirm deletion"), () => void save([{ op: "delete_mcp_server", server_id: id! }]), "danger");
+    const confirmDelete = button(t("确认删除", "Confirm deletion"), () => action([{ op: "delete_mcp_server", server_id: id! }]), "danger");
     confirm.append(element("span", t(`删除服务 ${id} 及其配置？`, `Delete ${id} and its settings?`)),
       button(t("取消", "Cancel"), () => { confirm.hidden = true; remove.focus(); }), confirmDelete);
     const actions = element("div", "", "mcp-line mcp-actions");
-    actions.append(saveButton, discard, remove);
+    actions.append(create, approve, discard, remove);
     const output = element("div");
     output.setAttribute("aria-live", "polite");
     const probe = button(t("探测工具", "Probe tools"), () => void runProbe());
@@ -430,43 +498,118 @@ export function createMCPSettings(root: HTMLElement, connection: () => Negotiate
       : !config.enabled || !saved?.enabled ? probeFailure.disabled
       : t(`在 ${project} 启动或连接已保存的服务，仅列举工具。`,
         `Start or connect to the saved server in ${project} and list its tools only.`));
-    preview.append(target, probe, resume, output);
+    preview.append(target, probe, output);
     editor.append(top, enabled.row, local, remote, filters, actions, confirm, preview);
     editor.oninput = markDraft;
-    editor.onchange = markDraft;
+    editor.addEventListener("compositionend", event => markDraft(event));
+    editor.addEventListener("focusout", event => {
+      if (event.relatedTarget !== discard) handle.flush();
+    });
 
     function refreshActions() {
       switchAll.disabled = dirty;
-      for (const item of Array.from(list.querySelectorAll("button"))) item.disabled = dirty;
-      saveButton.disabled = !dirty;
+      create.disabled = !dirty;
       discard.hidden = !dirty && !adding;
       remove.hidden = !id || dirty;
       confirm.hidden = true;
-      resume.hidden = !dirty || !project || !config.enabled || !enabled.control.checked || !supportsMethod(owner, "mcp_probe");
       probe.disabled = dirty || !project || !config.enabled || !saved?.enabled || !supportsMethod(owner, "mcp_probe");
       sync();
     }
-    function markDraft() {
-      if (dirty) return refreshActions();
+    const previous = handle.read();
+    const incomplete = new Set(previous?.raw.missing ?? []);
+    if (previous) {
+      const raw = previous.raw;
+      if (!id) name.value = raw.id ?? "";
+      if (raw.transport in transports) transport.value = raw.transport;
+      enabled.control.checked = raw.enabled ?? enabled.control.checked;
+      chooseTransport();
+      if (raw.command !== undefined) {
+        command.value = raw.command;
+        command.oninput?.(new Event("input"));
+      }
+      if (raw.url !== undefined) {
+        url.value = raw.url;
+        url.oninput?.(new Event("input"));
+      }
+      args.value = raw.args ?? "";
+      replace.control.checked = !!raw.replace;
+      argsLabel.hidden = !!saved?.args_set && !replace.control.checked;
+      if (raw.refs) (local.hidden ? headers : env).restore(raw.refs);
+      allow.value = raw.allow ?? allow.value;
+      deny.value = raw.deny ?? deny.value;
+      dirty = true;
+      notice(previous.receipt ? unknown : previous.base !== view.saved_revision ? conflict :
+        incomplete.size ? missingNotice() : previous.reason, true);
+    }
+    function missingNotice() {
+      return t("仅原窗口保留的字段，请重新填写：", "Re-enter fields kept only in the previous window: ") + [...incomplete].join(", ");
+    }
+    function markDraft(event?: Event, approved = false) {
+      if (busy || edit !== handle || !active || verify) return;
       dirty = true;
       output.replaceChildren();
-      notice(t("未保存的更改会暂停切换和探测。保存或放弃后可以继续。", "Save or discard your changes to switch servers or probe tools."));
+      approve.hidden = true;
+      const source = event?.target;
+      if (source === transport) chooseTransport();
+      const refs = local.hidden ? headers : env;
+      for (const [key, control] of Object.entries({ id: name, command, args, url, allow, deny, refs: refs.root })) {
+        if (source && (source === control || control.contains(source as Node))) incomplete.delete(key);
+      }
+      const rows = refs.snapshot();
+      const raw: Draft = { id: name.value, transport: transport.value, enabled: enabled.control.checked,
+        allow: allow.value, deny: deny.value, command: command.value, args: args.value,
+        replace: replace.control.checked, url: url.value, refs: rows };
+      const safe: Partial<Draft> = { enabled: raw.enabled, transport: raw.transport };
+      const missing = new Set(incomplete);
+      if (!local.hidden && (command.value !== originalCommand || !saved)) missing.add("command");
+      if (!local.hidden && (replace.control.checked || args.value)) missing.add("args");
+      if (local.hidden && (url.value !== originalAddress || !saved)) missing.add("url");
+      if (rows.removed.length || rows.rows.length) missing.add("refs");
+      for (const key of ["id", "allow", "deny"] as const) {
+        if (sensitiveText(raw[key])) missing.add(key);
+        else safe[key] = raw[key];
+      }
+      if (missing.size) safe.missing = [...missing];
+      if (incomplete.size) raw.missing = [...incomplete];
+      if (saved && !incomplete.size && !rows.rows.length && !rows.removed.length && !replace.control.checked && !args.value
+        && enabled.control.checked === saved.enabled && transport.value === saved.type
+        && command.value === originalCommand && url.value === originalAddress
+        && allow.value === (saved.allow_tools ?? []).join("\n") && deny.value === (saved.deny_tools ?? []).join("\n")
+        && handle.discard()) {
+        dirty = false;
+        notice("");
+        return refreshActions();
+      }
+      const composing = (event as InputEvent)?.isComposing;
+      const ops = composing || incomplete.size ? undefined : validate(approved);
+      const reason = incomplete.size ? missingNotice() : composing ? t("输入中…", "Composing…") : !ops ? status.textContent! : undefined;
+      handle.change(raw, safe, { missing: !!missing.size, ...(reason && { reason }),
+        immediate: approved || source === transport || source === enabled.control || source === replace.control,
+        ...(ops && { run: (ctx: EditContext) => save(ops, ctx, handle, raw.id.trim()) }) });
+      const retained = handle.read();
+      if (!busy && retained) notice(retained.base !== view.saved_revision ? conflict : retained.reason, !!reason || !!handle.problem());
       refreshActions();
     }
-    function submit(probe = false) {
+    function validate(approved: boolean): MCPOperation[] | undefined {
+      const list = (field: HTMLTextAreaElement) => field.value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+      const invalid = (reason: string) => { notice(reason, true); return undefined; };
+      if (!Object.hasOwn(transports, transport.value)) return invalid(t("请选择传输方式。", "Choose a transport."));
       const server_id = name.value.trim();
       if (!/^[A-Za-z0-9_-]+$/.test(server_id) || !id && Object.hasOwn(config.servers, server_id)) {
-        name.focus();
-        return notice(t("请使用唯一的服务 ID，仅含字母、数字、下划线和连字符。", "Use a unique ID with letters, numbers, underscores and hyphens."), true);
+        return invalid(t("请使用唯一的服务 ID，仅含字母、数字、下划线和连字符。", "Use a unique ID with letters, numbers, underscores and hyphens."));
       }
       const fields: MCPServerFields = { type: transport.value as MCPTransport, enabled: enabled.control.checked,
-        allow_tools: allow(), deny_tools: deny() };
-      const refs = fields.type === "stdio" ? env.read() : headers.read();
-      if (!refs) return notice(t("请检查变量名、请求头名称和重复项。", "Check variable names, header names and duplicates."), true);
+        allow_tools: list(allow), deny_tools: list(deny) };
+      // path.Match accepts escaped literals and character classes with optional ranges.
+      const glob = /^(?:\\.|[^\\[]|\[\^?(?:(?:\\.|[^\]\\-])(?:-(?:\\.|[^\]\\-]))?)+\])+$/u;
+      if ([...fields.allow_tools!, ...fields.deny_tools!].some(pattern => pattern.includes("\0") || !glob.test(pattern))) {
+        return invalid(t("请检查允许或禁用列表中的通配符。", "Check glob patterns in the allow and deny lists."));
+      }
+      const refs = fields.type === "stdio" ? env.read(approved) : headers.read(approved);
+      if (!refs) return invalid(t("请检查变量名、请求头名称和重复项。", "Check variable names, header names and duplicates."));
       if (fields.type === "stdio") {
-        if (!command.value.trim()) {
-          command.focus();
-          return notice(t("请输入启动命令。", "Enter a command."), true);
+        if (!command.value.trim() || command.value.includes("\0")) {
+          return invalid(t("请输入启动命令。", "Enter a command."));
         }
         fields.command = selectedCommand();
         const different = saved && fields.command !== originalCommand;
@@ -475,8 +618,7 @@ export function createMCPSettings(root: HTMLElement, connection: () => Negotiate
           let parsed: unknown;
           try { parsed = JSON.parse(args.value.trim() || "[]"); } catch { parsed = null; }
           if (!Array.isArray(parsed) || parsed.some(value => typeof value !== "string" || value.includes("\0"))) {
-            args.focus();
-            return notice(t("启动参数须为 JSON 字符串数组。", "Enter arguments as a JSON array of strings."), true);
+            return invalid(t("启动参数须为 JSON 字符串数组。", "Enter arguments as a JSON array of strings."));
           }
           fields.args = parsed;
         }
@@ -484,14 +626,24 @@ export function createMCPSettings(root: HTMLElement, connection: () => Negotiate
         const address = url.value.trim();
         if (!saved || address !== originalAddress) {
           if (!validBaseURL(address)) {
-            url.focus();
-            return notice(t("请输入不含用户信息、查询参数和片段的 HTTP(S) 地址。", "Enter an HTTP(S) URL without user info, query or fragment."), true);
+            return invalid(t("请输入不含用户信息、查询参数和片段的 HTTP(S) 地址。", "Enter an HTTP(S) URL without user info, query or fragment."));
           }
           fields.url = address;
           fields.headers = refs;
         } else if (Object.keys(refs).length) fields.headers = refs;
       }
-      void save([{ op: "put_mcp_server", server_id, fields }], server_id, probe);
+      const needsApproval = !saved || fields.enabled && !saved.enabled || fields.type !== saved.type
+        || fields.command !== saved.command && fields.type === "stdio" || fields.url !== undefined
+        || replace.control.checked || !!fields.args?.length || Object.keys(refs).length > 0
+        || !!saved.allow_tools?.length && (!fields.allow_tools!.length || fields.allow_tools!.some(rule => !saved.allow_tools!.includes(rule)))
+        || !!saved.deny_tools?.some(rule => !fields.deny_tools!.includes(rule));
+      if (needsApproval && !approved) {
+        approve.hidden = adding;
+        return invalid(t("请核对服务目标、参数、凭据引用及工具范围。更改会影响所有使用此服务的项目。",
+          "Review the endpoint, arguments, credential references and tool access for all projects using this server.")
+          + " · " + server_id + " · " + view.saved_revision.slice(0, 10));
+      }
+      return [{ op: "put_mcp_server", server_id, fields }];
     }
     async function runProbe() {
       if (!active || busy || verify || dirty || !owner || !id || probe.disabled) return;
@@ -531,21 +683,12 @@ export function createMCPSettings(root: HTMLElement, connection: () => Negotiate
   }
 
   function update() {
-    if (!active || busy === "writing" || verify) return;
-    if (connection() !== owner) {
-      if (dirty) return freeze(changed);
-      void load();
-    } else if (project !== workspace() && !dirty) {
-      void load();
-    }
+    if (active && busy !== "writing" && (connection() !== owner || project !== workspace())) void load();
   }
 
   function close() {
     if (busy === "writing") return false;
-    if (dirty && !verify) {
-      notice(t("请先保存或放弃更改。", "Save or discard your changes first."), true);
-      return false;
-    }
+    edit?.pause(t("草稿已保留。", "Draft retained."));
     active = false;
     ++generation;
     busy = undefined;
@@ -558,7 +701,7 @@ export function createMCPSettings(root: HTMLElement, connection: () => Negotiate
     open() {
       if (active) return update();
       active = true;
-      if (verify) return freeze(verify);
+      verify = "";
       void load();
     },
     update, close,

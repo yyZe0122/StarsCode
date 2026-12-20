@@ -1,4 +1,5 @@
 import { t } from "./i18n";
+import { draftFields, draftSection } from "./settings-draft";
 import {
   firstTurnHint, independentKey, invalid, officialConnection, nativeProgramHint, pathError, protocolOptions, requestPaths,
   validBaseURL, validOfficialId, validProgram,
@@ -7,7 +8,7 @@ import { commandFields } from "./acp-command";
 import { providerMetadata } from "./provider-metadata";
 import { canConfigureACP } from "./bridge";
 import { acpProducts, officialProducts, officialPrograms } from "./model-presets";
-import { discoveredEfforts, localProduct, officialDiscovery } from "./official-discovery";
+import { localProduct, officialDiscovery } from "./official-discovery";
 import type { ProviderConsole } from "./provider-console";
 import { filePicker } from "./path-picker";
 import { httpProtocol, offerOption, type SavedSource } from "./settings-choices";
@@ -204,6 +205,22 @@ export function references(root: HTMLElement, sourceOf: SavedSource, provider?: 
     entry.header.closest("label")!.querySelector("button")!.focus();
   };
 
+  draftSection(area, "references", () => {
+    const changed = [...(api ? [api] : []), ...entries].filter(entry => entry.action.value !== "keep");
+    return changed.length ? JSON.stringify(changed.map(entry => [entry.name, entry.action.value, entry.key.value, entry.header.value])) : "";
+  }, data => {
+    for (const [name, action, key, header] of JSON.parse(data)) {
+      const entry = name === null ? api : name ? [...entries].find(row => row.name === name) : reference("");
+      if (!entry) continue;
+      if (name === "") entries.add(entry);
+      entry.action.value = action;
+      entry.key.value = key;
+      entry.header.value = header;
+      entry.action.oninput?.(new Event("input"));
+      entry.refresh();
+    }
+  });
+
   function read(options: OptionsFields) {
     const names = new Set<string>();
     const headers = new Map<string, CredentialRef>();
@@ -247,8 +264,7 @@ export function references(root: HTMLElement, sourceOf: SavedSource, provider?: 
   return Object.assign(read, {
     removal(options: OptionsFields): Removal | undefined {
       const quickBind = !!generated && options.apiKey === `{env:${generated}}`;
-      const affected = [...changes(options)].filter(([entry, ref]) =>
-        entry.kind === "literal" || entry.kind === "file" || !ref || entry === api && quickBind);
+      const affected = [...changes(options)];
       if (!affected.length) return;
       const targets = affected.map(([entry, ref]) => entry.title.textContent + " → " + (ref || t("清除引用", "Clear reference")));
       const kinds = new Set(affected.map(([entry]) => entry.kind));
@@ -347,6 +363,7 @@ function httpFields(root: HTMLElement, provider: ProviderView, changed: () => vo
     if (format.selectedIndex === -1) format.add(new Option(saved.responseFormat, saved.responseFormat, true, true));
   }
   const version = input(saved?.anthropicVersion, t("默认 2023-06-01", "Default 2023-06-01"));
+  draftFields({ protocol, format, version }, { url: url.field, path: path.field });
   url.group.classList.add("provider-url");
   url.field.className = path.field.className = version.className = "sc-data";
   root.append(url.group);
@@ -439,6 +456,7 @@ export function officialFields(root: HTMLElement, saved: ProviderView, connectio
   if (provider.driver === "acp") profile.value = provider.acp_profile ?? "";
   const product = label(t("ACP 产品", "ACP product"), profile);
   const locales = { LANG: input(provider?.env?.LANG, t("如 zh_CN.UTF-8", "e.g. zh_CN.UTF-8")), LC_ALL: input(provider?.env?.LC_ALL, t("如 C", "e.g. C")) };
+  draftFields({ driver: driverField, profile }, { program, ...locales });
   const hint = element("p", "", "setup-hint");
   const live = catalog ? officialDiscovery({
     connection, program, saved: { provider: saved, revision: catalog.revision }, ui: catalog.ui,
@@ -489,10 +507,6 @@ export function officialFields(root: HTMLElement, saved: ProviderView, connectio
       if (!validProgram(driver, program.value)) return invalid(program, nativeProgramHint
         + t("也可使用该后端的默认程序名，路径不能包含 .. 段。", " You can also use the backend’s default name. Paths cannot contain .. segments."));
       if (program.value !== program.defaultValue) fields.executable = program.value;
-    }
-    if ((fields.driver || fields.executable || fields.auth_mode) && provider.model_ids?.length) {
-      const supported = discoveredEfforts(connection(), live?.result(), provider.model_ids);
-      if (supported) fields.supported_efforts = supported;
     }
     const selected = driver === "acp" ? profile.value as keyof typeof acpProducts | "" : "";
     if (selected !== (provider?.acp_profile ?? "")) fields.acp_profile = selected;
@@ -581,18 +595,25 @@ export function editorForm(title: string, target?: string, commit?: (ops: Config
 export function createProviderEditor(id: string, provider: ProviderView, connection: () => Negotiated | undefined,
   ui?: ProviderConsole, sourceOf: SavedSource = () => undefined) {
   provider = structuredClone(provider);
-  const form = editorForm(provider.display_name || id, undefined, provider.options ? commitHttp : undefined);
+  const command = provider.acp_profile === "local-command" ? commandFields(connection, provider) : undefined;
+  const form = editorForm(provider.display_name || id, undefined, command ? commitCommand : provider.options ? commitHttp : undefined);
   const { fields } = form;
   const metadata = providerMetadata(provider);
   const basics = ui?.connection ?? fields;
   basics.append(metadata.root);
   if (!ui) fields.append(element("h3", t("运行环境与认证", "Runtime and authentication")));
-  if (provider.acp_profile === "local-command") {
-    const command = commandFields(connection, provider);
+  function commitCommand(ops: ConfigOperation[]) {
+    const op = ops[0];
+    if (op.op !== "put_provider" || op.provider_id !== id) return;
+    metadata.stage(op.fields);
+    command!.confirmed(op.fields);
+    if (op.fields.acp_args) delete provider.model_efforts;
+  }
+  if (command) {
     fields.append(command.root, element("p", t("更换程序或参数会清除旧强度，保留模型和模式。请重新检查后开始新对话。切换到内置程序请另加连接。",
       "Changing the program or arguments clears effort settings and keeps models and mode. Recheck before starting a new chat. Add a separate connection for a built-in program."), "setup-hint"));
     function operations(): ConfigOperation[] | undefined {
-      const patch = command.read();
+      const patch = command!.read();
       if (!patch) return;
       Object.assign(patch, metadata.read());
       if (!Object.keys(patch).length) return form.inform();
@@ -605,18 +626,11 @@ export function createProviderEditor(id: string, provider: ProviderView, connect
       return {
         title: t("确认清除自定义推理强度", "Confirm clearing custom reasoning effort"),
         detail: [t("更换程序或参数会清除以下模型的推理强度。", "Changing the program or arguments clears effort for these models."), ...affected].join("\n"),
-        cancel() { command.reset(provider.acp_args ?? []); },
+        cancel() { command!.reset(provider.acp_args ?? []); },
       };
     }
-    return { ...form, operations, removal, stage(ops: ConfigOperation[]) {
-      const op = ops[0];
-      if (op.op !== "put_provider" || op.provider_id !== id) return;
-      metadata.stage(op.fields);
-      if (op.fields.acp_args) {
-        command.stage();
-        delete provider.model_efforts;
-      }
-    }, syncConnection: command.sync, permissionBlocked: () => !canConfigureACP(connection()) };
+    return { ...form, operations, removal, authorizeCommand: command.authorized,
+      syncConnection: command.sync, permissionBlocked: () => !canConfigureACP(connection()) };
   }
   const controls = element("fieldset");
   basics.append(controls);

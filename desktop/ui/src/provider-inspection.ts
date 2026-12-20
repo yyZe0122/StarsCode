@@ -1,10 +1,13 @@
 import { supportsMethod } from "./protocol-helpers";
+import { iconButton, iconReason } from "./star-icons";
+import { bindContextMenu, controlItem, copyModel } from "./context-menu";
 import { t, locale } from "./i18n";
 import { credentialFailure, failureCapsule, failureOf } from "./failure";
 import { config_get, provider_models_discover, provider_probe } from "./bridge";
 import { choiceButton } from "./choice";
 import { createBindingEditor } from "./binding-editor";
-import { discoverSaved, discoveryState, httpCredentialsReady, inspectionSlot } from "./discovery-cache";
+import { httpCredentialsReady, inspectionSlot, type DiscoveryState } from "./discovery-cache";
+import { watchInspection } from "./foreground-inspections";
 import { catalogTools, tableHead } from "./official-list";
 import { checking, failed, unsupported, type ProviderConsole } from "./provider-console";
 import { invalid, validBaseURL } from "./first-setup";
@@ -130,9 +133,7 @@ export function createHttpModels({
   const header = element("div", "", "line");
   const heading = element("h3", t("模型", "Models"));
   const add = choiceButton(selecting ? t("＋ 添加并选用", "＋ Add and use") : t("＋ 添加模型", "＋ Add model"));
-  const refresh = choiceButton("↻");
-  refresh.title = t("重新获取账号模型，跳过缓存", "Refresh account models, bypassing the cache");
-  refresh.setAttribute("aria-label", refresh.title);
+  const refresh = iconButton(choiceButton(""), "refresh", t("重新获取账号模型，跳过缓存", "Refresh account models, bypassing the cache"));
   refresh.disabled = add.disabled = true;
   header.append(heading, add);
   if (ui) refresh.classList.add("mini-action");
@@ -141,6 +142,7 @@ export function createHttpModels({
   const status = element("div", "", "setup-hint");
   status.setAttribute("role", "status");
   const note = element("p", t("正在核对已保存的模型…", "Checking saved models…"), "setup-hint");
+  iconReason(refresh, note.textContent!);
   const list = element("ul", "", "sc-table http-table");
   list.setAttribute("aria-label", t("实例模型", "Instance models"));
   const dialog = element("dialog", "", "provider-dialog http-model-confirm");
@@ -156,7 +158,7 @@ export function createHttpModels({
   const suggestions = preset ? localModels(preset) : [];
   let table: ModelTable | undefined;
   let discovered: readonly string[] = [];
-  let pending: AbortController | undefined;
+  let inspection: ReturnType<typeof watchInspection> | undefined;
   let disposed = false;
   const live = () => !disposed && root.isConnected && current();
   const validKey = (key: string) => !!key && key === key.trim() && !/\p{Cc}/u.test(key);
@@ -193,7 +195,7 @@ export function createHttpModels({
     const editor = createBindingEditor(view, catalog, {
       deletion: { op: "delete_model", provider_id, model_key: key }, alias, lastModel: table.keys.size === 1,
     });
-    confirm(t("确认删除模型", "Confirm model deletion"), editor.fields, t("删除并保存", "Delete and save"), editor.operations);
+    confirm(t("确认删除模型", "Confirm model deletion"), editor.fields, t("确认删除", "Confirm deletion"), editor.operations);
   }
 
   function addModel(key: string) {
@@ -204,7 +206,8 @@ export function createHttpModels({
     const saved = table?.keys.has(key) ?? false;
     if (saved || !onApply || !table) return onSelect?.(key, expected_revision, discovered, saved);
     const ops = addModels(provider_id, key, {}, table.manual ? table.bindings : undefined);
-    if (!table.manual) return apply(ops, key);
+    if (!table.manual) return confirm(t("创建模型", "Create model"), element("bdi", prefix + key),
+      selecting ? t("创建并选用", "Create and use") : t("创建模型", "Create model"), () => ops, key);
     const notice = firstModelNotice(table.bindings);
     const target = element("p", t("添加模型 · ", "Add model · "));
     target.append(element("bdi", prefix + key));
@@ -264,24 +267,30 @@ export function createHttpModels({
       if (saved) badge.dataset.tone = "ok";
       else if (discovered.includes(key)) badge.dataset.tone = "running";
       entry.append(copy, badge, actions);
+      const menu = [copyModel(prefix + (via ?? key))];
       if (!selecting && onApply && (saved || table?.manual && slots.length) && provider.enabled !== false && !slots.includes("main")) {
         const main = choiceButton(t("设为主模型", "Set as main"));
         const ref = prefix + (via ?? key);
         main.setAttribute("aria-label", main.textContent + " · " + ref);
-        main.onclick = event => {
+        const setMain = (event: MouseEvent | KeyboardEvent) => {
           if (event.isTrusted && event.detail <= 1 && entry.isConnected) apply([{ op: "set_binding", slot: "main", ref }]);
         };
+        main.onclick = setMain;
+        menu.push(controlItem(main, main.textContent!, setMain));
         actions.append(main);
       }
       if (onSelect) {
         const edit = choiceButton(t("高级编辑", "Advanced"));
         edit.setAttribute("aria-label", edit.textContent + " · " + key);
-        edit.onclick = event => {
+        const inspect = (event: MouseEvent | KeyboardEvent) => {
           if (event.isTrusted && event.detail <= 1 && live() && entry.isConnected) onSelect(key, expected_revision, discovered, saved);
         };
+        edit.onclick = inspect;
+        menu.push(controlItem(edit, edit.textContent!, inspect));
         actions.append(edit);
       }
       actions.append(label);
+      bindContextMenu(entry, () => ({ current: live, items: menu }));
       list.append(entry);
     }
     columns.hidden = list.hidden = !list.childElementCount;
@@ -302,6 +311,7 @@ export function createHttpModels({
   };
 
   function unavailable(reason: string, error?: unknown) {
+    if (refresh.disabled) iconReason(refresh, reason);
     status.textContent = reason + t("。仍可手填模型 ID。", ". You can still enter a model ID.");
     const failure = failureOf(error);
     if (ui) {
@@ -311,24 +321,15 @@ export function createHttpModels({
     } else if (failure) status.append(failureCapsule(failure, "diagnostics"));
   }
 
-  async function discover(force: boolean) {
-    if (!live() || pending || document.hidden) return;
-    const controller = new AbortController();
-    pending = controller;
-    refresh.disabled = true;
-    refresh.setAttribute("aria-busy", "true");
+  function showDiscovery(state: DiscoveryState) {
+    const busy = state.status === "pending";
+    refresh.disabled = busy;
+    refresh.setAttribute("aria-busy", String(busy));
+    iconReason(refresh, busy ? checking : "");
     ui?.issue("discovery");
-    ui?.status("models", checking, "running");
-    const target = { ack, provider, saved_revision: expected_revision, signal: controller.signal, current: live };
-    status.textContent = !force && discoveryState(target).status === "ready"
-      ? t("正在核对缓存的模型列表…", "Checking cached models…")
-      : t("正在获取账号模型…", "Fetching account models…");
-    try {
-      const report = await discoverSaved(target, force);
-      if (!live()) return;
-      if (!("ids" in report) || report.provider_id !== provider_id || report.saved_revision !== expected_revision) {
-        throw { code: "config_conflict" };
-      }
+    discovered = [];
+    if (state.status === "ready" && "ids" in state.report) {
+      const { report } = state;
       discovered = report.ids;
       const summary = discoverySummary(report);
       const count = report.ids.length.toLocaleString(locale);
@@ -341,18 +342,18 @@ export function createHttpModels({
       }
       if (report.state !== "complete" || !report.ids.length || report.failure) unavailable(summary, report.failure ? report : undefined);
       else status.textContent = summary;
-    } catch (error) {
-      if (!live()) return;
-      discovered = [];
+    } else if (state.status === "failed") {
       ui?.status("models", failed, "error");
-      unavailable(inspectionProblem(error), error);
-    } finally {
-      pending = undefined;
-      if (live()) { refresh.disabled = false; refresh.setAttribute("aria-busy", "false"); render(); }
+      unavailable(inspectionProblem(state.error), state.error);
+    } else {
+      ui?.status("models", busy ? checking : t("未查询", "Not checked"), busy ? "running" : "muted");
+      status.textContent = busy ? t("正在获取账号模型…", "Fetching account models…")
+        : preset ? "" : t("自定义地址或请求头仅按需查询。", "Custom endpoints and headers are checked manually.");
     }
+    render();
   }
   refresh.onclick = event => {
-    if (event.isTrusted && event.detail <= 1 && !refresh.disabled) void discover(true);
+    if (event.isTrusted && event.detail <= 1 && !refresh.disabled) void inspection?.refresh(true);
   };
 
   async function start() {
@@ -363,6 +364,7 @@ export function createHttpModels({
       if (view.state !== "editable" || view.saved_revision !== expected_revision || view.provider?.id !== provider_id
         || provider.id !== provider_id || !view.provider.options || !expected_revision || !supportsMethod(ack, "config_apply")) {
         note.textContent = t("实例配置无效或已变化，请刷新后再管理模型。", "Invalid or changed settings. Refresh to manage models.");
+        iconReason(refresh, note.textContent);
         search.disabled = true;
         return;
       }
@@ -375,8 +377,11 @@ export function createHttpModels({
         ui?.status("models", unsupported);
         unavailable(t("本次连接不支持模型发现", "Discovery is unavailable on this connection"));
       } else {
-        refresh.disabled = false;
-        void discover(false);
+        const automatic = !!presetFor(provider);
+        inspection = watchInspection({ ack, id: provider_id, driver: "native", revision: expected_revision, current: live },
+          "models", showDiscovery, automatic);
+        showDiscovery({ status: "idle" });
+        void inspection.refresh();
       }
       if (catalog) {
         table = await httpModelTable(catalog, provider_id, live);
@@ -388,7 +393,10 @@ export function createHttpModels({
       add.disabled = !onSelect && !(table && onApply);
       render();
     } catch {
-      if (live()) note.textContent = t("无法核对已保存的目录，请刷新设置。", "Couldn’t verify the saved catalog. Refresh settings.");
+      if (live()) {
+        note.textContent = t("无法核对已保存的目录，请刷新设置。", "Couldn’t verify the saved catalog. Refresh settings.");
+        if (refresh.disabled && !inspection) iconReason(refresh, note.textContent);
+      }
     }
   }
   queueMicrotask(() => void start());
@@ -396,7 +404,7 @@ export function createHttpModels({
     element: root,
     dispose() {
       disposed = true;
-      pending?.abort();
+      inspection?.dispose();
       if (dialog.open) dialog.close();
       refresh.remove();
       root.remove();
