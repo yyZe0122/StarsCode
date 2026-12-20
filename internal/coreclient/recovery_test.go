@@ -262,6 +262,47 @@ func TestWritesRecoverIdenticalReceiptsAtMostOnce(t *testing.T) {
 	}
 }
 
+func TestQuestionGroupLostReceiptIsReadOnlyRecovery(t *testing.T) {
+	ctx := testContext(t)
+	caps := []string{localipc.GroupCore}
+	host := &receiptHost{}
+	server := newReceiptServer(t, instance, host, caps)
+	capture := &capturedWrites{}
+	handshake := coreclient.Handshake{Capabilities: caps}
+	dials := 0
+	client, err := coreclient.Open(ctx, receiptPipe(t, ctx, server, capture, true), handshake, func(ctx context.Context) (net.Conn, error) {
+		dials++
+		return receiptPipe(t, ctx, server, capture, false), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	params := localipc.QuestionParams{TreeID: treeA, TaskID: treeA, QuestionID: "3", Answers: []localipc.QuestionAnswer{
+		{Key: "3.1", Answer: "private answer"}, {Key: "3.2", Answer: "another answer"},
+	}}
+	next, err := client.AnswerQuestion(ctx, params)
+	problem := checkCode(t, err, "run_unresolved")
+	if next != nil || dials != 0 || len(capture.requests) != 1 || host.executions.Load() != 1 || problem.Detail != "" {
+		t.Fatal("lost receipt exposed or resent a private group")
+	}
+	frame, err := localipc.ReadFrame(bytes.NewReader(capture.requests[0]))
+	if err != nil || frame.(localipc.Request).RequestID != problem.RequestID || !reflect.DeepEqual(frame.(localipc.Request).Params, params) {
+		t.Fatal("lost receipt did not retain the original request ID")
+	}
+	other, err := coreclient.Open(ctx, receiptPipe(t, ctx, server, capture, false), handshake, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	r, err := other.GetCommandReceipt(ctx, localipc.GetCommandReceiptParams{
+		OriginInstance: instance, RequestID: problem.RequestID, Method: "answer_question",
+	})
+	if err != nil || r.CommandReceipt.State != "done" || strings.Contains(r.CommandReceipt.Reply, "answer") || host.executions.Load() != 1 {
+		t.Fatalf("could not verify a private group without resending: %v", err)
+	}
+}
+
 func TestCancelledWriteDoesNotRedial(t *testing.T) {
 	ctx := testContext(t)
 	conn, peer := pipePair(t, ctx)

@@ -518,10 +518,10 @@ func TestCLISnapshotChecksTheTargetAfterReceipt(t *testing.T) {
 						return localipc.StatusResult{State: "completed"}, nil
 					}
 					if !test.jsonMode {
-						ids := []string{"keep", "question", "gone-live"}
+						ids := []string{"keep", "question", "71", "gone-live"}
 						for i, id := range ids {
 							kind, task := localipc.ApprovalKind, fixtureTree
-							if id == "question" {
+							if id == "question" || id == "71" {
 								kind, task = localipc.QuestionKind, fixtureChild
 							}
 							publishTurnFixture(t, server, head+int64(i)+1, "interaction.requested",
@@ -548,6 +548,12 @@ func TestCLISnapshotChecksTheTargetAfterReceipt(t *testing.T) {
 						detail.Summary, detail.Effects = "write requested", new(uint8(1))
 					case "question":
 						detail.Question, detail.Multiple = "Which option?", new(false)
+						detail.Lineage = append(detail.Lineage, localipc.LineageEntry{TaskID: fixtureChild, AdmissionSeq: 2})
+					case "71":
+						detail.Questions = []localipc.InteractionQuestion{
+							{Key: "71.1", Question: "Pick one", ChoiceOnly: true, Options: []string{"A", "B"}, Descriptions: []string{"note", ""}},
+							{Key: "71.2", Question: "Then explain"},
+						}
 						detail.Lineage = append(detail.Lineage, localipc.LineageEntry{TaskID: fixtureChild, AdmissionSeq: 2})
 					default:
 						t.Errorf("unexpected pending ID %s", p.ID)
@@ -588,11 +594,12 @@ func TestCLISnapshotChecksTheTargetAfterReceipt(t *testing.T) {
 					t.Fatalf("newer snapshot = %q, stderr = %q, error = %v", out.String(), diagnostics.String(), err)
 				}
 			default:
-				if err != nil || out.String() != "snapshot root live tail\n" || interactions.Load() != 5 {
+				if err != nil || out.String() != "snapshot root live tail\n" || interactions.Load() != 6 {
 					t.Fatalf("snapshot and live stream = %q, stderr = %q, error = %v, interactions = %d", out.String(), diagnostics.String(), err, interactions.Load())
 				}
 				stderr := diagnostics.String()
 				if !strings.Contains(stderr, "Truncated") || strings.Count(stderr, "Pending approval keep: write requested") != 1 ||
+					strings.Count(stderr, "Pending question 71: \n  1/2 Pick one (choice only)\n    1. A — note\n    2. B\n  2/2 Then explain") != 1 ||
 					!strings.Contains(stderr, "Pending question question: Which option?") || strings.Contains(stderr, "private to another turn") || strings.Contains(stderr, "gone") {
 					t.Fatalf("snapshot pending diagnostics = %q", stderr)
 				}

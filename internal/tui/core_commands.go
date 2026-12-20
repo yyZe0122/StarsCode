@@ -34,6 +34,7 @@ type coreWork struct {
 	kind        coreWorkKind
 	turn        coreRunView
 	answer      coreInteractionKey
+	group       *coreQuestionGroup
 	input       string
 	draftKey    string
 	selection   coreTurnSelection
@@ -99,6 +100,7 @@ func (m *coreModel) finishWork(w *coreWork) tea.Cmd {
 	reconnected := r.client != nil && r.client != m.client
 	if reconnected {
 		m.detach()
+		m.recheckQuestionGroups(r.instanceChanged)
 		if r.instanceChanged {
 			m.attempt = nil
 			clear(m.handoffOutcomes)
@@ -173,7 +175,11 @@ func (m *coreModel) finishWork(w *coreWork) tea.Cmd {
 		}
 	}
 	if w.kind == coreAnswer {
-		m.finishInteractionAnswer(w.answer, r.err)
+		if w.group != nil {
+			m.finishQuestionGroup(w, r.err)
+		} else {
+			m.finishInteractionAnswer(w.answer, r.err)
+		}
 		return listCmd
 	}
 	if w.gen == m.gen {
@@ -303,6 +309,8 @@ func coreTurnError(err error) string {
 		return "交接超出上下文窗口，请减少资料或缩短问题 · " + code
 	case "handoff_resume_unverified":
 		return "无法核实原线程末轮，交接暂停 · " + code
+	case "handoff_history_unverified":
+		return sharedReason(code) + " · " + code
 	case "context_withdrawn":
 		return "原线程含撤回资料，不能继续使用，外部已收到的副本无法抹去 · " + code
 	case "profile_candidates_exhausted":

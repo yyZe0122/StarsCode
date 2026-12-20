@@ -61,7 +61,7 @@ func (c *Client) TurnRules(ctx context.Context, params localipc.TurnRulesParams)
 
 func (c *Client) GetInteraction(ctx context.Context, params localipc.InteractionParams) (localipc.InteractionResult, error) {
 	value, _, err := query[localipc.InteractionResult](ctx, c, localipc.GetInteraction, params)
-	if err != nil && slices.Contains(c.Negotiated().Capabilities, localipc.GroupMedia) {
+	if err != nil && (params.Kind == localipc.QuestionKind || slices.Contains(c.Negotiated().Capabilities, localipc.GroupMedia)) {
 		err = profileUseError(err)
 	}
 	return value, err
@@ -218,6 +218,7 @@ func (c *Client) AnswerApproval(ctx context.Context, params localipc.ApprovalPar
 
 // AnswerQuestion returns the client carrying the successful receipt.
 func (c *Client) AnswerQuestion(ctx context.Context, params localipc.QuestionParams) (*Client, error) {
+	params.Answers = slices.Clone(params.Answers)
 	_, next, err := write[localipc.Empty](ctx, c, "answer_question", params)
 	return next, err
 }
@@ -239,6 +240,11 @@ func write[T any](ctx context.Context, c *Client, method string, params any) (T,
 			return zero, nil, err
 		}
 		return value, c, nil
+	}
+	if question, ok := params.(localipc.QuestionParams); ok && question.Answers != nil {
+		// A group is sent once. Recovery must query the original receipt
+		// without disclosing the answers to a second connection.
+		return zero, nil, localipc.Error{RequestID: id, Code: "run_unresolved"}
 	}
 	turn, starting := params.(localipc.StartTurnParams)
 	before := c.Negotiated()

@@ -319,7 +319,7 @@ func TestCoreTUIInteractionRecoversReceiptOnTheCurrentTree(t *testing.T) {
 				}
 				return
 			}
-			if replayed := tuiRecorded(t, ctx, nextReqs, "answer_question"); replayed != initial {
+			if replayed := tuiRecorded(t, ctx, nextReqs, "answer_question"); !reflect.DeepEqual(replayed, initial) {
 				t.Fatalf("receipt retrieval changed ID or params: %+v vs %+v", replayed, initial)
 			}
 			resumed := tuiRecorded(t, ctx, nextReqs, "subscribe")
@@ -593,7 +593,7 @@ func TestCoreTUIInteractionReceiptRecoveryKeepsSessionPicker(t *testing.T) {
 			}
 			close(release)
 			next := tuiStep(t, m, write)
-			if replayed := tuiRecorded(t, ctx, nextReqs, "answer_question"); replayed != initial || answers.Load() != 1 || dials.Load() != 1 {
+			if replayed := tuiRecorded(t, ctx, nextReqs, "answer_question"); !reflect.DeepEqual(replayed, initial) || answers.Load() != 1 || dials.Load() != 1 {
 				t.Fatalf("same-instance recovery changed the logical answer: %+v", replayed)
 			}
 			if m.sessions != picker || m.client == client || picker.client != m.client {

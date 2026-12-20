@@ -56,11 +56,10 @@ func (m *coreModel) finishSharedStart(w *coreWork) tea.Cmd {
 		w.handoffBase != 0 && w.handoffBase != m.root.HeadSeq {
 		return nil
 	}
-	switch coreErrorCode(w.result.err) {
-	case "context_withdrawn":
-		if a == nil && w.handoffBase == 0 {
-			// Withdrawal is already proven by the tree. Fresh is reserved
-			// for a failed live resume check with an unsent request.
+	switch code := coreErrorCode(w.result.err); code {
+	case "context_withdrawn", "handoff_history_unverified":
+		if a == nil && w.handoffBase == 0 && (code == "context_withdrawn" || m.root.Selection.Driver == "codex") {
+			// Fresh is reserved for a failed live resume check with an unsent request.
 			return m.openHandoff(w.input, w.selection)
 		}
 	case "handoff_resume_unverified":
@@ -106,7 +105,7 @@ func (m *coreModel) matchesSharedAttempt(p *coreHandoffInfo) bool {
 	return a.instance == p.instance && a.meta == actual && (a.action == "replace") == (r.Import != nil) &&
 		(r.Import == nil || a.mode == r.Import.Mode && a.model == r.Import.Model &&
 			(a.mode != "local" || r.Import.Result == nil || r.Import.Result.Reason == a.localReason)) &&
-		(r.Reason != "handoff_resume_unverified" || a.action == "resume")
+		(r.Reason != "handoff_resume_unverified" && r.Reason != "handoff_history_unverified" || a.action == "resume")
 }
 
 const importIncomplete = "import_incomplete"
@@ -196,6 +195,8 @@ func sharedReason(code string) string {
 		return "缺少可靠的原线程末轮记录"
 	case "handoff_resume_unverified":
 		return "无法核实原线程，可能已改动、回退或无法找到"
+	case "handoff_history_unverified":
+		return "交接已送达 Codex，原线程历史未通过核验。请勿重发原问题，核对资料后可确认新开线程"
 	case "handoff_context_overflow":
 		return "窗口不足，请减少资料或缩短问题"
 	case "handoff_delivery_unconfirmed":

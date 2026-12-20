@@ -182,7 +182,7 @@ func TestCoreTUIInteractionQueuePreservesFocusAndDraft(t *testing.T) {
 	write := tuiPress(m, tea.KeyEnter)
 	req := tuiRequest(t, peer, "answer_question")
 	want := localipc.QuestionParams{TreeID: tuiTreeA, TaskID: second.TaskID, QuestionID: "10", Answer: "  second manual answer  "}
-	if req.Params != want || tuiPress(m, tea.KeyEnter) != nil {
+	if !reflect.DeepEqual(req.Params, want) || tuiPress(m, tea.KeyEnter) != nil {
 		t.Fatalf("second answer = %+v, want %+v and no repeat", req.Params, want)
 	}
 	tuiInteractionEvent(t, peer, sub, 13, "interaction.answered", second)
@@ -292,19 +292,24 @@ func TestCoreTUIInteractionRequiresCapabilityAndIdleFocus(t *testing.T) {
 func TestCoreTUIInteractionDecisionsAndExactAnswers(t *testing.T) {
 	exact := strings.Repeat("界", 2730) + "é"
 	for _, tc := range []struct {
-		name     string
-		kind     string
-		options  []string
-		multiple bool
-		keys     []rune
-		manual   string
-		over     bool
-		want     string
+		name       string
+		kind       string
+		options    []string
+		multiple   bool
+		separator  string
+		choiceOnly bool
+		keys       []rune
+		manual     string
+		over       bool
+		want       string
 	}{
 		{name: "allow", kind: localipc.ApprovalKind, keys: []rune{tea.KeyUp}, want: "allow"},
 		{name: "deny", kind: localipc.ApprovalKind, keys: []rune{tea.KeyDown}, want: "deny"},
 		{name: "free text", kind: localipc.QuestionKind, manual: "  保留\r\n第二行\t\uFFFD  ", want: "  保留\r\n第二行\t\uFFFD   "},
 		{name: "single label", kind: localipc.QuestionKind, options: []string{"first", "second"}, keys: []rune{tea.KeyDown}, want: "second"},
+		{name: "choice only", kind: localipc.QuestionKind, options: []string{" first ", "second"}, choiceOnly: true, keys: []rune{tea.KeyDown}, want: " first "},
+		{name: "Claude multiple", kind: localipc.QuestionKind, options: []string{" A, B ", "C; D"}, multiple: true, separator: ", ",
+			keys: []rune{tea.KeyDown, tea.KeySpace, tea.KeyUp, tea.KeySpace}, want: " A, B , C; D"},
 		{name: "manual before option", kind: localipc.QuestionKind, options: []string{"listed"}, keys: []rune{tea.KeyDown}, manual: "  手输  ", want: "  手输   "},
 		{name: "multi preserves labels and order", kind: localipc.QuestionKind, options: []string{"甲; 乙", "丙", "丁"}, multiple: true,
 			keys: []rune{tea.KeyDown, tea.KeySpace, tea.KeyUp, tea.KeySpace}, want: "甲; 乙; 丙"},
@@ -321,6 +326,7 @@ func TestCoreTUIInteractionDecisionsAndExactAnswers(t *testing.T) {
 			detail := tuiInteractionDetail(p)
 			if tc.kind == localipc.QuestionKind {
 				detail.Options, detail.Multiple = tc.options, &tc.multiple
+				detail.ChoiceOnly, detail.AnswerSeparator = tc.choiceOnly, tc.separator
 			}
 			m.Update(tuiInteractionReply(t, peer, ask, detail.InteractionParams, detail))
 			tuiViewContains(t, m, "1/1 ·", "aaaaaaaa → cccccccc → dddddddd")
@@ -332,6 +338,12 @@ func TestCoreTUIInteractionDecisionsAndExactAnswers(t *testing.T) {
 				tuiViewContains(t, m, "请先选择允许或拒绝")
 			} else {
 				tuiViewContains(t, m, detail.Question)
+				if tc.choiceOnly {
+					m.Update(tea.PasteMsg{Content: "not listed"})
+					if m.currentInteraction().editor.text != "" || strings.Contains(m.interactionText(), "手输") || tuiPress(m, tea.KeyEnter) != nil {
+						t.Fatal("choice-only question accepted typing or a default answer")
+					}
+				}
 				if len(tc.options) == 0 && (tuiPress(m, tea.KeyEnter) != nil || m.work != nil) {
 					t.Fatal("empty answer started a write")
 				}
@@ -369,7 +381,7 @@ func TestCoreTUIInteractionDecisionsAndExactAnswers(t *testing.T) {
 				want = localipc.QuestionParams{TreeID: tuiTreeA, TaskID: p.TaskID, QuestionID: p.ID, Answer: tc.want}
 			}
 			req := tuiRequest(t, peer, method)
-			if req.Params != want {
+			if !reflect.DeepEqual(req.Params, want) {
 				t.Fatalf("%s params = %+v, want %+v", method, req.Params, want)
 			}
 			tuiSend(t, peer, localipc.Result{RequestID: req.RequestID, Value: localipc.Empty{}})

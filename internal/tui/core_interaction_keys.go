@@ -2,7 +2,9 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -12,7 +14,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 )
 
-const coreAnswerLimit = 8 << 10
+const coreAnswerLimit = driver.MaxQuestionAnswerBytes
 
 // Keep the entered UTF-8 bytes, including pasted tabs, newlines and U+FFFD.
 // The card sanitizes a separate copy when it renders this editor.
@@ -56,15 +58,17 @@ func (e *coreAnswerEditor) key(msg tea.KeyPressMsg) {
 }
 
 func (c *coreInteractionCard) manuallyFocused() bool {
-	return c.key.Kind == localipc.QuestionKind && c.choice == len(c.selected)
+	return c.key.Kind == localipc.QuestionKind && c.detail != nil && !c.question().ChoiceOnly && c.choice == len(c.selected)
 }
 
 func (m *coreModel) answerInFlight(card *coreInteractionCard) bool {
-	return m.work != nil && m.work.kind == coreAnswer && m.work.answer == card.key
+	return m.work != nil && m.work.kind == coreAnswer &&
+		(m.work.answer == card.key || card.group != nil && card.group == m.work.group)
 }
 
 func (m *coreModel) canEditInteraction(card *coreInteractionCard) bool {
-	return m.phase == coreReady && card.detail != nil && !card.submitted && !card.unknown && !m.answerInFlight(card)
+	return m.phase == coreReady && card.detail != nil && !card.submitted && !card.unknown && !m.answerInFlight(card) &&
+		(card.group == nil || card.group.requestID == "" && card.group.key.instance == m.client.Negotiated().InstanceID)
 }
 
 func (m *coreModel) interactionKey(msg tea.KeyPressMsg) tea.Cmd {
@@ -72,6 +76,11 @@ func (m *coreModel) interactionKey(msg tea.KeyPressMsg) tea.Cmd {
 	card := m.currentInteraction()
 	pressed := msg.String()
 	switch pressed {
+	case "ctrl+r":
+		if !msg.IsRepeat && card.group != nil && card.group.requestID != "" {
+			return m.verifyQuestionGroup(card)
+		}
+		return nil
 	case "left", "right":
 		next := max(0, q.focus-1)
 		if pressed == "right" {
@@ -97,6 +106,16 @@ func (m *coreModel) interactionKey(msg tea.KeyPressMsg) tea.Cmd {
 		return nil
 	}
 	switch pressed {
+	case "ctrl+p", "ctrl+n":
+		if card.group != nil && !msg.IsRepeat {
+			index := card.group.index
+			if pressed == "ctrl+p" {
+				index = max(0, index-1)
+			} else {
+				index = min(index+1, len(card.group.drafts)-1)
+			}
+			card.showQuestion(index)
+		}
 	case "up", "down":
 		last := len(card.selected) // The manual input is the final row.
 		if card.key.Kind == localipc.ApprovalKind {
@@ -104,13 +123,20 @@ func (m *coreModel) interactionKey(msg tea.KeyPressMsg) tea.Cmd {
 				return nil
 			}
 			last = 1
+		} else if card.question().ChoiceOnly {
+			last--
 		}
-		if pressed == "up" {
+		if card.choice == -1 && card.key.Kind == localipc.QuestionKind {
+			card.choice = 0
+		} else if pressed == "up" {
 			card.choice = max(0, card.choice-1)
 		} else if card.choice == -1 {
 			card.choice = last
 		} else {
 			card.choice = min(last, card.choice+1)
+		}
+		if card.key.Kind == localipc.QuestionKind && card.choice < len(card.selected) {
+			card.chosen = card.choice
 		}
 		card.notice = ""
 		m.revealInteractionChoice(card)
@@ -118,7 +144,7 @@ func (m *coreModel) interactionKey(msg tea.KeyPressMsg) tea.Cmd {
 		if card.manuallyFocused() {
 			card.editor.insert(" ")
 			card.notice = ""
-		} else if card.key.Kind == localipc.QuestionKind && *card.detail.Multiple {
+		} else if card.key.Kind == localipc.QuestionKind && card.question().Multiple && card.choice >= 0 {
 			card.selected[card.choice] = !card.selected[card.choice]
 			card.notice = ""
 		}
@@ -138,8 +164,11 @@ func (m *coreModel) interactionKey(msg tea.KeyPressMsg) tea.Cmd {
 }
 
 func (m *coreModel) submitInteraction(card *coreInteractionCard) tea.Cmd {
-	if !m.readyToWrite() || !m.supportsInteractions() || !m.matchesInteraction(card, *card.detail) {
+	if !m.readyToWrite() || !m.supportsInteractions() || !m.canEditInteraction(card) || !m.matchesInteraction(card, *card.detail) {
 		return nil
+	}
+	if card.group != nil {
+		return m.advanceQuestionGroup(card)
 	}
 	var value string
 	if card.key.Kind == localipc.ApprovalKind {
@@ -152,8 +181,10 @@ func (m *coreModel) submitInteraction(card *coreInteractionCard) tea.Cmd {
 			card.notice = "请先选择允许或拒绝"
 		}
 	} else {
-		value = card.questionAnswer()
+		value = card.answer(card.question())
 		switch {
+		case value == "" && card.question().ChoiceOnly:
+			card.notice = "请选择一个选项"
 		case value == "":
 			card.notice = "请选择或输入答案"
 		case len(value) > coreAnswerLimit || !utf8.ValidString(value):
@@ -181,23 +212,146 @@ func (m *coreModel) submitInteraction(card *coreInteractionCard) tea.Cmd {
 	return cmd
 }
 
-func (c *coreInteractionCard) questionAnswer() string {
-	if typed := c.editor.text; typed != "" {
+func (c *coreAnswerDraft) answer(q localipc.InteractionQuestion) string {
+	if typed := c.editor.text; !q.ChoiceOnly && typed != "" {
 		return typed
 	}
-	if !*c.detail.Multiple {
-		if c.choice < len(c.detail.Options) {
-			return c.detail.Options[c.choice]
+	if !q.Multiple {
+		choice := c.choice
+		if choice == len(q.Options) {
+			choice = c.chosen
+		}
+		if choice >= 0 && choice < len(q.Options) {
+			return q.Options[choice]
 		}
 		return ""
 	}
 	var labels []string
-	for i, label := range c.detail.Options {
+	for i, label := range q.Options {
 		if c.selected[i] {
 			labels = append(labels, label)
 		}
 	}
-	return strings.Join(labels, "; ")
+	separator := q.AnswerSeparator
+	if separator == "" {
+		separator = "; "
+	}
+	return strings.Join(labels, separator)
+}
+
+func (m *coreModel) advanceQuestionGroup(card *coreInteractionCard) tea.Cmd {
+	group := card.group
+	last := len(group.drafts) - 1
+	p := localipc.QuestionParams{TreeID: card.key.turn.TreeID, TaskID: card.key.TaskID, QuestionID: card.key.ID}
+	for i, q := range card.detail.Questions {
+		if group.index != last && i != group.index {
+			continue
+		}
+		answer := group.drafts[i].answer(q)
+		if !driver.ValidQuestionAnswer(answer) {
+			card.showQuestion(i)
+			switch {
+			case answer != "":
+				card.notice = "答案须为 UTF-8 且不超过 8192 字节"
+			case q.ChoiceOnly:
+				card.notice = "请选择一个选项"
+			default:
+				card.notice = "请选择或输入答案"
+			}
+			m.refresh(false)
+			return nil
+		}
+		p.Answers = append(p.Answers, localipc.QuestionAnswer{Key: q.Key, Answer: answer})
+	}
+	if group.index != last {
+		card.showQuestion(group.index + 1)
+		m.refresh(false)
+		return nil
+	}
+	if !m.groupReady(card) {
+		card.notice = "正在核实待项"
+		m.refresh(false)
+		return nil
+	}
+	card.notice = ""
+	client := m.client
+	cmd := m.begin(&coreWork{kind: coreAnswer, answer: card.key, group: group}, func(ctx context.Context) coreWorkResult {
+		next, err := client.AnswerQuestion(ctx, p)
+		return coreWorkResult{client: next, err: err}
+	})
+	m.refresh(false)
+	return cmd
+}
+
+func (m *coreModel) groupReady(card *coreInteractionCard) bool {
+	if m.stream == nil || m.stream.ctx.Err() != nil || m.stream.gen != m.gen {
+		return false
+	}
+	select {
+	case <-m.stream.subscribed:
+	default:
+		return false
+	}
+	return m.readyToWrite() && m.supportsInteractions() && m.root.State == "running" && !m.cancelSent &&
+		!m.treeSync.needed && m.treeSync.query == nil && m.treeSync.ahead == nil && card.key.turn == m.turnView() &&
+		slices.Contains(m.root.Pending, card.key.Pending) && !m.inCancelledScope(card.key.TaskID) &&
+		card.group.key.instance == m.client.Negotiated().InstanceID && card == m.currentInteraction() &&
+		card.detail != nil && m.matchesInteraction(card, *card.detail)
+}
+
+func (m *coreModel) verifyQuestionGroup(card *coreInteractionCard) tea.Cmd {
+	if !m.groupReady(card) {
+		return nil
+	}
+	client := m.client
+	p := localipc.GetCommandReceiptParams{OriginInstance: card.group.key.instance, RequestID: card.group.requestID, Method: "answer_question"}
+	return m.begin(&coreWork{kind: coreAnswer, answer: card.key, group: card.group}, func(ctx context.Context) coreWorkResult {
+		receipt, err := client.GetCommandReceipt(ctx, p)
+		if err != nil {
+			return coreWorkResult{err: localipc.Error{RequestID: p.RequestID, Code: "run_unresolved"}}
+		}
+		return coreWorkResult{err: receipt.CommandReceipt.QuestionResult(p.RequestID)}
+	})
+}
+
+func (m *coreModel) finishQuestionGroup(work *coreWork, err error) {
+	group := work.group
+	if m.questionGroups[group.key] != group {
+		return // Already retired by the stream or superseded by a new instance.
+	}
+	code := coreErrorCode(err)
+	group.requestID = ""
+	if code == "run_unresolved" || code == "storage_error" || code == "request_id_conflict" || code == "not_found" {
+		var problem localipc.Error
+		if errors.As(err, &problem) {
+			group.requestID = problem.RequestID
+		}
+	}
+	if group.key.instance != m.client.Negotiated().InstanceID || work.answer.turn.RunParams != m.turnView().RunParams {
+		if err == nil || code == "interaction_not_pending" {
+			delete(m.questionGroups, group.key)
+		}
+		return
+	}
+	i := m.interactions.index(work.answer.Pending)
+	if i < 0 {
+		return
+	}
+	card := m.interactions.cards[i]
+	switch {
+	case err == nil || code == "interaction_not_pending":
+		m.expireInteraction(work.answer.Pending)
+		if err == nil {
+			m.notice = "已提交回答"
+		}
+	case group.requestID != "":
+		m.notice = "run_unresolved · 组答结果未知，按 Ctrl+R 核实原回执"
+	case card.group == group:
+		// A definite rejection permits editing only after a fresh, matching read.
+		card.detail, card.notice = nil, ""
+		m.notice = "提交失败，请核实原题组"
+	}
+	m.refresh(true)
 }
 
 func (m *coreModel) finishInteractionAnswer(key coreInteractionKey, err error) {

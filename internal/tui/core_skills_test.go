@@ -269,7 +269,7 @@ func TestCoreTUISkillsDisabledOrUnavailable(t *testing.T) {
 		m.Update(tea.PasteMsg{Content: answer})
 		write := tuiPress(m, tea.KeyEnter)
 		req := tuiRequest(t, w.peer, "answer_question")
-		if want := (localipc.QuestionParams{TreeID: tuiTreeA, TaskID: tuiTreeA, QuestionID: p.ID, Answer: answer}); req.Params != want {
+		if want := (localipc.QuestionParams{TreeID: tuiTreeA, TaskID: tuiTreeA, QuestionID: p.ID, Answer: answer}); !reflect.DeepEqual(req.Params, want) {
 			t.Fatalf("answer = %+v, want %+v", req.Params, want)
 		}
 		tuiSend(t, w.peer, localipc.Result{RequestID: req.RequestID, Value: localipc.Empty{}})
@@ -737,7 +737,7 @@ func TestCoreTUISlashBusyDraftAndPanelKeys(t *testing.T) {
 		tuiPress(m, tea.KeyTab)
 		write := tuiPress(m, tea.KeyEnter)
 		req := tuiRequest(t, w.peer, "answer_question")
-		if want := (localipc.QuestionParams{TreeID: root.TreeID, TaskID: root.TreeID, QuestionID: p.ID, Answer: answer}); req.Params != want {
+		if want := (localipc.QuestionParams{TreeID: root.TreeID, TaskID: root.TreeID, QuestionID: p.ID, Answer: answer}); !reflect.DeepEqual(req.Params, want) {
 			t.Fatalf("/quit card answer = %+v, want %+v", req.Params, want)
 		}
 		tuiSend(t, w.peer, localipc.Result{RequestID: req.RequestID, Value: localipc.Empty{}})

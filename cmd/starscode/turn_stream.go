@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/yyZe0122/starscode/v2/internal/coreclient"
@@ -350,7 +351,26 @@ func (s *turnStream) observe(ctx context.Context, c *coreclient.Client, pending 
 	}
 	message := detail.Summary
 	if detail.Kind == localipc.QuestionKind {
-		message = detail.Question
+		var prompt strings.Builder
+		for i := range max(1, len(detail.Questions)) {
+			q := detail.QuestionAt(i)
+			if len(detail.Questions) != 0 {
+				fmt.Fprintf(&prompt, "\n  %d/%d ", i+1, len(detail.Questions))
+			}
+			prompt.WriteString(q.Question)
+			if q.ChoiceOnly {
+				prompt.WriteString(" (choice only)")
+			} else if q.Multiple {
+				prompt.WriteString(" (multiple)")
+			}
+			for j, label := range q.Options {
+				fmt.Fprintf(&prompt, "\n    %d. %s", j+1, label)
+				if len(q.Descriptions) != 0 && q.Descriptions[j] != "" {
+					fmt.Fprintf(&prompt, " — %s", q.Descriptions[j])
+				}
+			}
+		}
+		message = prompt.String()
 	}
 	if _, err := fmt.Fprintf(s.diagnostics, "Pending %s %s: %s\n", detail.Kind, detail.ID, message); err != nil {
 		return err

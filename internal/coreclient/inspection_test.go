@@ -80,7 +80,7 @@ func TestInspectionMethodsShareOneConnection(t *testing.T) {
 	checkInspection(t, ctx, peer, localipc.OfficialCLICheck, client.OfficialCLICheck,
 		localipc.OfficialCLICheckParams{ProviderID: "p", ExpectedRevision: "r", CheckUpstream: true, TimeoutMS: 3000},
 		localipc.OfficialCLICheckResult{OfficialCLICheck: localipc.OfficialCLICheckReport{
-			InspectionSource: source, Product: "codex", VerifiedVersion: "0.171.0", Compatibility: "verified",
+			InspectionSource: source, Product: "codex", VerifiedVersion: "0.171.0", Compatibility: "unknown",
 			Local:           localipc.LocalCLI{State: "detected", Version: "0.171.0", SHA256: "not_applicable"},
 			Upstream:        localipc.UpstreamCLI{State: "available", Version: "0.172.0", CheckedAt: new(inspectionTime)},
 			UpdateAvailable: new(true),

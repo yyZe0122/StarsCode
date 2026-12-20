@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"reflect"
 	"slices"
 	"strconv"
 
@@ -19,16 +20,96 @@ func (k coreInteractionKey) params() localipc.InteractionParams {
 }
 
 type coreInteractionCard struct {
-	key       coreInteractionKey
-	lineage   []localipc.LineageEntry
-	detail    *localipc.InteractionDetail
-	editor    coreAnswerEditor
-	selected  []bool
-	choice    int
-	scroll    int
+	key     coreInteractionKey
+	lineage []localipc.LineageEntry
+	detail  *localipc.InteractionDetail
+	*coreAnswerDraft
+	group     *coreQuestionGroup
 	notice    string
 	submitted bool
 	unknown   bool
+}
+
+type coreAnswerDraft struct {
+	editor   coreAnswerEditor
+	selected []bool
+	choice   int
+	chosen   int
+	scroll   int
+}
+
+type coreQuestionGroupKey struct {
+	instance, run string
+	localipc.InteractionParams
+}
+
+type coreQuestionGroup struct {
+	key       coreQuestionGroupKey
+	detail    localipc.InteractionDetail
+	drafts    []coreAnswerDraft
+	index     int
+	requestID string // While delivery is unknown, only a receipt lookup is allowed.
+}
+
+func (c *coreInteractionCard) question() localipc.InteractionQuestion {
+	if c.group != nil {
+		return c.detail.Questions[c.group.index]
+	}
+	return c.detail.QuestionAt(0)
+}
+
+// On another connection the pending list alone does not authorize reuse
+// of a draft. Wait for a matching detail, including its entire lineage.
+func (m *coreModel) recheckQuestionGroups(instanceChanged bool) {
+	if instanceChanged {
+		clear(m.questionGroups)
+	}
+	for _, card := range m.interactions.cards {
+		if card.group == nil {
+			continue
+		}
+		card.detail, card.notice = nil, ""
+		if instanceChanged {
+			*card = coreInteractionCard{key: card.key, coreAnswerDraft: &coreAnswerDraft{choice: -1, chosen: -1}}
+		}
+	}
+}
+
+func (c *coreInteractionCard) showQuestion(index int) {
+	c.group.index = index
+	c.coreAnswerDraft = &c.group.drafts[index]
+	c.notice = ""
+}
+
+func (m *coreModel) bindQuestions(card *coreInteractionCard, d localipc.InteractionDetail, instance string) bool {
+	key := coreQuestionGroupKey{instance, d.RunID, d.InteractionParams}
+	group := m.questionGroups[key]
+	if group != nil && !reflect.DeepEqual(group.detail, d) {
+		return false
+	}
+	if len(d.Questions) == 0 {
+		card.choice = 0
+		if d.ChoiceOnly {
+			card.choice = -1
+		}
+		card.selected = make([]bool, len(d.Options))
+		return true
+	}
+	if group == nil {
+		group = &coreQuestionGroup{key: key, detail: d, drafts: make([]coreAnswerDraft, len(d.Questions))}
+		for i, q := range d.Questions {
+			draft := &group.drafts[i]
+			draft.selected = make([]bool, len(q.Options))
+			draft.chosen = -1
+			if len(q.Options) != 0 && !q.Multiple {
+				draft.choice = -1
+			}
+		}
+		m.questionGroups[key] = group
+	}
+	card.group = group
+	card.showQuestion(group.index)
+	return true
 }
 
 type coreInteractionQueue struct {
@@ -62,17 +143,24 @@ func (m *coreModel) replacePending(pending []localipc.Pending) {
 	byPending := make(map[localipc.Pending]*coreInteractionCard, len(prior))
 	for _, card := range prior {
 		byPending[card.key.Pending] = card
+		if card.group != nil && m.root.State != "run_unresolved" && m.root.State != "not_found" && !slices.Contains(pending, card.key.Pending) {
+			delete(m.questionGroups, card.group.key)
+		}
 	}
 	q.cards = make([]*coreInteractionCard, 0, len(pending))
 	for _, p := range pending {
 		m.tasks.pending[p.TaskID] = p
 		card := byPending[p]
 		if card == nil {
-			card = &coreInteractionCard{key: coreInteractionKey{q.turn, p}, choice: -1}
+			card = &coreInteractionCard{key: coreInteractionKey{q.turn, p}, coreAnswerDraft: &coreAnswerDraft{choice: -1, chosen: -1}}
 		}
 		q.cards = append(q.cards, card)
 	}
 	q.focus = 0
+	if len(prior) != 0 && prior[focus].group != nil && q.index(prior[focus].key.Pending) < 0 && m.panelMode == coreInteractionPanel {
+		// A second Enter must not switch from a completed group into approval.
+		m.closePanel()
+	}
 	if len(q.cards) == 0 {
 		if m.panelMode == coreInteractionPanel {
 			m.panelMode = coreNoPanel
@@ -219,7 +307,7 @@ func (m *coreModel) applyInteractionReply(msg coreInteractionReply) {
 		}
 		return
 	}
-	if msg.query != q.query || card != m.currentInteraction() {
+	if msg.query != q.query || card != m.currentInteraction() || msg.query.instance != m.client.Negotiated().InstanceID {
 		return
 	}
 	m.stopInteractionQuery()
@@ -228,14 +316,10 @@ func (m *coreModel) applyInteractionReply(msg coreInteractionReply) {
 		m.interactionUnknown(card)
 	case msg.err != nil:
 		card.notice = msg.err.Error()
-	case !m.matchesInteraction(card, msg.detail):
+	case !m.matchesInteraction(card, msg.detail) || card.key.Kind == localipc.QuestionKind && !m.bindQuestions(card, msg.detail, msg.query.instance):
 		card.notice = "交互详情与当前待项的身份或谱系不符"
 	default:
 		card.detail, card.lineage = &msg.detail, msg.detail.Lineage
-		if card.key.Kind == localipc.QuestionKind {
-			card.choice = 0
-			card.selected = make([]bool, len(msg.detail.Options))
-		}
 	}
 	m.refresh(false)
 }

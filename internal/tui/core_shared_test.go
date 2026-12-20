@@ -272,6 +272,27 @@ func TestCoreTUIWithdrawnCurrentBinding(t *testing.T) {
 	}
 }
 
+func TestCoreTUIUnverifiedHistoryRequiresConfirmation(t *testing.T) {
+	const reason = "handoff_history_unverified"
+	w := openSharedRoot(t, tuiBoundRoot(tuiHandoffRoot(), "codex", "desk/one"))
+	m := w.coreModel
+	m.input.SetValue("new question")
+	send := tuiPress(m, tea.KeyEnter)
+	start := tuiRequest(t, w.peer, "start_turn")
+	tuiSend(t, w.peer, localipc.Error{RequestID: start.RequestID, Code: reason})
+	next := tuiStep(t, m, send)
+	req := tuiSharedQuestion(w)
+	v := tuiHandoffResult(m.root, req.Driver, req.Model, "safe")
+	v.Plan = &localipc.HandoffPlan{Action: "replace", Reason: reason, Sent: []string{}, Skipped: []string{},
+		Import: &localipc.HandoffImportPlan{Refs: []string{}, Mode: "local", Reason: "empty"}}
+	m.Update(w.handoffReply(t, next, localipc.PrepareHandoff, req, localipc.Result{Value: v}))
+	tuiViewContains(t, m, "已送达 Codex", "请勿重发原问题", "压缩并新开会话", "› 放弃")
+	tuiPress(m, tea.KeyEnter)
+	if w.starts.Load() != 1 || m.input.Value() != "new question" {
+		t.Fatal("a delivered handoff was retried or the next question was lost")
+	}
+}
+
 func TestCoreTUIUnverifiedResumeRepreparesWithoutResending(t *testing.T) {
 	w := openSharedWire(t)
 	m := w.coreModel

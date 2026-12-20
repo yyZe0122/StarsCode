@@ -172,7 +172,8 @@ type coreModel struct {
 
 	handoffOutcomes map[localipc.RunParams]coreHandoffOutcome
 
-	interactions coreInteractionQueue
+	interactions   coreInteractionQueue
+	questionGroups map[coreQuestionGroupKey]*coreQuestionGroup
 
 	input         textarea.Model
 	viewport      coreViewport
@@ -195,6 +196,7 @@ func newCoreModel(ctx context.Context, cfg CoreConfig) *coreModel {
 		historyCapable:  slices.Contains(cfg.Client.Negotiated().Capabilities, localipc.GroupCore),
 		turnsCapable:    cfg.Client.Negotiated().Supports(localipc.GroupCore),
 		handoffOutcomes: make(map[localipc.RunParams]coreHandoffOutcome),
+		questionGroups:  make(map[coreQuestionGroupKey]*coreQuestionGroup),
 		drafts:          make(map[string]string), selections: make(map[string]coreTurnSelection), unresolved: make(map[string]string),
 		input: input, width: 80, height: 24,
 	}

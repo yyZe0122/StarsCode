@@ -14,9 +14,15 @@ func (m *coreModel) interactionHeader(card *coreInteractionCard) []string {
 	if card.key.Kind == localipc.ApprovalKind {
 		kind = "审批"
 	} else if card.detail != nil {
-		if *card.detail.Multiple {
+		if card.group != nil {
+			kind += fmt.Sprintf(" %d/%d", card.group.index+1, len(card.group.drafts))
+		}
+		switch q := card.question(); {
+		case q.ChoiceOnly:
+			kind += " · 仅点选"
+		case q.Multiple:
 			kind += " · 多选"
-		} else {
+		default:
 			kind += " · 单选"
 		}
 	}
@@ -38,6 +44,11 @@ func (m *coreModel) interactionStatus(card *coreInteractionCard) string {
 		return "run_unresolved · 应答结果未知，请重新打开会话核实"
 	case card.submitted:
 		return "已提交，等待 Core 更新"
+	case card.group != nil && card.group.requestID != "":
+		if m.answerInFlight(card) {
+			return "正在核实原回执"
+		}
+		return "run_unresolved · 组答结果未知，按 Ctrl+R 核实原回执"
 	case m.answerInFlight(card):
 		return "正在提交应答"
 	case m.phase == coreBlocked:
@@ -81,10 +92,11 @@ func (m *coreModel) interactionRows(card *coreInteractionCard) (rows []string, f
 		choice(1, "拒绝")
 		return
 	}
-	add(card.detail.Question)
-	for i, option := range card.detail.Options {
+	q := card.question()
+	add(q.Question)
+	for i, option := range q.Options {
 		mark := "○"
-		if *card.detail.Multiple {
+		if q.Multiple {
 			mark = "☐"
 			if card.selected[i] {
 				mark = "☑"
@@ -92,7 +104,14 @@ func (m *coreModel) interactionRows(card *coreInteractionCard) (rows []string, f
 		} else if i == card.choice {
 			mark = "●"
 		}
-		choice(i, mark+" "+option)
+		label := mark + " " + option
+		if len(q.Descriptions) != 0 && q.Descriptions[i] != "" {
+			label += "\n    " + q.Descriptions[i]
+		}
+		choice(i, label)
+	}
+	if q.ChoiceOnly {
+		return
 	}
 	choice(len(card.selected), "手输答案")
 	if card.manuallyFocused() {
@@ -180,9 +199,22 @@ func (m *coreModel) interactionHints() string {
 		return hints
 	case card.key.Kind == localipc.ApprovalKind:
 		return hints + " · ↑↓ 选择 · Enter 确认 · PgUp/PgDn 滚动"
-	case *card.detail.Multiple:
-		return hints + " · ↑↓ 选项/手输 · Space 勾选 · Enter 回答 · PgUp/PgDn 滚动"
-	default:
-		return hints + " · ↑↓ 选项/手输 · Enter 回答 · PgUp/PgDn 滚动"
 	}
+	action := "Enter 回答"
+	if card.group != nil {
+		hints += " · Ctrl+P/N 上/下一题"
+		action = "Enter 下一题"
+		if card.group.index+1 == len(card.group.drafts) {
+			action = fmt.Sprintf("Enter 回复 %d 题", len(card.group.drafts))
+		}
+	}
+	if card.question().ChoiceOnly {
+		hints += " · ↑↓ 选项"
+	} else {
+		hints += " · ↑↓ 选项/手输"
+	}
+	if card.question().Multiple {
+		hints += " · Space 勾选"
+	}
+	return hints + " · " + action + " · PgUp/PgDn 滚动"
 }
