@@ -75,6 +75,7 @@ impl Frame {
                     })
             }
             Reply::RootView(view) => allowed(view.archived_at.is_some(), view.pinned_at.is_some()),
+            Reply::TurnUsage(_) => ack.allows("turn_usage") && ack.supports(Capability::Core),
             _ => true,
         };
         if !valid {
@@ -193,6 +194,8 @@ pub(crate) enum Reply {
     Checkpoint(CheckpointReply),
     RootTurns(RootTurnsPage),
     RootTurnItems(RootTurnItemsPage),
+    TurnRules(TurnRulesResult),
+    TurnUsage(TurnUsagePage),
     TaskHistory(TaskHistoryPage),
     HistoryInputRead(HistoryInputReadResult),
     ConfigCatalog(CatalogPage),
@@ -349,6 +352,7 @@ impl Command {
         for &(field, group) in spec.conditions {
             let present = match (self, field) {
                 (Self::ListWorkflowSessions(_), "view") => true,
+                (Self::TurnUsage(_), "tree_id") => true,
                 (Self::StartTurn(p), "attachments") => p.attachments.is_some(),
                 (Self::StartTurn(p), "profile_ref") => p.profile_ref.is_some(),
                 (Self::WorkflowStart(p), "seed_attachment") => p.seed_attachment.is_some(),
@@ -395,6 +399,7 @@ impl Command {
             Self::ListWorkflowSessions(params) => validate_index_limit(params.limit),
             Self::ProfileUsage(params) => validate_index_limit(params.limit),
             Self::ModelUsage(params) => params.validate(),
+            Self::TurnUsage(params) => params.validate(),
             Self::RootWorktreeBranches(params) => params.validate(),
             Self::RootWorktreeCreate(params) => params.validate(),
             Self::RootWorktreeDiff(params) => params.validate(),
@@ -524,8 +529,17 @@ impl Command {
                 "workflow session request exceeds 1 MiB",
             ));
         }
-        if matches!(self, Self::RootTurns(_) | Self::RootTurnItems(_) | Self::TurnDiff(_) | Self::RewindPreview(_) | Self::RewindApply(_) | Self::WorkflowGatePreview(_) | Self::WorkflowGateAnswer(_))
-            && !fits_longest_id(frame_size, id)
+        if matches!(
+            self,
+            Self::RootTurns(_)
+                | Self::RootTurnItems(_)
+                | Self::TurnUsage(_)
+                | Self::TurnDiff(_)
+                | Self::RewindPreview(_)
+                | Self::RewindApply(_)
+                | Self::WorkflowGatePreview(_)
+                | Self::WorkflowGateAnswer(_)
+        ) && !fits_longest_id(frame_size, id)
         {
             return Err(BridgeError::invalid("turn history request frame exceeds 1 MiB"));
         }
@@ -568,7 +582,13 @@ impl Command {
                     (CommandReceiptState::Done, Some(raw)) if raw.len() + 4 <= MAX_RECEIPT => {
                         match decode(raw.as_bytes()) {
                             Ok(Frame::Result(id, reply)) => {
-                                id == p.request_id && !matches!(*reply, Reply::GetCommandReceipt(_))
+                                id == p.request_id
+                                    && !matches!(
+                                        *reply,
+                                        Reply::GetCommandReceipt(_)
+                                            | Reply::TurnRules(_)
+                                            | Reply::TurnUsage(_)
+                                    )
                                     && (!run_write || matches!(*reply, Reply::Empty))
                             }
                             Ok(Frame::Error(err)) => {
@@ -702,6 +722,13 @@ impl Command {
             (Self::RootHistory(params), Reply::RootHistory(page)) => page.matches(params),
             (Self::RootTurns(params), Reply::RootTurns(page)) => page.matches(params),
             (Self::RootTurnItems(params), Reply::RootTurnItems(page)) => page.matches(params),
+            (Self::TurnUsage(params), Reply::TurnUsage(page)) => page.matches(params),
+            (Self::TurnRules(params), Reply::TurnRules(page)) => {
+                page.first().is_none_or(|record| {
+                    record.start_seq > params.after_seq
+                        && (params.after_seq != Sequence::ZERO || record.task_id == params.tree_id)
+                })
+            }
             (Self::TaskHistory(params), Reply::TaskHistory(page)) => page.matches(params),
             (Self::GetTurnSteers(params), Reply::TurnSteers(page)) => page.matches(params),
             (Self::SteerTurn(params), Reply::SteerTurn(receipt)) => {
@@ -1112,7 +1139,9 @@ pub(crate) fn decode(body: &[u8]) -> BridgeResult<Frame> {
                     "root_worktree_branches" | "root_worktree_create" | "root_worktree_diff"
                     | "root_worktree_clean" => root_worktree_error(err.with_id(id)),
                     "workspace_diff" | "workspace_git_summary" => workspace_diff_error(err.with_id(id)),
-                    "root_turns" | "root_turn_items" => history_error(err.with_id(id)),
+                    "root_turns" | "root_turn_items" | "turn_rules" | "turn_usage" => {
+                        history_error(err.with_id(id))
+                    }
                     "steer_turn" | "withdraw_steer" | "get_turn_steers" => {
                         steering_error(err.with_id(id))
                     }
@@ -1282,6 +1311,8 @@ fn decode_command(
         "workflow_gate_answer" => Command::WorkflowGateAnswer(decode_json(raw)?),
         "root_turns" => Command::RootTurns(decode_json(raw)?),
         "root_turn_items" => Command::RootTurnItems(decode_json(raw)?),
+        "turn_rules" => Command::TurnRules(decode_json(raw)?),
+        "turn_usage" => Command::TurnUsage(decode_json(raw)?),
         "task_history" => Command::TaskHistory(decode_json(raw).map_err(history_error)?),
         "history_input_read" => Command::HistoryInputRead(decode_json(raw).map_err(history_error)?),
         "config_catalog" => Command::ConfigCatalog(decode_json(raw)?),
@@ -1377,6 +1408,19 @@ fn inspection_report<T: DeserializeOwned>(
 }
 
 fn decode_reply(raw: &RawValue, frame_size: usize, id: &RequestId) -> BridgeResult<Reply> {
+    // Only turn_rules returns an array. Bound the 64 KiB summary plus the
+    // record envelope before allocating, including on the large preview path.
+    if raw.get().starts_with('[') {
+        let invalid = || BridgeError::protocol("invalid turn rules page");
+        if raw.get().len() > (64 << 10) + 256 || frame_size > MAX_PAYLOAD + 4 {
+            return Err(invalid());
+        }
+        let page: TurnRulesResult = decode_json(raw).map_err(|_| invalid())?;
+        if page.len() > 1 || page.first().is_some_and(|record| !record.valid()) {
+            return Err(invalid());
+        }
+        return Ok(Reply::TurnRules(page));
+    }
     let mut fields: Fields = decode_json(raw)?;
     // Charge the original wire representation, including whitespace and
     // escapes. A large result must decode as a strict handoff preview.
@@ -1594,9 +1638,19 @@ fn decode_reply(raw: &RawValue, frame_size: usize, id: &RequestId) -> BridgeResu
         result.validate()?;
         return Ok(Reply::ProfilePreflight(result));
     }
-    if fields.0.contains_key("root_turns") || fields.0.contains_key("root_turn_items") {
+    if fields.0.contains_key("root_turns")
+        || fields.0.contains_key("root_turn_items")
+        || fields.0.contains_key("turn_usage")
+    {
         if fields.0.len() != 1 || !fits_longest_id(frame_size, id) {
             return Err(BridgeError::protocol("invalid turn history frame"));
+        }
+        if let Some(page) = fields
+            .optional::<TurnUsagePage>("turn_usage")
+            .map_err(history_error)?
+        {
+            page.validate()?;
+            return Ok(Reply::TurnUsage(page));
         }
         if let Some(page) = fields.optional::<RootTurnsPage>("root_turns").map_err(history_error)? {
             page.validate().map_err(history_error)?;

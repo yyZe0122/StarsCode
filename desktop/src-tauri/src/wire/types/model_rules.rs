@@ -69,6 +69,7 @@ wire_enum!(
         GlobalModel => "global/model",
         GlobalRole => "global/role",
         Profile => "profile",
+        Turn => "turn",
         Project => "project",
         ProjectProvider => "project/provider",
         ProjectModel => "project/model",
@@ -134,13 +135,16 @@ impl ModelRuleTarget {
 }
 
 impl RuleSource {
-    fn valid(&self) -> bool {
+    fn valid(&self, allow_turn: bool) -> bool {
         if self.merged_runes > MAX_RULE_BYTES || self.kept_runes > self.merged_runes {
             return false;
         }
         if let Some(reference) = &self.profile_ref {
             return self.level == RuleLevel::Profile
                 && matches_profile_file(&self.file, reference.profile_id.as_str());
+        }
+        if self.level == RuleLevel::Turn {
+            return allow_turn && self.file == "system_prompt";
         }
         if matches!(self.level, RuleLevel::Global | RuleLevel::Project) {
             return self.file == "AGENTS.md";
@@ -178,29 +182,44 @@ impl ModelRuleDraft {
         } else {
             RuleLevel::GlobalModel
         };
-        let has = |level| sources.iter().any(|s| s.level == level);
-        let mut remaining = 32_000;
-        let mut truncated = false;
-        for s in sources.iter().rev() {
-            if !s.valid() || s.kept_runes != remaining.min(s.merged_runes) {
-                return false;
-            }
-            remaining -= s.kept_runes;
-            truncated |= s.merged_runes != s.kept_runes;
-        }
         summary.expected_revision == self.expected_revision
-            && has(model)
-            && sources.windows(2).all(|s| s[0].level < s[1].level)
+            && sources.iter().any(|s| s.level == model)
             && sources.iter().find_map(|s| s.profile_ref.as_ref()) == self.profile_ref.as_ref()
-            && summary
-                .overrides
-                .iter()
-                .all(|o| o.from < o.to && has(o.from) && has(o.to))
-            && summary.truncated == truncated
-            && summary.bytes <= MAX_RULE_BYTES
-            && (summary.bytes == 0) == (remaining == 32_000)
+            && valid_rule_summary(
+                sources,
+                &summary.overrides,
+                summary.truncated,
+                summary.bytes,
+                false,
+            )
             && (!summary.blocked || summary.empty_rules_required)
     }
+}
+
+pub(super) fn valid_rule_summary(
+    sources: &[RuleSource],
+    overrides: &[RuleOverride],
+    truncated: bool,
+    bytes: usize,
+    allow_turn: bool,
+) -> bool {
+    let has = |level| sources.iter().any(|s| s.level == level);
+    let mut remaining = 32_000;
+    let mut shortened = false;
+    for s in sources.iter().rev() {
+        if !s.valid(allow_turn) || s.kept_runes != remaining.min(s.merged_runes) {
+            return false;
+        }
+        remaining -= s.kept_runes;
+        shortened |= s.merged_runes != s.kept_runes;
+    }
+    sources.windows(2).all(|s| s[0].level < s[1].level)
+        && overrides
+            .iter()
+            .all(|o| o.from < o.to && has(o.from) && has(o.to))
+        && truncated == shortened
+        && bytes <= MAX_RULE_BYTES
+        && (bytes == 0) == (remaining == 32_000)
 }
 
 pub(crate) fn model_rule_receipt_error(code: &str) -> bool {

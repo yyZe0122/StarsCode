@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 
 	"modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
@@ -60,6 +61,67 @@ func (s *SQLiteStore) GetBackendBinding(ctx context.Context, treeID, driver, pro
 
 func (s *SQLiteStore) ListBackendBindings(ctx context.Context, treeID string) ([]BackendBinding, error) {
 	return sqlitePage(ctx, s.db, scanBinding, bindingSQL+"ORDER BY b.driver,b.provider,b.backend_ref", treeID)
+}
+
+// RootBindingEvent ties the effective binding to its originating run. Only a
+// handoff receipt needs a second event to recover the original selection.
+type RootBindingEvent struct {
+	Binding      BackendBinding
+	RunID        string
+	Event, Start TreeEvent
+}
+
+// RootBindingEvents joins one page of index heads in a single snapshot.
+// Select the maximum before checking its evidence. Missing or stale evidence
+// must never make a previous model appear current.
+func (s *SQLiteStore) RootBindingEvents(ctx context.Context, heads map[string]int64) (map[string]RootBindingEvent, error) {
+	if len(heads) == 0 {
+		return nil, nil
+	}
+	args := make([]any, 0, 2*len(heads))
+	for id, head := range heads {
+		args = append(args, id, head)
+	}
+	values := strings.TrimSuffix(strings.Repeat("(?,?),", len(heads)), ",")
+	rows, err := s.db.QueryContext(ctx, `WITH wanted(tree_id,head) AS (VALUES `+values+`),
+		latest AS (
+			SELECT w.tree_id,w.head,max(b.effective_seq) AS seq
+			FROM wanted w JOIN trees t ON t.tree_id=w.tree_id AND t.deleting_at IS NULL AND t.head_seq=w.head
+			JOIN backend_bindings b ON b.tree_id=w.tree_id AND b.task_id=w.tree_id
+			GROUP BY w.tree_id,w.head
+		)
+		SELECT l.tree_id,b.driver,b.provider,b.backend_ref,e.seq,e.kind,e.payload,
+			r.run_id,r.start_seq,a.payload
+		FROM latest l
+		JOIN backend_bindings b ON b.tree_id=l.tree_id AND b.task_id=l.tree_id AND b.effective_seq=l.seq
+		JOIN events e ON e.tree_id=l.tree_id AND e.seq=l.seq AND e.seq<=l.head
+		JOIN runs r ON r.tree_id=l.tree_id AND r.start_seq=(
+			SELECT max(start_seq) FROM runs WHERE tree_id=l.tree_id AND start_seq<=l.seq)
+			AND (r.end_seq IS NULL OR l.seq<r.end_seq)
+		LEFT JOIN events a ON e.kind='handoff.applied' AND a.tree_id=l.tree_id AND a.seq=r.start_seq AND a.kind='run.started'`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]RootBindingEvent, len(heads))
+	for rows.Next() {
+		var r RootBindingEvent
+		var payload, start []byte
+		b := &r.Binding
+		if err := rows.Scan(&b.TaskID, &b.Driver, &b.Provider, &b.BackendRef, &r.Event.Seq, &r.Event.Type, &payload,
+			&r.RunID, &r.Start.Seq, &start); err != nil {
+			return nil, err
+		}
+		if _, duplicate := out[b.TaskID]; duplicate {
+			out[b.TaskID] = RootBindingEvent{}
+			continue
+		}
+		b.EffectiveSeq = r.Event.Seq
+		r.Event.Payload = payload
+		r.Start.Type, r.Start.Payload = "run.started", start
+		out[b.TaskID] = r
+	}
+	return out, rows.Err()
 }
 
 const nativeOwnerSQL = `SELECT tree_id FROM backend_bindings WHERE driver='native' AND backend_ref=?`

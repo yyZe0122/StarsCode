@@ -96,10 +96,7 @@ func (h commandHost) RootView(params localipc.RootViewParams) (localipc.RootView
 	}
 	binding := state.rootEvidence()
 	snapshot.EffortLocked = new(state.workflow != nil)
-	snapshot.Effort = binding.TurnEffort
-	if binding.Candidate != nil && !binding.ExplicitEffort {
-		snapshot.Effort = binding.Candidate.selected().Effort
-	}
+	snapshot.Effort = binding.rootEffort()
 	if attempt, ok := state.handoffs[run]; ok {
 		snapshot.HandoffState = attempt.deliveryState(snapshot.State)
 	}

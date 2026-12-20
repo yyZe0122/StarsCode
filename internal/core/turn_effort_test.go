@@ -214,6 +214,22 @@ func TestTurnEffortHandoffDigestAndDelivery(t *testing.T) {
 		if i == 0 && view.Effort != "medium" || i == 1 && view.Effort != "high" {
 			t.Fatal("wrong effort across delivery boundary")
 		}
+		query := localipc.TurnUsageParams{Workspace: f.work, TreeID: run.TreeID, RunID: run.RunID, HeadSeq: view.HeadSeq}
+		usage, err := c.TurnUsage(t.Context(), query)
+		page := usage.TurnUsage
+		if err != nil || page.State != failed || page.HandoffState != view.HandoffState || page.Selection.ModelRef != view.Selection.Model ||
+			page.Selection.Effort != view.Effort || len(page.Rows) == 0 || page.Rows[0].Selection.ModelRef != "work/vendor/m" || page.Rows[0].Selection.Effort != "high" {
+			t.Fatalf("handoff target and effective binding: %+v %v", page, err)
+		}
+		checkSessionModel(t, c, query, view.Selection.Model)
+		// Neither completion nor a later receipt may change the admission snapshot.
+		query.HeadSeq = view.StartSeq
+		usage, err = c.TurnUsage(t.Context(), query)
+		page = usage.TurnUsage
+		if err != nil || page.State != running || page.HandoffState != localipc.HandoffPending || page.Selection.ModelRef != "test/start" ||
+			page.Selection.Effort != "medium" || len(page.Rows) != 1 || page.Rows[0].Call != nil || page.Rows[0].Selection.ModelRef != "work/vendor/m" {
+			t.Fatalf("handoff prefix changed after settlement: %+v %v", page, err)
+		}
 		if i == 0 {
 			handoffWireError(t, callWire(t, peer, "uncertain", localipc.PrepareHandoff, to), "uncertain", string(driver.HandoffUnconfirmed))
 			source = handoffStart(t, peer, "other-source", f.nativeParams("second source", nil))

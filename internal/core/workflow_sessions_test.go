@@ -68,17 +68,18 @@ func TestWorkflowSessionsAcrossProjects(t *testing.T) {
 		t.Fatalf("filter or lookahead: %+v %v", page, err)
 	}
 	one := page.WorkflowSessions[0]
-	if one.WorkflowRef != nil || one.Title != "会话 00000000" || one.WorkflowName != "工作流" ||
+	if one.WorkflowRef != nil || one.ModelRef != "" || one.Title != "会话 00000000" || one.WorkflowName != "工作流" ||
 		one.Status != "lost_run" || one.ProjectID == "" || one.ProjectID != one.WorkspaceKey {
 		t.Fatalf("unsafe or incorrectly grouped row: %+v", one)
 	}
 	p.AfterID = page.NextAfterID
+	p.IncludeModel = true
 	page, err = c.ListWorkflowSessions(t.Context(), p)
 	if err != nil || len(page.WorkflowSessions) != 1 || page.NextAfterID != "" || !page.Partial {
 		t.Fatalf("missing last row: %+v %v", page, err)
 	}
 	two := page.WorkflowSessions[0]
-	if two.Status != "unknown" || two.TreeID != last || two.Title != "keep this title" || two.WorkflowName != b.WorkflowRef.WorkflowID ||
+	if two.Status != "unknown" || two.TreeID != last || two.ModelRef != b.Selection.Model || two.Title != "keep this title" || two.WorkflowName != b.WorkflowRef.WorkflowID ||
 		two.ProjectID == one.ProjectID || two.WorkspaceKey == one.WorkspaceKey || two.WorkflowRef == nil || *two.WorkflowRef != b.WorkflowRef ||
 		probe.firstReads.Load() != 2 || probe.replays.Load() != 0 || len(c.trees) != 0 || c.snapshot != nil || len(c.workspaces) != 0 {
 		t.Fatalf("wrong project, lease or cold projection: %+v", two)

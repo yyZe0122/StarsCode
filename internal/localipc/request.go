@@ -369,6 +369,8 @@ func decodeParams(method string, o object, raw json.RawMessage) (any, error) {
 		return decodeRootHistoryParams(o)
 	case RootTurns:
 		return decodeRootTurnsParams(o)
+	case TurnUsage:
+		return decodeTurnUsageParams(o)
 	case RootTurnItems:
 		return decodeRootTurnItemsParams(o)
 	case ReadSharedContext:
@@ -664,6 +666,13 @@ func decodeResult(o object, frameBytes int) (Frame, error) {
 		var root RootViewResult
 		err = value.decode(map[string]any{RootView: &root.RootView}, nil)
 		result.Value = root
+	case value[TurnUsage] != nil:
+		if frameBytes+maxRequestID-len(result.RequestID) > RootHistoryFrameBytes {
+			return nil, ErrFrameSize
+		}
+		var usage TurnUsageResult
+		err = value.decode(map[string]any{TurnUsage: &usage.TurnUsage}, nil)
+		result.Value = usage
 	case value[RootTurns] != nil || value[RootTurnItems] != nil:
 		if frameBytes+maxRequestID-len(result.RequestID) > RootHistoryFrameBytes {
 			return nil, ErrFrameSize

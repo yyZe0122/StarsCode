@@ -56,6 +56,13 @@ func (b sessionBinding) honorsApproval(selected driver.Selection) bool {
 	return b.PermissionMode == "approval"
 }
 
+func (b sessionBinding) rootEffort() string {
+	if b.Candidate != nil && !b.ExplicitEffort {
+		return b.Candidate.selected().Effort
+	}
+	return b.TurnEffort
+}
+
 func (b sessionBinding) childEffort() *string {
 	if b.Effort != nil {
 		return new(*b.Effort)

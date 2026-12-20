@@ -253,6 +253,10 @@ pub(crate) enum Command {
     TaskHistory(TaskHistoryParams),
     #[serde(rename = "turn_diff")]
     TurnDiff(TurnDiffParams),
+    #[serde(rename = "turn_rules")]
+    TurnRules(TurnRulesParams),
+    #[serde(rename = "turn_usage")]
+    TurnUsage(TurnUsageParams),
     #[serde(rename = "unsubscribe")]
     Unsubscribe(UnsubscribeParams),
     #[serde(rename = "update_shared_context")]
@@ -366,6 +370,8 @@ impl Command {
             Self::Subscribe(_) => "subscribe",
             Self::TaskHistory(_) => "task_history",
             Self::TurnDiff(_) => "turn_diff",
+            Self::TurnRules(_) => "turn_rules",
+            Self::TurnUsage(_) => "turn_usage",
             Self::Unsubscribe(_) => "unsubscribe",
             Self::UpdateSharedContext(_) => "update_shared_context",
             Self::WithdrawSteer(_) => "withdraw_steer",
@@ -799,6 +805,11 @@ pub fn ipc_method(name: &str) -> Option<MethodSpec> {
             group: Capability::Core, write: false, ephemeral: true, connection: "main",
             conditions: &[], subscription_methods: &[],
             errors: &["approval_unavailable","auth_required","binding_mismatch","cancelled","command_failed","config_error","config_invalid","config_io_error","config_unsafe","context_withdrawn","core_closing","credential_unavailable","deadline_exceeded","engine_error","handoff_context_overflow","handoff_delivery_unconfirmed","handoff_resume_unverified","handoff_unsupported","head_conflict","idempotency_full","instance_changed","invalid_cursor","invalid_handoff","invalid_input","invalid_path","invalid_result","invalid_selection","invalid_shared_context","invalid_timeout","invalid_workspace","media_not_found","modality_unsupported","model_route_failed","model_unavailable","not_found","official_permission_unavailable","permission_denied","permission_escalation","permission_unsupported","profile_candidates_exhausted","profile_conflict","profile_invalid","profile_io_error","profile_unsafe","protocol_error","receipt_too_large","request_id_conflict","resume_unsupported","rules_error","run_busy","run_unresolved","runtime_directory_error","session_archived","session_binding_missing","session_connection_changed","steer_full","steer_not_withdrawable","steer_stale","step_limit_unsupported","storage_error","strict_plan_unsupported","task_budget_exceeded","task_parent_mismatch","tree_depth_limit","tree_node_limit","unknown_driver","unknown_model","unknown_provider","unknown_role","unknown_session","unsupported_command","unsupported_session","workspace_mismatch","worktree_binding_mismatch","worktree_checkout_failed","worktree_cleaned","worktree_invalid_base","worktree_invalid_repository","worktree_invalid_root","worktree_nested_forbidden","worktree_requires_persistent_host","worktree_unavailable","worktree_unresolved"],
+        },
+        "turn_usage" => MethodSpec {
+            group: Capability::Profiles, write: false, ephemeral: true, connection: "main",
+            conditions: &[("tree_id", Capability::Core),], subscription_methods: &[],
+            errors: &["cancelled","command_failed","core_closing","instance_changed","invalid_cursor","invalid_result","invalid_workspace","not_found","protocol_error","receipt_too_large","run_unresolved","storage_error","unsupported_command","unsupported_session"],
         },
         "unsubscribe" => MethodSpec {
             group: Capability::Core, write: false, ephemeral: true, connection: "main",

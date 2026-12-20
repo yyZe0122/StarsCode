@@ -125,6 +125,27 @@ func TestPromptLanguageCandidateRetries(t *testing.T) {
 		finish()
 		synctest.Wait()
 		requireStatus(t, c, localipc.RunParams(run), completed)
+		p := localipc.TurnUsageParams{Workspace: dir, TreeID: run.TreeID, RunID: run.RunID, HeadSeq: taskTreeView(t, c, run.TreeID).Seq}
+		got, err := c.TurnUsage(t.Context(), p)
+		rows := got.TurnUsage.Rows
+		if err != nil || len(rows) != 4 || got.TurnUsage.Selection.ModelRef != "test/backup" || got.TurnUsage.Summary.Calls != 0 ||
+			rows[0].AdmissionSeq != rows[1].AdmissionSeq || rows[2].AdmissionSeq != rows[3].AdmissionSeq {
+			t.Fatalf("candidate attempts without calls: %+v %v", got, err)
+		}
+		checkSessionModel(t, c, p, "test/backup")
+		var after int64
+		for i, row := range rows {
+			rules := queryRules(t, c, run, after)
+			if len(rules) != 1 || rules[0].TaskID != row.TaskID || rules[0].StartSeq != row.StartSeq || row.StartSeq <= after ||
+				row.Call != nil || row.FirstCallSeq != 0 {
+				t.Fatalf("candidate %d: %+v, rules %+v", i, row, rules)
+			}
+			after = row.StartSeq
+		}
+		p.HeadSeq = rows[0].StartSeq
+		if first, err := c.TurnUsage(t.Context(), p); err != nil || first.TurnUsage.Selection.ModelRef != "test/model" || first.TurnUsage.State != running || len(first.TurnUsage.Rows) != 1 {
+			t.Fatalf("later candidate leaked into first attempt: %+v %v", first, err)
+		}
 	})
 }
 

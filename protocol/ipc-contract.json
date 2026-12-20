@@ -1202,12 +1202,29 @@
       "go": "TurnRules",
       "request": "TurnRulesParams",
       "reply": "TurnRulesResult",
+      "rust": "TurnRules",
+      "rustRequest": "TurnRulesParams",
       "access": "read",
       "group": "core",
       "conditions": {},
       "connection": "main",
       "ephemeral": true,
       "errors": ["approval_unavailable", "auth_required", "binding_mismatch", "cancelled", "command_failed", "config_error", "config_invalid", "config_io_error", "config_unsafe", "context_withdrawn", "core_closing", "credential_unavailable", "deadline_exceeded", "engine_error", "handoff_context_overflow", "handoff_delivery_unconfirmed", "handoff_resume_unverified", "handoff_unsupported", "head_conflict", "idempotency_full", "instance_changed", "invalid_cursor", "invalid_handoff", "invalid_input", "invalid_path", "invalid_result", "invalid_selection", "invalid_shared_context", "invalid_timeout", "invalid_workspace", "media_not_found", "modality_unsupported", "model_route_failed", "model_unavailable", "not_found", "official_permission_unavailable", "permission_denied", "permission_escalation", "permission_unsupported", "profile_candidates_exhausted", "profile_conflict", "profile_invalid", "profile_io_error", "profile_unsafe", "protocol_error", "receipt_too_large", "request_id_conflict", "resume_unsupported", "rules_error", "run_busy", "run_unresolved", "runtime_directory_error", "session_archived", "session_binding_missing", "session_connection_changed", "steer_full", "steer_not_withdrawable", "steer_stale", "step_limit_unsupported", "storage_error", "strict_plan_unsupported", "task_budget_exceeded", "task_parent_mismatch", "tree_depth_limit", "tree_node_limit", "unknown_driver", "unknown_model", "unknown_provider", "unknown_role", "unknown_session", "unsupported_command", "unsupported_session", "workspace_mismatch", "worktree_binding_mismatch", "worktree_checkout_failed", "worktree_cleaned", "worktree_invalid_base", "worktree_invalid_repository", "worktree_invalid_root", "worktree_nested_forbidden", "worktree_requires_persistent_host", "worktree_unavailable", "worktree_unresolved"]
+    },
+    {
+      "name": "turn_usage",
+      "go": "TurnUsage",
+      "request": "TurnUsageParams",
+      "reply": "TurnUsageResult",
+      "access": "read",
+      "group": "profiles",
+      "conditions": {"tree_id": "core"},
+      "connection": "main",
+      "ephemeral": true,
+      "errors": ["cancelled", "command_failed", "core_closing", "instance_changed", "invalid_cursor", "invalid_result", "invalid_workspace", "not_found", "protocol_error", "receipt_too_large", "run_unresolved", "storage_error", "unsupported_command", "unsupported_session"],
+      "rust": "TurnUsage",
+      "rustRequest": "TurnUsageParams",
+      "tsReply": "TurnUsagePage"
     },
     {
       "name": "unsubscribe",
@@ -2431,6 +2448,7 @@
       "name": "ListWorkflowSessionsParams",
       "fields": [
         {"name": "View", "type": "string", "json": "view", "ts": "\"active\" | \"ended\" | \"archived\""},
+        {"name": "IncludeModel", "type": "bool", "json": "include_model,omitempty", "ts": "boolean"},
         {"name": "AfterID", "type": "string", "json": "after_id,omitempty", "ts": "CoreId"},
         {"name": "Limit", "type": "int", "json": "limit,omitempty", "ts": "number"}
       ],
@@ -2447,6 +2465,7 @@
         {"name": "UpdatedAt", "type": "string", "json": "updated_at", "ts": "string"},
         {"name": "Title", "type": "string", "json": "title", "ts": "string"},
         {"name": "WorkflowName", "type": "string", "json": "workflow_name", "ts": "string"},
+        {"name": "ModelRef", "type": "string", "json": "model_ref,omitempty", "ts": "string"},
         {"name": "WorkflowRef", "type": "*workflow.Ref", "json": "workflow_ref,omitempty", "ts": "WorkflowRef"},
         {"name": "Status", "type": "string", "json": "status", "ts": "\"running\" | \"waiting\" | \"lost_run\" | \"unknown\" | \"needs_decision\" | \"between_turns\" | \"completed\" | \"terminated\""},
         {"name": "PinnedAt", "type": "string", "json": "pinned_at,omitempty", "ts": "string"},
@@ -3852,6 +3871,95 @@
       }
     },
     {
+      "name": "TurnUsageParams",
+      "doc": "Offset counts rows within this exact tree, run and confirmed head. Omitted means zero.",
+      "fields": [
+        {"name": "Workspace", "type": "string", "json": "workspace", "ts": "string"},
+        {"name": "TreeID", "type": "string", "json": "tree_id", "ts": "CoreId"},
+        {"name": "RunID", "type": "string", "json": "run_id", "ts": "CoreId"},
+        {"name": "HeadSeq", "type": "int64", "json": "head_seq,string", "ts": "Sequence"},
+        {"name": "Offset", "type": "int64", "json": "offset,string,omitempty", "ts": "Sequence"}
+      ],
+      "view": {"wire": true}
+    },
+    {
+      "name": "TurnUsageResult",
+      "fields": [
+        {"name": "TurnUsage", "type": "TurnUsagePage", "json": "turn_usage"}
+      ]
+    },
+    {
+      "name": "TurnUsagePage",
+      "doc": "Selection is the effective root binding as of HeadSeq. Summary covers the entire visible turn on every page.",
+      "fields": [
+        {"name": "TreeID", "type": "string", "json": "tree_id", "ts": "CoreId"},
+        {"name": "RunID", "type": "string", "json": "run_id", "ts": "CoreId"},
+        {"name": "HeadSeq", "type": "int64", "json": "head_seq,string", "ts": "Sequence"},
+        {"name": "StartSeq", "type": "int64", "json": "start_seq,string", "ts": "Sequence"},
+        {"name": "State", "type": "string", "json": "state", "ts": "RunState"},
+        {"name": "Selection", "type": "TurnUsageSelection", "json": "selection", "ts": "TurnUsageSelection"},
+        {"name": "HandoffState", "type": "string", "json": "handoff_state,omitempty", "ts": "HandoffState"},
+        {"name": "Summary", "type": "TurnUsageSummary", "json": "summary", "ts": "TurnUsageSummary"},
+        {"name": "Rows", "type": "[]TurnUsageRow", "json": "rows", "ts": "TurnUsageRow[]"},
+        {"name": "Offset", "type": "int64", "json": "offset,string", "ts": "Sequence"},
+        {"name": "NextOffset", "type": "int64", "json": "next_offset,string,omitempty", "ts": "Sequence"}
+      ],
+      "view": {"wire": true}
+    },
+    {
+      "name": "TurnUsageSelection",
+      "fields": [
+        {"name": "Driver", "type": "string", "json": "driver", "ts": "string"},
+        {"name": "ProviderID", "type": "string", "json": "provider_id", "ts": "string"},
+        {"name": "ModelRef", "type": "string", "json": "model_ref", "ts": "string"},
+        {"name": "Role", "type": "string", "json": "role", "ts": "string"},
+        {"name": "Effort", "type": "string", "json": "effort,omitempty", "ts": "string"}
+      ],
+      "view": {"wire": true}
+    },
+    {
+      "name": "TurnUsageRow",
+      "doc": "StartSeq is the turn_rules start (including each candidate switch), absent until task start. Auxiliary calls carry their own identity without a host selection.",
+      "fields": [
+        {"name": "TaskID", "type": "string", "json": "task_id", "ts": "CoreId"},
+        {"name": "ParentTaskID", "type": "string", "json": "parent_task_id,omitempty", "ts": "CoreId"},
+        {"name": "ParentAdmissionSeq", "type": "int64", "json": "parent_admission_seq,string,omitempty", "ts": "Sequence"},
+        {"name": "AdmissionSeq", "type": "int64", "json": "admission_seq,string", "ts": "Sequence"},
+        {"name": "StartSeq", "type": "int64", "json": "start_seq,string,omitempty", "ts": "Sequence"},
+        {"name": "Scope", "type": "string", "json": "scope", "ts": "\"primary\" | \"official\" | \"auxiliary\""},
+        {"name": "Selection", "type": "*TurnUsageSelection", "json": "selection,omitempty", "ts": "TurnUsageSelection"},
+        {"name": "Call", "type": "*ModelUsageKey", "json": "call,omitempty", "ts": "UsageIdentity"},
+        {"name": "FirstCallSeq", "type": "int64", "json": "first_call_seq,string,omitempty", "ts": "Sequence"},
+        {"name": "Summary", "type": "TurnUsageSummary", "json": "summary", "ts": "TurnUsageSummary"}
+      ],
+      "view": {"wire": true}
+    },
+    {
+      "name": "TurnUsageSummary",
+      "doc": "Token fields are subtotals of reported values only. Each companion count is the number of calls contributing to that subtotal.",
+      "fields": [
+        {"name": "Calls", "type": "int64", "json": "calls,string", "ts": "Sequence"},
+        {"name": "UsageReportedCalls", "type": "int64", "json": "usage_reported_calls,string", "ts": "Sequence"},
+        {"name": "CacheSampleCalls", "type": "int64", "json": "cache_sample_calls,string", "ts": "Sequence"},
+        {"name": "CacheSampleReadTokens", "type": "int64", "json": "cache_sample_read_tokens,string", "ts": "Sequence"},
+        {"name": "CacheSampleDenominatorTokens", "type": "int64", "json": "cache_sample_denominator_tokens,string", "ts": "Sequence"},
+        {"name": "UnsplitPromptCalls", "type": "int64", "json": "unsplit_prompt_calls,string", "ts": "Sequence"},
+        {"name": "UncachedInputTokens", "type": "*int64", "json": "uncached_input_tokens,string", "ts": "Sequence | null"},
+        {"name": "UncachedInputTokensCalls", "type": "int64", "json": "uncached_input_tokens_calls,string", "ts": "Sequence"},
+        {"name": "CacheReadTokens", "type": "*int64", "json": "cache_read_tokens,string", "ts": "Sequence | null"},
+        {"name": "CacheReadTokensCalls", "type": "int64", "json": "cache_read_tokens_calls,string", "ts": "Sequence"},
+        {"name": "CacheWriteTokens", "type": "*int64", "json": "cache_write_tokens,string", "ts": "Sequence | null"},
+        {"name": "CacheWriteTokensCalls", "type": "int64", "json": "cache_write_tokens_calls,string", "ts": "Sequence"},
+        {"name": "OutputTokens", "type": "*int64", "json": "output_tokens,string", "ts": "Sequence | null"},
+        {"name": "OutputTokensCalls", "type": "int64", "json": "output_tokens_calls,string", "ts": "Sequence"},
+        {"name": "ReasoningTokens", "type": "*int64", "json": "reasoning_tokens,string", "ts": "Sequence | null"},
+        {"name": "ReasoningTokensCalls", "type": "int64", "json": "reasoning_tokens_calls,string", "ts": "Sequence"},
+        {"name": "TotalTokens", "type": "*int64", "json": "total_tokens,string", "ts": "Sequence | null"},
+        {"name": "TotalTokensCalls", "type": "int64", "json": "total_tokens_calls,string", "ts": "Sequence"}
+      ],
+      "view": {"wire": true}
+    },
+    {
       "name": "ModelUsageParams",
       "doc": "Dates include both endpoints in UTC. WorkspaceID is the workspace index's opaque workspace_key, never a filesystem path or an OS identity.",
       "fields": [
@@ -4164,7 +4272,7 @@
     },
     {
       "name": "Result",
-      "doc": "For encoding, Result.Value accepts Empty, StatusResult, StartTurnResult, SubscribeResult, TurnRulesResult, InteractionResult, PrepareHandoffResult, TurnHandoffResult, SteerTurnResult, TurnSteersResult, LatestRootResult, RootViewResult, ListRootsResult, ListWorkspacesResult, ListSessionsResult, UsagePage, WorkflowRunsPage, WorkflowSessionsPage, WorkspaceDiffResult, WorkspaceGitSummaryResult, RootHistoryResult, RootTurnsResult, RootTurnItemsResult, TaskHistoryResult, HistoryInputReadResult, ConfigCatalogResult, ConfigGetResult, ConfigWriteResult, ProfilesListResult, ProfileGetResult, ProfileWriteResult, ProfilePreflightResult, WorkflowsListResult, WorkflowGetResult, WorkflowWriteResult, WorkflowPreflightResult, WorkflowViewResult, WorkflowSubscribeResult, MediaUploadResult, MediaUploadBeginResult, MediaUploadChunkResult, MediaUploadCommitResult, MediaStatResult, MediaReadResult, MediaExportResult, ProviderProbeResult, ProviderModelsDiscoverResult, PresetModelsDiscoverResult, ModelMetadataRefreshResult, OfficialCLICheckResult, OfficialSetupCheckResult, OfficialModelsDiscoverResult, ACPInspectResult, OfficialAccountReadResult, OfficialCLIUpdatePreviewResult, OfficialCLIUpdateApplyResult, LogsQueryResult, LogsSubscribeResult or non-nil pointers to these types.",
+      "doc": "For encoding, Result.Value accepts Empty, StatusResult, StartTurnResult, SubscribeResult, TurnRulesResult, TurnUsageResult, InteractionResult, PrepareHandoffResult, TurnHandoffResult, SteerTurnResult, TurnSteersResult, LatestRootResult, RootViewResult, ListRootsResult, ListWorkspacesResult, ListSessionsResult, UsagePage, WorkflowRunsPage, WorkflowSessionsPage, WorkspaceDiffResult, WorkspaceGitSummaryResult, RootHistoryResult, RootTurnsResult, RootTurnItemsResult, TaskHistoryResult, HistoryInputReadResult, ConfigCatalogResult, ConfigGetResult, ConfigWriteResult, ProfilesListResult, ProfileGetResult, ProfileWriteResult, ProfilePreflightResult, WorkflowsListResult, WorkflowGetResult, WorkflowWriteResult, WorkflowPreflightResult, WorkflowViewResult, WorkflowSubscribeResult, MediaUploadResult, MediaUploadBeginResult, MediaUploadChunkResult, MediaUploadCommitResult, MediaStatResult, MediaReadResult, MediaExportResult, ProviderProbeResult, ProviderModelsDiscoverResult, PresetModelsDiscoverResult, ModelMetadataRefreshResult, OfficialCLICheckResult, OfficialSetupCheckResult, OfficialModelsDiscoverResult, ACPInspectResult, OfficialAccountReadResult, OfficialCLIUpdatePreviewResult, OfficialCLIUpdateApplyResult, LogsQueryResult, LogsSubscribeResult or non-nil pointers to these types.",
       "fields": [
         {"name": "RequestID", "type": "string", "json": "request_id"},
         {"name": "Value", "type": "any", "json": "value"}
@@ -5867,6 +5975,7 @@
         {"name": "AfterID", "type": "string", "json": "after_id,omitempty"},
         {"name": "Limit", "type": "int", "json": "limit,omitempty"},
         {"name": "Archived", "type": "bool", "json": "archived,omitempty"},
+        {"name": "IncludeModel", "type": "bool", "json": "include_model,omitempty"},
         {"name": "Worktrees", "type": "bool", "json": "-"},
         {"name": "AgentStatus", "type": "bool", "json": "-"},
         {"name": "OmitPin", "type": "bool", "json": "-"}
@@ -5876,7 +5985,8 @@
           "ListWorkflowRunsParams"
         ],
         "fields": {
-          "archived?": "boolean"
+          "archived?": "boolean",
+          "include_model?": "boolean"
         }
       }
     },
@@ -5955,6 +6065,7 @@
         {"name": "UpdatedAt", "type": "string", "json": "updated_at"},
         {"name": "HeadSeq", "type": "int64", "json": "head_seq,string"},
         {"name": "Agent", "type": "string", "json": "agent,omitempty"},
+        {"name": "ModelRef", "type": "string", "json": "model_ref,omitempty"},
         {"name": "State", "type": "string", "json": "state,omitempty"},
         {"name": "ArchivedAt", "type": "string", "json": "archived_at,omitempty"},
         {"name": "PinnedAt", "type": "string", "json": "pinned_at,omitempty"}
@@ -5970,6 +6081,7 @@
           "updated_at": "string",
           "head_seq": "Sequence",
           "agent?": "SessionAgent",
+          "model_ref?": "string",
           "state?": "SessionState",
           "archived_at?": "string",
           "pinned_at?": "string"

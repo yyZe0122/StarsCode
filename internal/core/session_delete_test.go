@@ -197,11 +197,19 @@ func TestDeleteRootDuringHistoryRead(t *testing.T) {
 	log := historyDiskLog(t, config)
 	_, p, run := archivedDeleteFixture(t, config, dir, log)
 	id, ctx := p.TreeID, t.Context()
-	hook := pausedDeleteHistory{log, make(chan struct{}, 3), make(chan struct{})}
+	const readers = 4
+	hook := pausedDeleteHistory{log, make(chan struct{}, readers), make(chan struct{})}
 	c := startTestCore(t, config, newTestListener(), hook, nil)
 	resume := sync.OnceFunc(func() { close(hook.resume) })
 	defer resume()
-	done := make(chan error, 3)
+	done := make(chan error, readers)
+	go func() {
+		page, err := c.TurnUsage(ctx, localipc.TurnUsageParams{Workspace: dir, TreeID: id, RunID: run, HeadSeq: 2})
+		if len(page.TurnUsage.Rows) != 0 {
+			t.Error("returned detached turn usage")
+		}
+		done <- err
+	}()
 	go func() {
 		page, err := c.RootHistory(ctx, localipc.RootHistoryParams{Workspace: dir, TreeID: id, HeadSeq: 2})
 		if len(page.RootHistory.Records) != 0 {
@@ -225,7 +233,7 @@ func TestDeleteRootDuringHistoryRead(t *testing.T) {
 		}
 		done <- err
 	}()
-	for range 3 {
+	for range readers {
 		select {
 		case <-hook.reading:
 		case err := <-done:
@@ -236,7 +244,7 @@ func TestDeleteRootDuringHistoryRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	resume()
-	for range 3 {
+	for range readers {
 		if err := <-done; err != errNotFound {
 			t.Errorf("history interrupted by deletion: got %v, want not_found", err)
 		}

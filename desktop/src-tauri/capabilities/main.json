@@ -43,6 +43,8 @@
     "allow-workflow-gate-answer",
     "allow-root-turns",
     "allow-root-turn-items",
+    "allow-turn-rules",
+    "allow-turn-usage",
     "allow-task-history",
     "allow-history-input-read",
     "allow-config-catalog",

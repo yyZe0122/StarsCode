@@ -348,6 +348,12 @@ func TestNativeTaskCandidateReceipts(t *testing.T) {
 	run := worktreeStart(t, c, dir, "root", nil)
 	awaitTurn(t, listener, run, completed)
 	results := worktreeResults(t, nativeV2Store(t, config), run.TreeID)
+	query := localipc.TurnUsageParams{Workspace: dir, TreeID: run.TreeID, RunID: run.RunID, HeadSeq: taskTreeView(t, c, run.TreeID).Seq}
+	page, err := c.TurnUsage(t.Context(), query)
+	if err != nil || page.TurnUsage.Summary.Calls != 8 {
+		t.Fatalf("candidate calls: %+v %v", page, err)
+	}
+	checkSessionModel(t, c, query, "test/root")
 	for _, key := range []string{"switch", "exhaust", "late"} {
 		body := worktreeResultBody(t, results[key])
 		model, effort := "test/second", "high"
@@ -359,6 +365,20 @@ func TestNativeTaskCandidateReceipts(t *testing.T) {
 			key == "exhaust" && body["error"] != "http_rate_limit" ||
 			key == "late" && body["error"] != "http_rate_limit" {
 			t.Errorf("wrong candidate receipt for %s: %v", key, body)
+		}
+		var rows []localipc.TurnUsageRow
+		for _, row := range page.TurnUsage.Rows {
+			if row.TaskID == body["task_id"] {
+				rows = append(rows, row)
+			}
+		}
+		if key == "late" {
+			if len(rows) != 1 || rows[0].Summary.Calls != 2 || rows[0].Selection.Effort != "low" {
+				t.Fatalf("calls in same attempt: %+v", rows)
+			}
+		} else if len(rows) != 2 || rows[0].AdmissionSeq != rows[1].AdmissionSeq || rows[0].StartSeq >= rows[1].StartSeq ||
+			rows[0].Selection.Effort != "low" || rows[1].Selection.Effort != "high" || rows[0].Call.ModelRef != "test/first" || rows[1].Call.ModelRef != model {
+			t.Fatalf("calls across candidate switch: %+v", rows)
 		}
 	}
 	mu.Lock()

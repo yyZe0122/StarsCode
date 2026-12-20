@@ -318,10 +318,18 @@ func TestRewindKeepsEarlierTurnAndPinnedHistory(t *testing.T) {
 	if _, err := c.RootTurns(t.Context(), query); err == nil {
 		t.Fatal("hidden turn fetched by id at current head")
 	}
+	usage := localipc.TurnUsageParams{Workspace: dir, TreeID: first.TreeID, RunID: second.RunID, HeadSeq: query.HeadSeq}
+	if _, err := c.TurnUsage(t.Context(), usage); err != errInvalidHistoryCursor {
+		t.Fatalf("hidden usage at current head: %v", err)
+	}
 	query.HeadSeq = p.HeadSeq
 	page, err = c.RootTurns(t.Context(), query)
 	if err != nil || len(page.RootTurns.Turns) != 1 || page.RootTurns.Turns[0].RunID != second.RunID {
 		t.Fatalf("pinned turn: %+v %v", page, err)
+	}
+	usage.HeadSeq = p.HeadSeq
+	if got, err := c.TurnUsage(t.Context(), usage); err != nil || got.TurnUsage.StartSeq != page.RootTurns.Turns[0].StartSeq || got.TurnUsage.State != completed {
+		t.Fatalf("usage at pre-rewind head: %+v %v", got, err)
 	}
 }
 

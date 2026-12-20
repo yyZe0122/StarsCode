@@ -204,6 +204,12 @@ func TestClaudeCodexDrawingWithoutTask(t *testing.T) {
 				images.Load() != 1 || finish.Media == nil {
 				t.Fatalf("wrong drawing permission, dispatch or output: %+v / %+v", start.Binding, finish)
 			}
+			got, err := c.TurnUsage(t.Context(), localipc.TurnUsageParams{Workspace: params.Workspace, TreeID: run.TreeID, RunID: run.RunID, HeadSeq: rows[len(rows)-1].Seq})
+			usage := got.TurnUsage.Rows
+			if err != nil || len(usage) != 2 || got.TurnUsage.Summary.Calls != 2 || usage[0].Scope != "official" || usage[0].Selection.Driver != name ||
+				usage[1].Scope != "auxiliary" || usage[1].Selection != nil || usage[1].Call.Purpose != "drawing" || usage[1].Call.ModelRef != "art/paint" {
+				t.Fatalf("official and drawing usage: %+v %v", usage, err)
+			}
 			var reply map[string]string
 			var header string
 			if name == codex.ID {

@@ -12,7 +12,7 @@ func (p ListWorkflowSessionsParams) Valid() bool {
 
 func decodeListWorkflowSessionsParams(o object) (ListWorkflowSessionsParams, error) {
 	p := ListWorkflowSessionsParams{Limit: WorkspaceIndexLimit}
-	if o.decode(map[string]any{"view": &p.View}, map[string]any{"after_id": &p.AfterID, "limit": &p.Limit}) != nil ||
+	if o.decode(map[string]any{"view": &p.View}, map[string]any{"after_id": &p.AfterID, "limit": &p.Limit, "include_model": &p.IncludeModel}) != nil ||
 		!p.Valid() || p.Limit == 0 || o["after_id"] != nil && p.AfterID == "" {
 		return ListWorkflowSessionsParams{}, errIndexParams
 	}
@@ -20,7 +20,7 @@ func decodeListWorkflowSessionsParams(o object) (ListWorkflowSessionsParams, err
 }
 
 func (p ListWorkflowSessionsParams) indexReply() executionIndexReply {
-	return executionIndexReply{method: ListWorkflowSessions, after: p.AfterID, view: p.View, limit: cmp.Or(p.Limit, WorkspaceIndexLimit)}
+	return executionIndexReply{method: ListWorkflowSessions, after: p.AfterID, view: p.View, limit: cmp.Or(p.Limit, WorkspaceIndexLimit), includeModel: p.IncludeModel}
 }
 
 // View classifies an instance, not its most recent supervisor turn.
@@ -45,7 +45,8 @@ func (r *WorkflowSessionSummary) UnmarshalJSON(raw []byte) error {
 		"workspace": (*unicodeText)(&r.Workspace), "workspace_key": &r.WorkspaceKey,
 		"tree_id": &r.TreeID, "head_seq": (*wireSequence)(&r.HeadSeq), "updated_at": &r.UpdatedAt,
 		"title": (*unicodeText)(&r.Title), "workflow_name": (*unicodeText)(&r.WorkflowName), "status": &r.Status,
-	}, map[string]any{"workflow_ref": &r.WorkflowRef, "archived_at": &r.ArchivedAt, "pinned_at": &r.PinnedAt}) != nil ||
+	}, map[string]any{"workflow_ref": &r.WorkflowRef, "archived_at": &r.ArchivedAt, "pinned_at": &r.PinnedAt,
+		"model_ref": (*unicodeText)(&r.ModelRef)}) != nil || o["model_ref"] != nil && r.ModelRef == "" ||
 		o["pinned_at"] != nil && r.PinnedAt == "" || o["archived_at"] != nil && r.ArchivedAt == "" {
 		return errIndexPage
 	}
@@ -54,7 +55,7 @@ func (r *WorkflowSessionSummary) UnmarshalJSON(raw []byte) error {
 
 func (r WorkflowSessionSummary) Valid() bool {
 	if !hexIDPattern.MatchString(r.TreeID) || r.HeadSeq < 1 || r.View() == "" ||
-		!validTimestamp(r.UpdatedAt) || !validSessionTimes(r.ArchivedAt, r.PinnedAt) ||
+		!validTimestamp(r.UpdatedAt) || !validSessionTimes(r.ArchivedAt, r.PinnedAt) || r.ModelRef != "" && !ValidSessionModel(r.ModelRef) ||
 		!ValidSessionTitle(r.Title) || !ValidSessionTitle(r.WorkflowName) || r.WorkflowRef != nil && !r.WorkflowRef.Valid() ||
 		!workspaceKeyPattern.MatchString(r.WorkspaceKey) || r.Workspace == "" || strings.ContainsRune(r.Workspace, 0) ||
 		checkFrameStrings(r.Workspace) != nil || !r.WorkspaceProject.valid() {

@@ -166,6 +166,7 @@ type executionIndexReply struct {
 	filter              ModelUsageParams
 	method, after, view string
 	limit               int
+	includeModel        bool
 }
 
 func (p ProfileUsageParams) indexReply() executionIndexReply {
@@ -191,6 +192,7 @@ func (want executionIndexReply) matches(value any) bool {
 	case WorkflowSessionsPage:
 		rows := v.WorkflowSessions
 		return want.method == ListWorkflowSessions && len(rows) <= want.limit &&
+			(want.includeModel || !slices.ContainsFunc(rows, func(r WorkflowSessionSummary) bool { return r.ModelRef != "" })) &&
 			(len(rows) == 0 || rows[0].TreeID > want.after && rows[0].View() == want.view)
 	}
 	return false

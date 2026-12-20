@@ -38,6 +38,11 @@ func (c *Client) ListWorkflowRuns(ctx context.Context, p localipc.ListWorkflowRu
 	return result, workspaceIndexError(err)
 }
 
+func (c *Client) ListWorkflowSessions(ctx context.Context, p localipc.ListWorkflowSessionsParams) (localipc.WorkflowSessionsPage, error) {
+	result, _, err := query[localipc.WorkflowSessionsPage](ctx, c, localipc.ListWorkflowSessions, p)
+	return result, workspaceIndexError(err)
+}
+
 // Paths and titles can appear in peer diagnostics and transport errors.
 func workspaceIndexError(err error) error {
 	switch err {

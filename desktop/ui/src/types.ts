@@ -197,6 +197,7 @@ export interface WorkflowRunsPage {
 
 export interface ListWorkflowSessionsParams {
   view: "active" | "ended" | "archived";
+  include_model?: boolean;
   after_id?: CoreId;
   limit?: number;
 }
@@ -209,6 +210,7 @@ export interface WorkflowSessionSummary extends WorkspaceProject {
   updated_at: string;
   title: string;
   workflow_name: string;
+  model_ref?: string;
   workflow_ref?: WorkflowRef;
   status: "running" | "waiting" | "lost_run" | "unknown" | "needs_decision" | "between_turns" | "completed" | "terminated";
   pinned_at?: string;
@@ -756,6 +758,70 @@ export interface ModelRuleSummary {
 export interface ModelRuleReceipt {
   preview_revision: string;
   revision: string;
+}
+
+export interface TurnUsageParams {
+  workspace: string;
+  tree_id: CoreId;
+  run_id: CoreId;
+  head_seq: Sequence;
+  offset?: Sequence;
+}
+
+export interface TurnUsagePage {
+  tree_id: CoreId;
+  run_id: CoreId;
+  head_seq: Sequence;
+  start_seq: Sequence;
+  state: RunState;
+  selection: TurnUsageSelection;
+  handoff_state?: HandoffState;
+  summary: TurnUsageSummary;
+  rows: TurnUsageRow[];
+  offset: Sequence;
+  next_offset?: Sequence;
+}
+
+export interface TurnUsageSelection {
+  driver: string;
+  provider_id: string;
+  model_ref: string;
+  role: string;
+  effort?: string;
+}
+
+export interface TurnUsageRow {
+  task_id: CoreId;
+  parent_task_id?: CoreId;
+  parent_admission_seq?: Sequence;
+  admission_seq: Sequence;
+  start_seq?: Sequence;
+  scope: "primary" | "official" | "auxiliary";
+  selection?: TurnUsageSelection;
+  call?: UsageIdentity;
+  first_call_seq?: Sequence;
+  summary: TurnUsageSummary;
+}
+
+export interface TurnUsageSummary {
+  calls: Sequence;
+  usage_reported_calls: Sequence;
+  cache_sample_calls: Sequence;
+  cache_sample_read_tokens: Sequence;
+  cache_sample_denominator_tokens: Sequence;
+  unsplit_prompt_calls: Sequence;
+  uncached_input_tokens: Sequence | null;
+  uncached_input_tokens_calls: Sequence;
+  cache_read_tokens: Sequence | null;
+  cache_read_tokens_calls: Sequence;
+  cache_write_tokens: Sequence | null;
+  cache_write_tokens_calls: Sequence;
+  output_tokens: Sequence | null;
+  output_tokens_calls: Sequence;
+  reasoning_tokens: Sequence | null;
+  reasoning_tokens_calls: Sequence;
+  total_tokens: Sequence | null;
+  total_tokens_calls: Sequence;
 }
 
 export interface ModelUsageParams {
@@ -1512,6 +1578,7 @@ export interface ListWorkspacesParams {
 
 export interface ListSessionsParams extends ListWorkflowRunsParams {
   archived?: boolean;
+  include_model?: boolean;
 }
 
 export type ListWorkspacesResult = {
@@ -1551,6 +1618,7 @@ export interface SessionSummary extends WorkspaceProject {
   agent?: SessionAgent;
   archived_at?: string;
   head_seq: Sequence;
+  model_ref?: string;
   pinned_at?: string;
   state?: SessionState;
   title: string;
@@ -2460,6 +2528,7 @@ export interface MethodParams {
   task_history: TaskHistoryParams;
   turn_diff: TurnDiffParams;
   turn_rules: TurnRulesParams;
+  turn_usage: TurnUsageParams;
   unsubscribe: UnsubscribeParams;
   update_shared_context: UpdateSharedContextParams;
   withdraw_steer: WithdrawSteerParams;
@@ -2561,6 +2630,7 @@ export interface MethodReplies {
   task_history: TaskHistoryPage;
   turn_diff: CheckpointResponse["turn_diff"];
   turn_rules: TurnRulesResult;
+  turn_usage: TurnUsagePage;
   unsubscribe: Empty;
   update_shared_context: Empty;
   withdraw_steer: Empty;
@@ -2663,6 +2733,7 @@ export const methods = {
   task_history: { group: "core", access: "read", connection: "main", ephemeral: true, conditions: {}, errors: ["cancelled","command_failed","core_closing","instance_changed","invalid_cursor","invalid_result","invalid_workspace","not_found","protocol_error","receipt_too_large","run_unresolved","storage_error","unsupported_command","unsupported_session"] },
   turn_diff: { group: "core", access: "read", connection: "main", ephemeral: false, conditions: {}, errors: ["cancelled","checkpoint_unavailable","command_failed","core_closing","handoff_delivery_unconfirmed","head_conflict","instance_changed","interaction_not_pending","invalid_cursor","invalid_decision","invalid_input","invalid_result","invalid_workspace","not_found","protocol_error","receipt_too_large","rewind_conflict","run_busy","storage_error","unsupported_command"] },
   turn_rules: { group: "core", access: "read", connection: "main", ephemeral: true, conditions: {}, errors: ["approval_unavailable","auth_required","binding_mismatch","cancelled","command_failed","config_error","config_invalid","config_io_error","config_unsafe","context_withdrawn","core_closing","credential_unavailable","deadline_exceeded","engine_error","handoff_context_overflow","handoff_delivery_unconfirmed","handoff_resume_unverified","handoff_unsupported","head_conflict","idempotency_full","instance_changed","invalid_cursor","invalid_handoff","invalid_input","invalid_path","invalid_result","invalid_selection","invalid_shared_context","invalid_timeout","invalid_workspace","media_not_found","modality_unsupported","model_route_failed","model_unavailable","not_found","official_permission_unavailable","permission_denied","permission_escalation","permission_unsupported","profile_candidates_exhausted","profile_conflict","profile_invalid","profile_io_error","profile_unsafe","protocol_error","receipt_too_large","request_id_conflict","resume_unsupported","rules_error","run_busy","run_unresolved","runtime_directory_error","session_archived","session_binding_missing","session_connection_changed","steer_full","steer_not_withdrawable","steer_stale","step_limit_unsupported","storage_error","strict_plan_unsupported","task_budget_exceeded","task_parent_mismatch","tree_depth_limit","tree_node_limit","unknown_driver","unknown_model","unknown_provider","unknown_role","unknown_session","unsupported_command","unsupported_session","workspace_mismatch","worktree_binding_mismatch","worktree_checkout_failed","worktree_cleaned","worktree_invalid_base","worktree_invalid_repository","worktree_invalid_root","worktree_nested_forbidden","worktree_requires_persistent_host","worktree_unavailable","worktree_unresolved"] },
+  turn_usage: { group: "profiles", access: "read", connection: "main", ephemeral: true, conditions: {"tree_id":"core"}, errors: ["cancelled","command_failed","core_closing","instance_changed","invalid_cursor","invalid_result","invalid_workspace","not_found","protocol_error","receipt_too_large","run_unresolved","storage_error","unsupported_command","unsupported_session"] },
   unsubscribe: { group: "core", access: "read", connection: "main", ephemeral: true, conditions: {}, subscriptionMethods: ["subscribe","workflow_subscribe"], errors: ["cancelled","command_failed","core_closing","cursor_ahead","cursor_expired","idempotency_full","instance_changed","invalid_result","invalid_workspace","not_found","protocol_error","receipt_too_large","request_id_conflict","storage_error","unsupported_command"] },
   update_shared_context: { group: "core", access: "write", connection: "main", ephemeral: true, conditions: {}, errors: ["approval_unavailable","auth_required","binding_mismatch","cancelled","command_failed","config_error","config_invalid","config_io_error","config_unsafe","context_withdrawn","core_closing","credential_unavailable","deadline_exceeded","engine_error","handoff_context_overflow","handoff_delivery_unconfirmed","handoff_resume_unverified","handoff_unsupported","head_conflict","idempotency_full","instance_changed","invalid_cursor","invalid_handoff","invalid_input","invalid_path","invalid_result","invalid_selection","invalid_shared_context","invalid_timeout","invalid_workspace","media_not_found","modality_unsupported","model_route_failed","model_unavailable","not_found","official_permission_unavailable","permission_denied","permission_escalation","permission_unsupported","profile_candidates_exhausted","profile_conflict","profile_invalid","profile_io_error","profile_unsafe","protocol_error","receipt_too_large","request_id_conflict","resume_unsupported","rules_error","run_busy","run_unresolved","runtime_directory_error","session_archived","session_binding_missing","session_connection_changed","steer_full","steer_not_withdrawable","steer_stale","step_limit_unsupported","storage_error","strict_plan_unsupported","task_budget_exceeded","task_parent_mismatch","tree_depth_limit","tree_node_limit","unknown_driver","unknown_model","unknown_provider","unknown_role","unknown_session","unsupported_command","unsupported_session","workspace_mismatch","worktree_binding_mismatch","worktree_checkout_failed","worktree_cleaned","worktree_invalid_base","worktree_invalid_repository","worktree_invalid_root","worktree_nested_forbidden","worktree_requires_persistent_host","worktree_unavailable","worktree_unresolved"] },
   withdraw_steer: { group: "core", access: "write", connection: "main", ephemeral: true, conditions: {}, errors: ["approval_unavailable","auth_required","binding_mismatch","cancelled","command_failed","config_error","config_invalid","config_io_error","config_unsafe","context_withdrawn","core_closing","credential_unavailable","deadline_exceeded","engine_error","handoff_context_overflow","handoff_delivery_unconfirmed","handoff_resume_unverified","handoff_unsupported","head_conflict","idempotency_full","instance_changed","invalid_cursor","invalid_handoff","invalid_input","invalid_path","invalid_result","invalid_selection","invalid_shared_context","invalid_timeout","invalid_workspace","media_not_found","modality_unsupported","model_route_failed","model_unavailable","not_found","official_permission_unavailable","permission_denied","permission_escalation","permission_unsupported","profile_candidates_exhausted","profile_conflict","profile_invalid","profile_io_error","profile_unsafe","protocol_error","receipt_too_large","request_id_conflict","resume_unsupported","rules_error","run_busy","run_unresolved","runtime_directory_error","session_archived","session_binding_missing","session_connection_changed","steer_full","steer_not_withdrawable","steer_stale","step_limit_unsupported","storage_error","strict_plan_unsupported","task_budget_exceeded","task_parent_mismatch","tree_depth_limit","tree_node_limit","unknown_driver","unknown_model","unknown_provider","unknown_role","unknown_session","unsupported_command","unsupported_session","workspace_mismatch","worktree_binding_mismatch","worktree_checkout_failed","worktree_cleaned","worktree_invalid_base","worktree_invalid_repository","worktree_invalid_root","worktree_nested_forbidden","worktree_requires_persistent_host","worktree_unavailable","worktree_unresolved"] },

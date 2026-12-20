@@ -390,6 +390,10 @@ mod checkpoint;
 pub use checkpoint::*;
 mod root_turns;
 pub use root_turns::*;
+mod turn_rules;
+pub use turn_rules::*;
+mod turn_usage;
+pub use turn_usage::*;
 mod shared_context;
 pub use shared_context::*;
 mod steering;
@@ -462,6 +466,8 @@ wire_object!(
 wire_object!(
     pub struct ListSessionsParams {
         workspace: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        include_model: bool,
         #[serde(
             default,
             deserialize_with = "present",
@@ -1185,6 +1191,8 @@ wire_object!(
         title: String,
         updated_at: String,
         head_seq: Sequence,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        model_ref: Option<String>,
         #[serde(
             default,
             deserialize_with = "present",
@@ -1794,6 +1802,10 @@ impl ListSessionsResult {
                 || entry.head_seq == Sequence::ZERO
                 || !entry.valid_project()
                 || !valid_session_title(&entry.title)
+                || !entry
+                    .model_ref
+                    .as_deref()
+                    .is_none_or(turn_usage::model_reference)
                 || entry.agent.is_some() != entry.state.is_some()
                 || !valid_session_timestamps(entry.archived_at.as_deref(), entry.pinned_at.as_deref())
             {
@@ -1812,10 +1824,10 @@ impl ListSessionsResult {
     pub(super) fn matches(&self, params: &ListSessionsParams) -> bool {
         // A partial scan can have healthy trees only in other workspaces.
         self.sessions.len() <= params.limit.unwrap_or(WORKSPACE_INDEX_LIMIT)
-            && self
-                .sessions
-                .iter()
-                .all(|row| row.archived_at.is_some() == params.archived.unwrap_or(false))
+            && self.sessions.iter().all(|row| {
+                row.archived_at.is_some() == params.archived.unwrap_or(false)
+                    && (params.include_model || row.model_ref.is_none())
+            })
             && self
                 .sessions
                 .first()

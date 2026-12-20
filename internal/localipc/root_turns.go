@@ -27,7 +27,7 @@ func (p RootTurnsParams) PageLimit() int {
 }
 
 func rootTurnsMethod(method string) bool {
-	return method == RootTurns || method == RootTurnItems
+	return method == RootTurns || method == RootTurnItems || method == TurnUsage
 }
 
 func allowsRootTurns(caps []string) bool { return slices.Contains(caps, GroupCore) }
@@ -65,6 +65,12 @@ func decodeRootTurnItemsParams(o object) (RootTurnItemsParams, error) {
 
 func (c *serverConn) dispatchRootTurns(ctx context.Context, req Request) error {
 	raw, ok := req.Params.(json.RawMessage)
+	if req.Method == TurnUsage {
+		if !ok {
+			return ErrFrameSize
+		}
+		return c.dispatchTurnUsage(ctx, req.RequestID, raw)
+	}
 	if !allowsRootTurns(c.capabilities) || missingHistoryCapability(raw,
 		true,
 		req.Method == RootTurnItems || allowsField(c.capabilities, req.Method, "include_media")) {
@@ -117,6 +123,15 @@ func (c *Client) rootTurnsExpectation(id, method string, params any) (any, error
 	unsupported := Error{RequestID: id, Code: "unsupported_command"}
 	if !h.Supports(GroupCore) {
 		return nil, unsupported
+	}
+	if method == TurnUsage {
+		var want TurnUsageParams
+		err := checkTypedRequestParams(params, func(p TurnUsageParams) error {
+			p.Workspace = ""
+			want = p
+			return nil
+		})
+		return want, err
 	}
 	input := h.Supports(GroupCore)
 	if method == RootTurns {

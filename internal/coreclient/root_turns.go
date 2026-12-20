@@ -6,6 +6,15 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 )
 
+// TurnUsage returns one page of calls and the summary for the same fixed turn.
+func (c *Client) TurnUsage(ctx context.Context, p localipc.TurnUsageParams) (localipc.TurnUsageResult, error) {
+	result, _, err := query[localipc.TurnUsageResult](ctx, c, localipc.TurnUsage, p)
+	if err == nil && !result.Matches(p) {
+		return localipc.TurnUsageResult{}, localipc.Error{Code: "protocol_error"}
+	}
+	return result, historyError(err)
+}
+
 // RootTurns returns complete root turns at a fixed committed head.
 func (c *Client) RootTurns(ctx context.Context, p localipc.RootTurnsParams) (localipc.RootTurnsResult, error) {
 	p.BeforeStartSeq, p.Limit = copyOptional(p.BeforeStartSeq), copyOptional(p.Limit)

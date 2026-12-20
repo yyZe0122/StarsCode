@@ -10,6 +10,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/yyZe0122/starscode/v2/internal/workflow"
 )
 
 const (
@@ -45,7 +47,7 @@ func decodeListWorkspacesParams(o object) (ListWorkspacesParams, error) {
 func decodeListSessionsParams(o object) (ListSessionsParams, error) {
 	p := ListSessionsParams{Limit: WorkspaceIndexLimit}
 	if o.decode(map[string]any{"workspace": (*unicodeText)(&p.Workspace)}, map[string]any{
-		"after_id": &p.AfterID, "limit": &p.Limit, "archived": &p.Archived,
+		"after_id": &p.AfterID, "limit": &p.Limit, "archived": &p.Archived, "include_model": &p.IncludeModel,
 	}) != nil || p.Workspace == "" || p.Limit < 1 || p.Limit > WorkspaceIndexLimit ||
 		o["after_id"] != nil && !hexIDPattern.MatchString(p.AfterID) {
 		return ListSessionsParams{}, errIndexParams
@@ -145,11 +147,13 @@ func (s *SessionSummary) UnmarshalJSON(raw []byte) error {
 	if err := o.decode(map[string]any{
 		"tree_id": &s.TreeID, "title": (*unicodeText)(&s.Title),
 		"updated_at": &s.UpdatedAt, "head_seq": (*wireSequence)(&s.HeadSeq),
-	}, map[string]any{"agent": &s.Agent, "state": &s.State, "archived_at": &s.ArchivedAt, "pinned_at": &s.PinnedAt}); err != nil {
+	}, map[string]any{"agent": &s.Agent, "state": &s.State, "archived_at": &s.ArchivedAt, "pinned_at": &s.PinnedAt,
+		"model_ref": (*unicodeText)(&s.ModelRef)}); err != nil {
 		return err
 	}
 	if (o["archived_at"] != nil) != (s.ArchivedAt != "") || (o["pinned_at"] != nil) != (s.PinnedAt != "") ||
-		(o["agent"] != nil) != (s.Agent != "") || (o["state"] != nil) != (s.State != "") || !s.validStatus() {
+		(o["agent"] != nil) != (s.Agent != "") || (o["state"] != nil) != (s.State != "") ||
+		(o["model_ref"] != nil) != (s.ModelRef != "") || !s.validStatus() {
 		return errIndexPage
 	}
 	return nil
@@ -162,8 +166,13 @@ func validSessionTimes(archived, pinned string) bool {
 	return pinned == "" || validTimestamp(pinned)
 }
 
+// ValidSessionModel permits nested model keys but excludes paths and credentials.
+func ValidSessionModel(ref string) bool {
+	return workflow.ValidModel(ref) && !sensitiveCandidate.MatchString(ref)
+}
+
 func (s SessionSummary) validStatus() bool {
-	if !validSessionTimes(s.ArchivedAt, s.PinnedAt) {
+	if !validSessionTimes(s.ArchivedAt, s.PinnedAt) || s.ModelRef != "" && !ValidSessionModel(s.ModelRef) {
 		return false
 	}
 	switch s.Agent {
@@ -179,8 +188,6 @@ func (s SessionSummary) validStatus() bool {
 	}
 	return false
 }
-
-type sessionListReply struct{ archived bool }
 
 func (v ListSessionsResult) matchesStatus(h HelloAck, archived bool) bool {
 	caps := h.Capabilities
@@ -260,6 +267,7 @@ func (v ListWorkspacesResult) Matches(p ListWorkspacesParams) bool {
 func (v ListSessionsResult) Matches(p ListSessionsParams) bool {
 	// A partial scan may have healthy roots only in other workspaces.
 	return len(v.Sessions) <= cmp.Or(p.Limit, WorkspaceIndexLimit) &&
+		(p.IncludeModel || !slices.ContainsFunc(v.Sessions, func(r SessionSummary) bool { return r.ModelRef != "" })) &&
 		(len(v.Sessions) == 0 || v.Sessions[0].TreeID > p.AfterID)
 }
 

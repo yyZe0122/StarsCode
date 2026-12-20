@@ -141,6 +141,19 @@ func (c *Core) ListSessions(ctx context.Context, p localipc.ListSessionsParams) 
 		}
 		page.Sessions = append(page.Sessions, row)
 	}
+	if p.IncludeModel {
+		heads := make(map[string]int64, len(page.Sessions))
+		for _, row := range page.Sessions {
+			heads[row.TreeID] = row.HeadSeq
+		}
+		models, err := c.sessionModels(ctx, heads)
+		if err != nil {
+			return localipc.ListSessionsResult{}, err
+		}
+		for i, row := range page.Sessions {
+			page.Sessions[i].ModelRef = models[row.TreeID]
+		}
+	}
 	// Escaped project paths and branch names also count toward this frame.
 	for {
 		_, err = localipc.EncodeFrame(localipc.Result{RequestID: longestHistoryRequestID, Value: page})

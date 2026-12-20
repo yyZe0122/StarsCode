@@ -22,7 +22,7 @@ profile_object!(ModelUsageParams {
 });
 
 // Each counter key is mandatory. Only a literal null denotes an unknown value.
-fn token_count<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Sequence>, D::Error> {
+pub(super) fn token_count<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Sequence>, D::Error> {
     Option::<Sequence>::deserialize(d)
 }
 
@@ -60,11 +60,11 @@ profile_object!(ModelUsagePage {
     next_after_id: Option<String>,
 });
 
-fn model_text(s: &str) -> bool {
+pub(super) fn model_text(s: &str) -> bool {
     !s.is_empty() && s.len() <= 4096 && s.trim() == s && !s.chars().any(char::is_control)
 }
 
-fn purpose(s: &str) -> bool {
+pub(super) fn purpose(s: &str) -> bool {
     matches!(
         s,
         "chat" | "role" | "workflow" | "subtask" | "compact" | "handoff" | "drawing" | "routing"

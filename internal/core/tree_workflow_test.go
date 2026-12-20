@@ -197,6 +197,13 @@ func TestTreeWorkflowCommitReplay(t *testing.T) {
 	if !reflect.DeepEqual(s.workflow, cold.trees[id].state.workflow) || cold.snapshot != nil {
 		t.Fatal("workflow changed during cold replay or loaded configuration")
 	}
+	usage, err := cold.TurnUsage(t.Context(), localipc.TurnUsageParams{Workspace: root.Workspace, TreeID: id, RunID: root.RunID, HeadSeq: s.view.Seq})
+	rows := usage.TurnUsage.Rows
+	if err != nil || len(rows) != 3 || rows[1].TaskID != child.TaskID || rows[2].TaskID != child.TaskID ||
+		rows[1].AdmissionSeq >= rows[2].AdmissionSeq || rows[1].ParentAdmissionSeq != slot.Seq || rows[2].ParentAdmissionSeq != slot.Seq ||
+		rows[1].StartSeq <= rows[1].AdmissionSeq || rows[2].StartSeq <= rows[2].AdmissionSeq || usage.TurnUsage.Summary.Calls != 0 {
+		t.Fatalf("reworked attempts during replay: %+v %v", rows, err)
+	}
 }
 
 func TestTreeWorkflowDecision(t *testing.T) {

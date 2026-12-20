@@ -41,8 +41,9 @@ func (h HelloAck) Allows(method string) bool {
 		// The connection owner checks the specific subscription before cancelling.
 		return slices.ContainsFunc(spec.SubscriptionMethods, h.Allows)
 	}
-	// Every cross-project session query includes view, even before decoding.
-	if method == ListWorkflowSessions && !allowsField(h.Capabilities, method, "view") {
+	// Required fields gate the whole method before its arguments are decoded.
+	if method == ListWorkflowSessions && !allowsField(h.Capabilities, method, "view") ||
+		method == TurnUsage && !allowsField(h.Capabilities, method, "tree_id") {
 		return false
 	}
 	return slices.Contains(h.Capabilities, spec.Group) || spec.Connection == "either"
@@ -210,6 +211,7 @@ type ProfilesHost interface {
 	configManageHost
 	modelRulesHost
 	modelUsageHost
+	turnUsageHost
 	profileUsageHost
 	profilesReadHost
 	profilesManageHost
@@ -1351,10 +1353,11 @@ func (c *Client) Send(id, method string, params any) error {
 		return Error{RequestID: id, Code: CodeUnsupportedCommand}
 	}
 	readMedia := c.ack.Supports(GroupMedia)
-	var sessions sessionListReply
+	var sessions ListSessionsParams
 	if method == ListSessions {
 		if err := checkTypedRequestParams(params, func(p ListSessionsParams) error {
-			sessions.archived = p.Archived
+			sessions = p
+			sessions.Workspace = ""
 			return nil
 		}); err != nil {
 			return err
@@ -1756,9 +1759,9 @@ func (c *Client) Read() (Frame, error) {
 			if page, ok := f.Value.(WorkflowSessionsPage); ok && !page.matchesConnection(c.ack) {
 				return Error{RequestID: f.RequestID, Code: "protocol_error"}, nil
 			}
-			sessions, listed := method.(sessionListReply)
+			sessions, listed := method.(ListSessionsParams)
 			if page, ok := f.Value.(ListSessionsResult); ok || listed {
-				if !ok || !listed || !page.matchesStatus(c.ack, sessions.archived) {
+				if !ok || !listed || !page.matchesStatus(c.ack, sessions.Archived) || !page.Matches(sessions) {
 					return Error{RequestID: f.RequestID, Code: "protocol_error"}, nil
 				}
 				return f, nil
@@ -1798,7 +1801,7 @@ func (c *Client) Read() (Frame, error) {
 				WorkflowViewResult, WorkflowSubscribeResult, UsagePage, ModelUsagePage, WorkflowRunsPage, WorkflowSessionsPage, MediaUploadResult, MediaUploadBeginResult, MediaUploadChunkResult,
 				CheckpointResult, RootWorktreeBranchesResult, RootWorktreeCreateResult, RootWorktreeDiffResult, RootWorktreeCleanResult,
 				MediaUploadCommitResult, MediaStatResult, MediaReadResult, MediaExportResult, WorkspaceDiffResult, WorkspaceGitSummaryResult,
-				RootTurnsResult, RootTurnItemsResult, TaskHistoryResult, ReadSharedContextResult, SteerTurnResult, TurnSteersResult:
+				RootTurnsResult, RootTurnItemsResult, TurnUsageResult, TaskHistoryResult, ReadSharedContextResult, SteerTurnResult, TurnSteersResult:
 				// Private replies belong to their outstanding requests.
 				return Error{RequestID: f.RequestID, Code: "protocol_error"}, nil
 			case HistoryInputReadResult:
@@ -1861,7 +1864,7 @@ func (c *Client) Read() (Frame, error) {
 			if _, ok := method.(steeringReply); ok {
 				f.Detail = ""
 			}
-			if _, ok := method.(sessionListReply); ok {
+			if _, ok := method.(ListSessionsParams); ok {
 				method = ListSessions
 			}
 			switch method.(type) {
@@ -1877,6 +1880,11 @@ func (c *Client) Read() (Frame, error) {
 			case RootTurnsParams, RootTurnItemsParams:
 				f.Failure = nil
 				method = RootTurns
+			case TurnUsageParams:
+				if !slices.Contains(Methods[TurnUsage].Errors, f.Code) {
+					return Error{RequestID: f.RequestID, Code: CodeProtocolError}, nil
+				}
+				return Error{RequestID: f.RequestID, Code: f.Code}, nil
 			case RootHistoryParams:
 				method = RootHistory
 			}

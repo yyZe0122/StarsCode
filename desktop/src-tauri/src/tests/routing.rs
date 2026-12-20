@@ -13,6 +13,56 @@ async fn connected(bridge: &Bridge, server: &mut NamedPipeServer, caps: &[&str])
 }
 
 #[tokio::test]
+async fn turn_usage_checks_instance_and_sanitizes_history_errors_on_the_main_pipe() {
+    let fixture = Fixture::new();
+    let bridge = fixture.bridge();
+    let mut server = fixture.server(true);
+    connected(&bridge, &mut server, &["profiles"]).await;
+    let params =
+        json!({"workspace":fixture.workspace(),"tree_id":TREE,"run_id":RUN,"head_seq":"12"});
+    let query = || serde_json::from_value(params.clone()).unwrap();
+    let wrong = SECOND.parse().unwrap();
+    let error = bridge.turn_usage(&wrong, query()).await.unwrap_err();
+    assert_eq!(error.code, "instance_changed");
+    let instance = FIRST.parse().unwrap();
+    let peer = async {
+        let request = read_json(&mut server).await;
+        assert_eq!(request["method"], "turn_usage");
+        assert_eq!(request["instance_id"], FIRST);
+        assert_eq!(request["params"], params);
+        send(
+            &mut server,
+            json!({"kind":"error","request_id":request["request_id"],
+            "code":"invalid_cursor","detail":"private"}),
+        )
+        .await;
+        let request = read_json(&mut server).await;
+        let selection = json!({"driver":"native","provider_id":"test","model_ref":"test/vendor/main","role":"general"});
+        let summary = json!({"calls":"1","usage_reported_calls":"1","cache_sample_calls":"1",
+            "cache_sample_read_tokens":"8","cache_sample_denominator_tokens":"10","unsplit_prompt_calls":"0",
+            "uncached_input_tokens":"2","uncached_input_tokens_calls":"1","cache_read_tokens":"8","cache_read_tokens_calls":"1",
+            "cache_write_tokens":null,"cache_write_tokens_calls":"0","output_tokens":"1","output_tokens_calls":"1",
+            "reasoning_tokens":null,"reasoning_tokens_calls":"0","total_tokens":"11","total_tokens_calls":"1"});
+        send(&mut server, result(&request["request_id"], json!({"turn_usage":{
+            "tree_id":TREE,"run_id":RUN,"head_seq":"12","start_seq":"1","state":"completed","offset":"0",
+            "selection":selection,"summary":summary,"rows":[{"task_id":TREE,"admission_seq":"1","start_seq":"1",
+            "scope":"primary","selection":selection,"first_call_seq":"4","summary":summary,"call":{
+                "provider_id":"test","model_ref":"test/vendor/main","model_id":"wire-id","purpose":"chat"}}]
+        }}))).await;
+    };
+    let calls = async {
+        let error = bridge.turn_usage(&instance, query()).await.unwrap_err();
+        assert_eq!(error.code, "invalid_cursor");
+        assert!(error.detail.is_none());
+        let page = bridge.turn_usage(&instance, query()).await.unwrap();
+        assert_eq!(page.summary.total_tokens.unwrap().get(), 11);
+        assert_eq!(page.rows[0].call.as_ref().unwrap().model_id, "wire-id");
+        assert!(page.summary.cache_write_tokens.is_none());
+    };
+    tokio::join!(within(calls), peer);
+}
+
+#[tokio::test]
 async fn update_pause_pins_the_authenticated_pipe_and_resumes_without_reviving_closed() {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::Threading::GetProcessId;

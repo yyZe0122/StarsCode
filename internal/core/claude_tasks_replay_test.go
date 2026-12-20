@@ -132,6 +132,18 @@ func TestClaudeTaskUsageIsBindingLocalAndReplays(t *testing.T) {
 		t.Fatalf("cold result diverged or launched a backend: %+v", got)
 	}
 	assertTotals(replayed, 80, 60, 31)
+	for run, want := range map[string][]int64{first.RunID: {37, 27, 31}, second.RunID: {43, 33}} {
+		got, err := replayed.TurnUsage(t.Context(), localipc.TurnUsageParams{Workspace: f.work, TreeID: first.TreeID, RunID: run, HeadSeq: wantView.Seq})
+		page := got.TurnUsage
+		if err != nil || len(page.Rows) != len(want) || page.Summary.Calls != int64(len(want)) {
+			t.Fatalf("Claude replayed usage: %+v %v", page, err)
+		}
+		for i, row := range page.Rows {
+			if row.Summary.TotalTokensCalls != 1 || *row.Summary.TotalTokens != want[i] {
+				t.Fatalf("Claude normal or interrupted settlement: %+v", row)
+			}
+		}
+	}
 	if err := replayed.Close(); err != nil {
 		t.Fatal(err)
 	}

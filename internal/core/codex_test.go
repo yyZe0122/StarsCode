@@ -699,6 +699,14 @@ func TestCodexResumeUsageSnapshotAdvancesBaseline(t *testing.T) {
 			outputs := codexOutputs(t, readCodexTree(t, f.log, second.TreeID))
 			assertCodexProjection(t, outputs[first.RunID], false)
 			assertCodexProjection(t, outputs[second.RunID], true)
+			head := taskTreeView(t, c, first.TreeID).Seq
+			for run, want := range map[string]int64{first.RunID: 28, second.RunID: 31} {
+				got, err := c.TurnUsage(t.Context(), localipc.TurnUsageParams{Workspace: f.work, TreeID: first.TreeID, RunID: run, HeadSeq: head})
+				s := got.TurnUsage.Summary
+				if err != nil || s.Calls != 1 || s.TotalTokensCalls != 1 || *s.TotalTokens != want {
+					t.Fatalf("Codex incremental usage on %s: %+v %v", stage, s, err)
+				}
+			}
 		})
 	}
 }

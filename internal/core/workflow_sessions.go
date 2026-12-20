@@ -112,6 +112,19 @@ func (c *Core) ListWorkflowSessions(ctx context.Context, p localipc.ListWorkflow
 		if page.Partial && len(page.WorkflowSessions) == 0 {
 			return localipc.WorkflowSessionsPage{}, errStorage
 		}
+		if p.IncludeModel {
+			heads := make(map[string]int64, len(page.WorkflowSessions))
+			for _, row := range page.WorkflowSessions {
+				heads[row.TreeID] = row.HeadSeq
+			}
+			models, err := c.sessionModels(ctx, heads)
+			if err != nil {
+				return localipc.WorkflowSessionsPage{}, err
+			}
+			for i, row := range page.WorkflowSessions {
+				page.WorkflowSessions[i].ModelRef = models[row.TreeID]
+			}
+		}
 		return c.packWorkflowSessions(ctx, page, lookahead != "")
 	}
 }

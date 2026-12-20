@@ -419,6 +419,10 @@ func checkRequestParams(method string, params any) error {
 		return checkTypedRequestParams(params, func(p WithdrawSteerParams) error { return checkFrameStrings(p.Workspace, p.TreeID, p.RunID, p.SteerID) })
 	case GetTurnSteers:
 		return checkTypedRequestParams(params, func(p GetTurnSteersParams) error { return checkFrameStrings(p.Workspace, p.TreeID, p.RunID, p.SteerID) })
+	case TurnUsage:
+		return checkTypedRequestParams(params, func(p TurnUsageParams) error {
+			return checkFrameStrings(p.Workspace, p.TreeID, p.RunID)
+		})
 	case RootTurns:
 		return checkTypedRequestParams(params, func(p RootTurnsParams) error {
 			return checkFrameStrings(p.Workspace, p.TreeID, p.RunID)
@@ -939,6 +943,12 @@ func checkResultValue(value any) error {
 	case *TurnSteersResult:
 		if v != nil {
 			return v.validate()
+		}
+	case TurnUsageResult:
+		return v.TurnUsage.validate()
+	case *TurnUsageResult:
+		if v != nil {
+			return checkResultValue(*v)
 		}
 	case RootTurnsResult:
 		return v.RootTurns.validate()

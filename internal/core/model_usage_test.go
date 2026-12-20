@@ -67,6 +67,14 @@ func TestModelUsageAndIndependentRouting(t *testing.T) {
 			if record == nil || !record.Failed || record.TreeID != fallback.TreeID || record.ModelID != "wire-main" || record.Usage != (providerapi.Usage{}) {
 				t.Fatalf("failed route = %+v", record)
 			}
+			got, err := c.TurnUsage(t.Context(), localipc.TurnUsageParams{
+				Workspace: a, TreeID: fallback.TreeID, RunID: fallback.RunID, HeadSeq: taskTreeView(t, c, fallback.TreeID).Seq,
+			})
+			turn := got.TurnUsage
+			if err != nil || len(turn.Rows) != 2 || turn.Rows[0].Call.Purpose != "routing" || turn.Rows[0].Selection != nil ||
+				turn.Rows[0].FirstCallSeq != turn.StartSeq || turn.Rows[1].Call.Purpose != "role" || turn.Summary.Calls != 2 || turn.Summary.UsageReportedCalls != 1 {
+				t.Fatalf("embedded routing call: %+v %v", turn, err)
+			}
 			p.Model = new("test/other")
 			drawingTurn(t, c, p, completed)
 			var keys []string

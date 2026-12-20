@@ -135,6 +135,7 @@ const (
 	TaskHistory                             = "task_history"
 	TurnDiff                                = "turn_diff"
 	TurnRules                               = "turn_rules"
+	TurnUsage                               = "turn_usage"
 	methodUnsubscribe                       = "unsubscribe"
 	UpdateSharedContext                     = "update_shared_context"
 	WithdrawSteer                           = "withdraw_steer"
@@ -551,9 +552,10 @@ type WorkflowRunsPage struct {
 }
 
 type ListWorkflowSessionsParams struct {
-	View    string `json:"view"`
-	AfterID string `json:"after_id,omitempty"`
-	Limit   int    `json:"limit,omitempty"`
+	View         string `json:"view"`
+	IncludeModel bool   `json:"include_model,omitempty"`
+	AfterID      string `json:"after_id,omitempty"`
+	Limit        int    `json:"limit,omitempty"`
 }
 
 type WorkflowSessionSummary struct {
@@ -565,6 +567,7 @@ type WorkflowSessionSummary struct {
 	UpdatedAt    string        `json:"updated_at"`
 	Title        string        `json:"title"`
 	WorkflowName string        `json:"workflow_name"`
+	ModelRef     string        `json:"model_ref,omitempty"`
 	WorkflowRef  *workflow.Ref `json:"workflow_ref,omitempty"`
 	Status       string        `json:"status"`
 	PinnedAt     string        `json:"pinned_at,omitempty"`
@@ -1346,6 +1349,78 @@ type ModelRuleReceipt struct {
 	Revision        string `json:"revision"`
 }
 
+// Offset counts rows within this exact tree, run and confirmed head. Omitted means zero.
+type TurnUsageParams struct {
+	Workspace string `json:"workspace"`
+	TreeID    string `json:"tree_id"`
+	RunID     string `json:"run_id"`
+	HeadSeq   int64  `json:"head_seq,string"`
+	Offset    int64  `json:"offset,string,omitempty"`
+}
+
+type TurnUsageResult struct {
+	TurnUsage TurnUsagePage `json:"turn_usage"`
+}
+
+// Selection is the effective root binding as of HeadSeq. Summary covers the entire visible turn on every page.
+type TurnUsagePage struct {
+	TreeID       string             `json:"tree_id"`
+	RunID        string             `json:"run_id"`
+	HeadSeq      int64              `json:"head_seq,string"`
+	StartSeq     int64              `json:"start_seq,string"`
+	State        string             `json:"state"`
+	Selection    TurnUsageSelection `json:"selection"`
+	HandoffState string             `json:"handoff_state,omitempty"`
+	Summary      TurnUsageSummary   `json:"summary"`
+	Rows         []TurnUsageRow     `json:"rows"`
+	Offset       int64              `json:"offset,string"`
+	NextOffset   int64              `json:"next_offset,string,omitempty"`
+}
+
+type TurnUsageSelection struct {
+	Driver     string `json:"driver"`
+	ProviderID string `json:"provider_id"`
+	ModelRef   string `json:"model_ref"`
+	Role       string `json:"role"`
+	Effort     string `json:"effort,omitempty"`
+}
+
+// StartSeq is the turn_rules start (including each candidate switch), absent until task start. Auxiliary calls carry their own identity without a host selection.
+type TurnUsageRow struct {
+	TaskID             string              `json:"task_id"`
+	ParentTaskID       string              `json:"parent_task_id,omitempty"`
+	ParentAdmissionSeq int64               `json:"parent_admission_seq,string,omitempty"`
+	AdmissionSeq       int64               `json:"admission_seq,string"`
+	StartSeq           int64               `json:"start_seq,string,omitempty"`
+	Scope              string              `json:"scope"`
+	Selection          *TurnUsageSelection `json:"selection,omitempty"`
+	Call               *ModelUsageKey      `json:"call,omitempty"`
+	FirstCallSeq       int64               `json:"first_call_seq,string,omitempty"`
+	Summary            TurnUsageSummary    `json:"summary"`
+}
+
+// Token fields are subtotals of reported values only. Each companion count is the number of calls contributing to that subtotal.
+type TurnUsageSummary struct {
+	Calls                        int64  `json:"calls,string"`
+	UsageReportedCalls           int64  `json:"usage_reported_calls,string"`
+	CacheSampleCalls             int64  `json:"cache_sample_calls,string"`
+	CacheSampleReadTokens        int64  `json:"cache_sample_read_tokens,string"`
+	CacheSampleDenominatorTokens int64  `json:"cache_sample_denominator_tokens,string"`
+	UnsplitPromptCalls           int64  `json:"unsplit_prompt_calls,string"`
+	UncachedInputTokens          *int64 `json:"uncached_input_tokens,string"`
+	UncachedInputTokensCalls     int64  `json:"uncached_input_tokens_calls,string"`
+	CacheReadTokens              *int64 `json:"cache_read_tokens,string"`
+	CacheReadTokensCalls         int64  `json:"cache_read_tokens_calls,string"`
+	CacheWriteTokens             *int64 `json:"cache_write_tokens,string"`
+	CacheWriteTokensCalls        int64  `json:"cache_write_tokens_calls,string"`
+	OutputTokens                 *int64 `json:"output_tokens,string"`
+	OutputTokensCalls            int64  `json:"output_tokens_calls,string"`
+	ReasoningTokens              *int64 `json:"reasoning_tokens,string"`
+	ReasoningTokensCalls         int64  `json:"reasoning_tokens_calls,string"`
+	TotalTokens                  *int64 `json:"total_tokens,string"`
+	TotalTokensCalls             int64  `json:"total_tokens_calls,string"`
+}
+
 // Dates include both endpoints in UTC. WorkspaceID is the workspace index's opaque workspace_key, never a filesystem path or an OS identity.
 type ModelUsageParams struct {
 	DateFrom    string `json:"date_from,omitempty"`
@@ -1543,7 +1618,7 @@ type Request struct {
 	Params     any    `json:"params"`
 }
 
-// For encoding, Result.Value accepts Empty, StatusResult, StartTurnResult, SubscribeResult, TurnRulesResult, InteractionResult, PrepareHandoffResult, TurnHandoffResult, SteerTurnResult, TurnSteersResult, LatestRootResult, RootViewResult, ListRootsResult, ListWorkspacesResult, ListSessionsResult, UsagePage, WorkflowRunsPage, WorkflowSessionsPage, WorkspaceDiffResult, WorkspaceGitSummaryResult, RootHistoryResult, RootTurnsResult, RootTurnItemsResult, TaskHistoryResult, HistoryInputReadResult, ConfigCatalogResult, ConfigGetResult, ConfigWriteResult, ProfilesListResult, ProfileGetResult, ProfileWriteResult, ProfilePreflightResult, WorkflowsListResult, WorkflowGetResult, WorkflowWriteResult, WorkflowPreflightResult, WorkflowViewResult, WorkflowSubscribeResult, MediaUploadResult, MediaUploadBeginResult, MediaUploadChunkResult, MediaUploadCommitResult, MediaStatResult, MediaReadResult, MediaExportResult, ProviderProbeResult, ProviderModelsDiscoverResult, PresetModelsDiscoverResult, ModelMetadataRefreshResult, OfficialCLICheckResult, OfficialSetupCheckResult, OfficialModelsDiscoverResult, ACPInspectResult, OfficialAccountReadResult, OfficialCLIUpdatePreviewResult, OfficialCLIUpdateApplyResult, LogsQueryResult, LogsSubscribeResult or non-nil pointers to these types.
+// For encoding, Result.Value accepts Empty, StatusResult, StartTurnResult, SubscribeResult, TurnRulesResult, TurnUsageResult, InteractionResult, PrepareHandoffResult, TurnHandoffResult, SteerTurnResult, TurnSteersResult, LatestRootResult, RootViewResult, ListRootsResult, ListWorkspacesResult, ListSessionsResult, UsagePage, WorkflowRunsPage, WorkflowSessionsPage, WorkspaceDiffResult, WorkspaceGitSummaryResult, RootHistoryResult, RootTurnsResult, RootTurnItemsResult, TaskHistoryResult, HistoryInputReadResult, ConfigCatalogResult, ConfigGetResult, ConfigWriteResult, ProfilesListResult, ProfileGetResult, ProfileWriteResult, ProfilePreflightResult, WorkflowsListResult, WorkflowGetResult, WorkflowWriteResult, WorkflowPreflightResult, WorkflowViewResult, WorkflowSubscribeResult, MediaUploadResult, MediaUploadBeginResult, MediaUploadChunkResult, MediaUploadCommitResult, MediaStatResult, MediaReadResult, MediaExportResult, ProviderProbeResult, ProviderModelsDiscoverResult, PresetModelsDiscoverResult, ModelMetadataRefreshResult, OfficialCLICheckResult, OfficialSetupCheckResult, OfficialModelsDiscoverResult, ACPInspectResult, OfficialAccountReadResult, OfficialCLIUpdatePreviewResult, OfficialCLIUpdateApplyResult, LogsQueryResult, LogsSubscribeResult or non-nil pointers to these types.
 type Result struct {
 	RequestID string `json:"request_id"`
 	Value     any    `json:"value"`
@@ -2512,13 +2587,14 @@ type ListWorkspacesParams struct {
 }
 
 type ListSessionsParams struct {
-	Workspace   string `json:"workspace"`
-	AfterID     string `json:"after_id,omitempty"`
-	Limit       int    `json:"limit,omitempty"`
-	Archived    bool   `json:"archived,omitempty"`
-	Worktrees   bool   `json:"-"`
-	AgentStatus bool   `json:"-"`
-	OmitPin     bool   `json:"-"`
+	Workspace    string `json:"workspace"`
+	AfterID      string `json:"after_id,omitempty"`
+	Limit        int    `json:"limit,omitempty"`
+	Archived     bool   `json:"archived,omitempty"`
+	IncludeModel bool   `json:"include_model,omitempty"`
+	Worktrees    bool   `json:"-"`
+	AgentStatus  bool   `json:"-"`
+	OmitPin      bool   `json:"-"`
 }
 
 type ListWorkspacesResult struct {
@@ -2562,6 +2638,7 @@ type SessionSummary struct {
 	UpdatedAt  string `json:"updated_at"`
 	HeadSeq    int64  `json:"head_seq,string"`
 	Agent      string `json:"agent,omitempty"`
+	ModelRef   string `json:"model_ref,omitempty"`
 	State      string `json:"state,omitempty"`
 	ArchivedAt string `json:"archived_at,omitempty"`
 	PinnedAt   string `json:"pinned_at,omitempty"`
@@ -2655,6 +2732,7 @@ var Methods = map[string]MethodSpec{
 	TaskHistory:              {Request: "TaskHistoryParams", Reply: "TaskHistoryResult", Access: "read", Group: GroupCore, Connection: "main", Ephemeral: true, Errors: []string{CodeCancelled, CodeCommandFailed, CodeCoreClosing, CodeInstanceChanged, CodeInvalidCursor, CodeInvalidResult, CodeInvalidWorkspace, CodeNotFound, CodeProtocolError, CodeReceiptTooLarge, CodeRunUnresolved, CodeStorageError, CodeUnsupportedCommand, CodeUnsupportedSession}},
 	TurnDiff:                 {Request: "CheckpointParams", Reply: "CheckpointResult", Access: "read", Group: GroupCore, Connection: "main", Ephemeral: false, Errors: []string{CodeCancelled, CodeCheckpointUnavailable, CodeCommandFailed, CodeCoreClosing, CodeHandoffDeliveryUnconfirmed, CodeHeadConflict, CodeInstanceChanged, CodeInteractionNotPending, CodeInvalidCursor, CodeInvalidDecision, CodeInvalidInput, CodeInvalidResult, CodeInvalidWorkspace, CodeNotFound, CodeProtocolError, CodeReceiptTooLarge, CodeRewindConflict, CodeRunBusy, CodeStorageError, CodeUnsupportedCommand}},
 	TurnRules:                {Request: "TurnRulesParams", Reply: "TurnRulesResult", Access: "read", Group: GroupCore, Connection: "main", Ephemeral: true, Errors: []string{CodeApprovalUnavailable, CodeAuthRequired, CodeBindingMismatch, CodeCancelled, CodeCommandFailed, CodeConfigError, CodeConfigInvalid, CodeConfigIoError, CodeConfigUnsafe, CodeContextWithdrawn, CodeCoreClosing, CodeCredentialUnavailable, CodeDeadlineExceeded, CodeEngineError, CodeHandoffContextOverflow, CodeHandoffDeliveryUnconfirmed, CodeHandoffResumeUnverified, CodeHandoffUnsupported, CodeHeadConflict, CodeIdempotencyFull, CodeInstanceChanged, CodeInvalidCursor, CodeInvalidHandoff, CodeInvalidInput, CodeInvalidPath, CodeInvalidResult, CodeInvalidSelection, CodeInvalidSharedContext, CodeInvalidTimeout, CodeInvalidWorkspace, CodeMediaNotFound, CodeModalityUnsupported, CodeModelRouteFailed, CodeModelUnavailable, CodeNotFound, CodeOfficialPermissionUnavailable, CodePermissionDenied, CodePermissionEscalation, CodePermissionUnsupported, CodeProfileCandidatesExhausted, CodeProfileConflict, CodeProfileInvalid, CodeProfileIoError, CodeProfileUnsafe, CodeProtocolError, CodeReceiptTooLarge, CodeRequestIdConflict, CodeResumeUnsupported, CodeRulesError, CodeRunBusy, CodeRunUnresolved, CodeRuntimeDirectoryError, CodeSessionArchived, CodeSessionBindingMissing, CodeSessionConnectionChanged, CodeSteerFull, CodeSteerNotWithdrawable, CodeSteerStale, CodeStepLimitUnsupported, CodeStorageError, CodeStrictPlanUnsupported, CodeTaskBudgetExceeded, CodeTaskParentMismatch, CodeTreeDepthLimit, CodeTreeNodeLimit, CodeUnknownDriver, CodeUnknownModel, CodeUnknownProvider, CodeUnknownRole, CodeUnknownSession, CodeUnsupportedCommand, CodeUnsupportedSession, CodeWorkspaceMismatch, CodeWorktreeBindingMismatch, CodeWorktreeCheckoutFailed, CodeWorktreeCleaned, CodeWorktreeInvalidBase, CodeWorktreeInvalidRepository, CodeWorktreeInvalidRoot, CodeWorktreeNestedForbidden, CodeWorktreeRequiresPersistentHost, CodeWorktreeUnavailable, CodeWorktreeUnresolved}},
+	TurnUsage:                {Request: "TurnUsageParams", Reply: "TurnUsageResult", Access: "read", Group: GroupProfiles, Connection: "main", Ephemeral: true, Conditions: map[string]string{"tree_id": GroupCore}, Errors: []string{CodeCancelled, CodeCommandFailed, CodeCoreClosing, CodeInstanceChanged, CodeInvalidCursor, CodeInvalidResult, CodeInvalidWorkspace, CodeNotFound, CodeProtocolError, CodeReceiptTooLarge, CodeRunUnresolved, CodeStorageError, CodeUnsupportedCommand, CodeUnsupportedSession}},
 	methodUnsubscribe:        {Request: "UnsubscribeParams", Reply: "Empty", Access: "read", Group: GroupCore, Connection: "main", Ephemeral: true, SubscriptionMethods: []string{"subscribe", "workflow_subscribe"}, Errors: []string{CodeCancelled, CodeCommandFailed, CodeCoreClosing, CodeCursorAhead, CodeCursorExpired, CodeIdempotencyFull, CodeInstanceChanged, CodeInvalidResult, CodeInvalidWorkspace, CodeNotFound, CodeProtocolError, CodeReceiptTooLarge, CodeRequestIdConflict, CodeStorageError, CodeUnsupportedCommand}},
 	UpdateSharedContext:      {Request: "UpdateSharedContextParams", Reply: "Empty", Access: "write", Group: GroupCore, Connection: "main", Ephemeral: true, Errors: []string{CodeApprovalUnavailable, CodeAuthRequired, CodeBindingMismatch, CodeCancelled, CodeCommandFailed, CodeConfigError, CodeConfigInvalid, CodeConfigIoError, CodeConfigUnsafe, CodeContextWithdrawn, CodeCoreClosing, CodeCredentialUnavailable, CodeDeadlineExceeded, CodeEngineError, CodeHandoffContextOverflow, CodeHandoffDeliveryUnconfirmed, CodeHandoffResumeUnverified, CodeHandoffUnsupported, CodeHeadConflict, CodeIdempotencyFull, CodeInstanceChanged, CodeInvalidCursor, CodeInvalidHandoff, CodeInvalidInput, CodeInvalidPath, CodeInvalidResult, CodeInvalidSelection, CodeInvalidSharedContext, CodeInvalidTimeout, CodeInvalidWorkspace, CodeMediaNotFound, CodeModalityUnsupported, CodeModelRouteFailed, CodeModelUnavailable, CodeNotFound, CodeOfficialPermissionUnavailable, CodePermissionDenied, CodePermissionEscalation, CodePermissionUnsupported, CodeProfileCandidatesExhausted, CodeProfileConflict, CodeProfileInvalid, CodeProfileIoError, CodeProfileUnsafe, CodeProtocolError, CodeReceiptTooLarge, CodeRequestIdConflict, CodeResumeUnsupported, CodeRulesError, CodeRunBusy, CodeRunUnresolved, CodeRuntimeDirectoryError, CodeSessionArchived, CodeSessionBindingMissing, CodeSessionConnectionChanged, CodeSteerFull, CodeSteerNotWithdrawable, CodeSteerStale, CodeStepLimitUnsupported, CodeStorageError, CodeStrictPlanUnsupported, CodeTaskBudgetExceeded, CodeTaskParentMismatch, CodeTreeDepthLimit, CodeTreeNodeLimit, CodeUnknownDriver, CodeUnknownModel, CodeUnknownProvider, CodeUnknownRole, CodeUnknownSession, CodeUnsupportedCommand, CodeUnsupportedSession, CodeWorkspaceMismatch, CodeWorktreeBindingMismatch, CodeWorktreeCheckoutFailed, CodeWorktreeCleaned, CodeWorktreeInvalidBase, CodeWorktreeInvalidRepository, CodeWorktreeInvalidRoot, CodeWorktreeNestedForbidden, CodeWorktreeRequiresPersistentHost, CodeWorktreeUnavailable, CodeWorktreeUnresolved}},
 	WithdrawSteer:            {Request: "WithdrawSteerParams", Reply: "Empty", Access: "write", Group: GroupCore, Connection: "main", Ephemeral: true, Errors: []string{CodeApprovalUnavailable, CodeAuthRequired, CodeBindingMismatch, CodeCancelled, CodeCommandFailed, CodeConfigError, CodeConfigInvalid, CodeConfigIoError, CodeConfigUnsafe, CodeContextWithdrawn, CodeCoreClosing, CodeCredentialUnavailable, CodeDeadlineExceeded, CodeEngineError, CodeHandoffContextOverflow, CodeHandoffDeliveryUnconfirmed, CodeHandoffResumeUnverified, CodeHandoffUnsupported, CodeHeadConflict, CodeIdempotencyFull, CodeInstanceChanged, CodeInvalidCursor, CodeInvalidHandoff, CodeInvalidInput, CodeInvalidPath, CodeInvalidResult, CodeInvalidSelection, CodeInvalidSharedContext, CodeInvalidTimeout, CodeInvalidWorkspace, CodeMediaNotFound, CodeModalityUnsupported, CodeModelRouteFailed, CodeModelUnavailable, CodeNotFound, CodeOfficialPermissionUnavailable, CodePermissionDenied, CodePermissionEscalation, CodePermissionUnsupported, CodeProfileCandidatesExhausted, CodeProfileConflict, CodeProfileInvalid, CodeProfileIoError, CodeProfileUnsafe, CodeProtocolError, CodeReceiptTooLarge, CodeRequestIdConflict, CodeResumeUnsupported, CodeRulesError, CodeRunBusy, CodeRunUnresolved, CodeRuntimeDirectoryError, CodeSessionArchived, CodeSessionBindingMissing, CodeSessionConnectionChanged, CodeSteerFull, CodeSteerNotWithdrawable, CodeSteerStale, CodeStepLimitUnsupported, CodeStorageError, CodeStrictPlanUnsupported, CodeTaskBudgetExceeded, CodeTaskParentMismatch, CodeTreeDepthLimit, CodeTreeNodeLimit, CodeUnknownDriver, CodeUnknownModel, CodeUnknownProvider, CodeUnknownRole, CodeUnknownSession, CodeUnsupportedCommand, CodeUnsupportedSession, CodeWorkspaceMismatch, CodeWorktreeBindingMismatch, CodeWorktreeCheckoutFailed, CodeWorktreeCleaned, CodeWorktreeInvalidBase, CodeWorktreeInvalidRepository, CodeWorktreeInvalidRoot, CodeWorktreeNestedForbidden, CodeWorktreeRequiresPersistentHost, CodeWorktreeUnavailable, CodeWorktreeUnresolved}},

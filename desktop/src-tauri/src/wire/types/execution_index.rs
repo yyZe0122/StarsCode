@@ -96,6 +96,8 @@ wire_enum!(
 
 profile_object!(ListWorkflowSessionsParams {
     view: WorkflowSessionView,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    include_model: bool,
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     after_id: Option<CoreId>,
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -124,6 +126,8 @@ profile_object!(WorkflowSessionSummary {
     updated_at: String,
     title: String,
     workflow_name: String,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    model_ref: Option<String>,
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     workflow_ref: Option<WorkflowRef>,
     status: WorkflowSessionStatus,
@@ -161,6 +165,10 @@ impl WorkflowSessionSummary {
             && (self.archived_at.is_none() || self.view() == WorkflowSessionView::Archived)
             && valid_session_title(&self.title)
             && valid_session_title(&self.workflow_name)
+            && self
+                .model_ref
+                .as_deref()
+                .is_none_or(turn_usage::model_reference)
             && !self.workspace.is_empty()
             && !self.workspace.contains('\0')
             && self.valid_project()
@@ -209,6 +217,11 @@ impl WorkflowSessionsPage {
 
     pub(crate) fn matches(&self, p: &ListWorkflowSessionsParams) -> bool {
         self.workflow_sessions.len() <= p.limit.unwrap_or(WORKSPACE_INDEX_LIMIT)
+            && (p.include_model
+                || self
+                    .workflow_sessions
+                    .iter()
+                    .all(|row| row.model_ref.is_none()))
             && self.workflow_sessions.first().is_none_or(|row| {
                 row.view() == p.view && advances(p.after_id.as_ref(), Some(&row.tree_id))
             })

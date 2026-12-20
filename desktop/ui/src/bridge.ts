@@ -18,6 +18,8 @@ import { workflowViewErrorCodes } from "./workflow-view-types";
 import { questionDigest, supportsShared, validHandoffStart, validPage, validPermissionTier, validPrepare, validPreview, validRead, validReceipt, validUpdate } from "./shared-wire";
 import type * as Wire from "./types";
 import { methods } from "./types";
+import { rulePage, validRuleCursor } from "./turn-rule-wire";
+import { sessionModel, validTurnUsage, validTurnUsageParams } from "./turn-usage-wire";
 import { editorIds, validFilters, validQuota, validSummary, validUsage } from "./usage-wire";
 import { inlineImageBytes, maxHandoffBytes, maxImageBytes, maxImages, maxInputBytes, maxSystemPromptBytes, maxVideoBytes, mediaChunkBytes } from "./types";
 
@@ -110,8 +112,16 @@ export function list_workspaces({ params }: Params<Wire.ListWorkspacesParams>) {
   return invoke<Wire.ListWorkspacesResult>("list_workspaces", { params });
 }
 
-export function list_sessions({ params }: Params<Wire.ListSessionsParams>) {
-  return invoke<Wire.ListSessionsResult>("list_sessions", { params });
+function checkListModels(rows: { model_ref?: string }[], requested?: boolean) {
+  if (!Array.isArray(rows) || !rows.every(row => row && typeof row === "object"
+    && (!("model_ref" in row) || requested === true && sessionModel(row.model_ref)))) throw { code: "invalid_result" };
+}
+
+export async function list_sessions({ params }: Params<Wire.ListSessionsParams>) {
+  const { include_model } = params;
+  const page = await invoke<Wire.ListSessionsResult>("list_sessions", { params });
+  checkListModels(page.sessions, include_model);
+  return page;
 }
 
 export function profile_usage({ params }: Params<Wire.ProfileUsageParams>): Promise<Wire.UsagePage> {
@@ -138,8 +148,11 @@ export function supportsWorkflowSessions(ack: Wire.Negotiated | undefined) {
     && ack.capabilities.includes(methods.list_workflow_sessions.conditions.view);
 }
 
-export function list_workflow_sessions({ params }: Params<Wire.ListWorkflowSessionsParams>): Promise<Wire.WorkflowSessionsPage> {
-  return invoke<Wire.WorkflowSessionsPage>("list_workflow_sessions", { params });
+export async function list_workflow_sessions({ params }: Params<Wire.ListWorkflowSessionsParams>): Promise<Wire.WorkflowSessionsPage> {
+  const { include_model } = params;
+  const page = await invoke<Wire.WorkflowSessionsPage>("list_workflow_sessions", { params });
+  checkListModels(page.workflow_sessions, include_model);
+  return page;
 }
 
 export function rename_root(write: WriteParams<Wire.RenameRootParams>): Promise<void> {
@@ -166,6 +179,29 @@ export function root_view({ params }: Params<Wire.RootViewParams>) {
   return invoke<Wire.RootView>("root_view", { params });
 }
 
+export async function turn_rules({ params, ack, current }: WriteParams<Wire.TurnRulesParams>) {
+  if (!current() || !supportsMethod(ack, "turn_rules")) throw { code: "unsupported_command" };
+  if (!validRuleCursor(params.after_seq)) throw { code: "invalid_cursor" };
+  const page = await readOnce<Wire.TurnRulesResult>("turn_rules", {
+    expected_instance: ack.instance_id, params: JSON.stringify(params),
+  });
+  if (!current()) throw { code: "instance_changed" };
+  return rulePage(page, params);
+}
+
+export async function turn_usage({ params, ack, current }: WriteParams<Wire.TurnUsageParams>) {
+  if (!current() || !supportsMethod(ack, "turn_usage")
+    || !ack.capabilities.includes(methods.turn_usage.conditions.tree_id)) throw { code: "unsupported_command" };
+  if (!validTurnUsageParams(params)) throw { code: "invalid_argument" };
+  const query = { ...params };
+  const page = await readOnce<Wire.TurnUsagePage>("turn_usage", {
+    expected_instance: ack.instance_id, params: JSON.stringify(query),
+  });
+  if (!current()) throw { code: "instance_changed" };
+  if (!validTurnUsage(page, query)) throw { code: "invalid_result" };
+  return page;
+}
+
 type WorktreeMethod = "root_worktree_branches" | "root_worktree_create" | "root_worktree_diff" | "root_worktree_clean";
 
 export async function checkpointCall<M extends keyof Wire.CheckpointResponse>(
@@ -185,7 +221,7 @@ export async function checkpointCall<M extends keyof Wire.CheckpointResponse>(
 }
 
 function readOnce<T>(method: WorktreeMethod | keyof Wire.CheckpointResponse | "root_history" | "get_interaction" | "media_stat" | "media_read" | "workspace_diff" | "workspace_git_summary"
-  | "root_turns" | "root_turn_items" | "mcp_probe"
+  | "root_turns" | "root_turn_items" | "turn_rules" | "turn_usage" | "mcp_probe"
   | "model_rule_get" | "model_rule_preview" | "get_turn_steers" | "read_shared_context" | "prepare_handoff" | "get_turn_handoff",
   payload: { params: string; expected_instance?: Wire.CoreId }) {
   let sent = false;

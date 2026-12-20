@@ -793,6 +793,24 @@ fn instance_query(request: Request<'_>) -> BridgeResult<(CoreId, String)> {
 }
 
 #[tauri::command]
+async fn turn_rules(
+    desktop: State<'_, Desktop>,
+    request: Request<'_>,
+) -> BridgeResult<TurnRulesResult> {
+    let (instance, params) = private_query(request)?;
+    desktop.bridge()?.turn_rules(&instance, params).await
+}
+
+#[tauri::command]
+async fn turn_usage(
+    desktop: State<'_, Desktop>,
+    request: Request<'_>,
+) -> BridgeResult<TurnUsagePage> {
+    let (instance, params) = private_query(request)?;
+    desktop.bridge()?.turn_usage(&instance, params).await
+}
+
+#[tauri::command]
 async fn turn_diff(
     desktop: State<'_, Desktop>,
     request: Request<'_>,
@@ -1361,6 +1379,8 @@ pub fn run(restart: Option<update::handoff::Restart>) -> Result<(), Box<dyn std:
             workflow_gate_answer,
             root_turns,
             root_turn_items,
+            turn_rules,
+            turn_usage,
             task_history,
             history_input_read,
             config_catalog,

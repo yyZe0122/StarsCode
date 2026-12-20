@@ -40,6 +40,8 @@ fn main() {
             "workflow_gate_answer",
             "root_turns",
             "root_turn_items",
+            "turn_rules",
+            "turn_usage",
             "task_history",
             "history_input_read",
             "config_catalog",

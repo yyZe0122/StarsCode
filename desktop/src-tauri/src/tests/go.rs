@@ -532,6 +532,24 @@ async fn real_go_core_cold_election_framing_snapshot_history_and_write_receipts(
     assert!(waiting.root_reply.text.starts_with("中文"));
     assert!(waiting.head_seq.get() > early.head_seq.get() + 64);
     within(verify_go_turns(&a, &workspace, &waiting, &reply)).await;
+    let mut rules = crate::TurnRulesParams {
+        tree_id: target.tree_id.clone(),
+        run_id: target.run_id.clone(),
+        after_seq: Sequence::ZERO,
+    };
+    let first = within(a.turn_rules(&ack.instance_id, rules.clone()))
+        .await
+        .unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].task_id, target.tree_id);
+    assert_eq!(first[0].start_seq, waiting.start_seq);
+    rules.after_seq = first[0].start_seq;
+    assert!(
+        within(a.turn_rules(&ack.instance_id, rules))
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     verify_go_framing(
         &config.ep,

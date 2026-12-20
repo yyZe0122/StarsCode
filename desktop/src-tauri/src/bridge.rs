@@ -690,6 +690,46 @@ impl Bridge {
         Ok(page)
     }
 
+    pub async fn turn_rules(
+        &self,
+        instance: &CoreId,
+        params: TurnRulesParams,
+    ) -> BridgeResult<TurnRulesResult> {
+        let Reply::TurnRules(page) = self.read_turn(instance, Command::TurnRules(params)).await?
+        else {
+            unreachable!()
+        };
+        Ok(page)
+    }
+
+    pub async fn turn_usage(
+        &self,
+        instance: &CoreId,
+        params: TurnUsageParams,
+    ) -> BridgeResult<TurnUsagePage> {
+        let Reply::TurnUsage(page) = self.read_turn(instance, Command::TurnUsage(params)).await?
+        else {
+            unreachable!()
+        };
+        Ok(page)
+    }
+
+    async fn read_turn(&self, instance: &CoreId, command: Command) -> BridgeResult<Reply> {
+        let clean = |error| BridgeError {
+            detail: None,
+            ..BridgeError::local(&history_error(error).code, "")
+        };
+        let client = self.inner.current().map_err(clean)?;
+        if &client.negotiated.instance_id != instance {
+            return Err(clean(BridgeError::local("instance_changed", "")));
+        }
+        let page = client.query(command).await.map_err(clean)?;
+        if !Arc::ptr_eq(&client, &self.inner.current().map_err(clean)?) {
+            return Err(clean(BridgeError::local("instance_changed", "")));
+        }
+        Ok(page)
+    }
+
     pub async fn task_history(&self, params: TaskHistoryParams) -> BridgeResult<TaskHistoryPage> {
         let Reply::TaskHistory(page) = self.history_page(Command::TaskHistory(params)).await?
         else {

@@ -113,15 +113,9 @@ func (c *Core) conversationSnapshot(ctx context.Context, tree *turnTree, p local
 	db := c.log.Database()
 	projection := state.conversation
 	if p.RunID != "" {
-		row, err := db.GetRun(ctx, p.TreeID, p.RunID)
-		if errors.Is(err, sql.ErrNoRows) || err == nil && row.StartSeq > p.HeadSeq {
-			return nil, false, errNotFound
-		}
+		row, err := state.visibleRun(ctx, db, p.RunID, p.HeadSeq)
 		if err != nil {
-			return nil, false, errStorage
-		}
-		if !projection.visible(row.RunID, p.HeadSeq) {
-			return nil, false, errInvalidHistoryCursor
+			return nil, false, err
 		}
 		turn, err := projection.indexedTurn(ctx, db, p.TreeID, row)
 		if err != nil {
@@ -172,6 +166,21 @@ func (c *Core) conversationSnapshot(ctx context.Context, tree *turnTree, p local
 	}
 	slices.Reverse(out)
 	return out, more, nil
+}
+
+// The caller holds the tree lock and has authorized this workspace and head.
+func (s *treeState) visibleRun(ctx context.Context, db *session.SQLiteStore, run string, head int64) (session.RunRow, error) {
+	row, err := db.GetRun(ctx, s.view.TreeID, run)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && row.StartSeq > head {
+		return session.RunRow{}, errNotFound
+	}
+	if err != nil {
+		return session.RunRow{}, errStorage
+	}
+	if !s.conversation.visible(run, head) {
+		return session.RunRow{}, errInvalidHistoryCursor
+	}
+	return row, nil
 }
 
 func (p ConversationProjection) indexedTurn(ctx context.Context, db *session.SQLiteStore, id string, row session.RunRow) (projectedTurn, error) {
