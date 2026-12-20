@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="430" viewBox="0 0 1200 430"
+     role="img" aria-labelledby="delegation-title delegation-desc" xml:lang="zh-CN"
+     font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif"
+     fill="#F2F4F8" stroke-linecap="round" stroke-linejoin="round">
+  <title id="delegation-title">StarsCode 原生 Agent 并行分派子任务的示例</title>
+  <desc id="delegation-desc">在 Agent 模式下，原生 Agent 可以让子代理并行调查独立问题，并汇总各自的发现。每个子代理的角色、提示词和模型都能单独配置。这个示例中，前端用 photo 上传文件，后端却读取 image，主 Agent 因而发现上传字段名不一致。</desc>
+  <rect x=".5" y=".5" width="1199" height="429" rx="16" fill="#111318" stroke="#262B36"/>
+  <text x="48" y="67" font-size="42" font-weight="700">多个子代理并行排查</text>
+  <text x="1152" y="63" font-size="28" font-weight="500" fill="#CFD4E1" text-anchor="end"><tspan fill="#B6A2FF" font-weight="600">示例</tspan>  ·  文件上传失败</text>
+
+  <g fill="none" stroke-width="3.5">
+    <path d="M234 181H262C323 181 302 147 354 147H385M374 136L385 147 374 158" stroke="#9D87FF"/>
+    <path d="M262 181C331 181 297 274 354 274H385M374 263L385 274 374 285" stroke="#79ACFF"/>
+    <path d="M770 147H808C867 147 853 181 914 181M770 274H808C867 274 848 181 914 181H959M948 170L959 181 948 192" stroke="#50CF97"/>
+    <circle cx="262" cy="181" r="6" fill="#B5A7FF" stroke="none"/>
+    <circle cx="914" cy="181" r="6" fill="#71E0AB" stroke="none"/>
+  </g>
+
+  <g transform="translate(168 181)" fill="none" stroke="#B49AFF" stroke-width="3.5">
+    <circle r="50" fill="#211D35" stroke="#8B74F7" stroke-width="3"/>
+    <path d="M0 -27Q3 -4 25 0Q3 4 0 27Q-3 4 -25 0Q-3 -4 0 -27Z" fill="#8B74F7"/>
+    <path d="M18 -16V-28M12 -22H24M-21 17V25M-25 21H-17" stroke="#D7CBFF"/>
+  </g>
+  <g transform="translate(1028 181)" fill="none" stroke="#6FE3AB" stroke-width="3.5">
+    <circle r="50" fill="#132C26" stroke="#3AC78B" stroke-width="3"/>
+    <path d="M-17 -20H17Q25 -20 25 -12V10Q25 18 17 18H-5L-17 28V18Q-25 18 -25 10V-12Q-25 -20 -17 -20Z"/>
+    <path d="M-11 -2L-3 6 12 -9" stroke-width="4"/>
+  </g>
+  <g text-anchor="middle" font-size="36" font-weight="600">
+    <text x="168" y="278">原生 Agent</text>
+    <text x="1028" y="278">汇总结论</text>
+    <text x="168" y="318" font-size="29" font-weight="400" fill="#C6CDDD">Agent 模式</text>
+    <text x="1028" y="318" font-size="29" font-weight="500" fill="#73E0AC">上传字段名不一致</text>
+  </g>
+
+  <g transform="translate(439 147)" stroke="#B49AFF" stroke-width="3.5" fill="none">
+    <rect x="-26" y="-21" width="52" height="42" rx="6" fill="#211D35"/>
+    <path d="M-25 -8H25M-17 -14H-16M-9 -14H-8M0 13V-1M-6 5L0 -1 6 5"/>
+  </g>
+  <g transform="translate(439 274)" stroke="#87BBFF" stroke-width="3.5" fill="#17253C">
+    <rect x="-25" y="-23" width="50" height="19" rx="5"/>
+    <rect x="-25" y="4" width="50" height="19" rx="5"/>
+    <path d="M-16 -13.5H-14M-16 13.5H-14M6 -13.5H15M6 13.5H15"/>
+  </g>
+  <g font-size="34" font-weight="600">
+    <text x="493" y="141">前端排查</text>
+    <text x="493" y="268">后端排查</text>
+    <g font-size="30" font-weight="400" fill="#C6CDDD">
+      <text x="493" y="182">发送字段 <tspan font-family="Consolas, 'Liberation Mono', monospace" fill="#C6B3FF" font-weight="700">photo</tspan></text>
+      <text x="493" y="309">读取字段 <tspan font-family="Consolas, 'Liberation Mono', monospace" fill="#96C4FF" font-weight="700">image</tspan></text>
+    </g>
+  </g>
+
+  <path d="M48 351H1152" stroke="#2A303D" stroke-width="2"/>
+  <g transform="translate(271 391)">
+    <g stroke="#A99AFF" stroke-width="3" fill="#111318">
+      <path d="M0 -9H34M0 9H34"/>
+      <circle cx="11" cy="-9" r="5"/><circle cx="24" cy="9" r="5"/>
+    </g>
+    <text x="51" y="10" font-size="30" font-weight="500" fill="#E1E5EF">每个子代理都能单独设置角色、提示词和模型</text>
+  </g>
+</svg>

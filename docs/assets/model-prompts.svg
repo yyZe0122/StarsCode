@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="430" viewBox="0 0 1200 430"
+     role="img" aria-labelledby="prompts-title prompts-desc" xml:lang="en"
+     font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif"
+     fill="#F2F4F8" stroke-linecap="round" stroke-linejoin="round">
+  <title id="prompts-title">Example of independent prompts for two models in a payments project</title>
+  <desc id="prompts-desc">You choose each model’s instructions. In this example, model A reproduces the bug and makes a minimal fix. In the payments project it also tests retries after timeouts. Model B cites the file, line number and steps to reproduce. In this project it also checks for duplicate charges.</desc>
+  <rect x=".5" y=".5" width="1199" height="429" rx="16" fill="#111318" stroke="#262B36"/>
+  <text x="48" y="67" font-size="42" font-weight="700">Each model has its own prompt</text>
+  <text x="1152" y="63" font-size="28" font-weight="500" fill="#CFD4E1" text-anchor="end"><tspan fill="#B6A2FF" font-weight="600">Example</tspan>  ·  Payments project</text>
+  <path d="M48 96H1152M48 286H1152" stroke="#2A303D" stroke-width="2"/>
+
+  <g fill="none" stroke="#AAB5CB" stroke-width="3">
+    <circle cx="318" cy="139" r="17"/>
+    <path d="M301 139H335M318 122C306 131 306 147 318 156C330 147 330 131 318 122Z"/>
+    <path d="M792 126H804L811 132H824Q828 132 828 136V151Q828 155 824 155H792Q788 155 788 151V130Q788 126 792 126ZM788 138H828"/>
+  </g>
+  <g font-size="30" font-weight="600" fill="#CFD4E1">
+    <text x="352" y="149">All projects</text>
+    <text x="846" y="149">Payments project</text>
+  </g>
+
+  <g transform="translate(88 221)" fill="none" stroke="#B49AFF" stroke-width="3.5">
+    <circle r="40" fill="#211D35" stroke="#8B74F7" stroke-width="3"/>
+    <path d="M-12 -11L-24 0 -12 11M12 -11L24 0 12 11M5 -19L-5 19"/>
+  </g>
+  <g transform="translate(88 352)" fill="none" stroke="#87BBFF" stroke-width="3.5">
+    <circle r="40" fill="#17253C" stroke="#659EEE" stroke-width="3"/>
+    <circle cx="-4" cy="-4" r="17"/>
+    <path d="M8 8L22 22M-12 -4L-6 2 4 -9"/>
+  </g>
+  <g font-size="33" font-weight="600">
+    <text x="150" y="214">Model A</text>
+    <text x="150" y="345">Model B</text>
+    <text x="150" y="252" font-size="29" fill="#C6B3FF">Code</text>
+    <text x="150" y="383" font-size="29" fill="#96C4FF">Review</text>
+  </g>
+  <g fill="none" stroke-width="3">
+    <g stroke="#B49AFF">
+      <circle cx="733" cy="221" r="22" fill="#211D35"/>
+      <path d="M723 221H743M733 211V231"/>
+    </g>
+    <g stroke="#87BBFF">
+      <circle cx="733" cy="352" r="22" fill="#17253C"/>
+      <path d="M723 352H743M733 342V362"/>
+    </g>
+  </g>
+  <g font-size="31" fill="#E1E5EF">
+    <text x="300" y="211">Reproduce the bug,<tspan x="300" dy="41">then make a minimal fix.</tspan></text>
+    <text x="300" y="342">Cite the file, line number<tspan x="300" dy="41">and steps to reproduce.</tspan></text>
+    <text x="787" y="211" fill="#D7CBFF">Test retries after<tspan x="787" dy="41">a timeout.</tspan></text>
+    <text x="787" y="342" fill="#B8D8FF">Check for duplicate<tspan x="787" dy="41">charges.</tspan></text>
+  </g>
+</svg>

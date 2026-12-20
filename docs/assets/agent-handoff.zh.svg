@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="430" viewBox="0 0 1200 430"
+     role="img" aria-labelledby="handoff-title handoff-desc" xml:lang="zh-CN"
+     font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif"
+     fill="#F2F4F8" stroke-linecap="round" stroke-linejoin="round">
+  <title id="handoff-title">同一条 StarsCode 对话里的 Agent 交接示例</title>
+  <desc id="handoff-desc">你可以预览并筛选要交给下一个 Agent 的文字。各后端保留各自的会话，原始附件不随文字转交。这个示例中，原生 Agent 发现旧搜索请求更晚返回，Codex 改为忽略过期结果，Claude Code 用连续输入验证修复。每个模型都可以有自己的提示词。</desc>
+  <defs>
+    <linearGradient id="handoff-line" gradientUnits="userSpaceOnUse" x1="270" x2="929">
+      <stop stop-color="#A48AFF"/>
+      <stop offset=".5" stop-color="#77ADFF"/>
+      <stop offset="1" stop-color="#50D694"/>
+    </linearGradient>
+  </defs>
+  <rect x=".5" y=".5" width="1199" height="429" rx="16" fill="#111318" stroke="#262B36"/>
+  <text x="48" y="67" font-size="42" font-weight="700">在同一条对话里切换 Agent</text>
+  <text x="1152" y="63" font-size="28" font-weight="500" fill="#CFD4E1" text-anchor="end"><tspan fill="#B6A2FF" font-weight="600">示例</tspan>  ·  搜索时显示旧结果</text>
+
+  <g fill="none" stroke-width="3.5">
+    <path d="M270 174H529M670 174H929" stroke="url(#handoff-line)"/>
+    <path d="M517 162L529 174 517 186" stroke="#80A9FF"/>
+    <path d="M917 162L929 174 917 186" stroke="#50D694"/>
+    <g stroke-width="3" fill="#171A22">
+      <path d="M385 157H415Q422 157 422 164V182Q422 189 415 189H397L385 198V189Q378 189 378 182V164Q378 157 385 157Z" stroke="#9C9CFF"/>
+      <path d="M785 157H815Q822 157 822 164V182Q822 189 815 189H797L785 198V189Q778 189 778 182V164Q778 157 785 157Z" stroke="#6AC8D6"/>
+      <path d="M390 169H410M390 177H402M790 169H810M790 177H802" stroke="#D5DDFA"/>
+    </g>
+  </g>
+
+  <g transform="translate(200 174)" fill="none" stroke="#B49AFF" stroke-width="4">
+    <circle r="53" fill="#211D35" stroke="#8B74F7" stroke-width="3"/>
+    <circle cx="-5" cy="-5" r="19"/>
+    <path d="M9 9L25 25M-13 -9H3M-13 -1H-5"/>
+  </g>
+  <g transform="translate(600 174)" fill="none" stroke="#99C4FF" stroke-width="4">
+    <circle r="53" fill="#17253C" stroke="#679CF9" stroke-width="3"/>
+    <path d="M-15 -15L-30 0 -15 15M15 -15L30 0 15 15M6 -23L-6 23"/>
+  </g>
+  <g transform="translate(1000 174)" fill="none" stroke="#6FE3AB" stroke-width="4">
+    <circle r="53" fill="#132C26" stroke="#3AC78B" stroke-width="3"/>
+    <path d="M-8 -21H-15Q-20 -21 -20 -16V20Q-20 25 -15 25H15Q20 25 20 20V-16Q20 -21 15 -21H8"/>
+    <rect x="-8" y="-26" width="16" height="10" rx="3"/>
+    <path d="M-10 4L-3 11 11 -3"/>
+  </g>
+  <g text-anchor="middle" font-weight="600" font-size="36">
+    <text x="200" y="276">原生 Agent</text>
+    <text x="600" y="276">Codex</text>
+    <text x="1000" y="276">Claude Code</text>
+    <g font-size="30" font-weight="400" fill="#C6CDDD">
+      <text x="200" y="318">发现旧请求更晚返回</text>
+      <text x="600" y="318">改为忽略过期结果</text>
+      <text x="1000" y="318">用连续输入验证修复</text>
+    </g>
+  </g>
+
+  <path d="M48 351H1152M600 376V406" stroke="#2A303D" stroke-width="2"/>
+  <g font-size="29" font-weight="500" fill="#E1E5EF">
+    <g transform="translate(138 391)">
+      <g fill="none" stroke="#A99AFF" stroke-width="3">
+        <path d="M0 0Q19 -27 38 0Q19 27 0 0Z"/>
+        <circle cx="19" r="6"/>
+      </g>
+      <text x="55" y="10">预览并筛选交接文字</text>
+    </g>
+    <g transform="translate(755 391)">
+      <g stroke="#8BB8FF" stroke-width="3" fill="#111318">
+        <path d="M0 -9H34M0 9H34"/>
+        <circle cx="11" cy="-9" r="5"/><circle cx="24" cy="9" r="5"/>
+      </g>
+      <text x="51" y="10">按模型定制提示词</text>
+    </g>
+  </g>
+</svg>

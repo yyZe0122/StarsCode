@@ -36,7 +36,11 @@ Before removing code, inspect production calls, registration, embedded resources
 
 ## Documentation
 
-README introduces the project: capabilities, installation, quick start, documentation links and license. Keep English and Chinese READMEs aligned.
+Update the [English](README.md) and [Chinese](README.zh.md) READMEs together only when the project's purpose, main benefits, typical use or installation instructions change, or to correct a claim or link. A release alone needs no README edit.
+
+Write the homepage as a product showcase. Lead with what StarsCode makes possible and why it helps. Use a concrete example or illustration when it adds information. Make customization clear in the copy and the image's alt text. Link to the [latest stable release](https://github.com/yyZe0122/StarsCode/releases/latest). Keep versions, dates and release notes in the [changelog](docs/history/changelog/). Put instructions in the [wiki](docs/wiki/README.md), troubleshooting and precautions in the [FAQ](docs/wiki/faq.md), and security details in the [security guide](SECURITY.md).
+
+Localize illustrations that contain explanatory text. For example, pair `diagram.svg` with `diagram.zh.svg`. Each README should use the matching image, caption and alt text. Check both pages at desktop and phone widths. Text-free artwork can be shared.
 
 The wiki describes the current code only. Update the relevant page in place when a command, configuration field, default, tool, schema or runtime behavior changes. Link concrete source files, document actual limitations, and remove descriptions of features that no longer exist. Do not retain historical ADRs, superseded alternatives, upgrade comparisons or progress logs in the wiki.
 

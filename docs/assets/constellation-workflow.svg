@@ -1,75 +1,84 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="360" viewBox="0 0 1200 360"
-     role="img" aria-label="Constellation workflow" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif"
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="430" viewBox="0 0 1200 430"
+     role="img" aria-labelledby="workflow-title workflow-desc" xml:lang="en"
+     font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif"
      fill="#F2F4F8" stroke-linecap="round" stroke-linejoin="round">
-  <rect x=".5" y=".5" width="1199" height="359" rx="16" fill="#111318" stroke="#262B36" stroke-width="1"/>
+  <title id="workflow-title">Example of a custom Stars workflow with optional human approval</title>
+  <desc id="workflow-desc">You choose the roles, models and connections. In this example, a star plans the work. One planet writes the code and another reviews it. The reviewer can send it back for changes. You can include a human approval step before completion.</desc>
+  <rect x=".5" y=".5" width="1199" height="429" rx="16" fill="#111318" stroke="#262B36"/>
+  <text x="48" y="67" font-size="42" font-weight="700">Design your own workflow</text>
+  <text x="1152" y="63" font-size="28" font-weight="500" fill="#CFD4E1" text-anchor="end"><tspan fill="#B6A2FF" font-weight="600">Example</tspan>  ·  Code review</text>
 
-  <g fill="#171A22" stroke="#2A303D">
-    <rect x="42" y="48" width="136" height="124" rx="16"/>
-    <rect x="238" y="48" width="136" height="124" rx="16" stroke="#6C4ACB" stroke-width="2"/>
-    <rect x="434" y="48" width="136" height="124" rx="16"/>
-    <rect x="630" y="48" width="136" height="124" rx="16"/>
-    <rect x="826" y="48" width="136" height="124" rx="16" stroke="#8E96A6" stroke-dasharray="5 6"/>
-    <rect x="1022" y="48" width="136" height="124" rx="16"/>
-  </g>
-  <g fill="none" stroke="#8E96A6" stroke-width="2">
-    <path d="M190 110H226M220 104L226 110 220 116"/>
-    <path d="M386 110H422M416 104L422 110 416 116"/>
-    <path d="M582 110H618M612 104L618 110 612 116"/>
-    <path d="M778 110H814M808 104L814 110 808 116" stroke="#22C55E"/>
-    <path d="M974 110H1010M1004 104L1010 110 1004 116" stroke="#22C55E"/>
-  </g>
+  <g transform="translate(0 74)">
+    <g fill="#171A22" stroke="#2A303D">
+      <rect x="42" y="48" width="136" height="124" rx="16"/>
+      <rect x="238" y="48" width="136" height="124" rx="16" stroke="#6C4ACB" stroke-width="2"/>
+      <rect x="434" y="48" width="136" height="124" rx="16"/>
+      <rect x="630" y="48" width="136" height="124" rx="16"/>
+      <rect x="826" y="48" width="136" height="124" rx="16" stroke="#8E96A6" stroke-dasharray="5 6"/>
+      <rect x="1022" y="48" width="136" height="124" rx="16"/>
+    </g>
+    <g fill="none" stroke="#8E96A6" stroke-width="2">
+      <path d="M190 110H226M220 104L226 110 220 116"/>
+      <path d="M386 110H422M416 104L422 110 416 116"/>
+      <path d="M582 110H618M612 104L618 110 612 116"/>
+      <path d="M778 110H814M808 104L814 110 808 116" stroke="#22C55E"/>
+      <path d="M974 110H1010M1004 104L1010 110 1004 116" stroke="#22C55E"/>
+    </g>
 
-  <g fill="none" stroke="#F2F4F8" stroke-width="2">
-    <path d="M113 78H101a3 3 0 0 0-3 3V107a3 3 0 0 0 3 3H119a3 3 0 0 0 3-3V87ZM113 78V87H122M104 94H116M104 101H112"/>
-    <path d="M306 66L311 77 323 79 314 87.5 316.5 99 306 93.5 295.5 99 298 87.5 289 79 301 77Z" stroke="#8B74F7"/>
-    <rect x="486" y="70" width="32" height="26" rx="5"/>
-    <path d="M493 78L498 83 493 88M502 88H510"/>
-    <circle cx="695" cy="80" r="13"/>
-    <path d="M689 80L693 84 701 76M704.5 89.5L714 99"/>
-    <path d="M894 77L908 83V93Q908 104 894 111Q880 104 880 93V83ZM888 93L892 97 900 89"/>
-    <g stroke="#22C55E">
-      <circle cx="1090" cy="94" r="16"/>
-      <path d="M1082 94L1088 100 1098 89"/>
+    <g fill="none" stroke="#F2F4F8" stroke-width="2">
+      <path d="M113 78H101a3 3 0 0 0-3 3V107a3 3 0 0 0 3 3H119a3 3 0 0 0 3-3V87ZM113 78V87H122M104 94H116M104 101H112"/>
+      <path d="M306 66L311 77 323 79 314 87.5 316.5 99 306 93.5 295.5 99 298 87.5 289 79 301 77Z" stroke="#8B74F7"/>
+      <rect x="486" y="70" width="32" height="26" rx="5"/>
+      <path d="M493 78L498 83 493 88M502 88H510"/>
+      <circle cx="695" cy="80" r="13"/>
+      <path d="M689 80L693 84 701 76M704.5 89.5L714 99"/>
+      <path transform="translate(0 -12)" d="M894 77L908 83V93Q908 104 894 111Q880 104 880 93V83ZM888 93L892 97 900 89"/>
+      <g stroke="#22C55E">
+        <circle cx="1090" cy="94" r="16"/>
+        <path d="M1082 94L1088 100 1098 89"/>
+      </g>
+    </g>
+    <g text-anchor="middle" font-size="25" font-weight="600">
+      <text x="110" y="143">Task</text>
+      <text x="306" y="126">Plan</text>
+      <text x="502" y="126">Code</text>
+      <text x="698" y="126">Review</text>
+      <text x="894" y="126" font-size="23">Human<tspan x="894" y="153">approval</tspan></text>
+      <text x="1090" y="143">Done</text>
+      <g font-size="21" font-weight="400" fill="#B7BFD1">
+        <text x="306" y="155">Star</text>
+        <text x="502" y="155">Planet</text>
+        <text x="698" y="155">Planet</text>
+      </g>
+    </g>
+
+    <g fill="none" stroke="#F59E0B" stroke-width="2.5">
+      <path d="M698 173V198Q698 218 678 218H658M542 218H522Q502 218 502 198V179" stroke-dasharray="5 6"/>
+      <path d="M496 184L502 178 508 184"/>
+    </g>
+    <path d="M894 178V196" stroke="#8E96A6" stroke-width="2" stroke-dasharray="4 5"/>
+    <g font-size="24" font-weight="500" text-anchor="middle">
+      <text x="600" y="226" fill="#FFB84D">Rework</text>
+      <text x="894" y="226" fill="#CFD4E1">Optional</text>
     </g>
   </g>
-  <g text-anchor="middle" font-weight="600">
-    <text x="110" y="141" font-size="20">Task</text>
-    <text x="306" y="126" font-size="20">Star</text>
-    <text x="502" y="126" font-size="20">Code</text>
-    <text x="698" y="126" font-size="20">Review</text>
-    <text x="894" y="141" font-size="20">Approve</text>
-    <text x="1090" y="141" font-size="20">Done</text>
-    <g fill="#8E96A6" font-weight="400">
-      <text x="306" y="150" font-size="16">Plan</text>
-      <text x="502" y="150" font-size="16">Planet</text>
-      <text x="698" y="150" font-size="16">Planet</text>
-    </g>
-  </g>
 
-  <g fill="none" stroke="#F59E0B" stroke-width="2">
-    <path d="M698 173V198Q698 218 678 218H644M556 218H522Q502 218 502 198V179" stroke-dasharray="5 6"/>
-    <path d="M496 184L502 178 508 184"/>
-  </g>
-  <text x="600" y="224" font-size="17" font-weight="500" text-anchor="middle" fill="#F59E0B">Rework</text>
-
-  <path d="M42 262.5H1158" stroke="#262B36" stroke-width="1"/>
-  <g fill="none" stroke="#8E96A6" stroke-width="2">
-    <g transform="translate(258 298)">
+  <path d="M48 351H1152M400 376V406M800 376V406" stroke="#2A303D" stroke-width="2"/>
+  <g fill="none" stroke-width="2">
+    <g transform="translate(88 375) scale(1.33)" stroke="#A99AFF">
       <rect x="4" y="4" width="16" height="16" rx="3"/>
       <rect x="9" y="9" width="6" height="6" rx="1"/>
       <path d="M9 1V4M15 1V4M9 20V23M15 20V23M1 9H4M1 15H4M20 9H23M20 15H23"/>
     </g>
-    <path transform="translate(518 298)" d="M12 2L23 8 12 14 1 8ZM1 12L12 18 23 12M1 16L12 22 23 16"/>
-    <g transform="translate(784 298)">
+    <path transform="translate(503 375) scale(1.33)" stroke="#8BB8FF" d="M12 2L23 8 12 14 1 8ZM1 12L12 18 23 12M1 16L12 22 23 16"/>
+    <g transform="translate(881 375) scale(1.33)" stroke="#6BDCA7">
       <rect x="1" y="3" width="22" height="18" rx="3"/>
       <path d="M6 9L9 12 6 15M13 15H18"/>
     </g>
   </g>
-  <g fill="#8E96A6" font-weight="500">
-    <text x="294" y="316" font-size="18">Local Core</text>
-    <circle cx="450" cy="310" r="2"/>
-    <text x="554" y="316" font-size="18">Shared Context</text>
-    <circle cx="734" cy="310" r="2"/>
-    <text x="820" y="316" font-size="18">Desktop ↔ TUI</text>
+  <g fill="#E1E5EF" font-size="28" font-weight="500">
+    <text x="137" y="401">Assign models</text>
+    <text x="552" y="401">Define roles</text>
+    <text x="930" y="401">Connect steps</text>
   </g>
 </svg>
