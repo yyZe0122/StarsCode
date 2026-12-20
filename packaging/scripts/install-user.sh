@@ -45,9 +45,52 @@ fetch() {
   fi
 }
 
+stable_tag() {
+  # Only read direct fields of the /latest object or each release in the list.
+  LC_ALL=C awk '
+    {
+      n = length($0)
+      for (i = 1; i <= n; i++) {
+        c = substr($0, i, 1)
+        if (c == "\"") {
+          # Consume a whole JSON string, including escaped quotes and delimiters.
+          start = i
+          while (++i <= n) {
+            c = substr($0, i, 1)
+            if (c == "\\") i++
+            else if (c == "\"") break
+          }
+          c = substr($0, start, i - start + 1)
+        }
+        if (c == "{" || c == "[") {
+          if (!depth) release_depth = (c == "[" ? 2 : 1)
+          depth++
+          if (depth == release_depth && c == "{") tag = draft = prerelease = key = token = ""
+          continue
+        }
+        if (depth == release_depth) {
+          if (c == ":") {
+            key = substr(token, 2, length(token) - 2)
+            token = ""
+          } else if (c == "," || c == "}") {
+            if (key == "tag_name" && token ~ /^".*"$/) tag = substr(token, 2, length(token) - 2)
+            else if (key == "draft") draft = token
+            else if (key == "prerelease") prerelease = token
+            if (c == "}" && draft == "false" && prerelease == "false" && tag ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/) {
+              print tag
+              exit
+            }
+            key = token = ""
+          } else if (c !~ /^[[:space:]]$/) token = token c
+        }
+        if (c == "}" || c == "]") depth--
+      }
+    }'
+}
+
 resolve_tag() {
   if [ "$VERSION" != "latest" ]; then
-    echo "$VERSION"
+    printf 'v%s\n' "${VERSION#v}"
     return
   fi
   fetch_body() {
@@ -59,13 +102,13 @@ resolve_tag() {
     fi
   }
   body=$(fetch_body "https://api.github.com/repos/${REPOSITORY}/releases/latest")
-  tag=$(printf '%s' "$body" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+  tag=$(printf '%s' "$body" | stable_tag)
   if [ -z "$tag" ]; then
     body=$(fetch_body "https://api.github.com/repos/${REPOSITORY}/releases?per_page=20")
-    tag=$(printf '%s' "$body" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+    tag=$(printf '%s' "$body" | stable_tag)
   fi
   if [ -z "$tag" ]; then
-    echo "Could not resolve latest release tag for ${REPOSITORY}." >&2
+    echo "Could not resolve a stable release tag for ${REPOSITORY}." >&2
     echo "Set STARSCODE_VERSION=vX.Y.Z (required for Pre-release-only repos)." >&2
     exit 1
   fi
@@ -97,8 +140,9 @@ append_path_rc() {
 
 seed_config() {
   example_src=$1
-  mkdir -p "$CONFIG_DIR"
-  chmod 0750 "$CONFIG_DIR" 2>/dev/null || true
+  if [ ! -d "$CONFIG_DIR" ]; then
+    mkdir -p -m 0750 "$CONFIG_DIR"
+  fi
   if [ ! -f "${CONFIG_DIR}/agent.json" ] && [ ! -f "${CONFIG_DIR}/agent.local.json" ]; then
     if [ -f "$example_src" ]; then
       # Drop $schema relative path that is wrong outside the repo.
@@ -153,10 +197,7 @@ EOF
 }
 
 TAG=$(resolve_tag)
-case "$TAG" in
-  v*) VER_NUM=${TAG#v} ;;
-  *) VER_NUM=$TAG; TAG="v$TAG" ;;
-esac
+VER_NUM=${TAG#v}
 
 ASSET="starscode_${VER_NUM}_${OS}_${ARCH}.tar.gz"
 BASE_URL="https://github.com/${REPOSITORY}/releases/download/${TAG}"
@@ -166,7 +207,9 @@ echo "  binaries → ${INSTALL_DIR}"
 echo "  config   → ${CONFIG_DIR}"
 
 TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/starscode.XXXXXX" 2>/dev/null || mktemp -d -t starscode)
-trap 'rm -rf "$TMP_DIR"' EXIT HUP INT TERM
+TMP_BIN=
+trap 'rm -rf "$TMP_DIR"; if [ -n "$TMP_BIN" ]; then rm -f "$TMP_BIN"; fi' EXIT
+trap 'exit 1' HUP INT TERM
 
 fetch "$BASE_URL/$ASSET" "$TMP_DIR/$ASSET"
 fetch "$BASE_URL/checksums.txt" "$TMP_DIR/checksums.txt"
@@ -193,8 +236,15 @@ fi
 
 tar -xzf "$TMP_DIR/$ASSET" -C "$TMP_DIR"
 mkdir -p "$INSTALL_DIR"
-cp "$TMP_DIR/starscode" "$INSTALL_DIR/starscode"
-chmod 0755 "$INSTALL_DIR/starscode"
+if [ -d "$INSTALL_DIR/starscode" ]; then
+  echo "Cannot replace directory $INSTALL_DIR/starscode with the executable." >&2
+  exit 1
+fi
+TMP_BIN=$(mktemp "$INSTALL_DIR/.starscode.XXXXXX")
+cp "$TMP_DIR/starscode" "$TMP_BIN"
+chmod 0755 "$TMP_BIN"
+mv -f "$TMP_BIN" "$INSTALL_DIR/starscode"
+TMP_BIN=
 
 EXAMPLE=""
 if [ -f "$TMP_DIR/configs/agent.json.example" ]; then
