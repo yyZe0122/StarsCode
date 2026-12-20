@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"slices"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
@@ -54,11 +53,11 @@ func DiscoverModels(ctx context.Context, launch agentenv.Launch) (models []agent
 	if n, err := io.WriteString(p.Stdin, request); err != nil || n != len(request) {
 		return nil, "unknown", errProcessExit
 	}
-	models, err = readModelList(output, launch.ClaudeVersion)
+	models, err = readModelList(output, launch.ClaudeVersion, launch.DiscoveryAccount)
 	return models, "unknown", err
 }
 
-func readModelList(stdout io.Reader, expected string) ([]agentenv.OfficialModel, error) {
+func readModelList(stdout io.Reader, expected string, account *agentenv.Account) ([]agentenv.OfficialModel, error) {
 	reader := bufio.NewReaderSize(stdout, maxProtocolLine)
 	for {
 		line, err := reader.ReadSlice('\n')
@@ -83,6 +82,10 @@ func readModelList(stdout io.Reader, expected string) ([]agentenv.OfficialModel,
 			if !matchesVersion(expected, version) {
 				return nil, providerapi.WithFailure(errModelList, providerapi.OfficialFailure(ID, "version_mismatch"))
 			}
+			if account != nil {
+				info, _ := data["account"].(providerconfig.Fields)
+				*account = accountSummary(info)
+			}
 			return projectModels(rows)
 		default:
 			return nil, errModelList
@@ -92,32 +95,27 @@ func readModelList(stdout io.Reader, expected string) ([]agentenv.OfficialModel,
 
 func projectModels(rows []any) ([]agentenv.OfficialModel, error) {
 	models := make([]agentenv.OfficialModel, 0, len(rows))
+	seen := make(map[string]bool, len(rows))
 	for _, row := range rows {
 		fields, _ := row.(providerconfig.Fields)
 		value, _ := fields["value"].(string)
 		name, _ := fields["displayName"].(string)
-		if !ValidModelID(value) || !driver.SelectionValue(name) {
+		if !ValidModelID(value) || len(value) > 256 || seen[value] ||
+			fields["displayName"] != nil && (!driver.SelectionValue(name) || len(name) > 256) {
 			return nil, errModelList
 		}
-		models = append(models, agentenv.OfficialModel{ID: value, Name: name, Efforts: supportedEfforts(fields)})
-	}
-	return models, nil
-}
-
-func supportedEfforts(fields providerconfig.Fields) []string {
-	if enabled, present := fields["supportsEffort"]; present && enabled != true {
-		return nil
-	}
-	var efforts []string
-	levels, _ := fields["supportedEffortLevels"].([]any)
-	for _, raw := range levels {
-		level, _ := raw.(string)
-		switch level {
-		case "low", "medium", "high", "xhigh", "max":
-			if !slices.Contains(efforts, level) {
-				efforts = append(efforts, level)
+		seen[value] = true
+		m := agentenv.OfficialModel{ID: value, Name: name}
+		if enabled, present := fields["supportsEffort"]; !present || enabled == true {
+			levels, _ := fields["supportedEffortLevels"].([]any)
+			for _, raw := range levels {
+				level, _ := raw.(string)
+				if !m.AddEffort(level) {
+					return nil, errModelList
+				}
 			}
 		}
+		models = append(models, m)
 	}
-	return efforts
+	return models, nil
 }

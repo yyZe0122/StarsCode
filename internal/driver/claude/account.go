@@ -2,6 +2,7 @@ package claude
 
 import (
 	"context"
+	"crypto/sha256"
 	"io"
 	"strings"
 
@@ -60,6 +61,9 @@ func accountSummary(fields providerconfig.Fields) agentenv.Account {
 	}
 	email, _ := fields["email"].(string)
 	account := agentenv.Account{State: "ok", MaskedEmail: agentenv.MaskEmail(email), AuthType: "unknown", Plan: "unknown"}
+	if account.MaskedEmail != "" {
+		account.Owner = sha256.Sum256([]byte(strings.ToLower(email)))
+	}
 	method, _ := fields["authMethod"].(string)
 	if method == "" {
 		method, _ = fields["auth_type"].(string)

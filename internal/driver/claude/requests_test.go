@@ -541,6 +541,10 @@ func noInteractions(t *testing.T) driver.TurnOptions {
 			t.Error("unexpected question ledger entry")
 			return "unexpected", nil
 		},
+		AskGroup: func(context.Context, []driver.Question) ([]string, error) {
+			t.Error("unexpected question group ledger entry")
+			return nil, nil
+		},
 	}
 }
 

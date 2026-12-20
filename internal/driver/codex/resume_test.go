@@ -88,7 +88,7 @@ func TestCodexResumedHandoff(t *testing.T) {
 	}
 	for _, behavior := range []string{
 		"success", "resume-external", "resume-rollback", "resume-wrong-rpc", "resume-started", "busy",
-		"resume-queued", "resume-injected", "resume-interleaved", "handoff-lost-ack", "handoff-early-mismatch",
+		"resume-queued", "resume-injected", "resume-interleaved", "resume-tail-rpc", "handoff-lost-ack", "handoff-early-mismatch",
 		"failed", "legacy", "ordinary", "child", "commentary",
 	} {
 		t.Run(behavior, func(t *testing.T) {
@@ -240,7 +240,7 @@ func TestCodexResumedHandoff(t *testing.T) {
 			case "handoff-lost-ack", "handoff-early-mismatch":
 				want = want[:8]
 				receipts = append(receipts, "rules")
-			case "failed", "resume-interleaved":
+			case "failed", "resume-interleaved", "resume-tail-rpc":
 				if behavior == "failed" {
 					want = want[:8]
 				}
@@ -257,7 +257,9 @@ func TestCodexResumedHandoff(t *testing.T) {
 				t.Fatalf("methods %v / %v, receipts %v / %v, err=%v", methods, want, sequence, receipts, err)
 			}
 			unsent := len(want) < 8 && !ordinary
-			if errors.Is(err, driver.HandoffResumeUnverified) != unsent || (err == nil) != (ordinary || behavior == "success") {
+			historyFailed := behavior == "resume-interleaved" || behavior == "resume-tail-rpc"
+			if errors.Is(err, driver.HandoffHistoryUnverified) != historyFailed ||
+				errors.Is(err, driver.HandoffResumeUnverified) != unsent || (err == nil) != (ordinary || behavior == "success") {
 				t.Fatal("wrong delivery outcome", err)
 			}
 			if len(points) == 2 && (points[1].TurnID == points[0].TurnID || points[1].ToolsSHA256 != points[0].ToolsSHA256) {

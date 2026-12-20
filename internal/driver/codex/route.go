@@ -4,12 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
 	"github.com/yyZe0122/starscode/v2/internal/promptlang"
@@ -21,6 +21,9 @@ var errRoute = errors.New("Codex did not confirm an isolated, tool-free model se
 // an explicit empty environments array disables executor access. Omitting the
 // field would attach the local machine, even under a read-only sandbox.
 func Route(ctx context.Context, launch agentenv.Launch, model, effort, prompt string, lang promptlang.Language, meter ...*driver.RouteUsage) (answer string, err error) {
+	if !launch.EffortPermit.Allows(launch, ID, model, effort) {
+		return "", driver.InvalidSelection
+	}
 	launch.CodexRoute, launch.CodexFullAccess = true, false
 	state := filepath.Join(filepath.Dir(launch.Dir), "state")
 	launch.ArgsPrefix = append(launch.ArgsPrefix,
@@ -50,8 +53,12 @@ func Route(ctx context.Context, launch agentenv.Launch, model, effort, prompt st
 			answer, err = "", errRoute
 		}
 	}()
-	if _, err := rpc.loginType(startup); err != nil {
+	var account agentenv.Account
+	if _, err := rpc.loginType(startup, &account); err != nil {
 		return "", errRoute
+	}
+	if !launch.EffortPermit.Current(account) {
+		return "", driver.InvalidSelection
 	}
 	thread, err := rpc.bindThread(startup, "", launch, model, nil, nil, lang)
 	if err != nil || startup.Err() != nil {
@@ -67,14 +74,18 @@ func Route(ctx context.Context, launch agentenv.Launch, model, effort, prompt st
 		params["effort"] = effort
 	}
 	reply := routeReply{policy: rpc.policy}
-	request := rpcRequest{Method: "turn/start", Params: params}
 	if len(meter) > 0 {
 		reply.meter = meter[0]
-		request.dispatch = func() error {
-			reply.meter.Started, reply.meter.ModelID = time.Now().UTC(), model
-			return nil
-		}
 	}
+	request := rpcRequest{Method: "turn/start", Params: params, dispatch: func() error {
+		if !launch.EffortPermit.Current(account) {
+			return driver.InvalidSelection
+		}
+		if reply.meter != nil {
+			reply.meter.Started, reply.meter.ModelID = time.Now().UTC(), model
+		}
+		return nil
+	}}
 	raw, err := rpc.callRequest(ctx, request, reply.observe, nil)
 	var started struct {
 		Turn routeTurn `json:"turn"`

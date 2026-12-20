@@ -246,6 +246,9 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 	if err := h.verifyTurns(ctx, ""); err != nil {
 		return "", err
 	}
+	if err := h.rpc.checkEffort(); err != nil {
+		return "", err
+	}
 	if err := h.injectRules(ctx, opts); err != nil {
 		return "", err
 	}
@@ -272,6 +275,9 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 	}
 	h.commitBaseline = nil
 	request := rpcRequest{Method: "turn/start", Params: params, dispatch: func() error {
+		if err := h.rpc.checkEffort(); err != nil {
+			return err
+		}
 		return opts.ModelCall.Start("", "", "", true)
 	}}
 	raw, err := h.rpc.callRequest(startCtx, request, func(message rpcMessage) error {

@@ -47,6 +47,7 @@ var ErrInterrupted = errors.New("Codex interrupted the turn")
 
 type Binding struct {
 	ModelID              string
+	EffortPermit         *agentenv.EffortPermit
 	RegistrationLanguage promptlang.Language
 	PriorToolsSHA256     string
 	PriorUsage           providerapi.Usage
@@ -132,9 +133,7 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (_ d
 		return nil, driver.BindingMismatch
 	}
 	effort := spec.EffectiveEffort(d.instance.ModelEffort(model))
-	switch effort {
-	case "", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent":
-	default:
+	if !d.binding.EffortPermit.Matches(ID, model, effort) {
 		return nil, driver.InvalidSelection
 	}
 	startup, cancel := context.WithTimeout(ctx, startupWait)
@@ -147,9 +146,13 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (_ d
 		return nil, err
 	}
 	defer launch.Use.ReleaseOnError(&err)
+	if !d.binding.EffortPermit.Allows(launch, ID, model, effort) {
+		return nil, driver.InvalidSelection
+	}
 	if launch.OfficialScope != d.scope {
 		return nil, driver.BindingMismatch
 	}
+	launch.EffortPermit = d.binding.EffortPermit
 	launch.ApplyCodexPermission(spec)
 	rpc, err := startAppServer(startup, launch, d.policy)
 	if err != nil {
@@ -179,6 +182,9 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (_ d
 		if err := h.verifyTurns(startup, ""); err != nil {
 			return nil, err
 		}
+	}
+	if err := rpc.checkEffort(); err != nil {
+		return nil, err
 	}
 	thread, err := rpc.bindThread(startup, ref, launch, model, tools, h.observeBeforeTurn, spec.PromptLanguage)
 	if err != nil {
@@ -238,12 +244,16 @@ func startAppServer(ctx context.Context, launch agentenv.Launch, policy func(con
 		)
 	}
 	args = append(args, "app-server", "--listen", "stdio://", "--strict-config")
+	if !launch.EffortPermit.Current(agentenv.Account{}) {
+		return nil, driver.InvalidSelection
+	}
 	cmd := exec.Command(launch.Path, args...)
 	cmd.Dir, cmd.Env = launch.Dir, launch.Env
 	rpc, err := openTransport(cmd, launch.CodexRoute)
 	if err != nil {
 		return nil, err
 	}
+	rpc.effortPermit = launch.EffortPermit
 	if err := rpc.initialize(ctx, launch); err != nil {
 		cleanup, cancel := proctree.TeardownContext(ctx, proctree.TeardownDeadline(ctx))
 		defer cancel()

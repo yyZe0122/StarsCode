@@ -35,9 +35,10 @@ func ValidModelID(model string) bool {
 var ErrInterrupted = fmt.Errorf("Claude Code interrupted the turn: %w", context.Canceled)
 
 type Binding struct {
-	ModelID   string
-	Scope     string
-	PriorCost providerapi.Cost
+	ModelID      string
+	EffortPermit *agentenv.EffortPermit
+	Scope        string
+	PriorCost    providerapi.Cost
 }
 
 type Driver struct {
@@ -115,9 +116,7 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (_ d
 		return nil, driver.BindingMismatch
 	}
 	effort := spec.EffectiveEffort(d.instance.ModelEffort(model))
-	switch effort {
-	case "", "low", "medium", "high", "xhigh", "max":
-	default:
+	if !d.binding.EffortPermit.Matches(ID, model, effort) {
 		return nil, driver.InvalidSelection
 	}
 
@@ -131,6 +130,9 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (_ d
 		return nil, err
 	}
 	defer launch.Use.ReleaseOnError(&err)
+	if !d.binding.EffortPermit.Allows(launch, ID, model, effort) {
+		return nil, driver.InvalidSelection
+	}
 	if launch.OfficialScope != d.binding.Scope {
 		return nil, driver.BindingMismatch
 	}
@@ -169,15 +171,24 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (_ d
 		"--tools", launchTools(), "--disallowedTools", denied,
 		"--model", model, sessionFlag+ref,
 	)
-	if effort != "" {
-		args = append(args, "--effort", effort)
+	args = withEffort(args, effort)
+	if !d.binding.EffortPermit.Current(agentenv.Account{}) {
+		return nil, driver.InvalidSelection
 	}
 	h, err := bindSession(ctx, startup, launchCommand(launch, args...), ref, launch.ClaudeVersion, source, permissionMode, spec, d.binding)
 	if err != nil {
 		return nil, err
 	}
 	h.use = launch.Use
+	h.effortPermit = d.binding.EffortPermit
 	return h, nil
+}
+
+func withEffort(args []string, effort string) []string {
+	if effort == "" {
+		return args
+	}
+	return append(args, "--effort", effort)
 }
 
 func newSessionID() string {

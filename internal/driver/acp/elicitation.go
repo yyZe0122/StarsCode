@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"math/big"
 	"regexp"
 	"slices"
 	"strconv"
@@ -27,7 +28,7 @@ type formField struct {
 	required   bool
 	question   driver.Question
 	choices    []string
-	min, max   *float64
+	min, max   *big.Rat
 }
 
 type formAnswer struct {
@@ -203,99 +204,200 @@ func (f *formField) parse(raw json.RawMessage) bool {
 	}
 	if minKey != "" {
 		allowed = append(allowed, minKey, maxKey)
-		for key, dest := range map[string]**float64{minKey: &f.min, maxKey: &f.max} {
+		for key, dest := range map[string]**big.Rat{minKey: &f.min, maxKey: &f.max} {
 			if raw := fields[key]; !absentOrNull(raw) {
-				if json.Unmarshal(raw, dest) != nil || f.kind == "string" && !unsignedCount(raw) {
+				bound, ok := formNumber(string(raw))
+				if !ok || f.kind == "string" && !unsignedCount(raw) {
 					return false
 				}
+				*dest = bound
 			}
 		}
 		if f.min != nil {
-			f.question.Question += fmt.Sprintf("\n%s = %g", minKey, *f.min)
+			f.question.Question += fmt.Sprintf("\n%s = %s", minKey, fields[minKey])
 		}
 		if f.max != nil {
-			f.question.Question += fmt.Sprintf("\n%s = %g", maxKey, *f.max)
+			f.question.Question += fmt.Sprintf("\n%s = %s", maxKey, fields[maxKey])
 		}
 	}
-	return formKeys(fields, allowed...) && (f.min == nil || f.max == nil || *f.min <= *f.max)
+	return formKeys(fields, allowed...) && (f.min == nil || f.max == nil || f.min.Cmp(f.max) <= 0)
 }
 
-func (f formField) value(text string) (any, bool) {
-	if !utf8.ValidString(text) || text == "" || len(f.choices) > 0 && !slices.Contains(f.choices, text) {
+// Keep the existing finite JSON number limit, but compare the original
+// decimals. Rounding both sides to float64 can hide an out-of-range answer.
+func formNumber(text string) (*big.Rat, bool) {
+	var finite float64
+	if json.Unmarshal([]byte(text), &finite) != nil {
 		return nil, false
 	}
-	var n float64
+	return new(big.Rat).SetString(text)
+}
+
+func (f formField) value(text string) (any, string) {
+	if text == "/skip" {
+		if f.required {
+			return nil, "必填项不能跳过。This field is required."
+		}
+		return nil, ""
+	}
+	if !driver.ValidQuestionAnswer(text) {
+		return nil, fmt.Sprintf("请输入有效文本。Enter valid UTF-8 text (1–%d bytes).", driver.MaxQuestionAnswerBytes)
+	}
+	var n *big.Rat
 	var value any = text
 	switch f.kind {
 	case "boolean":
-		return text == "true", true
+		if !slices.Contains(f.choices, text) {
+			return nil, "请选择布尔值。Choose true or false."
+		}
+		return text == "true", ""
 	case "integer":
 		integer, err := strconv.ParseInt(text, 10, 64)
 		if err != nil {
-			return nil, false
+			return nil, "请输入整数。Enter a signed 64-bit integer."
 		}
-		n, value = float64(integer), integer
+		n, value = new(big.Rat).SetInt64(integer), integer
 	case "number":
-		if strings.TrimSpace(text) == "null" || json.Unmarshal([]byte(text), &n) != nil {
-			return nil, false
+		text = strings.Trim(text, " \t\r\n")
+		number, ok := formNumber(text)
+		if !ok {
+			return nil, "请输入有效数字。Enter a valid JSON number."
 		}
-		value = n
+		n, value = number, json.Number(text)
 	case "string":
-		n = float64(utf8.RuneCountInString(text))
+		if len(f.choices) != 0 && !slices.Contains(f.choices, text) {
+			return nil, "请从给定选项中选择。Choose a listed option."
+		}
+		n = new(big.Rat).SetInt64(int64(utf8.RuneCountInString(text)))
 	}
-	return value, (f.min == nil || n >= *f.min) && (f.max == nil || n <= *f.max)
+	if f.min != nil && n.Cmp(f.min) < 0 {
+		if f.kind == "string" {
+			return nil, "文字过短。Shorter than minLength."
+		}
+		return nil, "数字过小。Below the minimum."
+	}
+	if f.max != nil && n.Cmp(f.max) > 0 {
+		if f.kind == "string" {
+			return nil, "文字过长。Longer than maxLength."
+		}
+		return nil, "数字过大。Above the maximum."
+	}
+	return value, ""
+}
+
+func (f *elicitationForm) review(content map[string]any) []string {
+	raw, _ := json.Marshal(content)
+	header := fmt.Sprintf("ACP %s · Review the complete response. Only /submit sends it.\n", f.instance)
+	if len(header)+len(raw) <= maxApprovalSummary {
+		return []string{header + string(raw)}
+	}
+
+	// A page contains at least one byte. Reserve room for both page numbers
+	// before splitting the actual JSON, keeping each rune and escape intact.
+	const title = "ACP %s · 复核 / Review %d/%d · 仅末页提交。Only /submit on the last page sends it.\n"
+	limit := maxApprovalSummary - len(fmt.Sprintf(title, f.instance, len(raw), len(raw)))
+	var pages []string
+	start := 0
+	for i := 0; i < len(raw); {
+		r, size := utf8.DecodeRune(raw[i:])
+		if r == '\\' {
+			size = 2
+			if raw[i+1] == 'u' {
+				size = 6
+			}
+		}
+		if i+size-start > limit {
+			pages = append(pages, string(raw[start:i]))
+			start = i
+		}
+		i += size
+	}
+	pages = append(pages, string(raw[start:]))
+	for i := range pages {
+		pages[i] = fmt.Sprintf(title, f.instance, i+1, len(pages)) + pages[i]
+	}
+	return pages
 }
 
 func (f *elicitationForm) ask(ctx context.Context, ask func(context.Context, driver.Question) (string, error)) (formAnswer, error) {
-	cancel := formAnswer{Action: "cancel"}
+	prompt := func(q driver.Question) (string, error) {
+		if err := contextError(ctx); err != nil {
+			return "", err
+		}
+		text, err := ask(ctx, q)
+		if err != nil {
+			return "", err
+		}
+		return text, contextError(ctx)
+	}
+fill:
 	for {
 		content := make(map[string]any)
-		for _, field := range f.fields {
-			if err := contextError(ctx); err != nil {
-				return cancel, err
-			}
-			text, err := ask(ctx, field.question)
-			if err != nil {
-				return cancel, err
-			}
-			switch text {
-			case "/decline":
-				return formAnswer{Action: "decline"}, nil
-			case "/cancel":
-				return cancel, nil
-			case "/skip":
-				if field.required {
-					return cancel, nil
+		for i, field := range f.fields {
+			q := field.question
+			for {
+				text, err := prompt(q)
+				if err != nil {
+					return formAnswer{}, err
 				}
+				if text == "/cancel" || text == "/decline" {
+					return formAnswer{Action: text[1:]}, nil
+				}
+				value, reason := field.value(text)
+				if reason == "" {
+					if value != nil {
+						content[field.name] = value
+					}
+					break
+				}
+				q.Question = reason + "\n" + field.question.Question
+				if len(q.Question) > maxApprovalSummary {
+					// The original prompt can already occupy the entire question.
+					q.Question = fmt.Sprintf("ACP %s · 重填 / Retry %d/%d (%s). Do not enter secrets.\n%s", f.instance, i+1, len(f.fields), field.kind, reason)
+					if name := fmt.Sprintf("\n%q", field.name); len(q.Question)+len(name) <= maxApprovalSummary {
+						q.Question += name
+					}
+				}
+			}
+		}
+		pages := f.review(content)
+		for page, invalid := 0, false; ; {
+			q := driver.Question{Question: pages[page], Options: []string{"/cancel", "/decline", "/edit"}}
+			if invalid {
+				// Replace just the header, even when the page is already full.
+				_, body, _ := strings.Cut(q.Question, "\n")
+				q.Question = fmt.Sprintf("ACP %s · 操作无效 / Invalid action %d/%d\n%s", f.instance, page+1, len(pages), body)
+			}
+			if page > 0 {
+				q.Options = append(q.Options, "/back")
+			}
+			if page+1 < len(pages) {
+				q.Options = append(q.Options, "/next")
+			} else {
+				q.Options = append(q.Options, "/submit")
+			}
+			choice, err := prompt(q)
+			if err != nil {
+				return formAnswer{}, err
+			}
+			// ACP questions also accept typed answers. Only the actions on
+			// this page can advance or submit the review.
+			invalid = !slices.Contains(q.Options, choice)
+			if invalid {
 				continue
 			}
-			value, ok := field.value(text)
-			if !ok {
-				return cancel, nil
+			switch choice {
+			case "/submit":
+				return formAnswer{Action: "accept", Content: content}, nil
+			case "/edit":
+				continue fill
+			case "/cancel", "/decline":
+				return formAnswer{Action: choice[1:]}, nil
+			case "/next":
+				page++
+			case "/back":
+				page--
 			}
-			content[field.name] = value
-		}
-		raw, _ := json.Marshal(content)
-		question := fmt.Sprintf("ACP %s · Review the complete response. Only /submit sends it.\n%s", f.instance, raw)
-		if len(question) > maxApprovalSummary {
-			return cancel, nil
-		}
-		if err := contextError(ctx); err != nil {
-			return cancel, err
-		}
-		choice, err := ask(ctx, driver.Question{Question: question, Options: []string{"/cancel", "/decline", "/edit", "/submit"}})
-		if err != nil {
-			return cancel, err
-		}
-		switch choice {
-		case "/submit":
-			return formAnswer{Action: "accept", Content: content}, nil
-		case "/edit":
-			continue
-		case "/decline":
-			return formAnswer{Action: "decline"}, nil
-		default:
-			return cancel, nil
 		}
 	}
 }

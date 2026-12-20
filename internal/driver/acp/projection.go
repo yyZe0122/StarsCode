@@ -298,7 +298,7 @@ func (p *turnProjection) tool(fields map[string]json.RawMessage, create bool) er
 			}
 			event.ToolEvidence = proof
 		}
-		if p.instance != "" {
+		if p.instance != "" || p.kimi && event.ToolEvidence != nil {
 			event.Text = status
 		}
 		if err := p.publish(event); err != nil {

@@ -37,37 +37,38 @@ func fixtureQuestions(n int) []wireObject {
 
 func TestClaudeAnswersFourQuestionsInOneNativeReply(t *testing.T) {
 	group := fixtureQuestions(4)
+	group[0]["multiSelect"] = true
+	group[1]["multiSelect"] = true
+	group[2]["question"] = "  Private question 3?  "
+	group[2]["options"].([]wireObject)[1]["description"] = strings.Repeat("说明", 120)
 	input := wireObject{"questions": group}
 	request := approval("r", "tool", "AskUserQuestion", input)
 	request.Frame["request"].(wireObject)["requires_user_interaction"] = true
 	f := scriptedFixture(t, initPolicy(), toolUse("tool", "AskUserQuestion", input), request,
 		fixtureAction{Reply: "r"}, toolResult("tool"), finishTurn("completed"))
-	want := []string{optionWithSeparator, "free-form;  punctuation, 中文!", "Other choice", "  exact text; "}
+	want := []string{optionWithSeparator + ", Other choice", "free-form;\n  punctuation, 中文!", "Other choice", "  exact text; "}
 	answers := wireObject{}
 	for i, question := range group {
 		answers[question["question"].(string)] = want[i]
 	}
-	var calls []driver.Question
+	var calls [][]driver.Question
 	var output []driver.Event
 	opts := noInteractions(t)
 	opts.Emit = func(event driver.Event) { output = append(output, event) }
-	opts.Ask = func(_ context.Context, q driver.Question) (string, error) {
-		at := len(calls)
+	opts.AskGroup = func(_ context.Context, q []driver.Question) ([]string, error) {
 		calls = append(calls, q)
-		if at >= len(want) {
-			return "", errors.New("fixture received extra question")
-		}
-		return want[at], nil
+		return want, nil
 	}
 	h := f.open(t)
 	_, err := runWithBridge(h, t.Context(), turnInput, opts)
-	if err != nil || len(calls) != 4 {
+	if err != nil || len(calls) != 1 || len(calls[0]) != 4 {
 		t.Fatalf("four-question turn made %d calls: %v", len(calls), err)
 	}
 	closeTree(t, h)
-	for i, call := range calls {
-		if call.Multiple || !strings.Contains(call.Question, group[i]["question"].(string)) ||
-			!strings.Contains(call.Question, "Private option description") || !slices.Equal(call.Options, []string{optionWithSeparator, "Other choice"}) {
+	for i, call := range calls[0] {
+		if call.Multiple != (i < 2) || call.Question != "设置选择\n"+group[i]["question"].(string) ||
+			!slices.Equal(call.Descriptions, []string{"Private option description", group[i]["options"].([]wireObject)[1]["description"].(string)}) ||
+			!slices.Equal(call.Options, []string{optionWithSeparator, "Other choice"}) {
 			t.Errorf("question %d lost its private detail or label", i+1)
 		}
 	}
@@ -93,7 +94,7 @@ func TestClaudeValidatesEntireQuestionGroupBeforePublishing(t *testing.T) {
 			case "tail option count":
 				last["options"] = options[:1]
 			case "tail multi-select":
-				last["multiSelect"] = true
+				last["multiSelect"] = "true"
 			case "prefilled":
 				input["answers"] = wireObject{group[0]["question"].(string): wireSentinel}
 			case "duplicate option":
@@ -129,9 +130,9 @@ func TestClaudeInvalidAnswerNeverReplies(t *testing.T) {
 			f := scriptedFixture(t, initPolicy(), toolUse("tool", "AskUserQuestion", input), approval("r", "tool", "AskUserQuestion", input))
 			opts := noInteractions(t)
 			var calls atomic.Int32
-			opts.Ask = func(context.Context, driver.Question) (string, error) {
+			opts.AskGroup = func(context.Context, []driver.Question) ([]string, error) {
 				calls.Add(1)
-				return answer, nil
+				return []string{"valid", answer}, nil
 			}
 			_, err := runWithBridge(f.open(t), t.Context(), turnInput, opts)
 			checkTurnError(t, err, nil)
@@ -176,16 +177,12 @@ func TestClaudeSerializesApprovalsQuestionsAndBufferedOutput(t *testing.T) {
 			}
 			return driver.Allow, nil
 		},
-		Ask: func(_ context.Context, q driver.Question) (string, error) {
-			switch {
-			case strings.Contains(q.Question, "Private question 1?"):
-				trace <- "question 1"
-			case strings.Contains(q.Question, "Private question 2?"):
-				trace <- "question 2"
-			default:
+		AskGroup: func(_ context.Context, q []driver.Question) ([]string, error) {
+			if len(q) != 2 || !strings.Contains(q[0].Question, "Private question 1?") || !strings.Contains(q[1].Question, "Private question 2?") {
 				t.Error("unexpected private question")
 			}
-			return optionWithSeparator, nil
+			trace <- "group"
+			return []string{optionWithSeparator, optionWithSeparator}, nil
 		},
 		Emit: func(event driver.Event) {
 			if event.Type == "delta" {
@@ -210,7 +207,7 @@ func TestClaudeSerializesApprovalsQuestionsAndBufferedOutput(t *testing.T) {
 	for len(trace) != 0 {
 		order = append(order, <-trace)
 	}
-	want := []string{"shell", "streamed ", "while waiting", "question 1", "question 2", "write", "."}
+	want := []string{"shell", "streamed ", "while waiting", "group", "write", "."}
 	if !slices.Equal(order, want) {
 		t.Fatalf("callback and output order = %v, want %v", order, want)
 	}
@@ -387,10 +384,10 @@ func TestClaudeCompletedWithdrawalAllowsNextRequest(t *testing.T) {
 }
 
 func TestClaudeActiveWithdrawalSealsBeforeWakingBridge(t *testing.T) {
-	for _, phase := range []string{"building", "awaiting answer", "consumed and awaiting slot", "half answered group"} {
+	for _, phase := range []string{"building", "awaiting answer", "consumed and awaiting slot", "pending group", "group awaiting slot"} {
 		t.Run(phase, func(t *testing.T) {
 			input, name := wireObject{"command": wireSentinel}, "Bash"
-			if phase == "half answered group" {
+			if strings.Contains(phase, "group") {
 				input, name = wireObject{"questions": fixtureQuestions(2)}, "AskUserQuestion"
 			}
 			f := scriptedFixture(t, initPolicy(), toolUse("tool", name, input), approval("r", "tool", name, input),
@@ -427,12 +424,10 @@ func TestClaudeActiveWithdrawalSealsBeforeWakingBridge(t *testing.T) {
 				wait(ctx)
 				return driver.Allow, nil
 			}
-			if phase == "half answered group" {
-				opts.Ask = func(ctx context.Context, q driver.Question) (string, error) {
-					if strings.Contains(q.Question, "Private question 2?") {
-						wait(ctx)
-					}
-					return optionWithSeparator, nil
+			if strings.Contains(phase, "group") {
+				opts.AskGroup = func(ctx context.Context, q []driver.Question) ([]string, error) {
+					wait(ctx)
+					return []string{optionWithSeparator, optionWithSeparator}, nil
 				}
 			}
 			opts.Tasks.Cancel = func(signal driver.Cancellation) {
@@ -445,7 +440,7 @@ func TestClaudeActiveWithdrawalSealsBeforeWakingBridge(t *testing.T) {
 				close(commit)
 				await(t, awaiting, "committed ledger entry awaiting answer")
 			}
-			if phase == "consumed and awaiting slot" {
+			if phase == "consumed and awaiting slot" || phase == "group awaiting slot" {
 				close(consume)
 				await(t, consumed, "consumed answer awaiting slot")
 			}

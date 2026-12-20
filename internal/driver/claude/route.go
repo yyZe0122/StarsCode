@@ -21,6 +21,9 @@ var errRoute = errors.New("Claude Code did not confirm an isolated, tool-free mo
 // Route runs one non-persistent print request. The prompt is sent only
 // after the verified CLI has reported its model catalog and hook policy.
 func Route(ctx context.Context, launch agentenv.Launch, model, effort, prompt string, lang promptlang.Language, meter ...*driver.RouteUsage) (answer string, err error) {
+	if !launch.EffortPermit.Allows(launch, ID, model, effort) {
+		return "", driver.InvalidSelection
+	}
 	startup, cancel := context.WithTimeout(ctx, startupWait)
 	defer cancel()
 	launch.Env = append(launch.Env, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
@@ -41,8 +44,9 @@ func Route(ctx context.Context, launch agentenv.Launch, model, effort, prompt st
 		"--permission-mode", "dontAsk", "--model", model,
 		"--system-prompt", driver.ModelSelectionPrompt(lang),
 	}
-	if effort != "" {
-		args = append(args, "--effort", effort)
+	args = withEffort(args, effort)
+	if !launch.EffortPermit.Current(agentenv.Account{}) {
+		return "", driver.InvalidSelection
 	}
 	p, _, err := startManaged(launchCommand(launch, args...))
 	if err != nil {
@@ -69,6 +73,9 @@ func Route(ctx context.Context, launch agentenv.Launch, model, effort, prompt st
 	if err != nil || !stopStartup() || startup.Err() != nil {
 		return "", errRoute
 	}
+	if !launch.EffortPermit.Current(query.account) {
+		return "", driver.InvalidSelection
+	}
 	user := userFrame{Type: "user", SessionID: ref, UUID: newSessionID(), Message: userMessage{Role: "user", Content: prompt}}
 	if len(meter) > 0 {
 		query.meter = meter[0]
@@ -89,6 +96,7 @@ func Route(ctx context.Context, launch agentenv.Launch, model, effort, prompt st
 
 type routeQuery struct {
 	meter             *driver.RouteUsage
+	account           agentenv.Account
 	ref, cwd, version string
 	input             *json.Encoder
 	output            *bufio.Reader
@@ -135,6 +143,7 @@ func (q *routeQuery) control(name string) (providerconfig.Fields, error) {
 func (q *routeQuery) prepare(model string) (string, error) {
 	init, err := q.control("initialize")
 	account, _ := init["account"].(providerconfig.Fields)
+	q.account = accountSummary(account)
 	rows, ok := init["models"].([]any)
 	if err != nil || !matchesVersion(q.version, init["claude_code_version"]) || account["apiProvider"] != "firstParty" || !ok {
 		return "", errRoute

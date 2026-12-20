@@ -2,7 +2,6 @@ package codex
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -47,7 +46,7 @@ func DiscoverModels(ctx context.Context, launch agentenv.Launch) (models []agent
 			models, err = nil, errors.Join(err, ctx.Err())
 		}
 	}()
-	login, err = rpc.loginType(ctx)
+	login, err = rpc.loginType(ctx, launch.DiscoveryAccount)
 	if err != nil {
 		return nil, login, err
 	}
@@ -55,24 +54,28 @@ func DiscoverModels(ctx context.Context, launch agentenv.Launch) (models []agent
 	return models, login, err
 }
 
-func (t *transport) loginType(ctx context.Context) (string, error) {
-	raw, err := t.call(ctx, "account/read", map[string]bool{"refreshToken": false}, nil, nil)
-	var response struct {
-		Account *struct {
-			Type string `json:"type"`
-		} `json:"account"`
-		RequiresAuth bool `json:"requiresOpenaiAuth"`
+func (t *transport) loginType(ctx context.Context, account *agentenv.Account) (string, error) {
+	var observe func(rpcMessage) error
+	if !t.routing {
+		observe = checkAccountChange
 	}
+	raw, err := t.call(ctx, "account/read", map[string]bool{"refreshToken": false}, observe, nil)
 	if err != nil {
 		return "unknown", discoveryError(err)
 	}
-	if json.Unmarshal(raw, &response) != nil || !response.RequiresAuth {
+	var response providerconfig.Fields
+	if response.UnmarshalJSON(raw) != nil || response["requiresOpenaiAuth"] != true {
 		return "unknown", providerapi.WithFailure(errors.New("could not verify the Codex login"), providerapi.OfficialFailure(ID, "protocol_invalid"))
 	}
-	if response.Account == nil {
+	if response["account"] == nil {
+		t.effortPermit.Current(agentenv.Account{State: "signed_out"})
 		return "none", providerapi.WithFailure(errors.New("sign in to Codex to list models"), providerapi.OfficialFailure(ID, "not_authenticated"))
 	}
-	switch response.Account.Type {
+	fields, _ := response["account"].(providerconfig.Fields)
+	if account != nil {
+		*account = accountSummary(fields)
+	}
+	switch fields["type"] {
 	case "chatgpt":
 		return "chatgpt", nil
 	case "apiKey":
@@ -82,15 +85,7 @@ func (t *transport) loginType(ctx context.Context) (string, error) {
 	}
 }
 
-type catalogModel struct {
-	Model       string `json:"model"`
-	DisplayName string `json:"displayName"`
-	Hidden      bool   `json:"hidden"`
-	Default     string `json:"defaultReasoningEffort"`
-	Supported   []struct {
-		Effort string `json:"reasoningEffort"`
-	} `json:"supportedReasoningEfforts"`
-}
+var errModelList = errors.New("invalid or oversized Codex model list")
 
 func (t *transport) listModels(ctx context.Context, provider string) ([]agentenv.OfficialModel, error) {
 	const limit = 1024
@@ -100,41 +95,32 @@ func (t *transport) listModels(ctx context.Context, provider string) ([]agentenv
 	models := []agentenv.OfficialModel{}
 	rows := 0
 	for {
-		raw, err := t.call(ctx, "model/list", params, nil, nil)
+		raw, err := t.call(ctx, "model/list", params, checkAccountChange, nil)
 		if err != nil {
 			return nil, discoveryError(err)
 		}
-		var page struct {
-			Data []catalogModel `json:"data"`
-			Next string         `json:"nextCursor"`
+		var page providerconfig.Fields
+		if page.UnmarshalJSON(raw) != nil {
+			return nil, discoveryError(errModelList)
 		}
-		if json.Unmarshal(raw, &page) != nil || page.Data == nil || len(page.Data) > limit-rows {
-			return nil, discoveryError(errors.New("invalid or oversized Codex model list"))
+		data, ok := page["data"].([]any)
+		next, cursor := page["nextCursor"].(string)
+		if !ok || len(data) > limit-rows || page["nextCursor"] != nil && !cursor {
+			return nil, discoveryError(errModelList)
 		}
-		rows += len(page.Data)
-		for _, entry := range page.Data {
-			// The wire model is the exact argument for thread/start. Never
-			// rewrite it or substitute the catalog row ID or display name.
-			if !catalogText(entry.Model) || strings.ContainsFunc(entry.Model, unicode.IsSpace) {
-				return nil, discoveryError(errors.New("invalid Codex model identifier"))
-			}
-			if n, exists := index[entry.Model]; exists {
-				if models[n].Hidden && !entry.Hidden {
-					models[n] = entry.project()
-				}
-				continue
-			}
-			index[entry.Model] = len(models)
-			models = append(models, entry.project())
+		rows += len(data)
+		models, err = appendModels(models, index, data)
+		if err != nil {
+			return nil, discoveryError(err)
 		}
-		if page.Next == "" {
+		if next == "" {
 			return models, nil
 		}
-		if len(page.Data) == 0 || rows == limit || cursors[page.Next] || !catalogText(page.Next) {
+		if len(data) == 0 || rows == limit || cursors[next] || !catalogText(next) {
 			return nil, discoveryError(errors.New("invalid Codex model pagination"))
 		}
-		cursors[page.Next] = true
-		params["cursor"] = page.Next
+		cursors[next] = true
+		params["cursor"] = next
 	}
 }
 
@@ -145,21 +131,46 @@ func catalogText(value string) bool {
 		!strings.ContainsFunc(value, func(r rune) bool { return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) })
 }
 
-func (entry catalogModel) project() agentenv.OfficialModel {
-	model := agentenv.OfficialModel{ID: entry.Model, Hidden: entry.Hidden}
-	if catalogText(entry.DisplayName) {
-		model.Name = entry.DisplayName
-	}
-	for _, option := range entry.Supported {
-		switch option.Effort {
-		case "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent":
-			if !slices.Contains(model.Efforts, option.Effort) {
-				model.Efforts = append(model.Efforts, option.Effort)
+func appendModels(models []agentenv.OfficialModel, index map[string]int, data []any) ([]agentenv.OfficialModel, error) {
+	for _, raw := range data {
+		row, _ := raw.(providerconfig.Fields)
+		id, _ := row["model"].(string)
+		hidden, flag := row["hidden"].(bool)
+		if !catalogText(id) || strings.ContainsFunc(id, unicode.IsSpace) || row["hidden"] != nil && !flag {
+			return nil, errModelList
+		}
+		m := agentenv.OfficialModel{ID: id, Hidden: hidden}
+		name, _ := row["displayName"].(string)
+		if len(name) > 256 {
+			return nil, errModelList
+		}
+		if catalogText(name) {
+			m.Name = name
+		}
+		levels, _ := row["supportedReasoningEfforts"].([]any)
+		for _, level := range levels {
+			option, _ := level.(providerconfig.Fields)
+			effort, _ := option["reasoningEffort"].(string)
+			if !m.AddEffort(effort) {
+				return nil, errModelList
 			}
 		}
+		if preferred, _ := row["defaultReasoningEffort"].(string); slices.Contains(m.Efforts, preferred) {
+			m.DefaultEffort = preferred
+		}
+		// Prefer the visible row as a whole. Equally ranked duplicates
+		// must agree on capabilities, even across pages.
+		if n, exists := index[id]; exists {
+			prev := models[n]
+			if prev.Hidden && !hidden {
+				models[n] = m
+			} else if prev.Hidden == hidden && (prev.DefaultEffort != m.DefaultEffort || !slices.Equal(prev.Efforts, m.Efforts)) {
+				return nil, errModelList
+			}
+			continue
+		}
+		index[id] = len(models)
+		models = append(models, m)
 	}
-	if slices.Contains(model.Efforts, entry.Default) {
-		model.DefaultEffort = entry.Default
-	}
-	return model
+	return models, nil
 }

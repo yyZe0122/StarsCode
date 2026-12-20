@@ -9,10 +9,10 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/platform/pathsecurity"
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 )
 
 const (
@@ -24,7 +24,6 @@ const (
 	requestResolved    = "serverRequest/resolved"
 
 	maxInteractionText = 4 << 10
-	maxQuestionAnswer  = 8 << 10
 )
 
 var (
@@ -88,7 +87,16 @@ func (h *Handle) interaction(turn *turnProjection, message rpcMessage, key rpcID
 	case userInput:
 		questions, err := parseQuestions(message.Params, owner.ItemID)
 		req.questions = questions
-		return req, err
+		if err != nil || !driver.ValidJSONUnicode(message.ID) {
+			return req, errUserInput
+		}
+		// The RPC ID is echoed verbatim and may itself need escaping. Reserve
+		// six JSON bytes per answer byte before the host publishes the group.
+		body, err := json.Marshal(rpcResult{message.ID, req.questionResult(make([]string, len(questions)))})
+		if err != nil || len(body)+6*driver.MaxQuestionAnswerBytes*len(questions)+1 > maxRPCLine {
+			return req, errUserInput
+		}
+		return req, nil
 	default: // an empty permission grant has no host interaction
 		req.identity = requestIdentity{}
 		return req, nil
@@ -342,38 +350,47 @@ type nativeQuestion struct {
 }
 
 func parseQuestions(raw json.RawMessage, itemID string) ([]nativeQuestion, error) {
-	var p struct {
-		Questions []struct {
-			ID, Question      string
-			IsOther, IsSecret bool
-			Options           []struct{ Label, Description string }
-		} `json:"questions"`
-	}
-	if json.Unmarshal(raw, &p) != nil || reservedQuestionID(itemID) || len(p.Questions) < 1 || len(p.Questions) > 3 {
+	var fields providerconfig.Fields
+	if fields.UnmarshalJSON(raw) != nil || reservedQuestionID(itemID) {
 		return nil, errUserInput
 	}
-	seen := make(map[string]bool, len(p.Questions))
-	out := make([]nativeQuestion, 0, len(p.Questions))
-	for _, question := range p.Questions {
-		if strings.TrimSpace(question.ID) == "" || len(question.ID) > maxInteractionText || seen[question.ID] ||
-			reservedQuestionID(question.ID) || strings.TrimSpace(question.Question) == "" ||
-			len(question.Question) > maxInteractionText || question.IsSecret ||
-			len(question.Options) > 12 || (len(question.Options) != 0 && !question.IsOther) {
-			return nil, errUserInput
-		}
-		seen[question.ID] = true
-		q := nativeQuestion{id: question.ID, question: driver.Question{Question: question.Question}}
-		for _, option := range question.Options {
-			if strings.TrimSpace(option.Label) == "" || len(option.Label) > 512 || len(option.Description) > 512 {
+	questions, _ := fields["questions"].([]any)
+	if len(questions) < 1 || len(questions) > 3 {
+		return nil, errUserInput
+	}
+	seen := make(map[string]bool, len(questions))
+	out := make([]nativeQuestion, 0, len(questions))
+	for _, value := range questions {
+		question, _ := value.(providerconfig.Fields)
+		// Do not interpret a differently cased privacy flag as an absent one.
+		for key := range question {
+			if key != "isSecret" && strings.EqualFold(key, "isSecret") {
 				return nil, errUserInput
 			}
-			q.question.Options = append(q.question.Options, option.Label)
-			if option.Description != "" {
-				line := "\n" + option.Label + " — " + option.Description
-				if len(q.question.Question)+len(line) <= maxInteractionText {
-					q.question.Question += line
-				}
+		}
+		id, _ := question["id"].(string)
+		prompt, _ := question["question"].(string)
+		options, array := question["options"].([]any)
+		secret, hasSecret := question["isSecret"]
+		_, hasOther := question["isOther"]
+		other, validOther := question["isOther"].(bool)
+		if strings.TrimSpace(id) == "" || len(id) > maxInteractionText || seen[id] || reservedQuestionID(id) ||
+			strings.TrimSpace(prompt) == "" || len(prompt) > maxInteractionText || hasSecret && secret != false ||
+			question["options"] != nil && !array || len(options) > 12 ||
+			!validOther && (hasOther || len(options) != 0) {
+			return nil, errUserInput
+		}
+		seen[id] = true
+		q := nativeQuestion{id: id, question: driver.Question{Question: prompt, ChoiceOnly: len(options) != 0 && !other}}
+		for _, value := range options {
+			option, _ := value.(providerconfig.Fields)
+			label, _ := option["label"].(string)
+			description, text := option["description"].(string)
+			if strings.TrimSpace(label) == "" || len(label) > 512 || len(description) > 512 || option["description"] != nil && !text {
+				return nil, errUserInput
 			}
+			q.question.Options = append(q.question.Options, label)
+			q.question.Descriptions = append(q.question.Descriptions, description)
 		}
 		out = append(out, q)
 	}
@@ -389,6 +406,14 @@ type rpcResult struct {
 	Result any             `json:"result"`
 }
 
+func (r serverInteraction) questionResult(values []string) any {
+	answers := make(map[string]map[string][]string, len(values))
+	for i, q := range r.questions {
+		answers[q.id] = map[string][]string{"answers": {values[i]}}
+	}
+	return map[string]any{"answers": answers}
+}
+
 func (r serverInteraction) answer(ctx context.Context, opts driver.TurnOptions) (any, error) {
 	switch r.message.Method {
 	case taskCall:
@@ -402,24 +427,18 @@ func (r serverInteraction) answer(ctx context.Context, opts driver.TurnOptions) 
 	case permissionApproval:
 		return emptyPermissionGrant, nil
 	case userInput:
-		type userAnswer struct {
-			Answers []string `json:"answers"`
+		if err := workError(ctx); err != nil {
+			return nil, err
 		}
-		answers := make(map[string]userAnswer, len(r.questions))
-		for _, q := range r.questions {
-			if err := workError(ctx); err != nil {
-				return nil, err
-			}
-			answer, err := opts.Ask(ctx, q.question)
-			if err != nil {
-				return nil, err
-			}
-			if answer == "" || len(answer) > maxQuestionAnswer || !utf8.ValidString(answer) {
-				return nil, errors.New("Codex received an invalid answer from the approval bridge")
-			}
-			answers[q.id] = userAnswer{Answers: []string{answer}}
+		questions := make([]driver.Question, len(r.questions))
+		for i, q := range r.questions {
+			questions[i] = q.question
 		}
-		return map[string]any{"answers": answers}, nil
+		answers, err := opts.AskQuestions(ctx, questions)
+		if err != nil {
+			return nil, err
+		}
+		return r.questionResult(answers), nil
 	default:
 		decision, err := opts.Approve(ctx, r.approval)
 		if err != nil {

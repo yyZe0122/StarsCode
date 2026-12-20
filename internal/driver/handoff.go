@@ -19,12 +19,13 @@ const (
 	MaxHandoffInputBytes = 1 << 20
 	// Reserve six JSON bytes per byte of history and current input, plus
 	// the existing 1 MiB envelope. Only handoff user messages need this.
-	MaxHandoffLineBytes                    = 6*(MaxHandoffBytes+MaxHandoffInputBytes) + (1 << 20)
-	InvalidHandoff          SelectionError = "invalid_handoff"
-	HandoffUnsupported      SelectionError = "handoff_unsupported"
-	HandoffContextOverflow  SelectionError = "handoff_context_overflow"
-	HandoffUnconfirmed      SelectionError = "handoff_delivery_unconfirmed"
-	HandoffResumeUnverified SelectionError = "handoff_resume_unverified"
+	MaxHandoffLineBytes                     = 6*(MaxHandoffBytes+MaxHandoffInputBytes) + (1 << 20)
+	InvalidHandoff           SelectionError = "invalid_handoff"
+	HandoffUnsupported       SelectionError = "handoff_unsupported"
+	HandoffContextOverflow   SelectionError = "handoff_context_overflow"
+	HandoffUnconfirmed       SelectionError = "handoff_delivery_unconfirmed"
+	HandoffResumeUnverified  SelectionError = "handoff_resume_unverified"
+	HandoffHistoryUnverified SelectionError = "handoff_history_unverified"
 )
 
 // ResolveImport seals one replacement before delivery. The host may try

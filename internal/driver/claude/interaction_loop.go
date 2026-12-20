@@ -6,7 +6,6 @@ import (
 	"slices"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 )
@@ -27,14 +26,14 @@ var (
 // The turn loop owns the queue, tool bindings and delivery state. The one
 // worker runs only bridge calls, which return after the host reacquires its slot.
 type bridgeStep struct {
-	approval driver.ApprovalRequest
-	question *driver.Question
-	task     *taskInvocation
+	approval  driver.ApprovalRequest
+	questions []driver.Question
+	task      *taskInvocation
 }
 
 type bridgeAnswer struct {
 	decision driver.ApprovalDecision
-	answer   string
+	answers  []string
 	task     driver.TaskResult
 	err      error
 }
@@ -64,8 +63,8 @@ func (h *Handle) interactionWorker(ctx context.Context, opts driver.TurnOptions)
 					} else {
 						answer.task, answer.err = dispatchTask(ctx, opts.Tasks.Dispatch, step.task.work)
 					}
-				case step.question != nil:
-					answer.answer, answer.err = opts.Ask(ctx, *step.question)
+				case len(step.questions) != 0:
+					answer.answers, answer.err = opts.AskQuestions(ctx, step.questions)
 				default:
 					answer.decision, answer.err = opts.Approve(ctx, step.approval)
 				}
@@ -77,10 +76,8 @@ func (h *Handle) interactionWorker(ctx context.Context, opts driver.TurnOptions)
 }
 
 type runningInteraction struct {
-	job          interactionJob
-	nextQuestion int
-	answers      map[string]string
-	taskAllowed  bool
+	job         interactionJob
+	taskAllowed bool
 }
 
 func (i *runningInteraction) step() bridgeStep {
@@ -90,7 +87,11 @@ func (i *runningInteraction) step() bridgeStep {
 	if len(i.job.questions) == 0 {
 		return bridgeStep{approval: i.job.approval}
 	}
-	return bridgeStep{question: &i.job.questions[i.nextQuestion].detail}
+	questions := make([]driver.Question, len(i.job.questions))
+	for j, q := range i.job.questions {
+		questions[j] = q.detail
+	}
+	return bridgeStep{questions: questions}
 }
 
 type turnInteractions struct {
@@ -290,7 +291,7 @@ func (h *Handle) receiveTurn(ctx context.Context, turn *turnProjection, opts dri
 					// A cancellation or tool result may have arrived during Emit.
 					continue
 				}
-				if err := h.deliverDecision(ctx, turn, &state, steps); err != nil {
+				if err := h.deliverDecision(ctx, turn, &state); err != nil {
 					return err
 				}
 			}
@@ -501,11 +502,7 @@ func (h *Handle) prepareNextInteraction(turn *turnProjection, state *turnInterac
 			return nil, err
 		}
 	}
-	interaction := &runningInteraction{job: job}
-	if len(job.questions) != 0 {
-		interaction.answers = make(map[string]string, len(job.questions))
-	}
-	return interaction, nil
+	return &runningInteraction{job: job}, nil
 }
 
 func (h *Handle) checkDecision(ctx context.Context, turn *turnProjection, state *turnInteractions) error {
@@ -528,7 +525,7 @@ func (h *Handle) checkDecision(ctx context.Context, turn *turnProjection, state 
 	return h.checkLive(ctx)
 }
 
-func (h *Handle) deliverDecision(ctx context.Context, turn *turnProjection, state *turnInteractions, steps chan<- bridgeStep) error {
+func (h *Handle) deliverDecision(ctx context.Context, turn *turnProjection, state *turnInteractions) error {
 	active, answer := state.active, *state.answer
 	state.answer = nil
 	if active.job.task != nil {
@@ -546,23 +543,13 @@ func (h *Handle) deliverDecision(ctx context.Context, turn *turnProjection, stat
 	}
 	var payload any
 	if len(active.job.questions) != 0 {
-		if answer.answer == "" || len(answer.answer) > maxAnswerBytes || !utf8.ValidString(answer.answer) {
-			return errors.New("Claude Code received an invalid answer from the approval bridge")
-		}
-		q := active.job.questions[active.nextQuestion]
-		active.answers[q.key] = answer.answer
-		active.nextQuestion++
-		if active.nextQuestion < len(active.job.questions) {
-			select {
-			case steps <- active.step():
-				return nil
-			case <-ctx.Done():
-				return context.Cause(ctx)
-			}
+		answers := make(map[string]string, len(answer.answers))
+		for i, q := range active.job.questions {
+			answers[q.key] = answer.answers[i]
 		}
 		payload = map[string]any{
 			"behavior":     "allow",
-			"updatedInput": map[string]any{"questions": active.job.originalQuestions, "answers": active.answers},
+			"updatedInput": map[string]any{"questions": active.job.originalQuestions, "answers": answers},
 		}
 	} else {
 		switch answer.decision {

@@ -2,7 +2,10 @@ package driver
 
 import (
 	"context"
+	"errors"
+	"slices"
 	"time"
+	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
@@ -105,7 +108,9 @@ type TurnOptions struct {
 	// Approve returns the decision for the operation that made this request.
 	Approve func(context.Context, ApprovalRequest) (ApprovalDecision, error)
 	// Ask returns the response to this invocation's question.
-	Ask            func(context.Context, Question) (string, error)
+	Ask func(context.Context, Question) (string, error)
+	// AskGroup publishes one native request. Answers retain the question order.
+	AskGroup       func(context.Context, []Question) ([]string, error)
 	Tasks          TaskHooks
 	WorkflowPlanet bool // The host requires this invocation's complete final answer.
 	RulesApplied   RuleReceipt
@@ -134,9 +139,45 @@ const (
 )
 
 type Question struct {
-	Question string
-	Options  []string
-	Multiple bool
+	Question     string
+	Options      []string
+	Descriptions []string
+	ChoiceOnly   bool
+	Multiple     bool
+}
+
+const MaxQuestionAnswerBytes = 8 << 10
+
+func ValidQuestionAnswer(answer string) bool {
+	return answer != "" && len(answer) <= MaxQuestionAnswerBytes && utf8.ValidString(answer)
+}
+
+// AskQuestions keeps native keys inside the requesting driver. A missing
+// group bridge cannot be replaced by a sequence of independent questions.
+func (o TurnOptions) AskQuestions(ctx context.Context, questions []Question) ([]string, error) {
+	var answers []string
+	var err error
+	switch {
+	case len(questions) == 1 && o.Ask != nil:
+		answers = make([]string, 1)
+		answers[0], err = o.Ask(ctx, questions[0])
+	case len(questions) > 1 && o.AskGroup != nil:
+		answers, err = o.AskGroup(ctx, questions)
+	default:
+		return nil, ApprovalUnavailable
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(answers) != len(questions) {
+		return nil, errors.New("question bridge returned an invalid answer count")
+	}
+	for i, answer := range answers {
+		if !ValidQuestionAnswer(answer) || questions[i].ChoiceOnly && !slices.Contains(questions[i].Options, answer) {
+			return nil, errors.New("question bridge returned an invalid answer")
+		}
+	}
+	return answers, nil
 }
 
 type TurnRunner interface {

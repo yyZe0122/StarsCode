@@ -167,17 +167,19 @@ func (h *Handle) verifyTurns(ctx context.Context, current string) error {
 	raw, err := h.rpc.call(check, "thread/turns/list", map[string]any{
 		"threadId": h.ref, "sortDirection": "desc", "limit": len(want), "itemsView": "notLoaded",
 	}, h.observeBeforeTurn, nil)
+	if err == nil && workError(check) == nil && matchesTurns(raw, want) {
+		return nil
+	}
+	if current != "" {
+		// Rejecting an unexpected RPC can already have sealed the turn.
+		// Keep its cancellation signal together with the failed history check.
+		return errors.Join(driver.HandoffHistoryUnverified, workError(ctx))
+	}
 	if errors.Is(err, driver.OfficialPermissionUnavailable) || errors.Is(err, driver.BindingMismatch) {
 		return err
 	}
 	if cause := workError(ctx); cause != nil && !errors.Is(cause, context.DeadlineExceeded) {
 		return cause
-	}
-	if err == nil && workError(check) == nil && matchesTurns(raw, want) {
-		return nil
-	}
-	if current != "" {
-		return errors.New("Codex handoff was delivered but the thread history changed")
 	}
 	return driver.HandoffResumeUnverified
 }

@@ -252,13 +252,11 @@ func (p *turnProjection) lifecycle(n itemNotice, done bool) error {
 		case "completed", "failed", "declined", "interrupted":
 			status = n.Status
 		}
-		proof := &driver.ToolEvidence{Kind: name, State: status}
-		if status == "" {
-			proof.State = "unknown"
-		} else if name == "shell" && (status == "completed" || status == "failed") {
+		proof := &driver.ToolEvidence{Kind: name}
+		if name == "shell" && (status == "completed" || status == "failed") {
 			proof.ExitCode = n.ExitCode
 			if n.ExitCode != nil && *n.ExitCode != 0 {
-				proof.State, proof.Reason = "failed", "nonzero_exit"
+				status, proof.Reason = "failed", "nonzero_exit"
 			}
 		} else if name == "write" && status == "completed" && len(n.Changes) == 1 &&
 			(!item.started || reflect.DeepEqual(item.changes, n.Changes)) {
@@ -266,6 +264,10 @@ func (p *turnProjection) lifecycle(n itemNotice, done bool) error {
 			if (change.Kind.Type == "add" || change.Kind.Type == "update") && change.Kind.Move == nil {
 				proof.Path = evidence.RelativeFile(p.workspace, change.Path)
 			}
+		}
+		proof.State = status
+		if status == "" {
+			proof.State = "unknown"
 		}
 		p.emit(driver.Event{Type: "tool_end", Tool: name, Text: status, ToolEvidence: proof})
 	}

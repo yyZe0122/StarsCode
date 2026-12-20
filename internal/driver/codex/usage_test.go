@@ -14,7 +14,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
-// Reuse the test binary as an offline stdio peer for ReadRateLimits.
+// Reuse the test binary as an offline stdio peer for read-only queries.
 func TestMain(m *testing.M) {
 	home := os.Getenv("STARSCODE_TEST_CODEX_QUOTA_HOME")
 	if home == "" {
@@ -50,8 +50,28 @@ func TestMain(m *testing.M) {
 			if string(req.Params) != `{"refreshToken":false}` {
 				os.Exit(2)
 			}
-			result = `{"account":{"type":"chatgpt","userId":"fixture"}}`
+			result = `{"account":{"type":"chatgpt","userId":"fixture"},"requiresOpenaiAuth":true}`
+		case "model/list":
+			var params struct {
+				ModelProvider, Cursor string
+				IncludeHidden         bool
+				Limit                 int
+			}
+			if json.Unmarshal(req.Params, &params) != nil || !params.IncludeHidden || params.ModelProvider != "openai" || params.Limit != 100 {
+				os.Exit(2)
+			}
+			switch params.Cursor {
+			case "":
+				result = `{"data":[{"model":"alpha","hidden":true,"supportedReasoningEfforts":[{"reasoningEffort":"low"}]},{"model":"beta","hidden":true}],"nextCursor":"second"}`
+			case "second":
+				result = `{"data":[{"model":"alpha","supportedReasoningEfforts":[{"reasoningEffort":"Future.A_2-3"}],"defaultReasoningEffort":"low"}],"nextCursor":null}`
+			default:
+				os.Exit(2)
+			}
 		case "account/rateLimits/read":
+			if os.Getenv("STARSCODE_TEST_ACCOUNT_SWITCH") == "1" {
+				fmt.Println(`{"method":"account/updated","params":{}}`)
+			}
 			fmt.Println(`{"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":7,"windowDurationMins":300}}}}`)
 			result = `{"rateLimits":{"primary":{"usedPercent":100,"resetsAt":1800000000}},
 				"rateLimitsByLimitId":{"codex":{"secondary":{"usedPercent":0}},"review":{"primary":{}}}}`

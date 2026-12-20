@@ -130,6 +130,7 @@ type Handle struct {
 	ref                  string
 	model                string
 	account              agentenv.Account
+	effortPermit         *agentenv.EffortPermit
 	priorCost            providerapi.Cost
 	usageSnapshot        UsageSnapshot
 	workspace            string

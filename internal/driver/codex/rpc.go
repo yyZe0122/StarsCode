@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
@@ -87,6 +88,7 @@ var errAppServerExit = providerapi.WithFailure(errors.New("unexpected EOF or exi
 
 type transport struct {
 	policy          threadPolicy
+	effortPermit    *agentenv.EffortPermit
 	rateLimits      AccountRateLimits
 	routing         bool
 	process         *proctree.InteractiveProcess
@@ -381,6 +383,10 @@ func (t *transport) received(read rpcRead, ok bool) (rpcMessage, error) {
 	}
 	if read.err == nil && !read.message.serverRequest() {
 		switch read.message.Method {
+		case "account/updated":
+			if t.effortPermit != nil && !routeBackground(read.message) {
+				t.effortPermit.Current(agentenv.Account{State: "changed"})
+			}
 		case "thread/settings/updated":
 			if t.policy.id != "" {
 				read.err = t.policy.checkUpdate(read.message.Params)
@@ -390,6 +396,13 @@ func (t *transport) received(read rpcRead, ok bool) (rpcMessage, error) {
 		}
 	}
 	return read.message, read.err
+}
+
+func (t *transport) checkEffort() error {
+	if !t.effortPermit.Current(agentenv.Account{}) {
+		return driver.InvalidSelection
+	}
+	return nil
 }
 
 func (t *transport) call(ctx context.Context, method string, params any, onNotification func(rpcMessage) error, onRequest func(rpcMessage) error) (json.RawMessage, error) {

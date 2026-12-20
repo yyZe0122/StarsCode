@@ -33,8 +33,13 @@ func TestChildFinalRequiresSuccessfulClaudeResult(t *testing.T) {
 }
 
 func TestClaudeToolResultOwnershipAndPrivacy(t *testing.T) {
+	success := func(id string) fixtureAction {
+		return rootFrame("user", wireObject{"message": wireObject{
+			"role": "user", "content": []wireObject{{"type": "tool_result", "tool_use_id": id, "is_error": false, "content": wireSentinel}},
+		}})
+	}
 	f := scriptedFixture(t, initPolicy(), toolUse("a", "Read", wireObject{"file_path": "a"}), toolUse("b", "Read", wireObject{"file_path": "b"}),
-		toolResult("b"), toolResult("a"), toolResult("b"), toolUse("c", "Read", wireObject{"file_path": "../outside"}), toolResult("c"), finishTurn("completed"))
+		success("b"), success("a"), success("b"), toolUse("c", "Read", wireObject{"file_path": "../outside"}), success("c"), finishTurn("completed"))
 	for _, name := range []string{"a", "b"} {
 		if err := os.WriteFile(filepath.Join(f.workspace, name), []byte(wireSentinel), 0600); err != nil {
 			t.Fatal(err)
@@ -44,7 +49,7 @@ func TestClaudeToolResultOwnershipAndPrivacy(t *testing.T) {
 	var got []driver.ToolEvidence
 	_, err := runWithBridge(h, t.Context(), turnInput, driver.TurnOptions{Emit: func(e driver.Event) {
 		if e.ToolEvidence != nil {
-			if e.Type != "tool_end" || e.Text != "" {
+			if e.Type != "tool_end" || e.Text != "completed" {
 				t.Error("unexpected evidence", e)
 			}
 			got = append(got, *e.ToolEvidence)

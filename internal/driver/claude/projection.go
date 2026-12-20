@@ -267,7 +267,12 @@ func (p *turnProjection) toolResults(raw json.RawMessage) error {
 					return err
 				}
 			}
-			p.emit(driver.Event{Type: "tool_end", Tool: tool.name, ToolEvidence: tool.settlement(p.workspace, block.IsError)})
+			proof := tool.settlement(p.workspace, block.IsError)
+			event := driver.Event{Type: "tool_end", Tool: tool.name, ToolEvidence: proof}
+			if proof != nil && (proof.State == "completed" || proof.State == "failed") {
+				event.Text = proof.State
+			}
+			p.emit(event)
 		}
 		tool.ended = true
 	}
@@ -333,7 +338,7 @@ func (t *toolCall) settlement(workspace string, failed json.RawMessage) *driver.
 	switch string(failed) {
 	case "true":
 		proof.State = "failed"
-	case "", "false":
+	case "false":
 		proof.State = "completed"
 		proof.Path = evidence.RelativeFile(workspace, t.file)
 	default:

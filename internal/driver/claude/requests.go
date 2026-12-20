@@ -17,10 +17,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 )
 
-const (
-	maxInteractionText = 4 << 10
-	maxAnswerBytes     = 8 << 10
-)
+const maxInteractionText = 4 << 10
 
 var (
 	controlID         = regexp.MustCompile(`^[a-zA-Z0-9_.:-]{1,128}$`)
@@ -103,11 +100,10 @@ func (h *Handle) parseToolRequest(frame streamFrame) (toolRequest, error) {
 }
 
 func toolFingerprint(name string, raw []byte) ([sha256.Size]byte, bool) {
-	if name != hostRecallTool {
+	if name != hostRecallTool && name != "AskUserQuestion" {
 		return inputFingerprint(raw)
 	}
-	// For recall, duplicate keys and lossy numeric offsets cannot be normalized
-	// into the approved query.
+	// Reject ambiguous keys and malformed Unicode before computing ownership.
 	var input providerconfig.Fields
 	if input.UnmarshalJSON(raw) != nil {
 		return [sha256.Size]byte{}, false
@@ -296,7 +292,8 @@ func parseQuestions(fields map[string]json.RawMessage) ([]questionItem, error) {
 		prompt, valid := inputString(q["question"])
 		header, validHeader := optionalDetail(q["header"])
 		var options []map[string]json.RawMessage
-		if !valid || !validHeader || string(q["multiSelect"]) != "false" || utf8.RuneCountInString(header) > 12 ||
+		multi := string(q["multiSelect"])
+		if !valid || !validHeader || multi != "false" && multi != "true" || utf8.RuneCountInString(header) > 12 ||
 			json.Unmarshal(q["options"], &options) != nil || len(options) < 2 || len(options) > 4 {
 			return nil, errQuestionGroup
 		}
@@ -309,10 +306,11 @@ func parseQuestions(fields map[string]json.RawMessage) ([]questionItem, error) {
 			return nil, errQuestionGroup
 		}
 		seen[key] = true
-		detail := driver.Question{Question: prompt}
+		detail := driver.Question{Question: prompt, Multiple: multi == "true"}
 		if header != "" {
 			detail.Question = header + "\n" + detail.Question
 		}
+		displayBytes := len(detail.Question)
 		labels := make(map[string]bool, len(options))
 		for _, option := range options {
 			label, valid := inputString(option["label"])
@@ -325,11 +323,12 @@ func parseQuestions(fields map[string]json.RawMessage) ([]questionItem, error) {
 			}
 			labels[key] = true
 			detail.Options = append(detail.Options, label)
+			detail.Descriptions = append(detail.Descriptions, description)
 			if description != "" {
-				detail.Question += "\n" + label + " — " + description
+				displayBytes += len("\n") + len(label) + len(" — ") + len(description)
 			}
 		}
-		if len(detail.Question) > maxInteractionText {
+		if displayBytes > maxInteractionText {
 			return nil, errQuestionGroup
 		}
 		result = append(result, questionItem{key: prompt, detail: detail})

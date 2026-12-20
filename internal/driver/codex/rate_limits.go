@@ -53,6 +53,26 @@ type SpendControlLimitSnapshot struct {
 	ResetsAt         *int64 `json:"resetsAt"` // Unix seconds.
 }
 
+var ErrAccountChanged = errors.New("account changed")
+
+func checkAccountChange(m rpcMessage) error {
+	if m.Method == "account/updated" && !routeBackground(m) {
+		return ErrAccountChanged
+	}
+	return nil
+}
+
+func accountOwner(a providerconfig.Fields) [32]byte {
+	userID, _ := a["userId"].(string)
+	if a["type"] != "chatgpt" || strings.TrimSpace(userID) == "" {
+		return [32]byte{}
+	}
+	accountID, _ := a["accountId"].(string)
+	plan, _ := a["planType"].(string)
+	key, _ := json.Marshal([]string{userID, accountID, plan})
+	return sha256.Sum256(key)
+}
+
 // ReadRateLimits uses a dedicated discovery process, without opening a thread.
 func ReadRateLimits(ctx context.Context, launch agentenv.Launch, reuse func([32]byte) bool) (result AccountRateLimits, err error) {
 	launch.CodexDiscovery = true
@@ -67,14 +87,8 @@ func ReadRateLimits(ctx context.Context, launch agentenv.Launch, reuse func([32]
 			result, err = AccountRateLimits{}, errors.Join(err, providerapi.WithFailure(e, providerapi.OfficialFailure(ID, "process_exit")))
 		}
 	}()
-	check := func(m rpcMessage) error {
-		if m.Method == "account/updated" && !routeBackground(m) {
-			return errors.New("account changed")
-		}
-		return nil
-	}
 	identity := func() ([32]byte, error) {
-		raw, err := rpc.call(ctx, "account/read", map[string]bool{"refreshToken": false}, check, nil)
+		raw, err := rpc.call(ctx, "account/read", map[string]bool{"refreshToken": false}, checkAccountChange, nil)
 		if err != nil {
 			return [32]byte{}, err
 		}
@@ -89,21 +103,14 @@ func ReadRateLimits(ctx context.Context, launch agentenv.Launch, reuse func([32]
 		if !ok {
 			return [32]byte{}, discoveryError(errors.New("invalid Codex account"))
 		}
-		userID, _ := a["userId"].(string)
-		if a["type"] != "chatgpt" || strings.TrimSpace(userID) == "" {
-			return [32]byte{}, nil
-		}
-		accountID, _ := a["accountId"].(string)
-		plan, _ := a["planType"].(string)
-		key, _ := json.Marshal([]string{userID, accountID, plan})
-		return sha256.Sum256(key), nil
+		return accountOwner(a), nil
 	}
 	owner, err := identity()
 	if err != nil || owner != ([32]byte{}) && reuse(owner) {
 		return result, err
 	}
 	rpc.rateLimits = AccountRateLimits{}
-	raw, err := rpc.call(ctx, "account/rateLimits/read", struct{}{}, check, nil)
+	raw, err := rpc.call(ctx, "account/rateLimits/read", struct{}{}, checkAccountChange, nil)
 	if err != nil {
 		return AccountRateLimits{}, err
 	}
@@ -132,7 +139,7 @@ func ReadRateLimits(ctx context.Context, launch agentenv.Launch, reuse func([32]
 		return AccountRateLimits{}, err
 	}
 	if current != owner {
-		return AccountRateLimits{}, errors.New("account changed")
+		return AccountRateLimits{}, ErrAccountChanged
 	}
 	return rpc.rateLimits, nil
 }

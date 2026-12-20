@@ -180,6 +180,9 @@ func (h *Handle) deliverUser(ctx context.Context, user *userFrame, opts driver.T
 		}
 		return err
 	}
+	if !h.effortPermit.Current(h.account) {
+		return driver.InvalidSelection
+	}
 	if err := opts.ModelCall.Start("", h.model, "", false); err != nil {
 		return err
 	}
