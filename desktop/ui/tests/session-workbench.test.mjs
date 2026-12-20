@@ -1882,10 +1882,20 @@ test("the desktop opens a row directly and restores each project's own tree or e
     menuItems(trigger).find(item => item.textContent === "切换到此项目").click();
     await settle();
   }
+  // A project default belongs to the first opening of a blank draft. A
+  // transient blank view consumes it, and another reset retires the check.
+  const blank = new Set();
+  env.composer.update = () => {
+    if (!env.session.selectedTree) blank.add(env.session.generation);
+  };
   await switchTo(workspace);
+  assert.equal(blank.size, 0);
   get("new-thread").click();
+  blank.clear();
   await switchTo(otherWorkspace);
+  assert.equal(blank.size, 0);
   await switchTo(workspace);
+  assert.deepEqual([...blank], [env.session.generation]);
   assert.equal(findChat(env, tree_id).getAttribute("aria-current"), "false");
   assert.equal(findProject(env, workspace).getAttribute("aria-current"), "true");
   assert.deepEqual(requests("root_view").map(({ workspace, tree_id }) => [workspace, tree_id]),

@@ -317,13 +317,18 @@ test("ordinary text survives a fresh instance but guidance and ephemeral session
     else delete globalThis.localStorage;
   });
   type("private guidance");
+  assert.equal(ui.updateIdle(), false);
   const guidance = ui.updateCheckpoint().blockers;
+  assert.deepEqual(guidance[0].target, { kind: "conversation", workspace: "project", tree: tree_id });
   assert.match(guidance[0].reason, /Guidance/);
   assert.doesNotMatch(JSON.stringify(guidance), /private guidance/);
   window.dispatchEvent(new Event("pagehide"));
   assert.equal(values.size, 0);
   toggle.click();
   type("regular ✨");
+  const beforeIdle = [reads, writes, remove].map(fn => fn.mock.callCount());
+  assert.equal(ui.updateIdle(), false);
+  assert.deepEqual([reads, writes, remove].map(fn => fn.mock.callCount()), beforeIdle);
   assert.deepEqual(ui.updateCheckpoint().blockers, []);
   assert.equal(values.size, 1);
   window.dispatchEvent(new Event("pagehide"));
@@ -353,6 +358,7 @@ test("ordinary text survives a fresh instance but guidance and ephemeral session
   assert.equal(draft.value, "regular ✨");
   const hidden = ui.updateCheckpoint().blockers;
   assert.match(hidden[0].reason, /only in this window/);
+  assert.equal(hidden[0].target.mode, "ephemeral");
   assert.match(hidden[0].location, new RegExp(tree_id));
   assert.doesNotMatch(JSON.stringify(hidden), /temporary/);
   store.forgetTree(tree_id);
@@ -405,6 +411,7 @@ test("the update checkpoint never restores an unconfirmed submission as an unsen
   ui.update();
   const { blockers } = ui.updateCheckpoint();
   assert.ok(blockers.some(item => item.location.includes("project") && item.reason.includes("send or cancellation receipt")));
+  assert.deepEqual(blockers[0].target, { kind: "conversation", workspace: "project", tree: tree_id });
   assert.doesNotMatch(JSON.stringify(blockers), /private submission/);
   assert.equal(values.size, 0);
   assert.equal(env.calls.filter(call => call.method === "start_turn").length, 1);

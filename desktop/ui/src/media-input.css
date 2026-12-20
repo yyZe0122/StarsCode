@@ -84,3 +84,30 @@
   .editor .image-info:has(.image-compress:not([hidden])) span:nth-of-type(2) { display: none; }
   .editor .image-order { left: 0.25rem; bottom: 0.125rem; }
 }
+/* Leave room for the reply above a question, including when a failure or
+   stop confirmation needs its own row. Keep every attachment action inline. */
+@media (max-height: 51rem) {
+  #thread:not([hidden]):has(> #pending-view:not([hidden]) .question:not([hidden]) > .interaction-actions:not([hidden])) + #compose-stage:not([inert]) .editor {
+    & .image-strip {
+      --thumb: 1.875rem;
+      height: auto;
+      padding-block: 0.25rem;
+      & .image-file { width: min(24rem, 100%); gap: 0.5rem; padding-inline-end: 0.375rem; }
+      & .image-info { display: flex; align-items: center; gap: 0.5rem; }
+      & .image-info bdi { flex: 1; margin: 0; }
+      & .image-info span { max-width: 45%; }
+      & :is(.image-thumbnail, .image-compress) { flex: none; }
+      & :is(.image-order, .image-remove) { position: static; flex: none; box-shadow: none; }
+    }
+    /* Only the plain draft label can share the attachment row. */
+    @media (max-height: 38rem) {
+      &:has(.image-file):has(> .steer-strip:not([hidden])):not(:has(.steer-strip :is(button, .steer-reason):not([hidden]))) {
+        display: grid;
+        grid-template-columns: auto minmax(0, 1fr);
+        & .steer-strip { margin-block: 0; }
+        & .steer-hint { width: max-content; max-width: min(24rem, 100cqw); }
+        & > :is(#draft, .turn-recipient, .actions) { grid-column: 1 / -1; margin-block: 0; }
+      }
+    }
+  }
+}

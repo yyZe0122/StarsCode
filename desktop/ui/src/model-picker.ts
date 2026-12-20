@@ -1,11 +1,20 @@
 import { validAmendmentModel } from "./workflow-model-choice";
 import { t } from "./i18n";
+import { supportsShared } from "./shared-wire";
 import { modelActions, modelClose } from "./choice";
 import type { ModelItem, TurnModel } from "./model-candidates";
 import { modelChoiceDirectory, requestModelCreation, type ModelChoiceOptions, type ModelSelection } from "./model-choice";
 import type { ThreadSession } from "./session";
 import { antigravityProblem, choices, element, requiresPlan, rootRoleError, type Draft } from "./turn";
-import type { CatalogItem, HandoffSelection, Negotiated } from "./types";
+import type { CatalogItem, Failure, HandoffSelection, Negotiated } from "./types";
+
+export interface ProviderRepair {
+  current(): boolean;
+  provider_id: string;
+  driver: string;
+  credentials: boolean;
+  failure?: Failure;
+}
 
 const reasons = new Map([
   ["instance_disabled", t("提供方已停用", "Provider disabled")],
@@ -23,6 +32,13 @@ const reasons = new Map([
   ["acp_resume_required", t("须由程序声明支持恢复会话", "The program must advertise session recovery")],
 ]);
 
+export function turnAction(source: HandoffSelection | undefined, model: string | undefined, handoff: boolean, direct: boolean) {
+  if (handoff) return direct ? t("交接文字并发送", "Hand off text and send") : t("准备交接", "Prepare handoff");
+  if (!source) return t("新建并发送", "Create and send");
+  return source.driver === "native" && model && model !== source.model
+    ? t("Native 换模并发送", "Switch Native model and send") : t("原绑定续聊", "Continue with current binding");
+}
+
 export function admission(item: CatalogItem, source: HandoffSelection | undefined, draft: Draft,
   ack: Negotiated, profiled: boolean, takeover = false) {
   const { edits } = draft;
@@ -33,7 +49,6 @@ export function admission(item: CatalogItem, source: HandoffSelection | undefine
   const role = edits.role?.value ?? source?.role;
   if (role === "explore") checks.push(capabilities.explore);
   if (requiresPlan(draft, source, profiled)) checks.push(capabilities.plan);
-  const purpose = [handoff ? t("交接", "Handoff") : source ? t("续轮", "Next turn") : t("新建", "New")];
   const blocks: string[] = [];
   const unavailable = driver === "antigravity" && antigravityProblem(ack);
   if (unavailable) blocks.push(unavailable);
@@ -51,7 +66,7 @@ export function admission(item: CatalogItem, source: HandoffSelection | undefine
   const details = [...codes].filter((code) => code !== "supported").map((code) => reasons.get(code) ?? code);
   const label = { allowed: t("允许", "Allowed"), conditional: t("有条件", "Conditional"), blocked: t("阻断", "Blocked") }[state];
   return {
-    state, label: [label, ...purpose].join(" · "),
+    state, label, handoff: !!handoff,
     details: [...blocks, ...details].join(t("，", ", ")), codes: [...codes].join(" · "),
   };
 }
@@ -69,6 +84,7 @@ export function createModelPicker(session: ThreadSession, currentDraft: () => Dr
   menu.setAttribute("aria-label", t("选择下一轮模型", "Choose the next model"));
   trigger.popoverTargetElement = menu;
   let active: (() => boolean) | undefined;
+  let sourceCurrent: () => boolean;
   let directory: ReturnType<typeof modelChoiceDirectory> | undefined;
   let opening = 0;
   const shortcuts = element("nav", "", "model-shortcuts");
@@ -81,12 +97,13 @@ export function createModelPicker(session: ThreadSession, currentDraft: () => Dr
     button.setAttribute("aria-controls", "settings-panel");
   }
 
-  function navigate(open: () => void) {
+  const focus = () => (trigger.disabled ? input : trigger).focus({ preventScroll: true });
+  function navigate(open: (current: () => boolean) => void) {
     return (event: MouseEvent) => {
       if (event.detail > 1 || !active?.()) return;
       menu.hidePopover();
-      (trigger.disabled ? input : trigger).focus({ preventScroll: true });
-      open();
+      focus();
+      open(sourceCurrent);
     };
   }
 
@@ -119,7 +136,7 @@ export function createModelPicker(session: ThreadSession, currentDraft: () => Dr
     const draft = currentDraft();
     const profile = draft.profile;
     const takeover = draft.takeover || takingOver();
-    if (session.deleteBlocked || session.workflowTree) {
+    if (trigger.disabled || session.deleteBlocked || session.workflowTree) {
       event.preventDefault();
       return;
     }
@@ -134,9 +151,11 @@ export function createModelPicker(session: ThreadSession, currentDraft: () => Dr
       && workspace === session.workspace && selectedTree === session.selectedTree && root?.run_id === session.root?.run_id
       && source === session.root?.selection && caughtUp === session.caughtUp && draft === currentDraft()
       && revision === draft.revision && effort === draft.effort && profile === draft.profile && !session.deleteBlocked && !session.workflowTree
+      && !trigger.disabled
       && effortLocked === session.root?.effort_locked && profiled === profiledTrees.has(selectedTree)
       && choices.every((key) => edits[key] === draft.edits[key]);
     const valid = (): boolean => active === valid && owner();
+    sourceCurrent = owner;
     active = valid;
 
     const header = element("div", "", "model-header");
@@ -163,7 +182,7 @@ export function createModelPicker(session: ThreadSession, currentDraft: () => Dr
     status.setAttribute("role", "status");
     const actions = modelActions(close);
     shortcuts.replaceChildren(add, manage, state, actions);
-    menu.replaceChildren(header, status, shortcuts);
+    menu.replaceChildren(header, element("div", trigger.title, "turn-recipient"), status, shortcuts);
     if (connection.status !== "connected" || !connection.negotiated.capabilities.includes("profiles")) {
       status.textContent = readOnly ? t("本次连接不支持模型目录和轮次选择。已保留草稿。",
         "This connection does not support the model catalog or turn settings. Your draft is safe.")
@@ -191,7 +210,8 @@ export function createModelPicker(session: ThreadSession, currentDraft: () => Dr
         const decision = admission(item, source, draft, ack, profiled, takeover);
         const active = source && source.driver === item.driver && source.model === item.model;
         const next = item.model === edits.model?.value && item.driver === driver;
-        return [active && t("生效", "Active"), next && t("下一轮", "Next turn"), decision.label, decision.details].filter(Boolean).join(" · ");
+        const action = decision.state !== "blocked" && turnAction(source, item.model, decision.handoff, !takeover && !profiled && supportsShared(ack));
+        return [item.driver, active && t("当前", "Current"), next && t("拟用", "Planned"), decision.label, action, decision.details].filter(Boolean).join(" · ");
       },
       onPick(selection, item) {
         choose(selection, item);
@@ -207,5 +227,6 @@ export function createModelPicker(session: ThreadSession, currentDraft: () => Dr
     actions.replaceWith(directory.actions);
     void directory.load();
   };
-  return { trigger, label, level, menu, update, links: { add, manage, state, navigate } };
+  const links = { add, manage, state, navigate, focus, locate: undefined as ((target: ProviderRepair) => void) | undefined };
+  return { trigger, label, level, menu, update, links };
 }

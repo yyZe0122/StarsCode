@@ -1,4 +1,7 @@
 import { t } from "./i18n";
+import { createModelChoice } from "./model-choice";
+import { supportsMethod } from "./protocol-helpers";
+import { validWorkflowModel } from "./workflow-types";
 import { createProfileReader, editRole, layers, profileProblem } from "./profiles";
 import type { createProfilePicker } from "./profile-picker";
 import type { ThreadSession } from "./session";
@@ -58,8 +61,44 @@ export function createTaskOptions(session: ThreadSession, owner: () => Draft, ed
   const planets = element("details");
   const list = element("ul");
   planets.append(element("summary", t("可用行星助手", "Available planets")), list);
+  const catalog = element("div");
+  let child: { current(): boolean; picker: ReturnType<typeof createModelChoice> } | undefined;
+  function clearChild() {
+    if (!child) return;
+    child.picker.close();
+    child.picker.root.remove();
+    child = undefined;
+  }
+  function updateChild(open = panel.matches(":popover-open")) {
+    const { connection, generation, workspace, selectedTree } = session;
+    if (child && !child.current()) clearChild();
+    catalog.hidden = connection.status !== "connected" || !supportsMethod(connection.negotiated, "config_catalog");
+    if (!open || child || catalog.hidden || connection.status !== "connected" || fields.disabled) return;
+    const draft = owner();
+    const { revision } = draft;
+    const current = (): boolean => child?.current === current && connection === session.connection && generation === session.generation && workspace === session.workspace
+      && session.selectedTree === selectedTree && !session.workflowTree && !session.deleteBlocked && !fields.disabled
+      && supportsMethod(connection.negotiated, "config_catalog") && draft === owner() && revision === draft.revision;
+    const picker = createModelChoice({
+      ack: connection.negotiated, view: "running", effortMode: "inherit", discover: false,
+      label: t("搜索临时子模型", "Find a temporary subagent model"), current,
+      value: () => draft.subagent_model ? { model: draft.subagent_model } : {},
+      filter: item => item.capabilities.child.state !== "blocked",
+      allow: item => item.capabilities.child.state !== "blocked" && validWorkflowModel(item.model),
+      describe: item => item.capabilities.child.state === "conditional" ? t("有条件", "Conditional") : "",
+      onPick(selection) {
+        if (!current()) return;
+        model.value = selection.model;
+        model.dispatchEvent(new Event("input"));
+        model.focus();
+      },
+    });
+    child = { current, picker };
+    catalog.replaceChildren(picker.root);
+  }
   fields.append(...override(t("本次任务临时子模型", "Temporary subagent model"), model, "subagent_model"),
-    element("p", t("仅临时覆盖本次任务，共享用途绑定不变。", "Only this task is affected. Shared model bindings stay unchanged."), "hint"),
+    catalog, element("p", t("可手填完整引用。只用于新建且未指定模型的子任务，清空后沿用共享设置。",
+      "You can enter a full reference. This applies to new subtasks without a fixed model. Clear to inherit shared settings."), "hint"),
     error, defaults, planets);
   let request = 0;
   function updateDefaults() {
@@ -67,7 +106,10 @@ export function createTaskOptions(session: ThreadSession, owner: () => Draft, ed
     defaults.title = defaults.disabled ? t("请先连接支持配置管理的 Core 并核实配置。", "Connect with configuration access and check settings first.") : "";
   }
   panel.onbeforetoggle = event => {
-    if (event.newState === "open") return updateDefaults();
+    if (event.newState === "open") {
+      updateChild(true);
+      return updateDefaults();
+    }
     ++request;
     planets.open = false;
   };
@@ -95,6 +137,7 @@ export function createTaskOptions(session: ThreadSession, owner: () => Draft, ed
   function update(locked: boolean) {
     const draft = owner();
     fields.disabled = locked;
+    if (child || panel.matches(":popover-open")) updateChild();
     if (prompt.value !== (draft.system_prompt ?? "")) prompt.value = draft.system_prompt ?? "";
     if (model.value !== (draft.subagent_model ?? "")) model.value = draft.subagent_model ?? "";
     const staged = !!(draft.system_prompt || draft.subagent_model || draft.profile || draft.edits.role);
@@ -107,5 +150,5 @@ export function createTaskOptions(session: ThreadSession, owner: () => Draft, ed
     error.textContent = overrideProblem(draft);
     error.hidden = !error.textContent;
   }
-  return { fields, update };
+  return { fields, update, clearChild };
 }

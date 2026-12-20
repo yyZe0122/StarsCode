@@ -101,6 +101,8 @@ globalThis.Option = class extends Element {
   constructor(label, value) { super("option"); this.textContent = label; this.value = value; }
 };
 globalThis.matchMedia = () => ({ matches: false, addEventListener() {} });
+// The settings panel also initializes the accent picker in this DOM.
+globalThis.getComputedStyle = () => ({ getPropertyValue: name => name === "--accent" ? "#BCA8FF" : "" });
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const negotiated = (capabilities = ["core", "profiles", "inspection"]) =>
   ({ major: 2, minor: 0, mode: "persistent", instance_id: "a".repeat(32), capabilities });
@@ -532,6 +534,18 @@ for (const driver of ["codex", "claude"]) {
     assert.equal(queries.length, 2);
     assert.equal(input.value, "draft");
     assert.match(stage.querySelector(".feedback").textContent, /Could not verify/);
+    const recheck = stage.querySelector(".turn-recovery").querySelectorAll("button").find(button => button.textContent === "Recheck effort");
+    assert.ok(recheck);
+    recheck.click();
+    await tick();
+    assert.equal(started.length, 1);
+    assert.equal(input.value, "draft");
+    assert.match(stage.querySelector(".model-level").textContent, /Future.v2-A_b.*Unverified/);
+    const reads = calls.length;
+    owner.capabilities = ["core"];
+    recheck.click();
+    await tick();
+    assert.equal(calls.length, reads);
     assert.equal(calls.includes("config_apply"), false);
   });
 }
@@ -2316,3 +2330,560 @@ for (const reference of ["apiKey", "header:X-Auth"]) {
     assert.equal(get("settings-save-status").dataset.state, "saved");
   });
 }
+
+const presetKey = "starscode.turn-presets.v1";
+const presetModel = { driver: "native", model: "b/vendor/m" };
+const presetChild = { driver: "native", model: "a/vendor/child" };
+const preset = { id: "first", name: "Apply these", main: presetModel, child: presetChild, effort: "high" };
+const project = { project_id: "one", project_root: "C:/one/demo" };
+const presetStore = (items = [preset], defaults = {}) => new Map([[presetKey, JSON.stringify({ items, defaults })]]);
+
+async function presetWindow(storage = new Map(), { language = "zh", mode = "persistent", before, workspace = project.project_root } = {}) {
+  const env = settingsWindow("editable", storage);
+  window.__STARSCODE_SYSTEM_LANGUAGE__ = language;
+  window.setTimeout = (...args) => setTimeout(...args).unref();
+  env.owner.capabilities = ["core", "profiles", "media"];
+  env.owner.mode = mode;
+  const { createComposer, checkPreset } = await source("composer", 'export { checkPreset } from "./turn-preset-check";');
+  const session = {
+    workspace, workspaceProject: project, indexedKey: () => undefined, selectedTree: "", generation: 1, caughtUp: true, isArchived: () => false,
+    isRemoved: () => false, allows: () => false, connection: { status: "connected", negotiated: env.owner },
+  };
+  const allowed = { state: "allowed", reason: "supported" };
+  const rows = [item, presetModel, presetChild, { driver: "codex", model: "official/vendor/m" }].map(row => ({
+    model: row.model, provider_id: row.model.split("/")[0], driver: row.driver, efforts: ["low", "high"], manual: false,
+    capabilities: { root: allowed, handoff: allowed, resume: allowed, child: allowed, plan: allowed, explore: allowed },
+  }));
+  const ref = { scope: "global", profile_id: "shared", revision: "e".repeat(64) };
+  const profile = { kind: "star", profile_id: ref.profile_id, display_name: "Private name", role: "general",
+    input_modalities: ["text"], output_modalities: ["text"], initial_prompt: "private star prompt", permission_ceiling: [],
+    mode: "agent", binding: { slot: "default" }, worktree: "inherit", state: "active" };
+  const selection = { model: item.model, driver: "native", provider: "a", role: "general", effective_permission: 0,
+    requested_mode: "agent", effective_mode: "agent", permission_rules: { restricted: false }, backend_ref: "verified" };
+  const view = { tree_id: "1".repeat(32), run_id: "2".repeat(32), state: "completed", head_seq: "2",
+    start_seq: "1", selection, effort_locked: false };
+  const data = { rows, ref, profile, view, selection, roles: ["reviewer"], sends: [], accesses: [] };
+  const getItem = localStorage.getItem, setItem = localStorage.setItem;
+  localStorage.getItem = key => { if (key === presetKey) data.accesses.push("read"); return getItem(key); };
+  localStorage.setItem = (key, value) => { if (key === presetKey) data.accesses.push("write"); setItem(key, value); };
+  before?.(data, session);
+  window.__TAURI_INTERNALS__.invoke = async (method, args) => {
+    env.calls.push(method);
+    if (method === "config_catalog") {
+      await data.delay;
+      return { view: "running", basis: "running", main: item.model, items: structuredClone(data.rows) };
+    }
+    if (method === "config_get") return { state: "editable", roles: data.roles, saved_revision: "rev", runtime_revision: "rev" };
+    if (method === "profiles_list") return { profiles: [{ ...ref, kind: "star", state: "active", display_name: profile.display_name }] };
+    if (method === "profile_get") return { scope: ref.scope, profile, revision: ref.revision };
+    if (method === "profile_preflight") return { ref: { ...ref }, basis: "running", state: "allowed", reason: "supported",
+      permission_ceiling: 0, selection, ...data.preflight };
+    if (method === "start_turn") {
+      const call = args.__TAURI_TO_IPC_KEY__();
+      if (call.prepare) return "a".repeat(32);
+      data.sends.push(JSON.parse(call.params));
+      throw { code: data.refusal ?? "invalid_selection", request_id: call.ticket };
+    }
+    throw new Error(method);
+  };
+  const ui = createComposer(session, new Element("button"), new Element("button"));
+  ui.update();
+  await tick();
+  const stage = env.get("compose-stage"), settings = stage.querySelector("#turn-settings");
+  const presets = settings.querySelector(".turn-presets"), list = presets.querySelector("select");
+  const field = settings.querySelector(".manual-binding");
+  const main = field.querySelectorAll("input").find(node => node.placeholder === "provider/model");
+  const prompt = settings.querySelector(".task-options").querySelector("textarea");
+  const child = settings.querySelector(".task-options").querySelector("input");
+  const input = stage.querySelector("#draft");
+  const button = label => settings.querySelectorAll("button").find(b => b.textContent === label);
+  const edit = (field, value) => { field.value = value; field.oninput(); };
+  const select = id => { list.value = id; list.onchange(); };
+  const choose = async () => { button("切换到此组合").click(); await tick(); };
+  async function save(action, value, replace = false) {
+    button(action).click();
+    presets.querySelector("input").value = value;
+    if (replace) presets.querySelector(".preset-form").querySelector("select").value = "draft";
+    button("保存组合").click();
+    await tick();
+  }
+  async function visit(workspace, project, root) {
+    Object.assign(session, { workspace, workspaceProject: project, root, selectedTree: root?.tree_id ?? "" });
+    session.generation++;
+    ui.update();
+    await tick();
+  }
+  return { ...env, ui, stage, settings, session, presets, list, main, prompt, child, input, data, field, button, edit, select, choose, save, visit,
+    checkPreset, stored: () => JSON.parse(storage.get(presetKey)), clear: () => button("清除本轮选择").click(),
+    status: () => presets.querySelector(".preset-status").textContent };
+}
+
+test("turn presets save only selected fields, copy and edit by independent IDs, and leave the original draft intact", async () => {
+  const { edit, field, input, child, prompt, main, save, stored, clear, select, choose, list, stage, button, data, ui, calls } = await presetWindow();
+  edit(field.querySelector("select"), "native");
+  edit(main, presetModel.model);
+  edit(child, presetChild.model);
+  edit(input, "private body");
+  edit(prompt, "temporary system prompt");
+  input.onpaste({ preventDefault() {}, clipboardData: { items: [{ kind: "file", getAsFile: () =>
+    new File(["0000ftyp1234"], "private-attachment.mp4", { type: "video/mp4" }) }] } });
+  await tick();
+  const file = stage.querySelector(".image-file");
+  assert.ok(file);
+  await save("用本轮选择新建", "Original");
+  const id = list.value;
+  assert.ok(id);
+  assert.deepEqual(stored().items, [{ id, name: "Original", main: presetModel, child: presetChild }]);
+  await save("复制", "Second");
+  const copy = list.value;
+  assert.notEqual(copy, id);
+  edit(main, item.model);
+  edit(field.querySelector("select"), "native");
+  edit(child, "");
+  await save("编辑", "Edited copy", true);
+  assert.deepEqual(stored().items, [{ id, name: "Original", main: presetModel, child: presetChild },
+    { id: copy, name: "Edited copy", main: { driver: "native", model: item.model } }]);
+  select(id);
+  button("设为项目默认").click();
+  assert.equal(main.value, item.model);
+  assert.deepEqual(stored().defaults, { "id:one": id });
+  await choose();
+  assert.equal(main.value, presetModel.model);
+  assert.equal(child.value, presetChild.model);
+  button("删除").click();
+  button("确认删除").click();
+  assert.equal(main.value, presetModel.model);
+  assert.deepEqual(stored().defaults, {});
+  assert.deepEqual(stored().items.map(p => p.id), [copy]);
+  clear();
+  assert.equal(main.value, "");
+  assert.equal(child.value, "");
+  assert.equal(input.value, "private body");
+  assert.equal(prompt.value, "temporary system prompt");
+  assert.equal(stage.querySelector(".image-file"), file);
+  assert.equal(ui.updateCheckpoint().blockers.length, 2);
+  assert.deepEqual(data.sends, []);
+  assert.ok(calls.every(method => ["config_catalog", "config_get"].includes(method)));
+});
+
+test("turn presets fill only fresh Agent drafts, share project defaults with worktrees and clear without reapplying", async () => {
+  const storage = presetStore([preset], { "id:one": preset.id });
+  const { ui, main, child, visit, stage, clear, button, stored } = await presetWindow(storage);
+  assert.equal(main.value, presetModel.model);
+  assert.equal(child.value, presetChild.model);
+  assert.equal(stage.querySelector(".model-level").textContent, "high");
+  assert.equal(ui.updateIdle(), false);
+  const other = { project_root: "C:/two/demo", project_id: "two" };
+  await visit(other.project_root, other);
+  assert.equal(main.value, "");
+  const hidden = ui.updateCheckpoint().blockers;
+  assert.equal(hidden.length, 1);
+  assert.deepEqual(hidden[0].target, { kind: "conversation", workspace: "c:\\one\\demo", tree: "" });
+  await visit("C:/work/checkout", { ...project, worktree_id: "checkout" });
+  assert.equal(main.value, presetModel.model);
+  clear();
+  ui.update();
+  await tick();
+  assert.equal(main.value, "");
+  await visit(project.project_root, project);
+  assert.equal(main.value, presetModel.model);
+  clear();
+  await visit("C:/work/checkout", { ...project, worktree_id: "checkout" });
+  assert.equal(main.value, "");
+  assert.equal(ui.updateIdle(), true);
+  assert.deepEqual(ui.updateCheckpoint().blockers, []);
+  button("清除项目默认").click();
+  assert.deepEqual(stored().defaults, {});
+  button("设为项目默认").click();
+  ui.update();
+  assert.equal(main.value, "");
+});
+
+test("turn presets never replace restored text, later edits or a stale A to B to A draft", async () => {
+  const storage = presetStore([preset], { "id:one": preset.id });
+  const id = JSON.stringify(["c:\\one\\demo", "__new__"]);
+  storage.set("starscode.composer.drafts.v1", JSON.stringify({ [id]: { text: "restored", updatedAt: Date.now() } }));
+  const { input, main, child, field, edit, data, visit, button } = await presetWindow(storage);
+  assert.equal(input.value, "restored");
+  assert.equal(main.value, "");
+  edit(input, "");
+  assert.equal(main.value, "");
+  const hold = Promise.withResolvers();
+  data.delay = hold.promise;
+  button("切换到此组合").click();
+  await visit("C:/other", { project_id: "other" });
+  await visit(project.project_root, project);
+  hold.resolve();
+  await tick();
+  assert.equal(main.value, "");
+  const slow = Promise.withResolvers();
+  data.delay = slow.promise;
+  await visit("C:/work/new", { ...project, worktree_id: "new" });
+  edit(field.querySelector("select"), "native");
+  edit(main, item.model);
+  slow.resolve();
+  await tick();
+  assert.equal(main.value, item.model);
+  assert.equal(child.value, "");
+  assert.deepEqual(data.sends, []);
+});
+
+test("turn presets reject missing, disabled, changed or locked choices as a unit and keep the sender’s selection", async () => {
+  const role = { ...preset, role: "reviewer" };
+  const { session, main, child, field, prompt, input, stage, data, edit, choose, visit, status, owner, calls } = await presetWindow(presetStore([role]));
+  const [original, model, assistant] = data.rows;
+  await visit(session.workspace, project, data.view);
+  edit(field.querySelector("select"), "native");
+  edit(main, item.model);
+  edit(child, original.model);
+  edit(prompt, "keep the prompt");
+  edit(input, "keep the message");
+  const check = async pattern => {
+    await choose();
+    assert.match(status(), pattern);
+    assert.equal(main.value, item.model);
+    assert.equal(child.value, original.model);
+    assert.equal(stage.querySelector(".model-level").textContent, "继承");
+    assert.equal(prompt.value, "keep the prompt");
+    assert.equal(input.value, "keep the message");
+    assert.deepEqual(data.sends, []);
+  };
+  model.efforts = ["low"];
+  await check(/强度.*high/);
+  model.efforts.push("high");
+  data.view.effort_locked = true;
+  await check(/强度.*锁定/);
+  data.view.effort_locked = false;
+  assistant.capabilities.child = { state: "blocked", reason: "instance_disabled" };
+  await check(/临时子模型.*a\/vendor\/child/);
+  assistant.capabilities.child = original.capabilities.child;
+  model.driver = "codex";
+  await check(/主模型.*b\/vendor\/m/);
+  model.driver = "native";
+  model.enabled = false;
+  await check(/主模型.*b\/vendor\/m/);
+  model.enabled = true;
+  model.capabilities.resume = { state: "blocked", reason: "permission_unsupported" };
+  await check(/主模型.*权限/);
+  model.capabilities.resume = original.capabilities.resume;
+  data.roles = [];
+  await check(/职责.*reviewer/);
+  data.roles = ["reviewer"];
+  owner.capabilities = ["core"];
+  await check(/目录或轮次权限/);
+  owner.capabilities = ["core", "profiles"];
+  await choose();
+  assert.equal(main.value, model.model);
+  assert.equal(child.value, assistant.model);
+  assert.equal(stage.querySelector(".model-level").textContent, "high");
+  assert.match(stage.querySelector(".turn-recipient").textContent, /Native 换模并发送/);
+  assistant.enabled = false;
+  stage.querySelector(".send").click();
+  await tick();
+  assert.equal(calls.includes("start_turn"), false);
+  assert.match(stage.querySelector(".feedback").textContent, /临时子模型/);
+  assert.equal(input.value, "keep the message");
+});
+
+test("turn presets preserve automatic stars by exact reference and rerun preflight before sending", async () => {
+  const { ui, data, stored, stage, main, input, edit, choose, clear, save, status, calls } = await presetWindow();
+  stage.querySelector(".profile-trigger").click();
+  await tick();
+  const picker = stage.querySelector(".profile-picker");
+  picker.querySelector("ul").querySelector("button").click();
+  await tick();
+  assert.equal(picker.querySelector(".primary").disabled, false);
+  picker.querySelector(".primary").click();
+  assert.match(stage.querySelector(".turn-recipient").textContent, /自动选模/);
+  await save("用本轮选择新建", "Star");
+  const saved = stored().items[0];
+  assert.deepEqual(saved, { id: saved.id, name: "Star", star: { ref: data.ref } });
+  clear();
+  edit(input, "new message");
+  edit(main, presetModel.model);
+  await tick();
+  const revision = data.ref.revision;
+  data.ref.revision = "b".repeat(64);
+  await choose();
+  assert.match(status(), /恒星.*shared.*版本已变化/);
+  assert.equal(main.value, presetModel.model);
+  data.ref.revision = revision;
+  data.preflight = { state: "blocked", reason: "permission_escalation" };
+  await choose();
+  assert.match(status(), /恒星.*permission_escalation/);
+  assert.equal(main.value, presetModel.model);
+  data.preflight = undefined;
+  await choose();
+  assert.equal(main.value, "");
+  assert.equal(input.value, "new message");
+  assert.match(stage.querySelector(".turn-recipient").textContent, /自动选模/);
+  assert.deepEqual(data.sends, []);
+  const before = calls.filter(k => k === "profile_preflight").length;
+  stage.querySelector(".send").click();
+  await tick();
+  assert.equal(calls.filter(k => k === "profile_preflight").length, before + 1);
+  assert.deepEqual(data.sends, [{ workspace: project.project_root, profile_ref: data.ref, input: "new message", prompt_language: "zh" }]);
+  assert.ok(ui.updateCheckpoint().blockers.length);
+});
+
+test("turn presets enforce workspace star scope, project identity, and frozen conversation constraints", async () => {
+  const star = { profile_id: "shared", revision: "e".repeat(64), scope: "workspace" };
+  const local = { ...preset, star: { ref: star, origin: "workspace:c:\\one\\demo" } };
+  const projectStar = { ...preset, id: "shared", name: "Project star",
+    star: { ref: { ...star, scope: "project" }, origin: "id:one" } };
+  const { stage, main, child, choose, visit, status, data, select, checkPreset, session, owner } =
+    await presetWindow(presetStore([local, projectStar]));
+  data.ref.scope = "workspace";
+  await visit("C:/worktree", { ...project, worktree_id: "worktree" });
+  await choose();
+  assert.match(status(), /其他项目或工作区/);
+  assert.equal(main.value, "");
+  assert.equal(child.value, "");
+  data.ref.scope = "project";
+  select("shared");
+  await choose();
+  assert.equal(main.value, presetModel.model);
+  assert.match(stage.querySelector(".turn-recipient").textContent, /b\/vendor\/m/);
+  await visit("C:/two/demo", { project_id: "two" });
+  select("shared");
+  await choose();
+  assert.match(status(), /其他项目或工作区/);
+  await visit(project.project_root, project, data.view);
+  await choose();
+  assert.match(status(), /已有会话不能更换恒星/);
+  const problem = await checkPreset(session, { ...preset, role: "reviewer" }, { edits: {} }, owner, true, () => true);
+  assert.match(problem, /保留会话的恒星职责/);
+  assert.equal(main.value, "");
+  assert.equal(child.value, "");
+  assert.deepEqual(data.sends, []);
+});
+
+test("turn presets keep the handoff role, freeze on unknown delivery and never prepare or send on selection", async () => {
+  const official = { driver: "codex", model: "official/vendor/m" };
+  const first = { id: "same", name: "Same role", main: official };
+  const other = { ...first, id: "other", name: "Changed role", role: "reviewer" };
+  const { session, stage, data, main, choose, visit, select, status, calls, input, edit, clear, button, ui } =
+    await presetWindow(presetStore([first, other]));
+  await visit(session.workspace, project, data.view);
+  edit(input, "handoff message");
+  select("other");
+  await choose();
+  assert.match(status(), /交接须保留当前职责/);
+  assert.equal(main.value, "");
+  select("same");
+  await choose();
+  assert.equal(main.value, official.model);
+  assert.match(stage.querySelector(".turn-recipient").textContent, /交接文字并发送.*codex.*official\/vendor\/m/);
+  assert.ok(!calls.includes("prepare_handoff") && !calls.includes("start_turn"));
+  session.root.handoff_state = "unconfirmed";
+  ui.update();
+  await tick();
+  clear();
+  select("other");
+  await choose();
+  assert.equal(main.value, official.model);
+  assert.ok(button("清除本轮选择").disabled && !ui.canChooseModel());
+  assert.ok(ui.updateCheckpoint().blockers.some(row => /交接回执/.test(row.reason)));
+  assert.ok(!calls.includes("prepare_handoff") && !calls.includes("start_turn"));
+  assert.equal(input.value, "handoff message");
+});
+
+test("turn presets keep a failed project default visible until explicit reselection or clearing", async () => {
+  const { input, edit, child, main, stage, clear, ui, data } =
+    await presetWindow(presetStore([{ ...preset, effort: "obsolete" }], { "id:one": preset.id }));
+  assert.equal(main.value, "");
+  assert.equal(child.value, "");
+  edit(input, "do not silently reroute");
+  assert.match(stage.querySelector("#turn-hint").textContent, /强度.*obsolete/);
+  assert.equal(stage.querySelector(".send").disabled, true);
+  clear();
+  assert.equal(input.value, "do not silently reroute");
+  assert.equal(stage.querySelector(".send").disabled, false);
+  ui.update();
+  assert.equal(main.value, "");
+  assert.deepEqual(data.sends, []);
+});
+
+test("turn presets skip ephemeral storage and give bilingual feedback on damage, secret syntax and failed writes", async () => {
+  const storage = presetStore([preset], { "id:one": preset.id });
+  const temp = await presetWindow(storage, { mode: "ephemeral" });
+  assert.equal(temp.presets.hidden, true);
+  assert.deepEqual(temp.data.accesses, []);
+  assert.equal(temp.main.value, "");
+  const bad = presetStore([{ ...preset, permission_tier: "full", system_prompt: "no" }], { "id:one": preset.id });
+  const damaged = await presetWindow(bad, { language: "en" });
+  assert.equal(damaged.main.value, "");
+  assert.equal(damaged.child.value, "");
+  assert.match(damaged.presets.querySelector(".feedback").textContent, /Couldn’t read presets/);
+  assert.equal(damaged.list.length, 0);
+  const env = await presetWindow();
+  await env.save("用本轮选择新建", "token=private-value");
+  assert.match(env.status(), /密钥或凭据/);
+  assert.equal(env.storage.has(presetKey), false);
+  env.button("取消").click();
+  localStorage.setItem = () => {};
+  env.edit(env.main, presetModel.model);
+  await tick();
+  await env.save("用本轮选择新建", "Window only");
+  assert.match(env.presets.querySelector(".feedback").textContent, /仅在本窗口/);
+  assert.equal(env.storage.has(presetKey), false);
+  env.clear();
+  await env.choose();
+  assert.equal(env.main.value, presetModel.model);
+});
+
+
+test("turn presets keep the exact reported level, without saving evidence or launching discovery, and reject a withdrawn level", async () => {
+  const choice = { id: "program", name: "Program", main: { driver: "codex", model: "work/vendor/m" }, effort: "Future.v2-A_b" };
+  const storage = presetStore([choice]);
+  const { owner, get, report, config, queries, calls, started } = officialWindow("codex", storage);
+  window.__STARSCODE_SYSTEM_LANGUAGE__ = "en";
+  const { createComposer, discoverSaved } = await source("composer", 'export { discoverSaved } from "./discovery-cache";');
+  const session = { workspace: "workspace", selectedTree: "", generation: 1, caughtUp: true, isRemoved: () => false, allows: () => false,
+    connection: { status: "connected", negotiated: owner } };
+  const ui = createComposer(session, new Element("button"), new Element("button"));
+  ui.update();
+  await tick();
+  const stage = get("compose-stage"), settings = stage.querySelector("#turn-settings");
+  const menu = settings.querySelector(".turn-presets");
+  const button = text => settings.querySelectorAll("button").find(node => node.textContent === text);
+  assert.equal(queries.length, 1);
+  button("Apply preset").click();
+  await tick();
+  assert.equal(stage.querySelector(".model-level").textContent, choice.effort);
+  assert.equal(queries.length, 1);
+  button("New from this turn").click();
+  menu.querySelector("input").value = "Exact";
+  button("Save preset").click();
+  await tick();
+  const copy = JSON.parse(storage.get(presetKey)).items[1];
+  assert.deepEqual(copy, { ...choice, id: copy.id, name: "Exact" });
+  button("Clear this turn’s choices").click();
+  report.models = [];
+  report.state = "empty";
+  await discoverSaved({ ...config, ack: owner, current, signal: new AbortController().signal }, true);
+  button("Apply preset").click();
+  await tick();
+  assert.match(menu.querySelector(".preset-status").textContent, /Effort.*Future\.v2-A_b.*unavailable/);
+  assert.notEqual(stage.querySelector(".model-level").textContent, choice.effort);
+  assert.equal(queries.length, 2);
+  assert.ok(!calls.includes("config_apply"));
+  assert.deepEqual(started, []);
+});
+
+test("turn presets send only after explicit submission, keep Full or read-only as appropriate and freeze uncertain requests", async () => {
+  for (const role of ["explore", undefined]) {
+    const { stage, button, input, prompt, child, main, edit, choose, clear, data, ui } =
+      await presetWindow(presetStore([{ ...preset, role }]));
+    edit(input, "original input");
+    edit(prompt, "original prompt");
+    await choose();
+    assert.deepEqual(data.sends, []);
+    assert.equal(stage.querySelector("#turn-settings").querySelectorAll("button").some(b => /权限/.test(b.textContent)), false);
+    data.refusal = "run_unresolved";
+    const send = stage.querySelector(".send");
+    send.click();
+    await tick();
+    assert.deepEqual(data.sends, [{ workspace: project.project_root, input: "original input", system_prompt: "original prompt",
+      ...presetModel, provider: "b", effort: "high", subagent_model: presetChild.model, prompt_language: "zh",
+      ...(role ? { role, mode: "plan", permission_tier: "plan" } : { mode: "agent", permission_tier: "full" }) }]);
+    clear();
+    await choose();
+    send.click();
+    await tick();
+    assert.ok(send.disabled && button("清除本轮选择").disabled);
+    assert.equal(main.value, presetModel.model);
+    assert.equal(child.value, presetChild.model);
+    assert.equal(data.sends.length, 1);
+    assert.ok(ui.updateCheckpoint().blockers.some(row => /结果未知/.test(row.reason)));
+  }
+});
+
+test("turn presets retire late saves and pending defaults and reject duplicate names without changing existing data", async () => {
+  const { ui, data, presets, edit, save, main, button, status, stored, visit } = await presetWindow(presetStore());
+  edit(main, presetModel.model);
+  await tick();
+  await save("用本轮选择新建", preset.name.toUpperCase());
+  assert.match(status(), /同名/);
+  const delayed = Promise.withResolvers();
+  data.delay = delayed.promise;
+  await save("用本轮选择新建", "Late");
+  edit(presets.querySelector("input"), "Renamed");
+  delayed.resolve();
+  await tick();
+  assert.deepEqual(stored().items, [preset]);
+  button("取消").click();
+  button("设为项目默认").click();
+  const hold = Promise.withResolvers();
+  data.delay = hold.promise;
+  await visit("C:/worktree", { ...project, worktree_id: "worktree" });
+  assert.ok(ui.updateCheckpoint().blockers.some(row => /核对常用组合/.test(row.reason)));
+  button("清除项目默认").click();
+  hold.resolve();
+  await tick();
+  assert.equal(main.value, "");
+  assert.deepEqual(stored().defaults, {});
+});
+
+
+test("turn presets apply inherited choices to the original binding and preserve an explicit takeover review", async () => {
+  const inherited = { id: "inherit", name: "Keep binding" };
+  const { visit, session, checkPreset, owner, main, stage, input, child, edit, choose, data, calls } =
+    await presetWindow(presetStore([inherited]));
+  const view = { ...data.view, selection: { ...data.selection, ...presetModel, provider: "b", role: "explore" } };
+  await visit(session.workspace, project, view);
+  edit(input, "keep this");
+  edit(main, item.model);
+  edit(child, item.model);
+  await tick();
+  await choose();
+  assert.equal(main.value, "");
+  assert.equal(child.value, "");
+  assert.match(stage.querySelector(".turn-recipient").textContent, /原绑定续聊.*b\/vendor\/m/);
+  assert.ok(!calls.includes("prepare_handoff") && !calls.includes("start_turn"));
+  const target = { ...inherited, main: { driver: "native", model: item.model } };
+  const checked = await checkPreset(session, target, { edits: {}, takeover: true }, owner, false, current);
+  assert.equal(checked.next.takeover, true);
+  assert.match(await checkPreset(session, { ...target, role: "general" }, { edits: {}, takeover: true }, owner, false, current),
+    /交接须保留当前职责/);
+  stage.querySelector(".send").click();
+  await tick();
+  assert.deepEqual(data.sends, [{ workspace: project.project_root, input: "keep this", session_id: view.tree_id, prompt_language: "zh" }]);
+});
+
+test("turn presets bind unindexed project defaults to the main directory and indexed workspace stars to their own key", async () => {
+  const storage = presetStore([preset], { "path:c:\\one\\demo": preset.id });
+  const { session, main, visit, data, clear, save, choose, stored, status, stage, input, edit, button } =
+    await presetWindow(storage, { before(_, session) { session.workspaceProject = undefined; } });
+  assert.equal(main.value, presetModel.model);
+  await visit("C:/two/demo", undefined);
+  assert.equal(main.value, "");
+  await visit("C:/new-tree", { ...project, worktree_id: "tree" });
+  assert.equal(main.value, presetModel.model);
+  clear();
+  session.indexedKey = () => "workspace-A";
+  data.ref.scope = "workspace";
+  stage.querySelector(".profile-trigger").click();
+  await tick();
+  const picker = stage.querySelector(".profile-picker");
+  picker.querySelector("ul").querySelector("button").click();
+  await tick();
+  picker.querySelector(".primary").click();
+  await save("用本轮选择新建", "Local");
+  assert.deepEqual(stored().items[1].star, { ref: data.ref, origin: "workspace:workspace-A" });
+  clear();
+  await choose();
+  assert.match(stage.querySelector(".turn-recipient").textContent, /自动选模/);
+  session.indexedKey = () => "workspace-B";
+  edit(input, "workspace changed");
+  assert.match(stage.querySelector("#turn-hint").textContent, /其他项目或工作区/);
+  assert.equal(stage.querySelector(".send").disabled, true);
+  await save("用本轮选择新建", "Moved");
+  assert.match(status(), /其他项目或工作区/);
+  assert.equal(stored().items.length, 2);
+  button("取消").click();
+  clear();
+  await choose();
+  assert.match(status(), /其他项目或工作区/);
+  assert.equal(main.value, "");
+});

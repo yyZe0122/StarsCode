@@ -16,7 +16,7 @@ export function recoveryModels(host: HTMLElement, current: () => boolean,
       if (!row.model || row.enabled === false || row.capabilities.root.state !== "allowed") continue;
       const item = { ...row, model: row.model, configured: true };
       if (!await allowed(item) || !active()) continue;
-      const button = element("button", item.model + " →", "quiet");
+      const button = element("button", [item.driver, item.model, t("选用并发送", "Use and send")].join(" · "), "quiet");
       button.title = t("选用该模型并发送", "Send using this model");
       button.onclick = event => {
         if (!active() || event.detail > 1) return;

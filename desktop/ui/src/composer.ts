@@ -2,6 +2,8 @@ import { supportsVideoInput, videoMime, supportsMethod } from "./protocol-helper
 import { openRewind, rewindProblem } from "./rewind";
 import { submitOnEnter } from "./submit-key";
 import { createDraftStore, type DraftMode } from "./draft-store";
+import { isFrozen } from "./edit-queue";
+import type { UpdateBlocker } from "./update-target";
 import { createRoleChoice, type RoleDraft } from "./role-choice";
 import { agentNames, driverAgent, markModel } from "./agent-mark";
 import { t } from "./i18n";
@@ -9,20 +11,23 @@ import { canDiscover, permittedInspection } from "./discovery-cache";
 import { watchInspection } from "./foreground-inspections";
 import { effortLabel as levelName, officialEffortDriver } from "./effort";
 import { stillReported, verifyOfficialEffort } from "./official-effort";
-import { failureOf, failureSlot } from "./failure";
+import { credentialFailure, executableFailure, failureOf, failureSlot } from "./failure";
 import { cancel_run, checkRunReceipt, config_get, get_turn_handoff, observedImageInput, start_turn, type RunReceipt } from "./bridge";
 import { afterRefusal, confirmation, confirmedFailure, nextPreparation, observeReceipt, type Attempt, type PreparedTransfer } from "./handoff-recovery";
 import { importStatus } from "./handoff-import";
 import { supportsShared } from "./shared-wire";
 import { maxHandoffBytes, maxInputBytes } from "./types";
-import { createHandoff, prepareTransfer, transferTarget } from "./handoff";
+import { createHandoff, EffortUnavailable, prepareTransfer, transferTarget } from "./handoff";
 import { hasInputHistory } from "./history";
 import { createMediaPicker, imageLimits, mediaFailure, mediaListProblem, stageMedia } from "./media-input";
 import { httpProtocol } from "./model-presets";
 import { catalogModel, readCatalog, sameModel, sources, type TurnModel } from "./model-candidates";
 import { recoveryModels } from "./route-recovery";
-import { admission, createModelPicker } from "./model-picker";
+import { admission, createModelPicker, turnAction } from "./model-picker";
 import { createTaskOptions } from "./task-options";
+import { checkPresetExtras, draftOriginProblem } from "./turn-preset-check";
+import { createTurnPresetMenu } from "./turn-preset-menu";
+import type { TurnPreset } from "./turn-presets";
 import { createProfilePicker } from "./profile-picker";
 import { createProfileReader, profileProblem, profileRejected } from "./profiles";
 import { cleanedWorktreeHint, workspacePathKey, type ThreadSession } from "./session";
@@ -40,6 +45,8 @@ import "./composer.css";
 // A terminal event can precede a cancellation receipt. Keep its request ID
 // available for verification even after the running controls disappear.
 type ComposerDraft = Draft & RoleDraft & {
+  preset?: Pick<TurnPreset, "role" | "child" | "star"> & { target: Draft["edits"]["model"] | Draft["profile"] };
+  presetProblem?: string;
   submittingInput?: { value: string };
   picked?: { edit: { value: string }; configured: boolean };
   inferredDriver?: { value: string };
@@ -113,7 +120,9 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
   manual.setAttribute("aria-controls", settings.id);
   const note = element("p", "", "hint");
   const fields = element("div", "", "choices");
-  const reset = element("button", t("清除选择", "Clear selection"), "quiet");
+  const reset = element("button", t("清除本轮选择", "Clear this turn’s choices"), "quiet");
+  reset.title = t("清除主模型、强度、临时子模型、恒星和职责选择，保留正文、附件和临时提示词。",
+    "Clear model, effort, subagent model, star and role choices. Keep the message, attachments and temporary prompt.");
   const labels = { driver: t("后端", "Driver"), model: t("完整模型引用", "Full model reference"), provider: t("实例 ID 校验", "Verify instance ID"), role: t("根任务职责", "Root task role") };
   const input = element("textarea");
   input.id = "draft";
@@ -183,7 +192,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
   }, message => {
     if (draft.unresolvedAt === undefined) draft.error = message;
     update();
-  }, () => !!draft.recovery?.takeover);
+  }, () => !!draft.recovery?.takeover && draft.recovery.current());
   picker.trigger.onclick = () => {
     showSettings(false);
     if (main?.message) refreshMain(true);
@@ -198,13 +207,49 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     roles.open();
   };
   const taskOptions = createTaskOptions(session, () => draft, edited, roles, settings, manual);
-  settings.append(taskOptions.fields);
+  const presets = createTurnPresetMenu(session, {
+    owner: () => draft,
+    version: () => catalog + viewGeneration,
+    profiled: () => profiledTrees.has(session.selectedTree),
+    takingOver: () => !!draft.takeover || !!draft.recovery?.takeover && draft.recovery.current(),
+    available: () => inAgentPanel() && !panel.hidden && !isFrozen() && !settingsPanel.open && !steering.editing
+      && !picker.menu.matches(":popover-open") && !document.querySelector("dialog:modal")
+      && !session.workflowTree && !session.deleteBlocked && !session.loading && (!session.selectedTree || session.caughtUp)
+      && !draft.readOnlyReason && !draft.sending && draft.unresolvedAt === undefined && !attachments.checking
+      && !draft.roleRegistration?.pending && !handoff.reviewing && !session.worktreeCleaned && !session.root?.archived_at,
+    apply(preset, { next, item }) {
+      clearTurnChoices();
+      Object.assign(draft.edits, next.edits);
+      if (next.takeover) draft.takeover = true;
+      if (next.profile) draft.profile = next.profile;
+      if (next.subagent_model) draft.subagent_model = next.subagent_model;
+      if (item) {
+        draft.picked = { edit: draft.edits.model!, configured: item.configured !== false };
+        draft.inferredDriver = draft.edits.driver!;
+        if (next.effort) {
+          draft.effort = next.effort;
+          rememberOptions(item.driver, item.model, item.efforts);
+        }
+      }
+      draft.preset = { target: next.edits.model ?? next.profile, ...(preset.role && { role: preset.role }),
+        ...(next.profile && preset.star?.origin && { star: { ref: next.profile.ref, origin: preset.star.origin } }),
+        ...(preset.child && { child: preset.child }) };
+      edited();
+    },
+    failed(message) {
+      draft.presetProblem = message;
+      update();
+    },
+  });
+  settings.append(presets.root, taskOptions.fields);
   const profileModel = element("button", "", "quiet profile-model");
   profileModel.popoverTargetElement = settings;
+  picker.trigger.dataset.visualHint = "";
   models.append(picker.trigger, profileModel, manual);
   roleActions.append(restore, reset);
 
   const editor = element("div", "", "editor");
+  const recipient = element("span", "", "turn-recipient");
   const cleaned = element("p", cleanedWorktreeHint, "cleaned-worktree");
   cleaned.setAttribute("role", "status");
   const drop = element("div", t("松开以添加附件", "Drop to add files"), "image-drop");
@@ -271,6 +316,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
   let retry: { request: HandoffRequest; initial: PreparedTransfer | undefined; valid: () => boolean } | undefined;
   let delivery: {
     root: RootView; ack: Negotiated; instance: string; generation: number; hash: string | undefined; notice: string;
+    target?: { driver: string; model: string };
     finalCodex?: boolean; historyFailed?: boolean;
     state: "checking" | "unknown" | "unsent" | "recorded"; restore?: () => void; failure?: Failure;
   } | undefined;
@@ -392,7 +438,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
   messages.append(feedback, sendFailure.host, cancelFailure.host, mediaStatus, hint, last);
   notices.append(sendStatus, expand, activity, messages);
   actions.append(attachments.pick, models, steering.toggle, sendGroup, picker.menu);
-  editor.append(steering.strip, attachments.row, input, actions, drop);
+  editor.append(steering.strip, attachments.row, input, recipient, actions, drop);
   const card = element("div", "", "cancel-run");
   card.hidden = true;
   card.setAttribute("role", "group");
@@ -593,6 +639,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
 
   function refreshModels() {
     ++catalog;
+    taskOptions.clearChild();
     if (draft) delete draft.recovery;
     imageConfig = undefined;
     if (delivery) delete delivery.restore;
@@ -604,7 +651,10 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     update();
   }
 
+  let editGeneration = 0;
   function edited() {
+    editGeneration++;
+    if (draft.profile || draft.subagent_model || choices.some(key => draft.edits[key])) delete draft.presetProblem;
     retry = undefined;
     delete draft.recovery;
     delete draft.skip_history_media;
@@ -622,6 +672,8 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     if (session.root?.archived_at) return t("此会话已归档，请先恢复后再发送或编辑。",
       "Restore this conversation from the archive before sending or editing.");
     if (draft.readOnlyReason) return draft.readOnlyReason.message;
+    const presetProblem = draft.presetProblem || draftOriginProblem(session, draft);
+    if (presetProblem) return presetProblem;
     if (session.root?.handoff_state === "unconfirmed" && delivery?.state !== "unsent") return delivery?.state === "checking"
       ? t("正在核实原交接回执…", "Checking the original handoff receipt…") : modelHint("handoff_delivery_unconfirmed");
     if (draft.preparingHandoff) return t("正在准备交接文字…", "Preparing conversation text for handoff…");
@@ -781,24 +833,32 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     attachments.render(guiding ? [] : draft.attachment ?? [], mediaAck, mediaLocked(), canVideo ? "both" : "image", limits);
     if (attachments.pick.disabled) leaveEditor();
     input.readOnly = deleting || workflowTree;
-    manual.disabled = deleting || workflowTree;
+    const waiting = draft.unresolvedAt !== undefined;
+    const awaiting = root?.handoff_state === "pending" || root?.handoff_state === "unconfirmed" && delivery?.state !== "unsent";
+    const uncertain = waiting || root?.handoff_state === "unconfirmed" && awaiting;
+    const locked = deleting || workflowTree || waiting || awaiting;
+    manual.disabled = locked;
     picker.trigger.disabled = manual.disabled;
-    taskOptions.update(deleting || workflowTree || !!draft.sending || draft.unresolvedAt !== undefined);
-    if ((deleting || workflowTree || guiding) && picker.menu.matches(":popover-open")) picker.menu.hidePopover();
+    taskOptions.update(locked || !!draft.sending);
+    presets.update(locked || !!draft.sending || guiding);
+    if ((locked || guiding) && picker.menu.matches(":popover-open")) picker.menu.hidePopover();
     for (const name of ["driver", "model", "provider"] as const) {
-      controls[name].disabled = deleting || workflowTree || !capable;
+      controls[name].disabled = locked || !capable;
     }
-    updateRole(deleting || stagedRole || workflowTree || guiding || !!draft.sending || draft.unresolvedAt !== undefined);
-    reset.disabled = deleting || workflowTree || (!selected.length && !draft.effort);
+    updateRole(locked || stagedRole || guiding || !!draft.sending);
+    reset.disabled = locked || !!draft.sending || !(selected.length || draft.effort || draft.profile || draft.subagent_model
+      || draft.preset || draft.presetProblem || presets.checking);
     const staged = controls.model.value || controls.driver.value || controls.provider.value;
     restore.hidden = !staged || workflowTree;
-    restore.disabled = deleting;
+    restore.disabled = locked;
     const binding = draft.profile?.automatic ? undefined : draft.profile ?? main?.binding;
     if (main?.binding && !selectedTree) draft.inherited = main.binding;
     const source = root?.selection;
     const driver = controls.driver.value || source?.driver || (controls.model.value ? "native" : binding?.driver);
     const reference = controls.model.value || (selectedTree ? source?.model : binding?.model);
-    if (deleting) stopDiscovery();
+    // A preset may use evidence already in the picker. Applying it should
+    // never start discovery against another account or local program.
+    if (locked || draft.preset?.target && draft.preset.target === (draft.edits.model ?? draft.profile)) stopDiscovery();
     else inspectModel(driver, reference);
     const staleEffort = updateEffort(driver, reference ?? "", workflowTree);
     const recheckEffort = staleEffort && connection.status === "connected" && draft.effort?.source?.ack === connection.negotiated
@@ -811,13 +871,14 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     const display = controls.model.value || (draft.profile?.automatic ? t("自动选择", "Automatic") : draft.profile?.model || model);
     const name = display.slice(display.indexOf("/") + 1) || display;
     const effortLabel = draft.effort ? staleEffort ? draft.effort.value + t(" · 待核实", " · Unverified") : levelName(draft.effort.driver, draft.effort.value)
+      : draft.profile?.effort && !draft.profile.automatic && !controls.model.value ? levelName(draft.profile.driver, draft.profile.effort)
       : root?.effort_locked && root.effort && source?.driver === driver && source?.model === reference ? levelName(root.selection.driver, root.effort) : t("继承", "Inherit");
     show(label, name);
     show(picker.level, effortLabel);
     const agent = !staged && source ? session.currentAgent
       : driver && (controls.driver.value || source || !selectedTree && !controls.model.value) ? driverAgent(driver) : undefined;
     markModel(trigger, agent);
-    profileModel.disabled = deleting || workflowTree;
+    profileModel.disabled = locked;
     if (draft.profile) {
       show(profileModel, draft.profile.ref.profile_id);
       profileModel.title = draft.profile.label;
@@ -830,11 +891,10 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     show(active, source ? [activeTurn ? t("当前生效", "Currently active") : t("上次核实", "Last verified"),
       source.driver, source.model, root?.effort && t("强度 ", "Effort ") + levelName(source.driver, root.effort), t("职责 ", "Role ") + source.role,
       source.permission_rules.restricted && permissionSummary(source.permission_rules)].filter(Boolean).join(" · ") : "");
-    show(planned, draft.profile?.automatic ? [draft.profile.label, automaticStarHint, draft.profile.ref.revision].join("\n") : draft.profile ? t(`恒星预检 · ${draft.profile.driver} · ${draft.profile.label}\n版本 ${draft.profile.ref.revision}`,
+    const automatic = draft.profile?.automatic && !draft.edits.model;
+    show(planned, automatic ? [draft.profile!.label, automaticStarHint, draft.profile!.ref.revision].join("\n") : draft.profile && !draft.edits.model ? t(`恒星预检 · ${draft.profile.driver} · ${draft.profile.label}\n版本 ${draft.profile.ref.revision}`,
       `Star preflight · ${draft.profile.driver} · ${draft.profile.label}\nRevision ${draft.profile.ref.revision}`)
       : [prefix, agent ? agentNames[agent] : driver, model, origin, draft.effort && t("强度 ", "Effort ") + effortLabel, role && t("职责 ", "Role ") + role].filter(Boolean).join(" · "));
-    trigger.title = model;
-    trigger.setAttribute("aria-label", [t("选择下一轮模型", "Choose the next model"), model, effortLabel].join(" · "));
     trigger.classList.toggle("staged", !!staged || !!draft.effort);
     show(note, capable ? t("模型留空沿用当前绑定。输入 provider/model 后会按实例查找后端。explore 始终只读。",
       "Leave the model blank to inherit the binding. Enter provider/model to look up its driver. The explore role is read-only.")
@@ -849,16 +909,15 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
       show(sent, result.input);
     } else show(sent, "");
     show(limit, guiding ? "" : textProblem(input.value));
-    const usable = draft.recovery?.current() && !draft.sending && !guiding && !deleting && !workflowTree;
+    const usable = draft.recovery?.current() && !draft.sending && !guiding && !locked;
     recovery.hidden = !usable;
     if (usable && recovery.firstChild !== draft.recovery!.node) recovery.replaceChildren(draft.recovery!.node);
     const rewind = localRewind();
     const unavailable = rewind && rewindProblem(session);
     const next = unavailable || nextRequest();
     const transfer = typeof next !== "string" && "prepare" in next ? next : undefined;
-    const direct = transfer && !draft.takeover && !transfer.expected && !retry && automaticHandoff() ? transfer : undefined;
+    const direct = transfer && !draft.takeover && !transfer.expected && !retry && !handoff.reviewing && automaticHandoff() ? transfer : undefined;
     const review = transfer && !direct;
-    const waiting = draft.unresolvedAt !== undefined;
     if (root && draft.cancel && (root.run_id !== draft.cancel.run || root.state !== "running")) {
       delete draft.cancel;
     }
@@ -877,7 +936,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
       : video ? t("可只发视频或附问题。需 Native Gemini 开启 videoInput，恒星须允许视频。最多 8 MiB、60 秒，追问时会回放原视频。",
         "Send a video alone or with a question. Requires Native Gemini with videoInput and a star that allows video if selected. Up to 8 MiB and 60 seconds. Follow-ups replay the video.")
       : draft.attachment ? t(`已选 ${draft.attachment.length} 张。发送时按顺序上传。`, `${draft.attachment.length} selected. Uploaded in order on send. `) + limits.hint : limits.blocked;
-    const routing = draft.profile?.automatic && !draft.edits.model && !draft.sending && !waiting && !workflowTree;
+    const routing = automatic && !draft.sending && !waiting && !workflowTree;
     show(hint, guiding ? "" : routing ? [sendHint, automaticStarHint].filter(Boolean).join(" ") : sendHint);
     const status = root?.handoff_state === "unconfirmed" || root?.handoff_state === "pending" ? handoff.details.textContent : "";
     const error = typeof draft.error === "string" ? { message: draft.error, failure: undefined } : draft.error;
@@ -897,8 +956,6 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     const blocked = typeof next === "string" && !guiding && !drafting;
     const headline = warning || feedback.textContent || (blocked && hint.textContent) || media || hint.textContent || "";
     show(summary, headline);
-    const uncertain = waiting || delivery?.state === "unknown"
-      || root?.handoff_state === "unconfirmed" && delivery?.state !== "unsent";
     show(sendStatus, uncertain ? t("投递待核实", "Check delivery")
       : draft.sending ? t("发送中", "Sending") : !selectedTree && !last.hidden ? t("查看新会话回执", "View new chat receipt") : "");
     sendStatus.classList.toggle("warning", uncertain);
@@ -918,9 +975,26 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     input.placeholder = guiding ? t("补充方向或要求", "Add instructions")
       : root?.state === "running" ? t("下一轮草稿", "Next turn draft")
       : draft.attachment ? t("添加说明（可选）", "Add a message (optional)") : t("描述任务", "Describe a task");
-    const special = rewind ? t("回滚", "Rewind") : guiding ? steering.queue ? t("排到下一轮", "Queue for next turn") : t("立即引导", "Guide now")
-      : review ? t("准备交接", "Prepare handoff") : direct ? t("交接文字并发送", "Hand off text and send") : "";
-    const action = special || (selectedTree ? t("发送下一轮", "Send next turn") : t("新建并发送", "Create and send"));
+    const action = rewind ? t("回滚", "Rewind") : guiding ? steering.queue ? t("排到下一轮", "Queue for next turn") : t("立即引导", "Guide now")
+      : uncertain ? t("投递待核实", "Check delivery") : awaiting ? t("等待签收", "Awaiting delivery") : draft.sending ? t("发送中", "Sending")
+      : typeof next === "string" ? prefix : turnAction(source, reference, !!transfer, !!direct);
+    const changed = source && (awaiting || source.model !== reference || source.driver !== driver || !!draft.effort);
+    const currentBinding = changed && [t("当前", "Current"), source.driver, source.model,
+      root?.effort ? levelName(source.driver, root.effort) : t("继承", "Inherit")].join(" · ");
+    const attempt = draft.attempt && draft.attempt.run === root?.run_id ? draft.attempt.request.prepare : undefined;
+    const pending = attempt ?? delivery?.target;
+    const proposed = awaiting ? pending && [pending.driver, pending.model, attempt?.effort && levelName(pending.driver, attempt.effort)].filter(Boolean).join(" · ")
+      : automatic ? t("自动选模，目标与强度待定", "Automatic model and effort pending")
+      : [driver, model, effortLabel].filter(Boolean).join(" · ");
+    trigger.title = [currentBinding, [action, proposed].filter(Boolean).join(" · ")].filter(Boolean).join("\n");
+    trigger.setAttribute("aria-label", [t("选择下一轮模型", "Choose the next model"), trigger.title].join(" · "));
+    show(recipient, guiding || workflowTree || rewind || session.worktreeCleaned ? "" : trigger.title);
+    // One address for an unchanged binding. Keep both lines outside the
+    // picker when comparing targets or waiting for a delivery receipt.
+    const inline = !!source && !changed && !locked && !transfer && !automatic && !recipient.hidden;
+    if (inline && recipient.parentElement !== trigger) trigger.append(recipient);
+    if (!inline && recipient.parentElement !== editor) actions.before(recipient);
+    label.hidden = picker.level.hidden = inline;
     send.title = `${action} (Enter)`;
     send.setAttribute("aria-label", send.title);
     if (guiding) send.setAttribute("aria-describedby", "steer-hint");
@@ -990,12 +1064,22 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
       edited();
     };
   }
-  reset.onclick = () => {
-    if (reset.disabled) return;
+  function clearTurnChoices() {
+    bindingCheck = undefined;
+    delete draft.preset;
+    delete draft.presetProblem;
+    delete draft.inferredDriver;
     delete draft.effort;
     delete draft.picked;
     delete draft.takeover;
+    delete draft.profile;
+    delete draft.subagent_model;
     for (const name of choices) delete draft.edits[name];
+  }
+  reset.onclick = () => {
+    if (reset.disabled || isFrozen()) return;
+    presets.cancel();
+    clearTurnChoices();
     edited();
     settings.focus();
   };
@@ -1095,8 +1179,8 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
       if (!current()) return false;
       if (owner.effort && (!checked || !sameModel(owner.effort, checked)
           || !officialEffortDriver(checked.driver) && !checked.efforts?.includes(owner.effort.value))) {
-        owner.error = t("强度选项已变化，草稿已保留。请重新选择。", "Effort options changed. Your draft is safe. Choose an effort again.");
         refreshModels();
+        recover(owner, new EffortUnavailable(t("强度选项已变化，草稿已保留。请重新选择。", "Effort options changed. Your draft is safe. Choose an effort again.")));
         return false;
       }
       if (pickedTarget(owner) || owner.effort) {
@@ -1105,22 +1189,22 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
           || checked.driver !== (edits.driver?.value ?? owner.effort?.driver)
           || connection.status !== "connected" || admission(checked.item, root?.selection, owner, connection.negotiated,
             profiledTrees.has(session.selectedTree), owner.takeover).state === "blocked") {
-          owner.error = t("模型目标或准入条件已变化，草稿已保留。请重新选择。",
-            "Model or eligibility changed. Your draft is safe. Choose again.");
+          recover(owner, { code: "model_unavailable" }, t("模型目标或准入条件已变化，草稿已保留。请重新选择。",
+            "Model or eligibility changed. Your draft is safe. Choose again."));
           return false;
         }
       }
       if (session.selectedTree) return true;
       if (!ref) {
         if (checked && inherited && sameModel(checked, inherited)) return true;
-        owner.error = t("主模型已变化或所属实例已停用，草稿已保留。请核对新主模型后再发送。",
-          "The main model changed or its instance is disabled. Your draft is safe. Check the model before sending.");
+        recover(owner, { code: "model_unavailable" }, t("主模型已变化或所属实例已停用，草稿已保留。请核对新主模型后再发送。",
+          "The main model changed or its instance is disabled. Your draft is safe. Check the model before sending."));
         refreshMain(true);
       } else {
         if (!checked && !pickedTarget(owner) && !owner.effort) return true;
         if (checked && checked.driver === (edits.driver?.value ?? owner.effort?.driver ?? "native")) return true;
-        owner.error = checked ? t("模型与后端不符，请重新选择。", "Model and driver do not match. Choose again.") : t("新会话目录中没有此模型键。请先在设置中保存或重新选择。",
-          "This model key is missing from the new conversation catalog. Save it in Settings or choose another model.");
+        recover(owner, { code: "model_unavailable" }, checked ? t("模型与后端不符，请重新选择。", "Model and driver do not match. Choose again.") : t("新会话目录中没有此模型键。请先在设置中保存或重新选择。",
+          "This model key is missing from the new conversation catalog. Save it in Settings or choose another model."));
       }
     } catch (error) {
       if (!current()) return false;
@@ -1196,7 +1280,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
       && delivery.root.tree_id === root.tree_id && delivery.root.run_id === root.run_id
       && delivery.root.handoff_state === root.handoff_state && (!finalCodex || delivery.finalCodex) && event?.type !== "handoff.compacted"
       && (unconfirmed ? delivery.root === root : delivery.state === "recorded" || delivery.root.state === root.state)) {
-      recheck.hidden = delivery.state !== "unknown" && !delivery.restore;
+      recheck.hidden = delivery.state !== "unknown" && !(unconfirmed && delivery.state === "recorded") && !delivery.restore;
       recheck.disabled = !!delivery.restore && !emptyForRestore(draft);
       recheck.textContent = delivery.restore ? t("恢复原问题和选排", "Restore question and choices") : t("核实投递", "Check delivery");
       return;
@@ -1216,6 +1300,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
       if (!current()) return;
       if (!receipt || !observeReceipt(session.root!, receipt, hash, saved)) throw { code: "invalid_result" };
       state.hash = receipt.confirmation_sha256;
+      state.target = receipt.target;
       state.historyFailed = receipt.reason === "handoff_history_unverified";
       state.notice = state.historyFailed ? modelHint("handoff_history_unverified") : importStatus(receipt);
       if (!unconfirmed) {
@@ -1262,25 +1347,31 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
   }
   recheck.onclick = () => {
     if (delivery?.restore) return delivery.restore();
-    if (delivery?.state !== "unknown") return;
+    if (delivery?.state !== "unknown" && !(delivery?.state === "recorded" && session.root?.handoff_state === "unconfirmed")) return;
     checkDelivery(undefined, true);
     update();
   };
 
-  function recover(owner: ComposerDraft, error: unknown) {
-    const { connection, generation, selectedTree, root } = session;
+  function recover(owner: ComposerDraft, error: unknown, explanation?: string) {
+    const { connection, generation, selectedTree, root, workspace } = session;
     const { revision, profile } = owner;
     if (owner !== draft || owner.unresolvedAt !== undefined || connection.status !== "connected"
-      || root?.handoff_state === "unconfirmed") return false;
-    const { code } = error as BridgeError;
-    const version = catalog;
+      || root?.handoff_state === "unconfirmed" && delivery?.state !== "unsent") return false;
+    const code = (error as BridgeError)?.code;
+    const ack = connection.negotiated;
+    const version = catalog, view = viewGeneration;
+    const source = root?.selection;
     const node = element("section", "", "recovery-actions");
     const current = () => draft === owner && owner.recovery?.node === node && owner.revision === revision
       && session.generation === generation && session.connection === connection && catalog === version
+      && session.workspace === workspace && session.root?.selection === source && profile === owner.profile && viewGeneration === view
+      && !steering.editing && (!selectedTree || session.caughtUp) && !session.loading
       && session.selectedTree === selectedTree && session.root?.run_id === root?.run_id
       && !session.deleteBlocked && !session.workflowTree && !session.worktreeCleaned
-      && !session.root?.archived_at && owner.unresolvedAt === undefined && session.root?.handoff_state !== "unconfirmed";
-    const reason = modelHint(code);
+      && !session.root?.archived_at && owner.unresolvedAt === undefined
+      && (session.root?.handoff_state !== "unconfirmed" || delivery?.state === "unsent");
+    const levelFailure = error instanceof EffortUnavailable;
+    const reason = explanation ?? (levelFailure ? error.message : modelHint(code));
     if (selectedTree && (code === "session_binding_missing" || code === "session_connection_changed" || code === "resume_unsupported")) {
       const choose = element("button", t("选择新模型接手历史", "Choose a model to take over history"), "quiet");
       choose.disabled = !root?.selection.backend_ref || !!owner.attachment;
@@ -1294,7 +1385,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
       };
       node.append(element("span", reason), choose);
     } else if (selectedTree && code === "modality_unsupported" && !owner.skip_history_media) {
-      const skip = element("button", t("忽略旧附件，仅按文字继续", "Ignore previous attachments and continue with text"), "quiet");
+      const skip = element("button", t("忽略旧附件并发送", "Skip previous attachments and send"), "quiet");
       skip.onclick = event => {
         if (event.detail > 1 || !current() || owner.sending) return;
         edited();
@@ -1321,9 +1412,68 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
         edited();
         sendDraft(false);
       });
-    } else return false;
+    } else {
+      const failure = failureOf(error);
+      const credentials = code === "credential_unavailable" || code === "auth_required" || !!failure && credentialFailure(failure);
+      if (!levelFailure && !credentials && !(failure && executableFailure(failure))
+        && !["model_unavailable", "invalid_selection", "config_error", "permission_escalation", "official_permission_unavailable",
+          "runtime_directory_error", "profile_candidates_exhausted", "unknown_provider", "unknown_model"].includes(code)) return false;
+      if (profile && profileRejected(code)) profile.invalid = true;
+      const { edits, effort } = owner;
+      // Automatic preflight may show an example. It never identifies the failed provider.
+      const binding = source ?? (profile?.automatic ? undefined : profile ?? main?.binding);
+      const model = edits.model?.value ?? binding?.model;
+      const driver = edits.driver?.value ?? source?.driver ?? (edits.model ? "native" : binding?.driver);
+      const provider_id = model?.includes("/") && model.split("/", 1)[0];
+      const note = element("span", reason || (credentials ? t("请核对登录状态与凭据。", "Check sign-in and credentials.")
+        : t("请核对目标模型和连接设置。", "Check the model and connection settings.")));
+      node.append(note);
+      const ready = () => current() && !owner.sending;
+      const locate = picker.links.locate;
+      if (provider_id && driver && locate && supportsMethod(ack, "config_apply")) {
+        const label = credentials ? t("定位凭据", "Locate credentials") : t("定位提供方", "Locate provider");
+        const go = element("button", label + " · " + provider_id, "quiet");
+        const valid = () => ready() && supportsMethod(ack, "config_apply");
+        go.onclick = event => {
+          if (event.detail <= 1 && valid()) locate({ current: valid, driver, provider_id, credentials, ...(failure && { failure }) });
+        };
+        node.append(go);
+      }
+      if (levelFailure && driver && model && (!effort || effort.model === model && effort.driver === driver)) {
+        const official = officialEffortDriver(driver);
+        const allowed = () => ack.capabilities.includes("core") && (official ? supportsMethod(ack, "config_get") : supportsMethod(ack, "config_catalog"))
+          && (!effort?.source || effort.source.ack === ack && canDiscover(ack));
+        if (allowed()) {
+          const verify = element("button", t("重新核实强度", "Recheck effort"), "quiet");
+          verify.onclick = async event => {
+            const valid = () => ready() && allowed() && owner.effort === effort;
+            if (!event.isTrusted || event.detail > 1 || verify.disabled || !valid()) return;
+            verify.disabled = true;
+            const frozen = !edits.model && (profile || root?.effort_locked);
+            const level = effort?.value ?? (frozen ? profile?.effort ?? root?.effort : undefined);
+            const item = !official && await catalogModel("running", valid, model).catch(() => undefined);
+            const verified = official ? await verifyOfficialEffort({ ack, current: valid },
+              { driver, model, effort: level, source: effort?.source, profile: !!frozen })
+              : item && item.driver === driver && level && item.efforts?.includes(level);
+            if (!valid()) return;
+            verify.disabled = false;
+            if (verified && item) rememberOptions(driver, model, item.efforts);
+            note.textContent = verified ? t("强度已核实。草稿未发送。", "Effort verified. Your draft was not sent.")
+              : t("仍无法核实，请核对目标或重选强度。", "Still unverified. Check the target or reselect effort.");
+            if (verified) delete owner.error;
+            update();
+          };
+          node.append(verify);
+        }
+      }
+      if (ack.capabilities.includes("core")) {
+        const choose = element("button", t("重新选择模型", "Choose another model"), "quiet");
+        choose.onclick = event => { if (event.detail <= 1 && ready() && ack.capabilities.includes("core")) chooseModel(); };
+        node.append(choose);
+      }
+    }
     owner.recovery = { node, current };
-    owner.error = issue(writeError(error).message, error);
+    owner.error = issue(explanation ?? (levelFailure ? error.message : writeError(error).message), error);
     return true;
   }
 
@@ -1354,7 +1504,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
       && !session.worktreeCleaned && !session.deleteBlocked && !session.loading && (!selectedTree || (session.caughtUp
         && root?.tree_id === selectedTree && root.state !== "running" && !root.archived_at && !session.isRemoved(selectedTree)))
       && draft === owner && owner.revision === revision && owner.attachment === attachment && owner.effort === submittedEffort
-      && owner.profile === profile && (!profile || currentProfile(session, profile))
+      && owner.profile === profile && (!profile || currentProfile(session, profile) && !draftOriginProblem(session, owner))
       && (!inherited || main?.binding === inherited)
       && owner.edits.input === submitted.input && choices.every(key => owner.edits[key] === submitted[key]);
     if (document.activeElement === send) input.focus();
@@ -1364,6 +1514,18 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     delete owner.error;
     update();
     try {
+      const preset = owner.preset;
+      if (preset) {
+        const problem = await checkPresetExtras(ack, {
+          ...(preset.role && preset.role === submitted.role?.value && { role: preset.role }),
+          ...(preset.child && preset.child.model === params.subagent_model && { child: preset.child }),
+        }, current);
+        if (!current()) return;
+        if (problem) {
+          owner.error = problem;
+          return;
+        }
+      }
       if (transfer && !params.handoff) {
         if (!root || !current() || !automaticHandoff()) return;
         try {
@@ -1431,8 +1593,8 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
         const valid = await verifyOfficialEffort({ ack, current }, { driver, model, effort: level, source: submittedEffort?.source, profile: !!frozen });
         if (!current()) return;
         if (!valid) {
-          owner.error = t("未能核实目标模型的推理强度，本轮未发送。草稿已保留，请核对模型或重新选择强度。",
-            "Could not verify the target model’s effort. Nothing was sent. Check the model or reselect the effort in your draft.");
+          recover(owner, new EffortUnavailable(t("未能核实目标模型的推理强度，本轮未发送。草稿已保留，请核对模型或重新选择强度。",
+            "Could not verify the target model’s effort. Nothing was sent. Check the model or reselect the effort in your draft.")));
           return;
         }
         owner.checkingModel = false;
@@ -1469,6 +1631,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
       }
       if (owner.effort === submittedEffort) delete owner.effort;
       if (owner.picked?.edit === submitted.model) delete owner.picked;
+      if (!owner.subagent_model) delete owner.preset;
       if (owner.edits.model === undefined) delete owner.takeover;
       if (profile && owner.profile === profile) delete owner.profile;
       if (attachment && owner.attachment === attachment) delete owner.attachment;
@@ -1533,7 +1696,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
           return;
         }
       }
-      if (current() && refusal && recover(owner, error)) return;
+      if (!uncertain && current() && refusal && recover(owner, error)) return;
       if (ticketed) {
         const failure = error as BridgeError;
         const { code, request_id } = failure;
@@ -1728,6 +1891,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     update();
   };
   function leaveView() {
+    presets.cancel();
     stopDiscovery();
     showSettings(false);
     viewGeneration++;
@@ -1735,6 +1899,21 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     if (messages.matches(":popover-open")) messages.hidePopover();
     leaveEditor();
     attachments.cancel();
+  }
+  function insertQuote(quote: string): string {
+    const { connection, selectedTree, workspace } = session;
+    if (!workspace || panel.hidden || !inAgentPanel() || settingsPanel.open || isFrozen()
+      || connection.status !== "connected" || connection !== draftConnection || session.loading
+      || selectedTree && !session.caughtUp || drafts[draftMode].get(selectedTree)?.get(workspacePathKey(workspace)) !== draft
+      || input.disabled || input.readOnly || composing() || mediaLocked() || localRewind()) {
+      return t("请先回到可编辑的 Agent 正文草稿，再引用改动。", "Return to an editable Agent message draft to quote this change.");
+    }
+    const text = input.value && !input.value.endsWith("\n") ? input.value + "\n" + quote : input.value + quote;
+    const problem = textProblem(text);
+    if (problem) return problem;
+    input.value = text;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    return "";
   }
   function canChooseModel() {
     return !picker.trigger.disabled && !picker.trigger.hidden && !models.hidden && !actions.hidden && !session.workflowTree;
@@ -1763,22 +1942,26 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
       if (blank.sent?.tree_id === tree) delete blank.sent;
     }
   }
-  function updateCheckpoint() {
-    const blockers: { location: string; reason: string }[] = [];
+  function updateDrafts() {
+    const blockers: UpdateBlocker[] = [];
     const bodies: { workspace: string; tree: string; text: string }[] = [];
     const where = (workspace: string, tree: string) => workspace + " · " + (tree || t("新对话", "New conversation"));
     for (const mode of Object.keys(drafts) as DraftMode[]) {
       for (const [tree, group] of drafts[mode]) for (const [workspace, owner] of group) {
         const location = where(workspace, tree);
-        const block = (reason: string) => blockers.push({ location, reason });
+        const block = (reason: string) => blockers.push({ location, reason,
+          target: mode !== "persistent" ? { kind: "conversation", workspace, tree, mode }
+            : session.isArchived(tree) ? { kind: "archive", workspace } : { kind: "conversation", workspace, tree } });
         const guidance = steering.updateBlocker(owner);
         if (guidance) block(guidance);
+        if (owner === draft && presets.checking) block(t("正在核对常用组合，请稍候。", "Checking the saved preset. Please wait."));
         if (owner.attachment || owner === draft && attachments.checking) {
           block(t("附件仅在本窗口保留。请完成发送或移除附件。", "Attachments are kept in this window only. Finish sending or remove them."));
         }
         if (owner.roleRegistration?.value || owner.roleRegistration?.pending || owner.profile || owner.system_prompt || owner.subagent_model || owner.effort
           || choices.some(name => owner.edits[name])) {
-          block(t("本轮的模型、角色或临时选项尚未使用。请核对后使用或清除。", "Review and use or clear the model, role or temporary options for this turn."));
+          block(t("本轮的模型、角色或临时选项尚未使用。请在高级任务选项中核对，按需清除本轮选择或临时提示词。",
+            "Review the model, role or temporary options in Advanced task options. Clear this turn’s choices or the temporary prompt if needed."));
         }
         if (owner.handoffPending || owner === draft && retry?.valid()) {
           block(t("请核实交接回执并处理保留的问题，勿重复投递。", "Review the handoff receipt and any retained question. Do not resend."));
@@ -1799,15 +1982,25 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
       }
     }
     if (composing()) blockers.push({ location: where(session.workspace, session.selectedTree),
+      target: { kind: "conversation", workspace: session.workspace, tree: session.selectedTree },
       reason: t("请先完成输入法组字。", "Finish composing text first.") });
+    return { blockers, bodies, where };
+  }
+  function updateIdle() {
+    const { blockers, bodies } = updateDrafts();
+    return !blockers.length && !bodies.length;
+  }
+  function updateCheckpoint() {
+    const { blockers, bodies, where } = updateDrafts();
     const missing = draftStore.checkpoint(bodies);
     const storage = t("无法核实本机正文草稿。请检查本机存储、保留副本或缩短正文（每份 64 KiB，最多 64 份）。",
       "Could not verify the local draft. Check storage, keep a copy or shorten the text (64 KiB each, up to 64 drafts).");
     if (!missing && !bodies.length) blockers.push({ location: t("对话草稿", "Conversation drafts"), reason: storage });
-    for (const { workspace, tree } of missing ?? bodies) blockers.push({ location: where(workspace, tree), reason: storage });
-    return { generation: draftStore.generation, blockers };
+    for (const { workspace, tree } of missing ?? bodies) blockers.push({ location: where(workspace, tree), reason: storage,
+      target: { kind: "conversation", workspace, tree } });
+    return { generation: draftStore.generation + editGeneration, blockers };
   }
-  return { update, updateCheckpoint, leaveView, canChooseModel, chooseModel, canHandoff, sharedContext: handoff.materials,
+  return { update, updateIdle, updateCheckpoint, leaveView, insertQuote, canChooseModel, chooseModel, canHandoff, sharedContext: handoff.materials,
     followOutput: () => handoff.update(false, profiledTrees.has(session.selectedTree)), watchProfile,
     modelLinks: picker.links, refreshModels, pinHistory: steering.pinHistory, archiveTree, forgetTree };
 }

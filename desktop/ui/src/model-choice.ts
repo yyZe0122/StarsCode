@@ -5,7 +5,7 @@ import { t } from "./i18n";
 import { effortLabel } from "./effort";
 import { createModelDirectory, readCatalog, rememberModel, type Candidate, type ModelItem } from "./model-candidates";
 import { element } from "./turn";
-import type { CatalogView, Negotiated } from "./types";
+import type { CatalogItem, CatalogView, Negotiated } from "./types";
 
 export interface ModelSelection {
   driver: string;
@@ -21,6 +21,7 @@ export interface ModelChoiceOptions {
   current(): boolean;
   onPick(selection: ModelSelection, item: ModelItem): void;
   allowDriver?(driver: string): boolean;
+  filter?(item: CatalogItem): boolean;
   allow?(item: ModelItem): boolean;
   effortMode: "inherit" | "turn" | "profile" | "preference";
   continuation?: boolean;
@@ -160,6 +161,7 @@ export function modelChoiceDirectory(options: ModelChoiceOptions,
     ack, view, current, close, continuation: !!options.continuation, readOnly: !!options.readOnly, discover: options.discover ?? true,
     ...(value.model && { selectedModel: value.model, selected: item => matches(value, item) }),
     ...(options.allowDriver && { allowDriver: options.allowDriver }),
+    ...(options.filter && { include: options.filter }),
     inspect: effortMode === "profile" || effortMode === "preference",
     allowManual(item) {
       const effort = staged(item);
@@ -190,7 +192,7 @@ export function modelChoiceDirectory(options: ModelChoiceOptions,
       const { levels } = effortChoices(options, item);
       const preference = item.preference;
       const tags = [agentNames[driverAgent(item.driver, item.agent)], item.source, item.name, item.model === main && t("主模型", "Main model"),
-        !item.requiresSave && options.describe?.(item), !item.requiresSave && effortMode === "inherit" && inherit,
+        !item.requiresSave && options.describe?.(item), !item.requiresSave && (effortMode === "inherit" || effortMode === "turn" && !effort) && inherit,
         effort && (verified(item, effort, levels) ? effortLabel(item.driver, effort) : effort + " · " + unverified),
         preference && t("偏好 ", "Preference ") + (item.efforts?.includes(preference) ? effortLabel(item.driver, preference) : preference + " · " + unverified)];
       button.append(element("bdi", item.model, "model-ref"), element("span", tags.filter(Boolean).join(" · "), "model-info"));

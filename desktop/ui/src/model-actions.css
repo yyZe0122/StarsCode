@@ -1,0 +1,32 @@
+.turn-recipient {
+  flex: none;
+  max-height: min(5rem, 12vh);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  unicode-bidi: plaintext;
+  color: var(--muted);
+  font-size: var(--text-meta);
+  line-height: 1.4;
+}
+.editor > .turn-recipient { margin-block: 0.25rem; }
+.editor .model-trigger > .turn-recipient {
+  flex: 0 1 auto;
+  min-width: 0;
+  color: inherit;
+  white-space: normal;
+  text-wrap: balance;
+  text-align: start;
+  overflow: auto;
+  scrollbar-width: thin;
+}
+.model-list .model-row .model-edit-prompt {
+  flex: none;
+  color: var(--accent);
+  font-size: var(--text-meta);
+  padding-inline: 0.375rem;
+}
+@container (max-width: 24rem) {
+  .model-row:has(.model-edit-prompt) { flex-wrap: wrap; }
+  .model-row:has(.model-edit-prompt) .choice-model { flex-basis: 100%; }
+}

@@ -35,7 +35,7 @@ export function canManageRoles(ack: Negotiated) {
   return supportsMethod(ack, "config_apply");
 }
 
-async function readRoles() {
+export async function readRoles() {
   const result = await config_get({ params: { roles: true } });
   if (result.state !== "editable" || !result.roles) throw new Error();
   return { roles: result.roles, revision: result.saved_revision, view: result };

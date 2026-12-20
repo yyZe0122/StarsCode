@@ -2,6 +2,7 @@ import { t } from "./i18n";
 import { workspaceKey } from "./workspace-key";
 import type { ConfigCheck } from "./edit-receipt";
 import type { GetCommandReceiptParams, Mode } from "./types";
+import type { UpdateBlocker } from "./update-target";
 
 export interface EditTarget {
   workspace: string;
@@ -370,15 +371,21 @@ export function openEdit<T>(target: EditTarget, base: string) {
   };
 }
 
+export function editsIdle() {
+  if (active || scanFailed || frozen) return false;
+  for (const item of entries.values()) if (item.draft || item.problem) return false;
+  return true;
+}
+
 export function checkpoint() {
   if (mode === "persistent") scan();
-  const blockers: { location: string; reason: string }[] = [];
-  if (scanFailed) blockers.push({ location: t("本机草稿", "Local drafts"), reason: storageError });
+  const blockers: UpdateBlocker[] = [];
+  if (scanFailed) blockers.push({ location: t("本机草稿", "Local drafts"), reason: storageError, target: { kind: "drafts" } });
   for (const item of entries.values()) {
     if (!item.draft && !item.problem && item !== active) continue;
     if (item.draft && item.persistent) persist(item);
     const reason = item.problem || (item === active ? running : item.draft?.reason || pending);
-    blockers.push({ location: item.location, reason });
+    blockers.push({ location: item.location, reason, target: { kind: "drafts", key: item.key } });
   }
   return { generation, blockers };
 }
@@ -426,7 +433,7 @@ export function retainedEdits() {
         void drain();
       } : undefined;
     return {
-      location: item.location, reason: item.problem || item.draft?.reason || storageError,
+      key: item.key, location: item.location, reason: item.problem || item.draft?.reason || storageError,
       ticket: receipt?.request_id, locked, verify,
       discard() {
         if (locked || version !== item.draft?.generation || item.discardHandler?.locked() || !discard(item)) return false;

@@ -230,7 +230,10 @@ function openWorkspace(path: string, deferFocus = false, tree = "") {
   if (session.connection.status !== "connected") return;
   const before = session.generation;
   workspace.value = path;
-  session.openWorkspace(path, tree);
+  // Resolve the destination before rendering. An intermediate empty thread
+  // would consume the project default and then invalidate its async check.
+  const last = !deferFocus && !tree && !workbench.workflow && lastTrees.get(workspacePathKey(path));
+  session.openWorkspace(path, last && !session.isRemoved(last) ? last : tree);
   if (session.generation === before) {
     setNavigation(true);
     editPath(true);
@@ -238,24 +241,14 @@ function openWorkspace(path: string, deferFocus = false, tree = "") {
   }
   editPath(false);
   if (!deferFocus) {
-    restorePanel();
+    if (workbench.workflow) workbench.show("workflow");
     focusDraft();
   }
   return true;
 }
 
 function switchProject(path: string) {
-  if (!openWorkspace(path, true)) return;
-  restorePanel();
-  focusDraft();
-}
-
-function restorePanel() {
-  if (workbench.workflow) return workbench.show("workflow");
-  const id = lastTrees.get(workspacePathKey(session.workspace));
-  if (id && !session.isRemoved(id) && session.connection.status === "connected") {
-    void session.openTree(id);
-  } else session.newThread();
+  openWorkspace(path);
 }
 
 let explicitTree = "";

@@ -3,14 +3,38 @@ import { iconButton } from "./star-icons";
 import { bindContextMenu, controlItem, copyItem } from "./context-menu";
 import { compareBusinessIds } from "./business-id";
 import { failureCapsule, failureOf } from "./failure";
-import { createProfileReader, profileDescription, profileProblem, profileReport, sameProfile, type WatchProfile } from "./profiles";
+import { createProfileReader, layers, profileDescription, profileProblem, profileReport, sameProfile, type WatchProfile } from "./profiles";
 import { profileUsesAntigravity } from "./profile-types";
 import type { ThreadSession } from "./session";
-import { antigravityProblem, automaticStarHint, choices, currentProfile, element, profileAck, type Draft } from "./turn";
-import type { ProfileRef, ProfileSummary } from "./types";
+import { antigravityProblem, automaticStarHint, choices, currentProfile, element, profileAck, type Draft, type ProfileChoice } from "./turn";
+import type { Negotiated, ProfileRef, ProfileSummary } from "./types";
 import "./profile-picker.css";
 
-const layers = { global: t("全局", "Global"), workspace: t("工作区", "Workspace"), project: t("项目", "Project") };
+type Preflight = Awaited<ReturnType<ReturnType<typeof createProfileReader>["preflight"]>>;
+
+// A saved reference and a manual pick must pass the same effective-version
+// check. The example returned for an automatic star is never a model override.
+export function starChoice({ ref, profile, result, canSelect }: Preflight, ack: Negotiated, workspace: string): ProfileChoice | string {
+  const basis = result.basis === "running" ? t("运行快照", "Running snapshot") : t("配置预览", "Configuration preview");
+  if (!canSelect() || result.state !== "allowed") {
+    const state = result.state === "conditional" ? t("有条件", "Conditional") : t("不可选", "Unavailable");
+    return t(`${basis} · ${state}。仅可选用预检允许、继承工作目录的恒星。`,
+      `${basis} · ${state}. Only stars that pass preflight and inherit the working directory are eligible.`)
+      + (result.state === "blocked" ? " · " + result.reason : "");
+  }
+  const { model, driver, effective_mode } = result.selection;
+  const problem = (driver === "antigravity" || profileUsesAntigravity(profile)) && antigravityProblem(ack);
+  if (problem) return problem;
+  const automatic = profile.binding.slot === "default";
+  const candidate = !automatic && [profile.binding, ...(profile.fallbacks ?? [])]
+    .find(b => b.driver === driver && b.model === model);
+  const label = [layers[ref.scope], ref.profile_id, effective_mode, basis, automatic ? t("自动选择", "Automatic") : model].join(" · ");
+  return {
+    ref, label, automatic, effectiveMode: effective_mode, permission: result.selection.effective_permission,
+    driver, model, ack, workspace, inputs: profile.input_modalities,
+    ...(candidate && candidate.effort && { effort: candidate.effort }),
+  };
+}
 
 export function createProfilePicker(session: ThreadSession, panel: HTMLElement, currentDraft: () => Draft,
   changed: () => void, watchProfile: WatchProfile, returnTo: HTMLElement) {
@@ -137,37 +161,21 @@ export function createProfilePicker(session: ThreadSession, panel: HTMLElement, 
         detail.replaceChildren(element("h3", profile.display_name, "profile-name"), profileDescription(checked),
           profileReport(result, profile));
         const basis = result.basis === "running" ? t("运行快照", "Running snapshot") : t("配置预览", "Configuration preview");
-        if (!canSelect() || result.state !== "allowed") {
-          const state = result.state === "conditional" ? t("有条件", "Conditional") : t("不可选", "Unavailable");
-          status.textContent = (locale === "zh-CN"
-            ? `${basis} · ${state}。仅可选用预检允许、继承工作目录的恒星。`
-            : `${basis} · ${state}. Only stars that pass preflight and inherit the working directory are eligible.`);
+        const choice = starChoice(checked, ack, workspace);
+        if (typeof choice === "string") {
+          status.textContent = choice;
           return;
         }
-        const { model, driver, effective_mode } = result.selection;
-        const problem = (driver === "antigravity" || profileUsesAntigravity(profile)) && antigravityProblem(ack);
-        if (problem) {
-          status.textContent = problem;
-          return;
-        }
-        const automatic = profile.binding.slot === "default";
-        const candidate = !automatic && [profile.binding, ...(profile.fallbacks ?? [])]
-          .find(b => b.driver === driver && b.model === model);
-        const label = [layers[ref.scope], ref.profile_id, effective_mode, basis, automatic ? t("自动选择", "Automatic") : model].join(" · ");
         status.textContent = (locale === "zh-CN"
           ? `${basis} · 预检允许。请核对来源、提示词和权限。选用只修改草稿，发送时再次核准。`
           : `${basis} · Preflight passed. Check the source, prompt and permissions. Selecting a star only updates the draft. Core checks again when you send.`);
-        if (automatic) status.textContent += " " + automaticStarHint;
+        if (choice.automatic) status.textContent += " " + automaticStarHint;
         choose.disabled = false;
         choose.onclick = event => {
           if (event.detail > 1 || !canSelect()) return;
           dismiss();
           delete draft.edits.role;
-          draft.profile = {
-            ref, label, automatic, effectiveMode: effective_mode, permission: result.selection.effective_permission,
-            driver, model, ack, workspace, inputs: profile.input_modalities,
-            ...(candidate && candidate.effort && { effort: candidate.effort }),
-          };
+          draft.profile = choice;
           const item = { ...ref, display_name: profile.display_name, kind: profile.kind, state: profile.state };
           recent.set(key, [item, ...(recent.get(key) ?? []).filter(entry => entry.profile_id !== ref.profile_id)].slice(0, 8));
           delete draft.error;

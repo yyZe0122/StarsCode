@@ -5,6 +5,7 @@ import { source, starsDOM, StarsElement } from "./test-bundle.mjs";
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const extras = [
   'export { createModelPicker } from "./model-picker";',
+  'export { createTaskOptions } from "./task-options";',
   'export { createHandoff } from "./handoff";',
   'export { profileModels } from "./profile-models";',
   'export { workflowModelChoice } from "./workflow-model-choice";',
@@ -93,6 +94,79 @@ async function setup({ workspace = "C:/payments", data = new Map(), language = "
   const body = page.querySelector(".mp-edit").querySelector("textarea");
   return { ...ui, session, draft, state, calls, panel, page, nav, ack, picker, handoff, body, data, menu, action, open, close, update };
 }
+
+test("the visible prompt button verifies the exact saved model and returns without choosing or sending", async () => {
+  const ui = await setup();
+  const before = structuredClone(ui.draft);
+  const menu = await ui.menu();
+  const target = menu.querySelectorAll(".choice-model").find(node => node.dataset.model === b);
+  assert.match(target.textContent, /beta\/vendor\/Chat.*native.*Switch Native model and send.*Inherit/);
+  assert.match(menu.querySelectorAll(".choice-model").find(node => node.dataset.model === a).textContent,
+    /alpha\/vendor\/Chat.*native.*Continue with current binding.*high/);
+  const edit = target.parentElement.querySelector(".model-edit-prompt");
+  assert.equal(edit.getAttribute("aria-label"), "Edit prompt · " + b);
+  edit.click();
+  await tick();
+  assert.equal(ui.body.value, "global " + b);
+  ui.close();
+  assert.equal(document.activeElement, ui.picker.trigger);
+  assert.deepEqual(ui.draft, before);
+  ui.ack.mode = "ephemeral";
+  assert.equal((await ui.menu()).querySelector(".model-edit-prompt"), undefined);
+  assert.ok(ui.calls.every(call => ["config_get", "config_catalog", "model_rule_get", "profiles_list"].includes(call.method)));
+});
+
+test("temporary subagent selection filters child admission, survives offline manual entry and rejects stale drafts", async () => {
+  const ui = await setup();
+  ui.session.allows = () => false;
+  ui.state.items[0].capabilities.child.state = "blocked";
+  ui.state.items[1].driver = "codex";
+  const blocked = { ...row("beta/gpt-5.4"), driver: "codex" };
+  blocked.capabilities.child.state = "blocked";
+  ui.state.items.push(blocked);
+  const before = structuredClone(ui.draft);
+  const parent = new StarsElement("div");
+  parent.popover = "auto";
+  const roles = { trigger: new StarsElement("button"), clear: new StarsElement("button") };
+  document.body.append(Object.assign(new StarsElement("button"), { id: "settings-edit-bindings" }));
+  const options = ui.createTaskOptions(ui.session, () => ui.draft, () => { ui.draft.revision++; options.update(false); },
+    roles, parent, new StarsElement("button"));
+  document.body.append(parent);
+  parent.append(options.fields);
+  options.update(false);
+  parent.showPopover();
+  const field = options.fields.querySelector("input");
+  field.addEventListener("input", field.oninput);
+  const menu = options.fields.querySelector(".model-picker");
+  menu.showPopover();
+  await tick();
+  const choices = menu.querySelectorAll(".choice-model");
+  assert.deepEqual(choices.map(node => node.dataset.model), [b]);
+  const stale = choices[0];
+  ui.session.generation += 2; // left and returned to the original workspace
+  stale.click();
+  assert.deepEqual(ui.draft, before);
+  options.update(false);
+  const current = options.fields.querySelector(".model-picker");
+  current.showPopover();
+  await tick();
+  current.querySelector(".model-sidebar").querySelectorAll("button").find(tab => tab.title === "Codex · beta")
+    .onclick({ isTrusted: true, detail: 1 });
+  await tick();
+  assert.ok(!current.querySelectorAll(".choice-model").some(node => node.dataset.model === blocked.model));
+  current.querySelector(".choice-model").click();
+  assert.deepEqual(ui.draft, { ...before, revision: 3, subagent_model: b });
+  ui.ack.capabilities = ["core"];
+  options.update(false);
+  assert.equal(options.fields.querySelector(".model-picker"), undefined);
+  field.value = "offline/vendor/Chat";
+  field.oninput();
+  assert.deepEqual(ui.draft, { ...before, revision: 4, subagent_model: field.value });
+  options.fields.querySelectorAll("button").findLast(node => node.textContent === "Clear").click();
+  assert.deepEqual(ui.draft, { ...before, revision: 5 });
+  assert.ok(ui.calls.every(call => ["config_get", "config_catalog"].includes(call.method)));
+  assert.ok(ui.calls.filter(call => call.method === "config_catalog").every(call => call.params.view === "running"));
+});
 
 test("a different instance's favorite and recent row load just that prompt without selecting, sending or editing", async () => {
   const data = new Map(["favorites", "recent"].map(key => ["starscode.models." + key, JSON.stringify([JSON.stringify(["native", b])])]));

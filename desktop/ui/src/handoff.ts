@@ -26,7 +26,7 @@ function binding(title: string, selection: HandoffSelection) {
   const fields = element("dl", "", "fields");
   for (const [label, value] of [
     [t("后端", "Driver"), selection.driver], [t("提供方", "Provider"), selection.provider], [t("模型", "Model"), selection.model], [t("职责", "Role"), selection.role],
-    [t("规则摘要", "Rule summary"), permissionSummary(selection.permission_rules)],
+    [t("权限规则摘要", "Permission rule summary"), permissionSummary(selection.permission_rules)],
     [t("权限位", "Permission bits"), String(selection.effective_permission)], [t("后端引用", "Driver reference"), selection.backend_ref ?? t("尚未创建", "Not created yet")],
   ]) fields.append(element("dt", label), element("dd", value));
   box.append(element("h3", title), fields);
@@ -74,10 +74,12 @@ function matches(record: PreparedHandoff, root: RootView, { prepare, expected }:
     && /^[0-9a-f]{64}$/.test(record.sha256) && /^[0-9a-f]{64}$/.test(record.confirmation_sha256);
 }
 
+export class EffortUnavailable extends Error {}
+
 export async function prepareTransfer(request: HandoffRequest, root: RootView, guard: WriteGuard, body?: string,
   source?: EffortSource): Promise<PreparedTransfer> {
   if (!await verifyOfficialEffort(guard, { ...request.prepare, source }) || !guard.current()) {
-    throw new Error(t("未能核实目标模型的推理强度。请核对模型或重新选择强度。",
+    throw new EffortUnavailable(t("未能核实目标模型的推理强度。请核对模型或重新选择强度。",
       "Could not verify the target model’s effort. Check the model or reselect the effort."));
   }
   const context = request.context ?? (supportsShared(guard.ack) ? await questionDigest(request.input) : undefined);

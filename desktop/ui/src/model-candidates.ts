@@ -18,6 +18,7 @@ import { element } from "./turn";
 import { choiceButton as button, modelActions, moveChoice } from "./choice";
 import type { BridgeError, CatalogItem, CatalogPage, CatalogView, Negotiated, OfficialModel } from "./types";
 import "./model-picker.css";
+import "./model-actions.css";
 
 export const sources = { saved: t("已保存", "Saved"), prospective: t("新会话预览", "New conversation preview"), running: t("新会话已加载", "Loaded for new conversations") };
 
@@ -92,6 +93,23 @@ export interface TurnModel {
 
 export function sameModel(a: Pick<TurnModel, "model" | "driver">, b: Pick<TurnModel, "model" | "driver">) {
   return a.model === b.model && a.driver === b.driver;
+}
+
+// Read only the evidence already available to the picker. A saved effort
+// never grants a new level or starts discovery.
+export function reportedLevels(ack: Negotiated, basis: CatalogPage["basis"] | undefined, report: ReturnType<typeof cachedOfficial>) {
+  const reported = new Map(report?.models.map(model => [model.id, model]));
+  function withLevels<T extends ModelItem>(item: T): T {
+    if (!officialEffortDriver(item.driver)) return item;
+    if (!report || !basis || report.provider_id !== item.provider_id || report.product !== item.driver) {
+      return { ...item, efforts: item.efforts?.filter(level => offlineEffort(item.driver, level)) ?? [] };
+    }
+    const model = reported.get(item.model.slice(item.provider_id.length + 1));
+    return { ...item, efforts: model?.efforts ?? [],
+      ...(model?.default_effort && { defaultEffort: model.default_effort }),
+      ...(model && { effortSource: { ack, model: item.model, revision: report.expected_revision!, installation: report.installation_id!, basis } }) };
+  }
+  return { reported, withLevels };
 }
 
 export type Candidate = ModelItem & { source: string; configured: boolean; agent?: string; protocol?: string; preference?: string };
@@ -176,6 +194,7 @@ interface Directory {
   current(): boolean;
   row(item: Candidate, main: string): HTMLButtonElement;
   allowDriver?(driver: string): boolean;
+  include?(item: CatalogItem): boolean;
   readOnly?: boolean;
   continuation?: boolean;
   manual?: { valid(model: string): boolean; select(model: string, item?: ModelItem): void };
@@ -189,7 +208,7 @@ interface Directory {
   editPrompt?(item: Candidate, revision: string): void;
 }
 
-export function createModelDirectory({ ack, view, close: dismiss, current, row, allowDriver, readOnly, continuation, manual,
+export function createModelDirectory({ ack, view, close: dismiss, current, row, allowDriver, include, readOnly, continuation, manual,
   discover = true, selectedModel, selected: matchesSelection, inspect, details, create, allowManual, editPrompt }: Directory) {
   const root = element("section", "", "model-directory");
   const body = element("div", "", "model-browser");
@@ -341,19 +360,8 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
     const needle = text.trim().toLowerCase();
     const report = currentReport();
     displayed = report;
-    const reported = new Map(report?.models.map(model => [model.id, model]));
+    const { reported, withLevels } = reportedLevels(ack, page?.basis, report);
     if (instance?.manual && officialEffortDriver(instance.driver)) official = reported;
-    const basis = page?.basis;
-    function withLevels<T extends ModelItem>(item: T): T {
-      if (!officialEffortDriver(item.driver)) return item;
-      if (!report || !basis || report.provider_id !== item.provider_id || report.product !== item.driver) {
-        return { ...item, efforts: item.efforts?.filter(level => offlineEffort(item.driver, level)) ?? [] };
-      }
-      const model = reported.get(item.model.slice(item.provider_id.length + 1));
-      return { ...item, efforts: model?.efforts ?? [],
-        ...(model?.default_effort && { defaultEffort: model.default_effort }),
-        ...(model && { effortSource: { ack, model: item.model, revision: report.expected_revision!, installation: report.installation_id!, basis } }) };
-    }
     const manualRow = page && manual?.valid(text) ? resolveCatalogItem(page, text) : undefined;
     manualItem = manualRow && withLevels(manualRow);
     apply.disabled = loading || !manual?.valid(text) || canRead() && !manualItem
@@ -379,6 +387,9 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
     }
     const main = page.main;
     const choice = (entry: Candidate) => {
+      // Resolve saved keys before filtering. An offline suggestion must not
+      // reintroduce a blocked key with the instance's more permissive metadata.
+      if (include && !include(entry)) return;
       const item = withLevels(entry);
       if (![item.provider_id, item.display_name, item.model, item.name, item.driver, item.source, item.efforts?.join(" ")]
         .join(" ").toLowerCase().includes(needle)) return;
@@ -398,30 +409,36 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
       if (pick.disabled) pair.tabIndex = 0;
       const catalog = page, version = request, savedRevision = revision;
       const currentRow = () => live() && !loading && page === catalog && request === version && list.contains(pick);
+      const prompt = item.configured && !pick.disabled && savedRevision && canEditPrompt()
+        ? button(t("编辑提示词", "Edit prompt"), "quiet model-edit-prompt") : undefined;
+      if (prompt && savedRevision) {
+        prompt.setAttribute("aria-label", prompt.textContent + " · " + item.model);
+        prompt.onclick = async event => {
+          if (event.detail > 1 || !currentRow() || !canEditPrompt()) return;
+          const id = ++promptRequest;
+          const valid = () => id === promptRequest && currentRow() && !pick.disabled && canEditPrompt();
+          // Running and saved catalogs may differ. Require the original revision
+          // and the complete saved identity before opening either entry point.
+          const saved = await readCatalog("saved", valid, undefined, false).catch(() => undefined);
+          if (!valid()) return;
+          const exact = saved && resolveCatalogItem(saved, item.model);
+          const config = await config_get({ params: {} }).catch(() => undefined);
+          if (!valid()) return;
+          if (!exact?.configured || exact.provider_id !== item.provider_id || exact.driver !== item.driver
+            || config?.state !== "editable" || config.saved_revision !== savedRevision) {
+            status.textContent = t("无法核实已保存的模型，请刷新目录后重选。", "Could not verify the saved model. Refresh the catalog and choose again.");
+            return;
+          }
+          editPrompt!(item, savedRevision);
+        };
+        pair.append(prompt);
+      }
       bindContextMenu(pair, () => {
         const items = [controlItem(pick, t("选用模型", "Select model"))];
         const more = pair.querySelector<HTMLButtonElement>(".model-more");
         const star = pair.querySelector<HTMLButtonElement>(".model-favorite");
         if (more) items.push(controlItem(more, t("选择推理强度", "Choose reasoning effort")));
-        if (item.configured && !pick.disabled && savedRevision && canEditPrompt()) {
-          items.push(controlItem(pick, t("编辑提示词", "Edit prompt"), async () => {
-            const id = ++promptRequest;
-            const valid = () => id === promptRequest && currentRow() && !pick.disabled && canEditPrompt();
-            // A running catalog, a pass-through key or a matching display name
-            // cannot establish that this exact model is still configured.
-            const saved = await readCatalog("saved", valid, undefined, false).catch(() => undefined);
-            if (!valid()) return;
-            const exact = saved && resolveCatalogItem(saved, item.model);
-            const config = await config_get({ params: {} }).catch(() => undefined);
-            if (!valid()) return;
-            if (!exact?.configured || exact.provider_id !== item.provider_id || exact.driver !== item.driver
-              || config?.state !== "editable" || config.saved_revision !== savedRevision) {
-              status.textContent = t("无法核实已保存的模型，请刷新目录后重选。", "Could not verify the saved model. Refresh the catalog and choose again.");
-              return;
-            }
-            editPrompt!(item, savedRevision);
-          }));
-        }
+        if (prompt && canEditPrompt()) items.push(controlItem(prompt));
         if (star) items.push(controlItem(star, star.getAttribute("aria-pressed") === "true"
           ? t("取消收藏", "Remove favorite") : t("收藏", "Favorite")));
         items.push(copyModel(item.model));
@@ -529,6 +546,7 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
     }
     const groups = new Map<string, Map<string, CatalogItem>>();
     for (const item of page.items) {
+      if (include && !include(item)) continue;
       const group = groups.get(item.driver) ?? new Map<string, CatalogItem>();
       if (!group.has(item.provider_id)) group.set(item.provider_id, item);
       groups.set(item.driver, group);
