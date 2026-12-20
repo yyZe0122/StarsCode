@@ -58,7 +58,7 @@ Engine 启动时创建主模型适配器，其余按需创建并复用。`starsc
 
 ## 实例探测与模型发现
 
-在 Windows 桌面端点“设置 → 提供方”，[打开已保存的实例](configuration.md#检查实例与发现模型)。“本机检查”和“联网检查（列表首页）”分别对应本地和远端探测。“联网发现模型”单独查询候选，选择后须在模型编辑器另行保存。CLI 和 TUI 不请求这些检查，[`starscode models refresh`](usage.md#模型列表与刷新) 只刷新公共限额缓存。
+在 Windows 桌面端点“设置 → 智能体提供方”，[打开已保存的实例](configuration.md#检查实例与发现模型)。“本机检查”和“联网检查（列表首页）”分别对应本地和远端探测。符合条件的预置实例可自动查询模型。自定义地址或请求头须手动查询，选用新键前要先创建模型。CLI 和 TUI 不请求这些检查，[`starscode models refresh`](usage.md#模型列表与刷新) 只刷新公共限额缓存。
 
 ### 保存前查询预置模型
 
@@ -82,7 +82,7 @@ Engine 启动时创建主模型适配器，其余按需创建并复用。`starsc
 
 - HTTP 实例在本地校验已保存的地址、请求头及凭据引用。`executable` 为 `unsupported`，未联网时 `network` 和 `auth` 为 `unknown`。凭据引用无法解析时，`config` 为 `failed`，原因是 `credential_unavailable`，不发送请求。
 - `provider_probe` 对本机程序只检查声明和程序位置。即使指定 `scope=remote`，网络和认证仍为 `unsupported`，不启动程序或验证登录。程序位置检查不判断[官方 CLI 版本](configuration.md#官方-cli-版本检查)。另行点[“检查程序”](configuration.md#通用-acp-程序)会启动通用 ACP 实例。 `acp_inspect` 以协议版本 1 握手，优先使用已声明的 `session/options`，否则创建空会话，并在支持时调用 `session/close`。检查不发提示词、不注册宿主任务，也不会代为登录。[检查报告](architecture.md#实例检查与元数据刷新)
-- `official_models_discover` 只向已通过[来源和版本检查](configuration.md#官方-cli-版本检查)的选中程序查询模型。Windows 支持已知 SHA-256 或官方签名加最低版本校验。程序校验失败时，`failure.source` 为 `agentenv`，不会发出模型请求。登录、权限、进程退出和协议错误保留驱动返回的分类，配额查询也保留这些信息。
+- `official_models_discover` 只向已通过[来源和版本检查](configuration.md#官方-cli-版本检查)的选中程序查询模型。Windows 支持已知 SHA-256，Codex、Claude Code 和 Antigravity CLI 还可核对发布者签名、CLI 身份及最低版本。程序校验失败时，`failure.source` 为 `agentenv`，不会发出模型请求。登录、权限、进程退出和协议错误保留驱动返回的分类，配额查询也保留这些信息。
 - 版本对照、[只读账户和安装更新](configuration.md#官方-cli-版本检查)各走独立命令。账户查询按实例与修订读取 Codex 或 Claude Code 的脱敏摘要。更新按共享安装聚合，确认仅引用预览计划。以上操作都不接受任意 HTTP 地址或临时程序参数。`usage_access` 本身不会访问服务。
 
 对 HTTP 实例，`scope=remote` 只读取模型列表首页，`provider_models_discover` 则按协议读取候选。两者都只用 GET 查询列表，不调用推理接口。请求沿用该实例的 `baseURL`、认证和合法覆盖头，保留基路径，末段已有对应的 `v1` 或 `v1beta` 时只拼一次。基址不得含用户信息、查询串或片段。禁止覆盖请求目标或方法，也禁止代理认证头。忽略 `completionPath`，不跟随重定向、`Link` 或响应中的下一页 URL。
@@ -159,13 +159,15 @@ OpenAI Chat Completions 流式请求带 `stream_options.include_usage=true`。�
 
 用量中保留后端实际报告的字段，区分缺失与零值。缓存读写、推理和费用口径依后端而定。Claude Code 的 SDK 模型明细与总费用是快照，续接时只有能核对上次金额且累计值未回退，才可计算费用差额。上下文窗口、限流通知、账户配额和 ACP 会话累计费用均不计作单轮 token 或费用增量。[Claude 用量](../../internal/driver/claude/usage.go) · [协议用量](../../internal/providers/internal/providerhttp/usage.go)
 
-Codex 驱动可合并限额更新，Claude Code 在限流拒绝时仅投影不含窗口、比例或重置时间细节的通用提醒。Antigravity 的配额读取与普通对话分开。桌面保存用量访问授权不会自动查询账户配额，读取由[官方配额页与状态卡](installation.md#用量与配额)按需触发。[Codex 限额](../../internal/driver/codex/rate_limits.go) · [Claude 限流](../../internal/driver/claude/rate_limit.go) · [Antigravity 配额](../../internal/driver/antigravity/usage.go)
+Codex 驱动可合并限额更新，Claude Code 在限流拒绝时仅投影不含窗口、比例或重置时间细节的通用提醒。Antigravity 的配额读取与普通对话分开。[官方配额页与状态卡](installation.md#用量与配额)按当前已同步的实例及用量授权自动查询，其他获准实例可手动刷新。[Codex 限额](../../internal/driver/codex/rate_limits.go) · [Claude 限流](../../internal/driver/claude/rate_limit.go) · [Antigravity 配额](../../internal/driver/antigravity/usage.go)
 
 Responses 使用 `store=false`。模型项显式设 `nativeCompaction=true` 且待回放窗口不含媒体时，按原调用顺序配对工具结果后请求对应的 `/responses/compact`。返回的 `output` 须为非空数组，每项须为含精确键名 `type` 的对象，类型值须为非空白字符串。任一元素无效都会使整窗返回协议错误。合法窗口保留未知类型、扩展字段、密文和原顺序，可用于同 provider、协议和实际模型的下一次请求。
 
 切换 provider 或模型时使用最多 12,000 UTF-8 字节的文字备份。优先完整保留旧摘要与本次重点，剩余空间用于本批记录的可见摘录。必保文字放不下时改用通用摘要。完整原始对话仍保存在会话日志中。原生压缩默认关闭，支持情况取决于服务端。
 
 绘图和含视频的请求一经发送或发送结果不明，本次尝试都不自动重发。禁用重定向重放、网络重试和溢出压缩后重试，也不会删掉视频降级。普通可重试请求仅在尚未向前端交付任何事件时重试可恢复错误，最多额外两次。等待遵循 Retry-After，超过 30 秒则返回错误供用户后续处理。已输出的中断响应保存为部分文本，不重放已执行的工具。流必须收到协议终态才算完成。
+
+### 角色候选的切换条件
 
 **角色候选的单次尝试**关闭上述常规重试和重定向重放。仅首次推理尚未收到任何流事件时，Native 才会检查完整读完并成功关闭的 HTTP 429 错误响应。上限为 16 KiB。OpenAI 兼容协议识别 `rate_limit_exceeded` 和 `insufficient_quota`，Anthropic Messages 识别 `rate_limit_error`，Gemini 还要求 `RESOURCE_EXHAUSTED` 带有可核对的 `QuotaFailure` 明细。仅有状态码、错误文本或重试建议不足以确认请求未执行。流中报错、断连或取消都不能据此切换候选。[响应判定](../../internal/providers/internal/providerhttp/rejection.go) · [首次推理](../../internal/agent/execution.go)
 

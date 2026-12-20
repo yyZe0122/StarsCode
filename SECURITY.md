@@ -20,12 +20,20 @@ The built-in `write` and `edit` tools recheck the raw bytes of existing files ag
 
 Rules and skills are instruction text. Injection scanning and linked-file containment apply at their respective loading paths. Tool permissions are checked separately. Skill discovery bounds frontmatter reads to 1 MiB and scans the ID, name and description. Skill bodies and linked files also have a 1 MiB read limit. Suspicious phrases produce diagnostics, while invalid encoding and hidden control characters fail validation. Phrase scanning is not a security boundary. Remote pages and MCP responses are external task data.
 
-Persistent Core stores task-tree events under `<config>/platform/v2/trees/` and plaintext Native conversation messages and summaries under `<config>/platform/v2/native-sessions/`. Provider requests include the context assembled by the engine. Persistent TUI diagnostics are appended to `<config>/starscode.log`. Treat the configuration directory and diagnostic output as private, including any historical `<config>/sessions/` or `<config>/core.db` data.
+Persistent Core commits task-tree events to the SQLite database at `<config>/platform/v2/core.db` using WAL. Separate private objects remain under `trees/`, including the input archives in `trees/<tree_id>/inputs/`. Native conversation messages and summaries are stored in plaintext under `<config>/platform/v2/native-sessions/`. The desktop can also keep unsent plain-text drafts in WebView storage across restarts in persistent mode. Ephemeral sessions never read or write that draft store. Provider requests include the context assembled by the engine. Persistent TUI diagnostics are appended to `<config>/starscode.log`. Treat the configuration directory and diagnostic output as private, including any historical `<config>/sessions/` or `<config>/core.db` data.
 
-Review [model prompts](docs/wiki/skills.md#模型提示词) before saving. Preview is local. Active rules may be sent to the model, and project rules can be shared through version control. Keep secrets out of prompts.
+[Model prompts](docs/wiki/skills.md#模型提示词) can be sent to the model when they take effect. Preview is local. Project rules can also be shared through version control. Keep secrets out of prompts and drafts.
 
 When [drawing](docs/wiki/installation.md#绘图预览与另存) is enabled, the chat model may call a separate service without a per-message switch. The drawing model receives the generated prompt, which can contain details from the conversation, and optionally the current image if selected by the tool. Check the dedicated model and its endpoint before starting a conversation. A drawing request may incur a separate charge.
 
 Keep keys in environment variables, the configuration directory's `env`, or referenced files. Do not commit secrets or runtime data. Active turns use their existing snapshot. A later turn can pick up rotated credentials. Process environment variables take precedence over the local `env` file. Changing a bound connection’s address, actual model or authentication scope can prevent continuation. See [session bindings](docs/wiki/database.md#轮次绑定与规则记录). `starscode config validate` checks the main model and enabled-feature dependencies, reports other unavailable models without printing resolved credentials, and does not validate remote authentication. Review tool errors and logs before sharing them because external services can include their own diagnostic text.
 
-To report a vulnerability, use GitHub's private vulnerability reporting for this repository when available. Include the affected version, OS, reproduction steps and expected boundary, with credentials and private conversation data removed.
+## Windows desktop updates
+
+An eligible stable installation checks this repository's GitHub Releases on its first persistent connection and hourly afterwards. The updater requests release metadata and the detached signature. It displays release notes as plain text. Only an explicit update action downloads the checksums and installer. Attachment redirects are restricted to GitHub's release asset host.
+
+The installed desktop app uses an embedded public key to verify the release version, notes and installer digest. The [independent release signature](docs/release.md#desktop-signing-setup) does not provide Windows Authenticode signing. Obtain the first installation from a trusted source. A compromised signing key or build system can undermine this protection.
+
+## Reporting a vulnerability
+
+Use GitHub's private vulnerability reporting for this repository when available. Include the affected version, OS, reproduction steps and expected boundary, with credentials and private conversation data removed.

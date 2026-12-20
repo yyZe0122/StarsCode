@@ -302,6 +302,8 @@ Kimi Code、通用 ACP 和 Antigravity CLI 支持随输入传递非空规则包�
 
 首次和替代新开都检查全树引用冲突。仅核实原线程的 `resume` 交接可复用匹配的旧根引用。按[各驱动的签收规则](architecture.md#根轮交接与后端切换)提交后，即使后来取消或失败也保留目标。取消先行则拒绝迟到回执。无回执时保留源，投递不明时冻结相关尝试和可疑引用，须查原回执，不能自动重投或改投。提交结果不明时只确认原候选行，仍不明则停止对该树的写入。[启动](../../internal/core/turn.go) · [进度校验](../../internal/core/tree_progress.go) · [重放与提交](../../internal/core/tree.go)
 
+[交接结算](../../internal/core/tree_handoff.go)按同一份记录处理当前会话与重启后的重放。失租裁决不会撤销已有签收。未签收且可能已经投递时，继续保留原尝试和目标限制。Codex 已签收、收尾历史核验失败时保留 `handoff.applied`，记录 `handoff_history_unverified` 并停用原线程。此后只有用户[核对并确认新开线程](installation.md#预览与确认交接)才可继续交给该目标。
+
 已知状态按线程、来源版本和片段记录。原线程已收的输入、引导和自身回复只在原版本算已知。工具和子任务已结算不代表线程已读。交接时签收完整编号块才把相应原片记为目标已知。压缩导入的范围只记为可能已暴露，原片仍可按权限手选或查回。手改文字无法逐片归属时，撤回检查按可能接触过历史来源处理。目标排除按后端、实例、模型和来源片段持续到显式选回并签收，换新引用也会继承。已接触撤回来源的绑定不能普通续聊、自动接收引导或恢复交接。[交付清单](../../internal/core/shared_draft.go) · [成品校验](../../internal/core/tree_import.go)
 
 历史正文和导入成品各限 5 MiB，不写入树事件或快照。根输入仅归档本轮新问题，独立限 1 MiB，沿用隐去规则。后端可能保存合成消息。选入原片或压缩范围与排除项合计最多 2048 片，引用互斥且不重复，最终树行含封装、CRC 和 LF 仍限 256 KiB。树事件序号为 JSON 整数。普通订阅只为 `context.changed`、`context.recall`、`context.received`、`backend.progress`、`backend.baseline`、`handoff.compacted`、`model.called` 和 `model.measured` 发布 `{}` 占序，起始与工具事件剥离相关私有字段。[订阅投影](../../internal/core/tree_input.go) · [交接结果查询](architecture.md#压缩结果与签收)
@@ -346,7 +348,7 @@ ACP 的 `usage_update` 是上下文窗口快照，通用程序还可能报告会
 
 ### 人工交互账本
 
-新根轮的 `run.started` 记录 `interaction_version=1`。`interaction.requested` 与 `interaction.answered` 只记录归属和状态元数据，共有字段为 `run_id`、`task_id`、`kind`、`id` 和完整 `lineage`。审批请求另记 `effects`，消费时记 `decision`。问答请求另记 `option_count` 和 `multiple`，应答事件本身记录已答事实。[账本事件](../../internal/core/tree_interaction.go)
+新根轮的 `run.started` 记录 `interaction_version=1`。`interaction.requested` 与 `interaction.answered` 只记录归属和状态元数据，共有字段为 `run_id`、`task_id`、`kind`、`id` 和完整 `lineage`。审批请求另记 `effects`，消费时记 `decision`。问答请求另记 `option_count` 和 `multiple`，多题请求共用一个待项，组级记 `option_count=0`、`multiple=false`。应答事件只记录整组已答的事实。冷重放无法由此还原题数、原题或答案。[账本事件](../../internal/core/tree_interaction.go)
 
 账本的审批摘要、题面、选项标签和问答正文只经本代内存与 IPC 详情或应答通道传递。Claude 的 `can_use_tool` 与 `AskUserQuestion`，以及 ACP 的 `session/request_permission` 均使用同一账本，官方请求 ID 和单次回包由 Driver 在内存中处理。Kimi Code 仅允许审批项。通用 ACP 的[简单表单](tools.md#acp-工具与审批)还允许逐项提问和提交确认，题面和答案不写入树账本。Core 为 Native `ask_user` 追加 `tool_start` 和 `tool_end` 通用事件前清空承载原始参数与结果的 `text`，包括工具校验失败的事件。Engine 按私有 Native 会话格式保存模型工具调用和结果，供模型上下文续接。[内存详情与应答](../../internal/core/interaction.go) · [Claude 回包](../../internal/driver/claude/interaction_loop.go) · [ACP 回包](../../internal/driver/acp/permission.go) · [交互重放](../../internal/core/tree_interaction.go)
 

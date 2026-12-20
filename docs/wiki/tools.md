@@ -79,9 +79,9 @@ shell 的 `timeout_seconds` 只结束当次调用。整轮取消时，shell 在�
 
 `ask_user` 是经 `Registry.Execute` 执行的只读工具。持久 Core 和临时 TUI 的内存 Core 为 Native 根轮及子任务绑定调用级 `Ask` 回调，临时 CLI 默认关闭该工具。Codex 和 Claude 的原生提问也使用调用级回调。问题用发起节点及其完整 `lineage` 登记到人工交互账本，发起调用让槽后等待应答。[Core 人工交互](architecture.md#core-人工交互) · [Native 问答装配](../../internal/agent/features.go) · [临时 Core](../../internal/core/ephemeral.go)
 
-Core 路径的 `question` 须含非空白正文，最多 4 KiB。`options` 可省略，接受至多 12 个非 `null` 字符串，每项最多 512 字节。`multiple` 默认 `false`。有选项时也可输入自由文本。单选提交选项标签，多选按原选项顺序用 `"; "` 拼接。Core 将非空且最多 8 KiB 的 UTF-8 `answer` 原样交给发起调用。[题面与答复校验](../../internal/core/interaction.go)
+Native `ask_user` 的 `question` 须含非空白正文，最多 4 KiB。`options` 可省略，接受至多 12 个非 `null` 字符串，每项最多 512 字节。`multiple` 默认 `false`。有选项时也可输入自由文本。单选提交选项标签，多选按原选项顺序用 `"; "` 拼接。Core 将非空且最多 8 KiB 的 UTF-8 `answer` 原样交给发起调用。[题面与答复校验](../../internal/core/interaction.go)
 
-Core TUI 的 `F6` 面板显示根轮和子任务的审批或提问卡片及发起来源。用 `←` / `→` 切卡，`↑` / `↓` 选择决定、选项或手输答案行，Space 勾选多选项，Enter 提交。Esc 收起面板，持久 TUI 断开后可从另一客户端应答同一待项。让槽等待及重新获槽前只暂停发起调用的有效计时，墙钟截止继续计时。[TUI 快捷键](usage.md#快捷键与命令) · [卡片按键](../../internal/tui/core_interaction_keys.go)
+Core TUI 的 `F6` 面板显示根轮和子任务的审批或提问卡片及发起来源。用 `←` / `→` 切卡，`↑` / `↓` 选择决定、选项或手输答案行，空格勾选多选项。官方多题请求用 `Ctrl+P` / `Ctrl+N` 切题，末题按 `Enter` 整组提交。Esc 收起面板，持久 TUI 断开后可从另一客户端应答同一待项。让槽等待及重新获槽前只暂停发起调用的有效计时，墙钟截止继续计时。[TUI 快捷键](usage.md#快捷键与命令) · [卡片按键](../../internal/tui/core_interaction_keys.go)
 
 ### 查回共享资料
 
@@ -189,11 +189,11 @@ Core 在树锁内核对根租约、图版本、唯一委派边、全部 `precede
 
 `kimi-code@2.9.1` 使用官方工具。完全授权请求 `yolo`，按需审批请求 `default`。即使在 `default` 下，官方策略也可直接放行部分只读 Shell 命令、满足条件的 POSIX Git 工作区内 `Write` 和 `Edit` 调用及内建 `Agent` 工具。StarsCode 的人工审批只覆盖实际发出且经核验归属本轮的 `session/request_permission`，无额外的操作系统级沙箱或对直接放行路径的强制拦截。[ACP 原生审批](architecture.md#acp-原生审批)
 
-权限审批核对活动会话和工具调用证据。Kimi Code 的 `Read`、`Glob` 和 `Grep` 对应只读审批，`Write`、`Edit` 对应 `FileWrite`，`Bash` 对应 `Shell`。客户端通过 Core 的 `answer_approval` 作单次批准或拒绝。`tool_start` 和 `tool_end` 仅投影工具类别，审批摘要使用工具名与目标路径或工作目录，原始命令及文件差异不作为账本正文。Kimi Code 没有宿主 `ask_user` 入口。[审批分类](../../internal/driver/acp/permission.go) · [摘要与归属](../../internal/driver/acp/approval.go) · [事件投影](../../internal/driver/acp/projection.go) · [Core 人工交互](architecture.md#core-人工交互)
+权限审批核对活动会话和工具调用证据。Kimi Code 的 `Read`、`Glob` 和 `Grep` 对应只读审批，`Write`、`Edit` 对应 `FileWrite`，`Bash` 对应 `Shell`。客户端通过 Core 的 `answer_approval` 作单次批准或拒绝。工具记录提供类别，能核实的 Kimi Code 工具结果还显示完成或失败。审批摘要使用工具名与目标路径或工作目录，原始命令及文件差异不作为账本正文。Kimi Code 没有宿主 `ask_user` 入口。[审批分类](../../internal/driver/acp/permission.go) · [摘要与归属](../../internal/driver/acp/approval.go) · [事件投影](../../internal/driver/acp/projection.go) · [Core 人工交互](architecture.md#core-人工交互)
 
 [通用 ACP 程序](configuration.md#通用-acp-程序)的登录和权限由程序管理。只有程序真实发出、能匹配当前会话和工具证据的单次审批才会显示。请核对实例、操作类别和标题后再决定。程序可能自行执行其他操作。取消整轮会请求程序停止，请自行核对已产生的影响。[审批核验](../../internal/driver/acp/permission.go)
 
-程序通过 `elicitation/create` 请求简单表单时，宿主用 `Ask` 逐项提问，最多 8 个平铺字段，支持文字、字符串枚举、布尔、整数和数字。可用 `/decline` 拒答、`/cancel` 取消表单、`/skip` 跳过可选项。最后核对答案，选 `/edit` 重填或 `/submit` 提交。URL 模式和嵌套表单不受支持。
+程序通过 `elicitation/create` 请求简单表单时，宿主用 `Ask` 逐项提问，最多 8 个平铺字段，支持文字、字符串枚举、布尔、整数和数字。可用 `/decline` 拒答、`/cancel` 取消表单、`/skip` 跳过可选项。类型、范围、枚举或必填项不合要求时，按提示重填当前字段，之前的有效答案保留。答完逐页复核，长答案可用 `/next` 和 `/back` 翻页。选 `/edit` 从头重填，只有末页的 `/submit` 才提交整份表单。URL 模式和嵌套表单不受支持。
 
 提问前会检查题面、字段名、描述和枚举选项，拦截 `mfa_code`、`cardCVV`、`user_pin` 等常见敏感标识。规则无法识别所有诱导性提问。**请勿在答案中填写密码、验证码或密钥。** [字段检查与提交](../../internal/driver/acp/elicitation.go)
 

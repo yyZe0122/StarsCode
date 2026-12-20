@@ -1,6 +1,6 @@
 # 文档
 
-[Wiki](wiki/README.md) 是当前实现的完整说明入口。项目介绍与快速开始见[中文 README](../README.zh.md)或 [English README](../README.md)。
+[中文 README](../README.zh.md) 和 [English README](../README.md) 介绍 StarsCode 的主要功能。[安装与启动](wiki/installation.md) 提供快速上手步骤，[Wiki](wiki/README.md) 收录完整文档。
 
 在仓库根目录双击 `docs/wiki/index.html` 可离线阅读，双击 `start-wiki.cmd` 可启动本地预览。更多用法见 [Wiki 使用与维护](wiki/wiki.md)。
 

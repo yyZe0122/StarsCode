@@ -1,6 +1,7 @@
 - [总目录](/)
 - **开始使用**
   - [安装与启动](/installation.md)
+  - [常见问题与注意事项](/faq.md)
   - [CLI 与 TUI](/usage.md)
   - [配置与模型](/configuration.md)
 - **功能**
