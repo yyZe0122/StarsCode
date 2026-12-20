@@ -168,6 +168,7 @@ const updatePalette = createCommandPalette(session, workbench, updateControlCent
   openWorkspace: switchProject, openTree, newConversation, focusDraft,
   overview: inspector.showOverview,
   tasks: () => inspector.showTree(element("command-trigger")),
+  turn: () => inspector.showTurn(element("command-trigger")),
   failed: () => inspector.showFailure(element("command-trigger")),
   changes: () => inspector.openChanges(element("command-trigger")),
   progress, pendingTarget: interactions.pendingTarget,

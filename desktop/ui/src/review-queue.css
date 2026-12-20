@@ -1,0 +1,26 @@
+.review-open { margin-block: 0.5rem; }
+.review-queue {
+  width: min(34rem, 100vw - 2rem);
+  max-height: calc(100dvh - 2rem);
+  overflow-wrap: anywhere;
+}
+.review-queue[open] {
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr);
+  gap: 0.625rem;
+}
+.review-queue header { justify-content: space-between; }
+.review-queue :is(h2, h3, p) { margin: 0; }
+.review-queue :is(p, section > bdi, .review-item > span) { font-size: 0.8125rem; color: var(--muted); }
+.review-items { overflow: auto; padding: 0.25rem; }
+.review-items section + section { margin-top: 1rem; }
+.review-item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0.25rem 0.75rem;
+  border-top: 1px solid var(--line);
+  margin-top: 0.5rem;
+  padding-top: 0.5rem;
+}
+.review-item > bdi { font-weight: 600; }
+.review-item .line { grid-column: 1 / -1; flex-wrap: wrap; }

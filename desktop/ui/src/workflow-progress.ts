@@ -362,8 +362,8 @@ export function createWorkflowProgress(session: ThreadSession,
     toggle.focus({ preventScroll: true });
   }
 
-  function reveal() {
-    if (history && snapshot?.pending) clearHistory();
+  function reveal(showGraph = false) {
+    if (history && (showGraph || snapshot?.pending)) clearHistory();
     showProgress();
   }
 

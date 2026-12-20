@@ -52,7 +52,7 @@
 #command-options li {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 45%);
-  gap: 0.875rem;
+  gap: 0.625rem;
   align-items: center;
   padding: 0.5625rem 0.75rem;
   border-radius: var(--radius-control);
@@ -61,7 +61,27 @@
 #command-options li:hover { background: var(--hover); }
 #command-options li[aria-selected="true"] { background: var(--tint); color: var(--accent); }
 #command-options bdi { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#command-options bdi:last-child { color: var(--muted); text-align: end; font-size: 0.75rem; }
+#command-options bdi:nth-child(2) { color: var(--muted); text-align: end; font-size: 0.75rem; }
+#command-options li:has(.command-pin-hit) { grid-template-columns: minmax(0, 1fr) minmax(0, 40%) auto; }
+#command-options li:has(kbd) { grid-template-columns: minmax(0, 1fr) minmax(0, 25%) auto auto; }
+#command-options kbd { color: var(--ink-secondary); white-space: nowrap; font: var(--text-meta) var(--ui); }
+#command-options .command-pin-hit {
+  display: grid;
+  place-items: center;
+  width: 1.625rem;
+  height: 1.625rem;
+  margin-block: -.1875rem;
+  border-radius: var(--radius-control);
+  color: var(--muted);
+}
+#command-options .command-pin-hit:hover { background: var(--selected); color: var(--accent); }
+#command-options .command-pin-hit.pinned { color: var(--accent); }
+#command-options .command-pin-hit.pinned svg { fill: currentColor; }
+@media (hover: hover) {
+  #command-options li:not(:hover, [aria-selected="true"]) .command-pin-hit:not(.pinned) { opacity: 0; }
+}
+#command-palette .command-pin[aria-pressed="true"] { color: var(--accent); background: var(--tint); }
+#command-palette .preference-warning { position: static; margin: .375rem; color: var(--warn); }
 #command-palette .command-body > p {
   margin: 0;
   padding: 0.625rem 1rem;
