@@ -1,41 +1,65 @@
 package contextpack
 
 import (
+	"slices"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 )
 
-// ImportSummary takes already screened history blocks, highest priority
-// first. Reuse ExtractiveSummary's per-message excerpt without assigning
-// roles or reordering the caller's selection into transcript order.
+// ImportSummary takes already screened blocks in transcript order.
 func ImportSummary(blocks []string, maxBytes int) string {
 	return ImportSummaryFor("", blocks, maxBytes)
 }
 
 func ImportSummaryFor(lang promptlang.Language, blocks []string, maxBytes int) string {
+	return ImportSummaryByPriority(lang, blocks, nil, maxBytes)
+}
+
+// ImportSummaryByPriority spends the extract budget in priority order,
+// then emits the retained excerpts in transcript order. A nil priority
+// uses the input order. Each retry starts with the same authorized blocks.
+func ImportSummaryByPriority(lang promptlang.Language, blocks []string, priority []int, maxBytes int) string {
 	if maxBytes <= 0 {
 		return ""
 	}
-	var out strings.Builder
-	for _, block := range blocks {
-		block = strings.TrimSpace(block)
+	kept := make([]string, len(blocks))
+	remaining, last := maxBytes, -1
+	for pos := range blocks {
+		i := pos
+		if priority != nil {
+			i = priority[pos]
+		}
+		block := strings.TrimSpace(blocks[i])
 		if block == "" || !utf8.ValidString(block) {
 			continue
 		}
-		if out.Len() > 0 {
-			out.WriteByte('\n')
+		text := extractiveExcerpt(block)
+		if last >= 0 {
+			// Never cut a higher-priority excerpt to mark a later omission.
+			if len(text)+1 > remaining && remaining <= len("…") {
+				if remaining == len("…") {
+					kept[last] += "…"
+				}
+				break
+			}
+			remaining-- // newline
 		}
-		out.WriteString(extractiveExcerpt(block))
-		if out.Len() > maxBytes {
+		kept[i] = fitImportText(text, remaining)
+		last = i
+		remaining -= len(text)
+		if remaining <= 0 {
 			break
 		}
 	}
-	text := out.String()
-	if text == "" {
-		text = lang.Text("[无共享资料。]", "[No shared context.]")
+	if last < 0 {
+		return fitImportText(lang.Text("[无共享资料。]", "[No shared context.]"), maxBytes)
 	}
+	return strings.Join(slices.DeleteFunc(kept, func(text string) bool { return text == "" }), "\n")
+}
+
+func fitImportText(text string, maxBytes int) string {
 	if len(text) <= maxBytes {
 		return text
 	}

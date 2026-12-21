@@ -2,11 +2,40 @@ package native
 
 import (
 	"context"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/agent"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 )
+
+func TestImportShrinksByPriorityAndKeepsChronology(t *testing.T) {
+	const want = "目标\n更正✅\n待办"
+	var extracts []string
+	m := Import{
+		Blocks:   []string{strings.Repeat("x", 3*len(want)), "目标", "更正✅", "待办"},
+		Priority: []int{2, 1, 3, 0}, MaxExtractBytes: 4 * len(want),
+		Check: func() (driver.TaskBudget, error) { return driver.TaskBudget{}, nil },
+		Seal: func(text string) (driver.Handoff, bool) {
+			if text != "." {
+				extracts = append(extracts, text)
+			}
+			h, err := driver.NewHandoff(text)
+			return h, err == nil && len(text) <= len(want)
+		},
+	}
+	h, result, err := m.Resolve(t.Context(), nil)
+	expected, _ := driver.NewHandoff(want)
+	if err != nil || result != (ImportResult{Mode: "local"}) || h != expected || len(extracts) != 3 {
+		t.Fatal(result, err, extracts)
+	}
+	for _, text := range extracts {
+		if !utf8.ValidString(text) || !strings.HasSuffix(text, want) {
+			t.Fatal("lost priority or chronology on retry", text)
+		}
+	}
+}
 
 type importEngine struct{ Engine }
 

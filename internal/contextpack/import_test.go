@@ -27,3 +27,19 @@ func TestImportSummary(t *testing.T) {
 		}
 	}
 }
+
+func TestImportSummaryByPriority(t *testing.T) {
+	blocks := []string{"旧说法💬", "当前目标", "更正✅", "确认", "待办"}
+	priority := []int{2, 3, 1, 4, 0}
+	for _, want := range []string{"更正✅", "更正✅\n确认", "当前目标\n更正✅\n确认", "当前目标\n更正✅\n确认\n待办", strings.Join(blocks, "\n")} {
+		if got := ImportSummaryByPriority("", blocks, priority, len(want)); got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	}
+	for room := 1; room <= len(strings.Join(blocks, "\n")); room++ {
+		got := ImportSummaryByPriority("", blocks, priority, room)
+		if len(got) > room || !utf8.ValidString(got) || room >= len(blocks[2]) && !strings.Contains(got, blocks[2]) {
+			t.Fatalf("room %d: %q", room, got)
+		}
+	}
+}
