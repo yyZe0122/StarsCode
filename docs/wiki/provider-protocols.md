@@ -159,7 +159,7 @@ OpenAI Chat Completions 流式请求带 `stream_options.include_usage=true`。�
 
 用量中保留后端实际报告的字段，区分缺失与零值。缓存读写、推理和费用口径依后端而定。Claude Code 的 SDK 模型明细与总费用是快照，续接时只有能核对上次金额且累计值未回退，才可计算费用差额。上下文窗口、限流通知、账户配额和 ACP 会话累计费用均不计作单轮 token 或费用增量。[Claude 用量](../../internal/driver/claude/usage.go) · [协议用量](../../internal/providers/internal/providerhttp/usage.go)
 
-Codex 驱动可合并限额更新，Claude Code 在限流拒绝时仅投影不含窗口、比例或重置时间细节的通用提醒。Antigravity 的配额读取与普通对话分开。[官方配额页与状态卡](installation.md#用量与配额)按当前已同步的实例及用量授权自动查询，其他获准实例可手动刷新。[Codex 限额](../../internal/driver/codex/rate_limits.go) · [Claude 限流](../../internal/driver/claude/rate_limit.go) · [Antigravity 配额](../../internal/driver/antigravity/usage.go)
+Codex 驱动可合并限额更新，Claude Code 在限流拒绝时仅投影不含窗口、比例或重置时间细节的通用提醒。Antigravity 的配额读取与普通对话分开。[官方配额页](installation.md#用量与配额)在可见时自动查询所有已启用、获准使用本机登录查询配额的 Codex 和 Antigravity CLI 实例。会话概览只查询当前已同步的实例。查询失败时，可用[诊断关联号](database.md#core-诊断日志)核对错误码和耗时。[Codex 限额](../../internal/driver/codex/rate_limits.go) · [Claude 限流](../../internal/driver/claude/rate_limit.go) · [Antigravity 配额](../../internal/driver/antigravity/usage.go)
 
 Responses 使用 `store=false`。模型项显式设 `nativeCompaction=true` 且待回放窗口不含媒体时，按原调用顺序配对工具结果后请求对应的 `/responses/compact`。返回的 `output` 须为非空数组，每项须为含精确键名 `type` 的对象，类型值须为非空白字符串。任一元素无效都会使整窗返回协议错误。合法窗口保留未知类型、扩展字段、密文和原顺序，可用于同 provider、协议和实际模型的下一次请求。
 

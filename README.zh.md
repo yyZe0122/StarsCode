@@ -2,7 +2,7 @@
 
 **在 StarsCode，每个模型都能单独设置提示词。** 直连模型和官方编程 Agent 在同一个本地工作台里协作，从实现到审查，各用一套指令。
 
-[English](README.md) · [下载 StarsCode](https://github.com/yyZe0122/StarsCode/releases/latest) · [快速上手](docs/wiki/installation.md) · [文档](docs/wiki/README.md)
+[English](README.md) · [Windows x64 桌面版（含终端）](https://github.com/yyZe0122/StarsCode/releases/latest) · [仅用终端](docs/wiki/installation.md#包管理器) · [快速上手](docs/wiki/installation.md#下载) · [文档](docs/wiki/README.md)
 
 ## 按模型和项目定制提示词
 
@@ -25,9 +25,9 @@
 
 ## 官方 Agent 也能加入分工
 
-StarsCode 集成了 [Codex、Claude Code、Kimi Code 和 Antigravity CLI](docs/wiki/configuration.md#官方-agent-实例)，也支持[兼容 ACP 的编程助手](docs/wiki/configuration.md#通用-acp-程序)。原生 Agent、Codex 和 Claude Code 可以[互相分派子任务](docs/wiki/tools.md#普通任务分派)，每项工作的进度和结果都能在任务树里追踪。
+StarsCode 集成了 [Codex、Claude Code、Kimi Code 和 Antigravity CLI](docs/wiki/configuration.md#官方-agent-实例)，也支持[兼容 ACP 的编程助手](docs/wiki/configuration.md#通用-acp-程序)。原生 Agent、Codex 和 Claude Code 可以[互相分派子任务](docs/wiki/tools.md#普通任务分派)。在新会话里，获准分派的 Codex、Claude Code 和通用 ACP 程序还能一次分派多项互不依赖的子任务。你可以在任务树里逐项查看进度，也可以单独取消其中一项。
 
-切换 Agent 时，需求、进展和审查意见可以[随对话交接](docs/wiki/installation.md#预览与确认交接)。交接文字支持预览和筛选。
+切换 Agent 时，可以[预览和筛选要交接的文字](docs/wiki/installation.md#预览与确认交接)。如果接手方无法恢复原会话，或切回时无法核实原线程，你可以确认新开后端线程，带着选定的需求、进展和审查意见在同一条 StarsCode 对话里继续。
 
 <details>
 <summary>示例 · 三个 Agent 接力修复搜索结果乱序</summary>
@@ -53,4 +53,9 @@ StarsCode 集成了 [Codex、Claude Code、Kimi Code 和 Antigravity CLI](docs/w
 - **关窗后任务继续。** 桌面和终端共用本机会话，进行中的任务可以[从终端接手](docs/wiki/usage.md#跨端续聊与接管)。
 - **轻量运行。** 桌面端复用 Windows 的 WebView2，核心按需启动，空闲后自动退出。[查看并行任务内存实测](docs/wiki/faq.md#桌面内存占用)
 
-[Windows x64 桌面版](docs/wiki/installation.md#windows-桌面安装包) · [Windows、macOS 和 Linux 终端版](docs/wiki/installation.md#首次启动) · [常见问题](docs/wiki/faq.md) · [安全说明](SECURITY.md) · [参与贡献](CONTRIBUTING.md) · [Apache-2.0](LICENSE)
+## 安装 StarsCode
+
+- **Windows x64 桌面版。** [桌面安装包](docs/wiki/installation.md#windows-桌面安装包)包含图形界面和配套的 `starscode.exe`（TUI、CLI 和本机 Core），无需另装终端版。安装器不改 `PATH`。
+- **只用终端。** Windows 首选 [Scoop](docs/wiki/installation.md#包管理器)，macOS 和支持此 cask 的 Linux 系统首选 [Homebrew](docs/wiki/installation.md#包管理器)。也可以用[安装脚本](docs/wiki/installation.md#下载发布包的安装器)或[终端压缩包](docs/wiki/installation.md#终端压缩包)。
+
+[首次启动](docs/wiki/installation.md#首次启动) · [常见问题](docs/wiki/faq.md) · [安全说明](SECURITY.md) · [参与贡献](CONTRIBUTING.md) · [Apache-2.0](LICENSE)

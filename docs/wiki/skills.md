@@ -10,11 +10,11 @@ StarsCode 据此生成 Native 身份与模式说明、技能目录和调用提�
 
 切换语言不会强制模型用该语言回复，也不会翻译用户内容、模型输出、第三方工具描述或实际结果。角色预设只在新建时预填。保存的角色提示词、模型规则、技能正文、命令模板和手改引文都保留原文，包括留空或与预设相同的内容。[交接与压缩](provider-protocols.md#交接与导入摘要) · [查回共享资料](tools.md#查回共享资料) · [本机请求](architecture.md#本机-ipc-线协议) · [规则与回执](database.md#轮次绑定与规则记录)
 
-例如，你在中文窗口更正一条共享资料，在说明后附了一段代码块。从英文窗口交接这条资料时，接收方会看到中文说明和英文的代码省略提示。压缩导入和查回直属子任务结论时，StarsCode 同样按接收轮的语言生成省略和截断提示。
+例如，你在中文窗口更正一条共享资料，在说明后附了一段代码块。从英文窗口交接这条资料时，接手方会看到中文说明和英文的代码省略提示。压缩导入和查回直属子任务结论时，StarsCode 同样按接收轮的语言生成省略和截断提示。
 
 ## 运行规则
 
-每次根轮或子任务调用各合成一次规则包。全局 `<config>` 与项目 `<workspace>/.starscode` 各按默认规则文件（文件名 `AGENTS`，扩展名 `.md`）、Provider 实例、完整模型引用、任务角色的顺序读取。选择[角色模板](configuration.md#角色模板)时，在全局角色之后、项目默认之前插入唯一的 `profile` 来源，正文取冻结的 `initial_prompt`。普通对话传入 `system_prompt` 时，临时提示词记作 `turn` 来源，替代本轮初始提示词。原模板引用、全局和项目规则仍然保留。[规则合成](../../internal/providerconfig/agents.go)
+主任务和子任务在每次模型尝试开始时合成规则包。[角色候选切换](configuration.md#新建与编辑角色)后可按新的尝试起始序号核对规则。全局 `<config>` 与项目 `<workspace>/.starscode` 各按默认规则文件（文件名 `AGENTS`，扩展名 `.md`）、Provider 实例、完整模型引用、任务角色的顺序读取。选择[角色模板](configuration.md#角色模板)时，在全局角色之后、项目默认之前插入唯一的 `profile` 来源，正文取冻结的 `initial_prompt`。普通对话传入 `system_prompt` 时，临时提示词记作 `turn` 来源，替代本轮初始提示词。原模板引用、全局和项目规则仍然保留。[规则合成](../../internal/providerconfig/agents.go)
 
 [初始化配置](../../internal/providerconfig/ensure.go)时，只有`<config>` 下的默认规则文件 缺失才会新建文件并在首行写入 `<!-- starscode:defaults -->`。读取时，只有全局默认文件首行的这一标记会按本轮语言展开为五条初始规则，随后照常处理你的原文。删除标记即可停用。已有文件不会被迁移或按内容猜测来源，空文件保持为空。切换语言不改写文件。
 
@@ -32,7 +32,7 @@ StarsCode 据此生成 Native 身份与模式说明、技能目录和调用提�
 
 Native 的第一条 system 消息将非空规则放在技能目录之前。Codex 禁用仓库规则自动发现，通过 `thread/inject_items` 投递当轮规则或清空声明。Claude 禁用外部设置来源自动发现，通过 `initialize.appendSystemPrompt` 投递当轮内容。Kimi Code 2.9.1、[通用 ACP](configuration.md#通用-acp-程序) 和 Antigravity CLI 将非空规则与当轮输入一起传递。非空包通过 `rules.applied` 回执确认。通用 ACP 程序仍可自行读取项目配置。[Native 提示词](../../internal/agent/prompt.go) · [Codex app-server 驱动](architecture.md#codex-app-server-驱动) · [Claude Code 官方 CLI 驱动](architecture.md#claude-code-官方-cli-驱动) · [规则回执](database.md#轮次绑定与规则记录)
 
-普通 Native、Codex 与 Claude Code 每次调用都按实际选择和可用工具刷新[身份与工具说明](tools.md#普通任务分派)，有派发权时附角色目录。Native 把它放在第二条动态 system 消息中，Codex 放在当轮 developer 消息的首个 `input_text` 中，非空规则正文单独占一项。Claude 初始化时把目录段放在规则正文之前，规则为空时可只发送目录段。目录与用户输入分开，不计入规则哈希，空规则仍不签发回执。续轮沿用已确认的官方工具注册状态。
+普通 Native、Codex 与 Claude Code 每次调用都按实际选择和可用工具刷新[身份与工具说明](tools.md#普通任务分派)，有分派权限时附角色目录。Native 把它放在第二条动态 system 消息中，Codex 放在当轮 developer 消息的首个 `input_text` 中，非空规则正文单独占一项。Claude 初始化时把目录段放在规则正文之前，规则为空时可只发送目录段。目录与用户输入分开，不计入规则哈希，空规则仍不签发回执。续轮沿用已确认的官方工具注册状态。
 
 ## 模型提示词
 

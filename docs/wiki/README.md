@@ -11,11 +11,11 @@ Windows [桌面工作台](installation.md#切换工作台)有两个主面板。*
 | 页面 | 内容 |
 | --- | --- |
 | [常见问题与注意事项](faq.md) | 下载校验、执行权限、数据外发、跨 Agent 交接、投递核实、回滚与升级备份 |
-| [安装与启动](installation.md) | [Windows 桌面安装包](installation.md#windows-桌面安装包)和六种终端包、[接入助手或 API](installation.md#配置与启动)、[界面语言](installation.md#桌面语言与外观)、[应用内更新](installation.md#桌面应用内更新)、[更新失败与恢复](faq.md#桌面更新暂停或失败)、[手工升级与卸载](installation.md#手工升级与卸载)、[配对构建](installation.md#windows-桌面开发版) |
+| [安装与启动](installation.md) | [Windows x64 桌面版（含终端）](installation.md#windows-桌面安装包)、[用 Scoop 或 Homebrew 安装独立终端](installation.md#包管理器)、[安装脚本](installation.md#下载发布包的安装器)与[终端压缩包](installation.md#终端压缩包)、[接入助手或 API](installation.md#配置与启动)、[界面语言](installation.md#桌面语言与外观)、[应用内更新](installation.md#桌面应用内更新)、[更新失败与恢复](faq.md#桌面更新暂停或失败)、[手工升级与卸载](installation.md#手工升级与卸载)、[配对构建](installation.md#windows-桌面开发版) |
 | [用量与配额](installation.md#用量与配额) | [逐轮用量](installation.md#查看逐轮用量)、[实例授权](configuration.md#桌面设置)、[官方配额、模型与缓存、角色用量](installation.md#用量与配额)、[调用统计与存储](database.md#模型调用与独立选模) |
 | [Windows 对话工作台](installation.md#桌面连接与操作) | [命令面板](installation.md#命令面板)、[项目与任务树](installation.md#查看线程与任务树)、[会话管理](installation.md#改名与删除会话)、[发送与临时选项](installation.md#新建线程与发送下一轮)、[常用组合](configuration.md#常用组合)、[模型与强度](installation.md#选择下一轮模型)、[运行中引导](installation.md#运行中发送引导)、[取消与结果核实](installation.md#取消与结果核实) |
 | [概览与审阅](installation.md#项目与会话状态) | [待办与失败清单](installation.md#待办与失败清单)、[提问与审批](installation.md#处理审批与提问)、[查看和引用 Git 改动](installation.md#查看项目改动)、[轮次模型与规则](installation.md#核对本轮模型与规则)、[历史与工具活动](installation.md#阅读根输出与历史)、[任务历史](installation.md#逐级查看任务历史) |
-| [共享资料与交接](installation.md#管理共享资料) | [切回原线程与暂停确认](installation.md#预览与确认交接)、[选择压缩模型与费用](configuration.md#交接时的压缩)、[终端 F7 和 F8](usage.md#终端交接与共享资料)、[主 Agent 只读查回](tools.md#查回共享资料)、[投递回执](database.md#轮次交接记录) |
+| [共享资料与交接](installation.md#管理共享资料) | [预览与确认交接](installation.md#预览与确认交接)、[续聊与切回的区别](faq.md#能在原会话续聊为什么切回来还要确认)、[选择压缩模型与费用](configuration.md#交接时的压缩)、[终端 F7 和 F8](usage.md#终端交接与共享资料)、[主 Agent 只读查回](tools.md#查回共享资料)、[投递回执](database.md#轮次交接记录) |
 | [群星 → 角色](configuration.md#角色模板) | [登记职责](configuration.md#任务角色)、[多语名称与标识](configuration.md#名称与标识)、[12 个预设与权限确认](configuration.md#新建与编辑角色)、[自动分配模型与计费](configuration.md#自动分配模型)、[按群星预设来源筛选与预检](configuration.md#浏览与预检角色)、[归档、恢复与删除](configuration.md#归档与删除角色)、[在新对话中选用角色](installation.md#在新对话中选用角色) |
 | [桌面图片与视频](installation.md#发送图片) | 多图和图文、[短视频与追问](installation.md#发送短视频与追问)、[按需绘图、预览与另存](installation.md#绘图预览与另存)、角色准入、暂存与重选、[工作流种子与行星绘图](installation.md#启动工作流)、[待审视频播放](installation.md#查看工作流进度) |
 | [群星 → 当前任务](installation.md#切换工作台) | [启动任务、选择或导入运行目录](installation.md#启动工作流)、[工作流与内置预设](installation.md#管理工作流模板)、[六套内置预设、角色复用和权限](configuration.md#从群星预设新建) |

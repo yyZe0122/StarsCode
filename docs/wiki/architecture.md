@@ -43,7 +43,7 @@ Core 通过 Engine 管理 Native 会话，`session.Store` 由 Engine 私有持�
 | 能力 | 装配与边界 | 关闭后的行为 |
 | --- | --- | --- |
 | 技能 | 每次运行复用一次发现结果。[feature_skills.go](../../internal/agent/feature_skills.go) | 跳过目录扫描、提示词目录、技能工具、补全和技能展开 |
-| 子任务 | Core 派发 Native、Codex、Claude 和通用 ACP 子任务。[Native 工具](../../internal/agent/feature_task.go) · [Codex 动态工具](../../internal/driver/codex/tasks.go) · [Claude SDK MCP 工具](../../internal/driver/claude/mcp.go) · [ACP 任务 MCP](../../internal/driver/acp/mcp.go) | Native 跳过 task 注册和委派提示，Codex、Claude 和通用 ACP 的新会话跳过宿主任务工具注册 |
+| 子任务 | Core 分派 Native、Codex、Claude 和通用 ACP 子任务。[Native 工具](../../internal/agent/feature_task.go) · [Codex 动态工具](../../internal/driver/codex/tasks.go) · [Claude SDK MCP 工具](../../internal/driver/claude/mcp.go) · [ACP 任务 MCP](../../internal/driver/acp/mcp.go) | Native 跳过 task 注册和委派提示，Codex、Claude 和通用 ACP 的新会话跳过宿主任务工具注册 |
 | Web | [feature_web.go](../../internal/agent/feature_web.go)；工具只接收自身 WebConfig | 不注册搜索 / 提取，也不创建或恢复 web 子任务 |
 | MCP | [mcp.go](../../internal/agent/mcp.go)；按会话 / 服务缓存连接，由 Engine 统一关闭 | 不注册工具、不解析专用依赖或连接服务 |
 | 自动压缩 | [compact.go](../../internal/agent/compact.go) 与 Native 主循环 | 跳过自动摘要和超限压缩重试，[替代交接](#压缩结果与签收)改用本地精简，保留基础上下文打包 |
@@ -53,7 +53,7 @@ Core 通过 Engine 管理 Native 会话，`session.Store` 由 Engine 私有持�
 | 从源码移除的能力 | 需要同步处理的接入点 | 保留的主干 |
 | --- | --- | --- |
 | 技能 | feature_skills、主循环目录与前缀、slash 技能回退与补全、skills 配置 | 运行规则、[公共命令模板](../../internal/agent/commands.go)、文件工具 |
-| 子任务 | Native、Codex 与 Claude 的 `task`、`list_models` 注册与执行入口、Core 派发、委派提示、subagent / web 角色依赖、子任务事件呈现 | 根会话运行与现有子会话数据 |
+| 子任务 | Native 的 `task`、`list_models` 和 Codex、Claude、通用 ACP 的 `task`、`list_models`、`task_batch` 注册与执行入口、Core 分派、委派提示、subagent / web 角色依赖、子任务事件呈现 | 根会话运行与现有子会话数据 |
 | Web | feature_web、tools 中搜索 / 提取实现、web 配置、task 的 web kind | shell 和 MCP 各自的联网能力 |
 | MCP | agent/mcp、Engine 连接字段与关闭逻辑、internal/mcp、MCP 配置和引用值解析 | 本地工具注册与执行 |
 | 自动压缩 | 主循环触发条件、超限重试、对应配置和角色依赖判断 | 基础上下文打包、已保存的消息与摘要 |
@@ -77,7 +77,7 @@ providers 不依赖 tools，tools 不依赖 providerconfig。session 负责会�
 | ACP（[通用程序](configuration.md#通用-acp-程序)） | 是 | 是 | 否 | 是 | 是 | 是 | 否 | 否 |
 | Antigravity CLI | 否 | 否 | 否 | 否 | 是 | 是 | 否 | 否 |
 
-`ContextRecall` 表示支持[主 Agent 只读查回](tools.md#查回共享资料)，与派发权独立。`NativeResume` 表示后端具有原生续接入口，切回旧线程还须单独核实末轮。通用 ACP 程序能否恢复原会话，还要看程序协商结果。`CanBeChild` 控制 Driver 能否承接子节点。`HostTasks` 控制该 Driver 能否通过宿主派发，实际派发还要求当前调用有 `Task` 权限。两项独立，零值均关闭。交接要求源和目标均声明 `SupportsHandoff` 与 `NativeResume`，在[交接投递回执](#根轮交接与后端切换)提交后切换生效绑定。普通续轮沿用原绑定，普通 Native 根可在同一私有会话内换模型。[任务准入](../../internal/core/tree_tasks.go) · [交接准入](../../internal/core/handoff.go)
+`ContextRecall` 表示支持[主 Agent 只读查回](tools.md#查回共享资料)，与分派权独立。`NativeResume` 表示后端具有原生续接入口，切回旧线程还须单独核实末轮。通用 ACP 程序能否恢复原会话，还要看程序协商结果。`CanBeChild` 控制 Driver 能否承接子节点。`HostTasks` 控制该 Driver 能否通过宿主分派，实际分派还要求当前调用有 `Task` 权限。两项独立，零值均关闭。协商后的共享交接从已授权历史取材。目标须分别声明文字交接 `TextContext` 和可靠签收 `DeliveryReceipt`，`SupportsHandoff` 是两者的汇总。当前驱动都不接收结构化历史 `StructuredHistory`。Core 在[交接投递回执](#根轮交接与后端切换)提交后切换生效绑定。普通续轮沿用原绑定，普通 Native 根可在同一私有会话内换模型。[任务准入](../../internal/core/tree_tasks.go) · [交接准入](../../internal/core/handoff.go)
 
 Core 对每个取得的句柄调用一次 `Close`，起始提交失败时同样关闭。Core 在关闭后采集回收范围和错误，并沿用已生效的收尾截止。仅已确认的 Claude 后端中断可以写入终态用量，同一调用只计一次。[句柄收尾](../../internal/core/task_backends.go) · [轮次调度](../../internal/core/scheduler_turn.go)
 
@@ -117,7 +117,7 @@ Core 在实际执行操作时记录结果。`result` 使用 `ok`、`failed`、`c
 | --- | --- | --- |
 | `core` | `start`、`stop`、`workspace_open`、`snapshot_load`、`turn_start`、`turn_finish`、`tree_commit`、`interaction_request`、`interaction_answer` | 记录启停、实际装配与加载、轮次起止、树提交和人工交互的结果。重放旧树不会重复记录这些操作。 |
 | `config` | `config_catalog`、`config_get`、`config_init`、`config_apply`、`credential_set`、`credential_delete` | [配置与凭据命令](#配置目录与管理命令)只记结果和可确认的实例摘要。同代重取写回执不重复记录。 |
-| `inspection` | `provider_probe`、`provider_models_discover`、`preset_models_discover`、`official_cli_check`、`official_setup_check`、`official_models_discover` | 记录[实例检查](#实例检查与元数据刷新)的结果或原因码。模型发现可带候选数量。 |
+| `inspection` | `provider_probe`、`provider_models_discover`、`preset_models_discover`、`official_cli_check`、`official_setup_check`、`official_models_discover`、`official_quota_read` | 记录[实例检查](#实例检查与元数据刷新)的结果或原因码。模型发现可带候选数量。[配额查询](#官方配额查询)记录检查耗时，可用脱敏的诊断关联号核对报错。 |
 | `modelcatalog` | `init`、`model_metadata_refresh` | 分别记录本地缓存读取和 Core 发起的公共目录刷新。 |
 | `injectscan` | `scan` | [指令扫描](../../internal/injectscan/scan.go)覆盖规则、命令模板和技能等文本。`marker_detected` 仅告警并放行，`text_rejected` 表示拒绝。 |
 | `worktree` | `git` | 只记 [Core 自有 Git 命令](../../internal/core/worktree_git.go)的执行结果。 |
@@ -131,7 +131,7 @@ Core 在实际执行操作时记录结果。`result` 使用 `ok`、`failed`、`c
 
 `internal/driver` 统一后端会话的生命周期。`Describe` 声明支持的模式、可强制的工具权限、`StrictPlan`、审批桥需求、宿主任务、原生续接、交接和媒体能力。`Open` 新建后端会话，`Resume` 使用句柄 `Ref()` 提供的非敏感标识续接。两者返回绑定本轮选择的句柄。Core 确认起始事件已提交并发布、根节点获槽后调用 `RunTurn`，每个成功取得的句柄都由 Core 调用 `Close`。[Driver 接口](../../internal/driver/turn.go) · [轮次调度](../../internal/core/scheduler_turn.go)
 
-生产注册表包含 `native`（默认）、`codex`、`claude`、`acp` 和 `antigravity`，五种 Driver 均提供原生续接入口。通用 ACP 程序还须声明恢复能力。`native` 支持 `agent` 和严格 `plan`，工具调用经过 `Registry.Execute`。Native、Codex、Claude 与通用 ACP 声明 `HostTasks=true`，在 Core 中通过该次调用的 `TaskHooks` 交给宿主派发和等待子任务。Kimi Code 和 [Antigravity CLI](#antigravity-cli-驱动) 只运行持久化 `agent` 根轮。[生产注册表](../../internal/core/driver_registry.go) · [Native 适配器](../../internal/driver/native/turn.go) · [Codex 宿主子任务](#codex-宿主子任务) · [Claude 宿主子任务](#claude-宿主子任务) · [ACP 驱动](#acp-本机程序驱动)
+生产注册表包含 `native`（默认）、`codex`、`claude`、`acp` 和 `antigravity`，五种 Driver 均提供原生续接入口。通用 ACP 程序还须声明恢复能力。`native` 支持 `agent` 和严格 `plan`，工具调用经过 `Registry.Execute`。Native、Codex、Claude 与通用 ACP 声明 `HostTasks=true`，在 Core 中通过该次调用的 `TaskHooks` 交给宿主分派和等待子任务。Kimi Code 和 [Antigravity CLI](#antigravity-cli-驱动) 只运行持久化 `agent` 根轮。[生产注册表](../../internal/core/driver_registry.go) · [Native 适配器](../../internal/driver/native/turn.go) · [Codex 宿主子任务](#codex-宿主子任务) · [Claude 宿主子任务](#claude-宿主子任务) · [ACP 驱动](#acp-本机程序驱动)
 
 普通 Native、Codex 和 Claude Code 在每次执行时按本次选择生成[身份与工具说明](../../internal/driver/host_tools.go)，和用户输入、运行规则包分开。Native 取注册表按当前环境过滤的工具。Codex 使用当轮 developer 消息，Claude 在初始化时提供说明。重选候选、续接和交接按实际目标重新计算，不改变规则正文、顺序、哈希或回执。工作流只走专用图约束，ACP 和 Antigravity CLI 不注入普通工具说明。
 
@@ -149,17 +149,17 @@ Core 在实际执行操作时记录结果。`result` 使用 `ok`、`failed`、`c
 
 ### 根轮交接与后端切换
 
-交接仅限已有生效根绑定和冻结树上限的普通树。上一轮须已提交终态并释放运行租约。源、目标均须声明 `SupportsHandoff` 与 `NativeResume`。Native、Codex、Claude Code、ACP（Kimi Code 或通用程序）和 Antigravity CLI 支持双向文字交接，包括同一官方 Driver 内更换实例或模型。同一 Native 会话内更换直连模型通常走普通续轮。原连接不可用时也可以显式选择另一模型交接。目标沿用根角色，仍须通过连接身份、模式、权限、规则、模态和预算检查。[交接选择](../../internal/core/handoff.go) · [IPC 交接请求](#轮次交接请求)
+交接仅限已有生效根绑定和冻结树上限的普通树。上一轮须已提交终态并释放运行租约。协商版本 1 后，共享交接无需源驱动在线或具备恢复能力。目标能接收文字并提供签收即可首次接手。未协商和冻结模板仍沿用原有准入。Native、Codex、Claude Code、ACP（Kimi Code 或通用程序）和 Antigravity CLI 支持双向文字交接，包括同一官方 Driver 内更换实例或模型。同一 Native 会话内更换直连模型通常走普通续轮。原连接不可用时也可以显式选择另一模型交接。目标沿用根角色，仍须通过连接身份、模式、权限、规则、模态和预算检查。[交接选择](../../internal/core/handoff.go) · [IPC 交接请求](#轮次交接请求)
 
-普通任务树中，绑定角色模板的根在首次调用中可按[角色候选规则](configuration.md#新建与编辑角色)切换到备用模型。此后切换后端须显式交接。[工作流实例](#工作流运行与控制)不接受交接。准备和确认时都复核冻结引用、角色、请求模式和权限上限。交接可以改变当前绑定，原模板与建树时配置允许的工具范围仍约束目标和后续调用。[交接复核](../../internal/core/profile_root.go)
+普通任务树中，绑定角色模板的主任务在首次执行中可按[角色候选规则](configuration.md#新建与编辑角色)切换到备用模型。此后切换后端须显式交接。[工作流实例](#工作流运行与控制)不接受交接。准备和确认时都复核冻结引用、角色、请求模式和权限上限。交接可以改变当前绑定，原模板与建树时配置允许的工具范围仍约束接手方和后续执行。[交接复核](../../internal/core/profile_root.go)
 
 **共享交接限同工作区、同树、无冻结模板的普通根。** Core 保留 `tree_id`，为尝试分配新 `run_id`。按后端、实例和完整模型查找最近生效的根绑定，跳过子节点和从未签收的交接尝试。准备阶段只读本地证据，不启动后端、不调用压缩模型。发送前在树租约内复算计划，源端须有已提交的连接身份摘要。原连接已删除或变更时，可以用 StarsCode 保留的安全历史显式交给新模型。目标端仍须通过准入，切回旧目标还要验证其原连接、认证范围、权限、审批、工具注册和媒体要求。未知投递不会触发重发或改投。[选择与预算](../../internal/core/handoff_plan.go) · [启动复核](../../internal/core/turn.go)
 
 | 动作 | 选择与交付 |
 | --- | --- |
 | `open` | 首次切给该目标，用 `Open` 新建唯一引用，发送筛选后的资料和完整新问题。 |
-| `resume` | 复用最近生效且可核实的旧根引用。按当前根职责重新核对准入，沿用目标自己的认证范围、注册、进度与累计用量，扣除它已知的准确版本和片段，只补差。无增量时附短标记。 |
-| `replace` | 保留源绑定并暂停。用户核对导入范围、接收方和替换原因，明确确认新开线程后，才用 `Open` 新建唯一引用并执行[压缩导入](#压缩结果与签收)。 |
+| `resume` | 仅当目标能恢复、能证明进度且最近生效轮已完成并留下匹配的进度时，才预览复用旧引用。发送前须现场验证。按当前根职责重新核对准入，沿用目标自己的认证范围、注册、进度与累计用量，扣除它已知的准确版本和片段，只补差。无增量时附短标记。 |
+| `replace` | 切回缺乏恢复或核验条件的目标时，保留原绑定并暂停。目标没有普通恢复能力时，下一轮也可为同一目标预览替换。用户核对导入范围、接手方和替换原因，明确确认新开线程后，才用 `Open` 新建唯一引用并执行[压缩导入](#压缩结果与签收)。 |
 
 `run.started` 记录尝试。规则就绪后提交唯一匹配的 `handoff.applied` 才切换绑定、记录交付并放行目标输出、交互和子任务。签收后取消或失败仍保留目标。签收前终止保留源，投递不明时须查原回执。目标实际收到的引文与新问题合为一条用户消息，历史资料不授予权限。[消息边界](../../internal/driver/handoff.go) · [交接记录](database.md#轮次交接记录)
 
@@ -167,13 +167,13 @@ Core 在实际执行操作时记录结果。`result` 使用 `ok`、`failed`、`c
 
 **Codex** 新建时用 `thread/start`，记录有序 `dynamicTools` 的 SHA-256。恢复交接须核对首次注册摘要，`thread/resume` 沿用原工具集。恢复前、获槽注入规则前、注入后紧邻发送前，均在同一条 stdio 连接用 `thread/turns/list` 倒序核对原末轮 ID、`completed`、`itemsView=notLoaded` 和空项目数组。发送一次 `turn/start`，核实 `inProgress`、线程与轮次归属及早到消息后提交签收，随后处理缓冲的通知和请求。恢复交接成功收尾前再查相邻的两轮，核对本轮紧接旧末轮且均完成，才能提交新进度。收尾核验失败时保留签收，标记 `handoff_history_unverified`。该引用不能再用于普通续轮、自动引导或切回。用户核对并明确确认后才可用新线程接手。[恢复与注册](../../internal/driver/codex/resume.go) · [线程核验](../../internal/driver/codex/driver.go) · [交付](../../internal/driver/codex/turn.go)
 
-其余三个驱动的普通续接或本次签收不足以核实旧线程的末轮，切回时暂停。外部程序可能在检查后并发写入，Core 无法跨进程原子锁定其历史。
+Claude Code、Kimi Code 和通用 ACP 当前没有切回所需的末轮证明。普通续聊不要求这项证明。Kimi Code 在初始化时必须协商出 `session/resume` 或 `session/load`，否则连首次打开也会拒绝。通用 ACP 允许只新建，恢复时按本次初始化的能力选择方法。外部程序可能在检查后并发写入，Core 无法跨进程原子锁定其历史。
 
 Claude 目标以 `--session-id=<UUID>` 新建官方会话。必要的规则回执确认后，Driver 将交接正文与当前请求合为一条带 `client_composed=true` 的 `user` 帧。须在 10 秒投递窗口内收到同一会话、同一消息 UUID 和相同正文的 `isReplay` 回显，随后提交 `handoff.applied`，确认后才处理该轮输出、审批、提问与宿主子任务。投递无法确认时以 `handoff_delivery_unconfirmed` 收尾，回执提交失败也会停止本轮。[Claude 消息投递](../../internal/driver/claude/turn.go) · [回显校验](../../internal/driver/claude/process.go) · [Claude Code 官方 CLI 驱动](#claude-code-官方-cli-驱动)
 
 ACP 在 `session/new` 后用 `session/prompt` 发送。仅接受当前会话、本次请求窗口内校验通过的助手回复正文、工具事件、有匹配工具证据的审批或成功的 `end_turn` 作为投递证据。先提交回执，再发布暂存事件或送审。通用程序还可用本次有效的[简单表单](tools.md#acp-工具与审批)确认投递。仅收到思考片段、历史回放、孤立审批或取消均不确认交接。[窗口与回执](../../internal/driver/acp/turn.go) · [审批归属](../../internal/driver/acp/approval.go)
 
-Antigravity CLI 不带 `--conversation` 新开会话。须核实完整成功结果、EOF 和正常退出，先把官方 UUID 作为交接回执的私有字段提交，再显示正文。普通订阅不含 UUID。两类 ACP 实例和 Antigravity CLI 都要求持久 Core、普通文本 `agent` 根轮和完整的文件写入、Shell、MCP 权限。[结果与投递](../../internal/driver/antigravity/driver.go) · [回执校验](../../internal/core/tree_handoff.go) · [订阅过滤](../../internal/core/tree_input.go)
+Antigravity CLI 首次接手或确认新开时不带 `--conversation`，复用原线程须先通过[末轮核验](#antigravity-cli-驱动)，再以 `--conversation` 指定原会话。须核实完整成功结果、EOF 和正常退出，先把官方 UUID 作为交接回执的私有字段提交，再显示正文。普通订阅不含 UUID。两类 ACP 实例和 Antigravity CLI 都要求持久 Core、普通文本 `agent` 根轮和完整的文件写入、Shell、MCP 权限。[结果与投递](../../internal/driver/antigravity/driver.go) · [回执校验](../../internal/core/tree_handoff.go) · [订阅过滤](../../internal/core/tree_input.go)
 
 交接成品只投递给目标根轮。自动压缩开启时，用户指定的[导入摘要模型](configuration.md#交接时的压缩)可另收获准的完整编号块。子任务按各自的节点和后端绑定执行。具备 `Task` 权限的父调用可以沿原父边用 `task_id` 续接已有绑定的子节点，Core 复核该节点的原绑定、权限上限及当前祖先权限。历史节点和新节点计入同一棵树的冻结深度与节点上限。[子节点选择](../../internal/core/tree_tasks.go) · [Core 任务树准入](#core-任务树准入)
 
@@ -247,7 +247,7 @@ Codex 本机登录按[系统和用户配置的加载顺序](https://github.com/o
 
 起始事件提交且调用持槽运行后，Driver 先在空闲线程上调用 `thread/inject_items`。非空规则包以 `driver_input/prepared` 开始，注入的 `developer` 消息声明规则只适用于紧随的一轮并取代此前 StarsCode 规则，正文逐字节使用当前规则文本。收到成功结果 `{}` 后，Core 核对运行、任务、起始序号和 SHA-256 并提交 `rules.applied`，确认后才调用 `turn/start`。`start_seq` 指向该节点当次的 `run.started` 或 `task_start`。空包注入清空声明并记录 `driver_input/empty`，收到 `{}` 后启动推理。注入结果或必要回执无法确认时结束本轮。官方线程保存已注入正文，Core 记录规则摘要和回执。[规则注入](../../internal/driver/codex/turn.go) · [规则回执](database.md#v2-树事件日志)
 
-stdio 按请求方向和 ID 关联消息，区分整数与字符串 ID，stderr 单独排空。早于 `turn/start` 响应的服务端请求和待投影通知合计暂存至多 256 条、2 MiB，计入 ID、方法和参数。绑定确认后按序处理，通知按 `threadId`、`turnId` 与 `itemId` 归属。正文、推理摘要、工具起止与进度、用量映射为 `delta`、`thinking`、`tool_start`、`tool_progress`、`tool_end` 和 `usage`。工具输出增量只生成进度信号。完成项只补发未流出的正文或摘要。Core 在绑定官方实例与 UUID 的节点上累计用量增量，续接时仅用该线程已提交的累计值作为 `PriorUsage`。续接或注入规则时收到的旧线程用量仅更新基线。按累计值的正向变化提交用量，最后一次请求的窗口读数单独形成 `context_usage`。普通 RPC 行上限为 1 MiB，文本按 UTF-8 边界切成至多 32 KiB 的片段。SQLite 单条事件的 JSON 载荷至多 256 KiB，普通 IPC JSON 载荷至多 1 MiB。[轮次绑定](../../internal/driver/codex/turn.go) · [通知投影](../../internal/driver/codex/events.go) · [树事件投影](../../internal/core/tree.go)
+stdio 按请求方向和 ID 关联消息，区分整数与字符串 ID，stderr 单独排空。早于 `turn/start` 响应的服务端请求和待投影通知合计暂存至多 256 条、2 MiB，计入 ID、方法和参数。绑定确认后按序处理，通知按 `threadId`、`turnId` 与 `itemId` 归属。正文、推理摘要、工具起止与进度、用量映射为 `delta`、`thinking`、`tool_start`、`tool_progress`、`tool_end` 和 `usage`。工具输出增量只生成进度信号。对暂未标明阶段的普通主任务消息，先通过 `message_preview` 显示临时片段。阶段明确后清空预览，`commentary` 进入 `thinking`，最终回答进入 `delta`。完成项只补发未提交的正文或摘要。Core 在绑定官方实例与 UUID 的节点上累计用量增量，续接时仅用该线程已提交的累计值作为 `PriorUsage`。续接或注入规则时收到的旧线程用量仅更新基线。按累计值的正向变化提交用量，最后一次请求的窗口读数单独形成 `context_usage`。普通 RPC 行上限为 1 MiB，文本按 UTF-8 边界切成至多 32 KiB 的片段。SQLite 单条事件的 JSON 载荷至多 256 KiB，普通 IPC JSON 载荷至多 1 MiB。[轮次绑定](../../internal/driver/codex/turn.go) · [通知投影](../../internal/driver/codex/events.go) · [树事件投影](../../internal/core/tree.go)
 
 Codex 的 `turn/start` 按输入顺序传入本轮 `localImage` 文件。Driver 读取获准的原件，核对每张图片的格式、长度和摘要，写入本轮专用目录。取消时先关闭仍可能读取它们的传输，再清理临时文件。[图片引用](../../internal/driver/codex/images.go)
 
@@ -275,13 +275,13 @@ Driver 先核对当前官方线程、已确认的活动轮及所需权限和操�
 
 #### Codex 宿主子任务
 
-新建 Codex 线程时，Driver 通过 `thread/start.dynamicTools` 按实际授权注册宿主工具。普通任务有派发权时注册 `task` 与 `list_models`，工作流恒星只注册监督用的 `task`。普通根轮另可分别注册 `generate_image` 和 `recall_context`，即使没有 `Task` 权限也可使用。`thread/resume` 省略工具列表，沿用原 UUID 的[注册记录](database.md#轮次绑定与规则记录)。未注册的工具不会在续接时补入，失去原工具所需权限时拒绝续接。[动态工具注册](../../internal/driver/codex/driver.go) · [续接准入](../../internal/core/session_binding.go)
+新建 Codex 线程时，Driver 通过 `thread/start.dynamicTools` 按实际授权注册宿主工具。普通任务有分派权时注册 `task`、`list_models` 和 `task_batch`，工作流恒星只注册监督用的 `task`。普通根轮另可分别注册 `generate_image` 和 `recall_context`，即使没有 `Task` 权限也可使用。`thread/resume` 省略工具列表，沿用原 UUID 的[注册记录](database.md#轮次绑定与规则记录)。未注册的工具不会在续接时补入，失去原工具所需权限时拒绝续接。[动态工具注册](../../internal/driver/codex/driver.go) · [续接准入](../../internal/core/session_binding.go)
 
-Driver 只受理已确认线程和轮次内、当次已注册且有权执行的 `item/tool/call`。`callId` 须匹配已收到 `item/started` 的活动 `dynamicToolCall` 项且当轮唯一，`namespace` 只接受省略或 `null`。只有 `task` 走委派。`list_models` 与 `recall_context` 在原调用内只读查询，`generate_image` 经独立的根轮回调执行。父调用在子节点结算后重新获槽，确认 `running` 并复核截止与取消状态，才交付结果并处理下一请求。[请求校验与派发](../../internal/driver/codex/tasks.go) · [Core 让槽](#core-执行槽调度)
+Driver 只受理已确认线程和轮次内、当次已注册且有权执行的 `item/tool/call`。`callId` 须匹配已收到 `item/started` 的活动 `dynamicToolCall` 项且当轮唯一，`namespace` 只接受省略或 `null`。`task_batch` 还核验活动工具项和 RPC 的参数指纹，在按需审批时逐项请求同意。普通 `task` 可按[队首规则](#core-执行槽调度)合并分派。`list_models` 与 `recall_context` 在原调用内只读查询，`generate_image` 经独立的根轮回调执行。每个请求保留自己的 RPC ID、活动工具项和接收时间，整批结算后按原顺序回包。[请求校验与派发](../../internal/driver/codex/tasks.go)
 
 新 Codex 子节点先以 `task.admitted` 提交宿主 `task_id`、父边、选择与预算。子节点获槽并绑定工作区后，Core 打开并核验独立官方线程，在 `driver.event` 的 `task_start` 载荷中提交官方 UUID、当次 `admission_seq`、实际选择与规则摘要，同时将该调用投影为 `running`。此后才投递规则和启动推理。原父节点用宿主 `task_id` 续接同一子节点时，Core 核验节点空闲且实例、模型、角色和官方 UUID 均与已提交绑定一致，再按该 UUID 续接。首次准入后缺少已确认 UUID 的节点会拒绝续接。[子任务启动与绑定](../../internal/core/task_backends.go) · [子任务投影](../../internal/core/tree_scheduler.go)
 
-关联撤单、动态工具项在回包前提前结束、轮次提前结束或后端断开时，Driver 结束未决调用，Core 级联收尾活动后代。若父调用由后端中断，孙节点的终态补写至多用到该父调用的收尾截止，即使更上层祖先仍有收尾时间。[撤单与提前结束](../../internal/driver/codex/interaction_loop.go) · [子任务收尾](../../internal/core/scheduler_turn.go)
+`serverRequest/resolved` 只在匹配本线程尚未交付的工具请求时视为撤单，已确认写完的回包仍有效。关联撤单、动态工具项在回包前提前结束、轮次提前结束或后端断开时，Driver 结束未决调用，Core 级联收尾活动后代。若父调用由后端中断，孙节点的终态补写至多用到该父调用的收尾截止，即使更上层祖先仍有收尾时间。[撤单与提前结束](../../internal/driver/codex/interaction_loop.go) · [子任务收尾](../../internal/core/scheduler_turn.go)
 
 ### Claude Code 官方 CLI 驱动
 
@@ -310,7 +310,7 @@ Driver 用 `list_permission_rules` 核验有效规则，拒绝额外的工作区
 | `Bash`、Windows 的 `PowerShell` | 官方审批请求映射为 `approval`（`Shell`）。`run_in_background` 和 `dangerouslyDisableSandbox` 须省略或为 `false`。摘要只标识动作与工作区。 |
 | `Write`、`Edit`、`NotebookEdit`、`Read`、`Glob`、`Grep` | 官方审批请求映射为 `approval`。修改类工具需要 `FileWrite`，读取与搜索无需效果位。审批目标及解析后的路径必须在工作区内，回包前复核目标。 |
 | `AskUserQuestion` | 一组 1–4 道题，`multiSelect` 为布尔值，`true` 表示多选，每题 2–4 个选项。Driver 整组校验后按题数调用一次 `Ask` 或 `AskGroup`，答齐后在 `updatedInput` 中一次回传原始 `questions` 和按题面索引的 `answers`。每个答案最多 8 KiB。 |
-| `mcp__starscode__task`、`mcp__starscode__list_models`、`mcp__starscode__generate_image`、`mcp__starscode__recall_context` | 按[实际注册集](#claude-宿主子任务)核验。前两项要求 `Task`，绘图和查回分别授权。CLI 请求 `can_use_tool` 时按对应调用处理审批，单次授权不能用于其他工具。 |
+| `mcp__starscode__task`、`mcp__starscode__list_models`、`mcp__starscode__task_batch`、`mcp__starscode__generate_image`、`mcp__starscode__recall_context` | 按[实际注册集](#claude-宿主子任务)核验。前三项要求 `Task`，绘图和查回分别授权。CLI 请求 `can_use_tool` 时按对应调用处理审批，单次授权不能用于其他工具。 |
 
 Core 通过统一账本的 `Approve`、`Ask` 和 `AskGroup` 登记人工待项。审批的 `allow` 回 `behavior: "allow"` 和原始 `updatedInput`，`deny` 回 `behavior: "deny"`。放行仅对当前工具调用生效，回包省略 `updatedPermissions`，权限不持久化。[应答回包](../../internal/driver/claude/interaction_loop.go) · [Core 人工交互](#core-人工交互)
 
@@ -322,9 +322,9 @@ Core 通过统一账本的 `Approve`、`Ask` 和 `AskGroup` 登记人工待项�
 
 #### Claude 宿主子任务
 
-有宿主工具时，Driver 用 `--mcp-config` 和 `initialize.sdkMcpServers` 注册唯一的 SDK MCP 服务 `starscode`，并设置 `MCP_CONNECTION_NONBLOCKING=0`。`tools/list` 只返回实际注册的短名称，工具策略、CLI 实报清单和审批按对应的 `mcp__starscode__` 全名核对。普通派发可提供 `task`、`list_models`，工作流恒星使用监督用的 `task`，普通根轮可独立提供 `generate_image` 或 `recall_context`。没有任何宿主工具时禁用 `mcp__*`。内建 `Agent`、`Task`、`Workflow`、`SendMessage` 禁用，用户配置的外部 MCP 服务不装配到此进程。[SDK MCP 注册](../../internal/driver/claude/mcp.go) · [启动与工具策略](../../internal/driver/claude/driver.go) · [实报核验](../../internal/driver/claude/policy.go)
+有宿主工具时，Driver 用 `--mcp-config` 和 `initialize.sdkMcpServers` 注册唯一的 SDK MCP 服务 `starscode`，并设置 `MCP_CONNECTION_NONBLOCKING=0`。`tools/list` 只返回实际注册的短名称，工具策略、CLI 实报清单和审批按对应的 `mcp__starscode__` 全名核对。普通任务分派可提供 `task`、`list_models` 和 `task_batch`，工作流恒星使用监督用的 `task`，普通根轮可独立提供 `generate_image` 或 `recall_context`。没有任何宿主工具时禁用 `mcp__*`。内建 `Agent`、`Task`、`Workflow`、`SendMessage` 禁用，用户配置的外部 MCP 服务不装配到此进程。[SDK MCP 注册](../../internal/driver/claude/mcp.go) · [启动与工具策略](../../internal/driver/claude/driver.go) · [实报核验](../../internal/driver/claude/policy.go)
 
-Driver 通过 `mcp_message` 接收服务发现与 `tools/call`。实际派发须通过工具策略核验，并以 `_meta["claudecode/toolUseId"]` 及参数指纹匹配当轮的宿主工具调用。若 CLI 已请求该调用的审批，或有效的 `ask` 规则覆盖该工具，须先完成对应的一次性批准。目录查询、查回和绘图直接走各自的回调。每次普通 `task` 请求只向 Core 派发一个子节点，包含 `independent=true` 的请求也逐条执行。工具墙钟上限为 10 分钟，仍受祖先预算和更早的截止约束。子节点结算后父调用重新获槽，才交付结果。[派发与截止](../../internal/driver/claude/tasks.go) · [Core 执行槽调度](#core-执行槽调度)
+Driver 通过 `mcp_message` 接收服务发现与 `tools/call`。实际分派须通过工具策略核验，并以 `_meta["claudecode/toolUseId"]` 及参数指纹匹配当轮的宿主工具调用。若 CLI 已请求该调用的审批，或有效的 `ask` 规则覆盖该工具，须先完成对应的一次性批准。批量调用在 `can_use_tool` 阶段逐项确认，外层允许仅供同一工具调用取回整组结果。`tools/call` 的参数指纹须与原调用一致，已拒绝的项不会执行。按需审批模式下，即使 CLI 未先发审批，宿主仍逐项确认。目录查询、查回和绘图直接走各自的回调。普通 `task` 可按[队首规则](#core-执行槽调度)合并分派，控制请求 ID、MCP 请求 ID 和审批仍逐项核对。`control_cancel_request` 可移除尚在排队的请求。已交给 Core 的同批请求在各自回包前均属于活动请求，撤回其中一项会结束该父调用。[分派与截止](../../internal/driver/claude/tasks.go) · [撤单与回包](../../internal/driver/claude/interaction_loop.go)
 
 新 Claude 子节点先以 `task.admitted` 记录宿主节点 ID、父边、选择和预算，获槽后打开独立官方会话，在 `task_start` 记录会话 UUID、准入序号和规则摘要。原父节点使用返回的宿主 `task_id` 续接空闲子节点，Core 核验已确认的 UUID、实例、模型、角色和工具权限。尚未记录官方 UUID 的节点拒绝续接，曾注册宿主工具而当轮失去 `Task` 权限时返回 `permission_unsupported`，首次无 `Task` 权限时续接仍无该工具。[准入与续接](../../internal/core/tree_tasks.go) · [子节点启动](../../internal/core/task_backends.go)
 
@@ -338,7 +338,7 @@ Claude 父节点可委派 Native、Codex 或 Claude 子节点。父调用未要�
 
 Core 的 `acp` Driver 要求持久化 `agent` 轮次和 `FileWrite | Shell | MCP` 权限。`plan` 和 `explore` 返回 `strict_plan_unsupported`，权限掩码不符返回 `permission_unsupported`，缺少审批桥返回 `approval_unavailable`。[Driver 能力](#core-driver-注册与能力) · [根轮准入](../../internal/core/selection.go)
 
-Core 按实例收窄能力。Kimi Code 只支持根轮。`local-command` 可承接无模板的普通子任务，有效权限还可包含 `Task`。只有实际注册宿主派发时，才向本次创建或续接传入专用的 stdio MCP 服务。服务只提供获准的 `task` 和 `list_models`，校验所属调用和父任务，取消或结束时关闭。其他情况传 `mcpServers: []`。[实例限制](../../internal/core/driver_registry.go) · [任务桥](../../internal/driver/acp/mcp_stdio.go) · [工具与准入](tools.md#acp-工具与审批)
+Core 按实例收窄能力。Kimi Code 只支持根轮。`local-command` 可承接无模板的普通子任务，有效权限还可包含 `Task`。只有实际注册宿主分派时，才向本次创建或续接传入专用的 stdio MCP 服务。服务只提供获准的 `task`、`list_models` 和 `task_batch`，校验所属调用和父任务，取消或结束时关闭。其他情况传 `mcpServers: []`。[实例限制](../../internal/core/driver_registry.go) · [任务桥](../../internal/driver/acp/mcp_stdio.go) · [工具与准入](tools.md#acp-工具与审批)
 
 协议基线为稳定 ACP v1（`schema-v1.30.0`）。Driver 经受管 stdio 交换双向 JSON-RPC 2.0 消息，`initialize` 核验 `protocolVersion=1`。Kimi Code 要求原生续接能力。通用程序可只支持新会话，未声明恢复能力时拒绝原生续轮，不自动另开会话重发。用户输入在调用获槽并通过核验后才用 `session/prompt` 发送。续接优先使用 `session/resume`，后端只提供 `session/load` 时排空历史重放，历史更新不投影为本轮输出。`BackendRef` 是 Agent 给出的 opaque 会话 ID，按原样保存，要求 1–4096 字节、有效 UTF-8 且无控制字符。普通续轮沿用同一实例、模型和会话。[协议协商](../../internal/driver/acp/protocol.go) · [绑定与标识校验](../../internal/driver/acp/driver.go) · [会话记录](database.md#v2-树事件日志)
 
@@ -368,43 +368,55 @@ StarsCode 对 Kimi Code 实际发出的、能核验归属的权限请求逐项�
 
 只支持持久 Core 的普通文本 `agent` 根轮。有效权限须为 `FileWrite | Shell | MCP`。非空规则由 Driver 随本轮文字输入送达。支持双向文字交接，拒绝严格只读、媒体、子任务和工作流，不接入宿主审批。需要现场批准的操作由官方程序默认拒绝，既有官方策略仍生效。[准入](../../internal/core/selection.go) · [工具边界](tools.md#antigravity-cli-工具与审批)
 
-每轮启动一个受管进程，固定使用 `stream-json` 输入和输出，显式指定模型。根节点获槽并进入运行状态后，通过 stdin 写入一条用户消息并关闭输入，单独排空 stderr。宿主先分配自己的后端引用。驱动核对唯一的初始化和结果、工作目录、权限、模型及官方会话 UUID，限制帧和输出大小。普通轮次经过敏感内容过滤后投影 `agent_response` 的增量和匿名工具进度，不带工具名、参数或结果。收到 `SUCCESS` 和非空正文、读到 EOF 且进程正常退出后校验已发前缀，只补发剩余正文。交接继续等回执确认后再显示。[流式投影](../../internal/driver/antigravity/projection.go) 会话累计用量不计作单轮用量，退出码不能证明工具执行成功。[进程与输入](../../internal/driver/antigravity/driver.go) · [输出核验](../../internal/driver/antigravity/stream.go)
+每轮启动一个受管进程执行模型请求，固定使用 `stream-json` 输入和输出，显式指定模型。根节点获槽并进入运行状态后，通过 stdin 写入一条用户消息并关闭输入，单独排空 stderr。宿主先分配自己的后端引用。驱动核对唯一的初始化和结果、工作目录、权限、模型及官方会话 UUID，限制帧和输出大小。普通轮次经过敏感内容过滤后投影 `agent_response` 的增量和匿名工具进度，不带工具名、参数或结果。收到 `SUCCESS` 和非空正文、读到 EOF 且进程正常退出后校验已发前缀，只补发剩余正文。交接继续等回执确认后再显示。[流式投影](../../internal/driver/antigravity/projection.go) 只统计可明确归属本轮、已完成的回答步骤，跳过会话累计计数。缓存读取单列并计入总量，已包含在输出中的推理量不再另加。退出码不能证明工具执行成功。[进程与输入](../../internal/driver/antigravity/driver.go) · [输出核验](../../internal/driver/antigravity/stream.go)
+
+仅在交接切回、已有可核实的进度记录时，驱动在发送前用同一安装、认证范围和工作区启动[官方 ACP 接口](https://antigravity.google/docs/ide/extensions/acp/)，以 `session/load` 读取原会话，再关闭回放。回放不附带新问题、不调用工具、不批准操作。按原会话、末轮消息顺序、完成步骤编号及实际发送内容与回答的摘要核对。进度记录不另存回放正文。回放失败、超限、出现更新的输入或核对不符时，不向原线程发送新问题。外部程序在核对后仍可能修改会话。
 
 普通首轮在成功终态记录私有会话映射，交接时先随 `handoff.applied` 提交。续轮只用该映射指定 `--conversation`，不选择最近的官方会话。无法确认时拒绝续接，不自动补发用户消息。官方会话 UUID 和本机认证范围摘要不进入普通订阅。[轮次收尾](../../internal/core/scheduler_turn.go) · [会话核验](../../internal/core/tree_driver_rules.go)
 
 ### Core 任务树准入
 
-普通调用获得派发权限后，Core 根据本轮配置、实际父节点权限和任务树所属工作区准备[角色目录](../../internal/core/task_directory.go)。Core [枚举全局、工作区和项目三层的 ID](../../internal/agentprofile/store.go)，按优先级选取当前生效且符合派发条件的行星。新派发时，Core 重新核验当前生效的作用域、ID 和版本，不接收被遮蔽的版本。原父节点用 `task_id` 续接时读取冻结副本。群星按启动时的图和角色运行。[普通任务分派](tools.md#普通任务分派) · [实际准入](../../internal/core/profile_child.go)
+普通调用获得分派权限后，Core 根据本轮配置、实际父节点权限和任务树所属工作区准备[角色目录](../../internal/core/task_directory.go)。Core [枚举全局、工作区和项目三层的 ID](../../internal/agentprofile/store.go)，按优先级选取当前生效且符合分派条件的行星。新分派时，Core 重新核验当前生效的作用域、ID 和版本，不接收被遮蔽的版本。原父节点用 `task_id` 续接时读取冻结副本。群星按启动时的图和角色运行。[普通任务分派](tools.md#普通任务分派) · [实际准入](../../internal/core/profile_child.go)
 
-角色目录与模型目录独立。`list_models` 绑定本次活动父调用、尝试和快照，只读枚举 `Snapshot.Catalog()` 中的明确条目，按目标职责与隔离条件走和新派发相同的 `childPolicy`。查询自动行星时还会重读角色、核实本机程序可用性。查询不启动后端、不做登录探测，也不创建子节点。实际派发须再次检查，随后才执行后端准备与树锁内的原子准入。[目录与选择](../../internal/core/task_models.go) · [共享策略](../../internal/core/profile_child.go)
+角色目录与模型目录独立。`list_models` 绑定本次活动父调用、尝试和快照，只读枚举 `Snapshot.Catalog()` 中的明确条目，按目标职责与隔离条件走和新分派相同的 `childPolicy`。查询自动行星时还会重读角色、核实本机程序可用性。查询不启动后端、不做登录探测，也不创建子节点。实际分派须再次检查，随后才执行后端准备与树锁内的原子准入。[目录与选择](../../internal/core/task_models.go) · [共享策略](../../internal/core/profile_child.go)
 
-Core 在树锁内核验活动运行租约和父节点当次调用，校验归属、深度、节点数、权限和预算，再提交一条 `task.admitted`。直接父节点须处于 `running`，更上层的祖先可以处于 `waiting`。确认提交后才发布节点和推进 IPC 游标。根深度为 0，子深度为父深度加 1，父边在首次准入时固定。`max_tree_nodes` 按整棵树跨轮的不同节点计数，包含根节点。同一节点的活动调用独占准入，释放后原父节点可用新的准入序号续接，节点数保持原值。[子节点准入](../../internal/core/tree_tasks.go)
+Core 在树锁内核验活动运行租约和父节点的本次执行，校验归属、深度、节点数、权限和预算，再提交一条 `task.admitted`。直接父节点须处于 `running`，更上层的祖先可以处于 `waiting`。确认提交后才发布节点和推进 IPC 游标。根深度为 0，子深度为父深度加 1，父边在首次准入时固定。`max_tree_nodes` 按整棵树跨轮的不同节点计数，包含根节点。同一节点同时只允许一次执行，释放后原父节点可用新的准入序号续接，节点数保持原值。[子节点准入](../../internal/core/tree_tasks.go)
 
 普通任务树中，Native、Codex、Claude 和通用 ACP 父节点共用宿主任务参数。工作流恒星使用[监督动作](tools.md#工作流监督)。新子节点的 `model` 按第一个 `/` 切分，Core 按前缀对应的 Provider 声明选择 Driver。HTTP 实例由 Native 解析，Codex、Claude 和通用 ACP 实例收到其余的模型名，如 `work/vendor/model` 将 `vendor/model` 交给官方实例 `work`。Kimi Code 与 Antigravity CLI 不能作为子节点。通用 ACP 还要求非隔离目录、无角色模板，且父调用未强制按需审批。未指定模板与模型时，优先使用当前轮 `subagent_model`，否则按 `web` 角色覆盖、`models.subagent`、父模型的顺序选择。续接沿用已绑定的模型和角色。[子节点模型选择](../../internal/core/tree_tasks.go) · [工具参数](tools.md)
 
-优先使用适合的行星模板。`profile_ref` 不可与 `kind`、`effort`、`worktree` 混用。普通任务可传有效的全局、工作区或项目行星引用，并在首次派发时显式指定合规模型。省略时，默认绑定行星可使用 `subagent_model`，固定绑定沿用预选项。目录扫描前 200 个 ID，最多列出 128 个职责和 64 个行星，序列化上限 32 KiB。目录截断不限制显式引用，遮蔽和版本检查仍生效。普通无模板的新任务显式指定模型须命中同条件的目录全集，显式强度须属于该实例和精确键的 `supported_efforts`，省略时取目标偏好或默认。按 `task_id` 续接一律不再接受上述选择字段。[任务参数](../../internal/driver/task.go) · [回执与工具说明](tools.md#普通任务分派)
+优先使用适合的行星模板。`profile_ref` 不可与 `kind`、`effort`、`worktree` 混用。普通任务可传有效的全局、工作区或项目行星引用，并在首次分派时显式指定合规模型。省略时，默认绑定行星可使用 `subagent_model`，固定绑定沿用预选项。目录扫描前 200 个 ID，最多列出 128 个职责和 64 个行星，序列化上限 32 KiB。目录截断不限制显式引用，遮蔽和版本检查仍生效。普通无模板的新任务显式指定模型须命中同条件的目录全集，显式强度须属于该实例和精确键的 `supported_efforts`，省略时取目标偏好或默认。按 `task_id` 续接一律不再接受上述选择字段。[任务参数](../../internal/driver/task.go) · [回执与工具说明](tools.md#普通任务分派)
 
-父节点须具有 `Task` 权限，子节点的权限沿父链收窄，续接时还受首次获准权限约束。有 `Task` 权限的只读父节点可派生只读 Native 子节点。节点达到 `max_depth` 时清除 `Task` 位。根深度为 0，默认上限 2。设为 0 禁止派发，设为 1 仅根可派发。深度低于上限时，有效权限含 `Task` 且已绑定宿主派发回调的 Native、Codex、Claude 和通用 ACP 子节点可继续委派。通用 ACP 新节点用完树节点额度时不再注册派发工具。[根轮选择](../../internal/core/selection.go) · [子节点准入](../../internal/core/tree_tasks.go)
+父节点须具有 `Task` 权限，子节点的权限沿父链收窄，续接时还受首次获准权限约束。有 `Task` 权限的只读父节点可派生只读 Native 子节点。节点达到 `max_depth` 时清除 `Task` 位。根深度为 0，默认上限 2。设为 0 禁止分派，设为 1 仅主任务可分派。深度低于上限时，有效权限含 `Task` 且已绑定宿主分派回调的 Native、Codex、Claude 和通用 ACP 子节点可继续分派子任务。通用 ACP 新节点用完树节点额度时不再注册分派工具。[根轮选择](../../internal/core/selection.go) · [子节点准入](../../internal/core/tree_tasks.go)
 
-父调用要求审批时，官方后代也必须使用 `approval`。官方子节点首次以审批模式准入后，续接仍受该限制。Native 按本轮工具规则检查审批要求。子节点需通过父调用的权限上限校验。目录、准入、候选切换、工作流预检和重放均核对相应限制。[子任务策略](../../internal/core/profile_child.go) · [行星预检](../../internal/core/workflows_preflight.go) · [重放校验](../../internal/core/tree_tasks.go)
+父任务要求审批时，官方后代也必须使用 `approval`。官方子节点首次以审批模式准入后，续接仍受该限制。[Native 子任务](../../internal/core/interaction.go)保留 Plan 模式，非 Plan 有人工交互通道时按 Work 执行，无通道时拒绝。子任务还须满足父级权限上限和本轮工具规则。目录、准入、候选切换、工作流预检和重放均核对相应限制。[子任务策略](../../internal/core/profile_child.go) · [行星预检](../../internal/core/workflows_preflight.go) · [重放校验](../../internal/core/tree_tasks.go)
 
 `chat.max_iterations` 仅限制 Native。官方 Agent 和 ACP 不消耗 Native 推理步数，仍受有效耗时和绝对截止限制。Core 以祖先上限、准入时采样的实际余量及节点自身已记录的上限共同限制本次预算，显式请求可进一步收窄。Native 推理、按需绘图、自动压缩或导入摘要调用每次领步时，原子核验并扣减当前节点及祖先链上的有限步数。等待子批次计入有效耗时，人工等待按调用暂停计时。[预算校验](../../internal/core/tree_budget.go) · [Native 计量](../../internal/agent/budget.go)
 
 ### Core 执行槽调度
 
-同一 Core 代次内，新根、获准子任务和恢复运行的父任务共享一个 FIFO 就绪队列，执行槽数量由首次成功加载的 `chat.task.max_concurrency` 决定，默认 4 个，跨配置版本共享，调整后须重启 Core。Native 的普通 `task` 形成单项批次，连续的 `independent=true` 调用组成一批。Codex 和 Claude 的宿主任务始终按到达顺序逐条作为单项派发，包括 `independent=true` 的请求。
+同一 Core 代次内，新根、获准子任务和恢复运行的父任务共享一个 FIFO 就绪队列，执行槽数量由首次成功加载的 `chat.task.max_concurrency` 决定，默认 4 个，跨配置版本共享，调整后须重启 Core。Native 的普通 `task` 形成单项批次，连续的 `independent=true` 调用组成一批。
 
-父任务持槽完成本批准入和拒绝。有子项获准时，Core 在一次调度决定中登记父任务等待的批次、归还父槽并将获准子项送入就绪队列。最后一个子项结算后，仍有效的父任务进入队尾，重新获槽且确认 `running` 后才能交付结果、继续推理或执行后续工具。等待期间树保留运行租约，父调用保持后端会话打开。单槽下，`Native → Codex → Native`、`Native → Claude → Codex` 和 `Native → Claude → Native` 均可由根和子节点逐级让槽，孙节点结算后逐级唤醒并返回。[执行槽与取消](../../internal/core/scheduler.go) · [批次派发与唤醒](../../internal/core/scheduler_turn.go)
+Codex、Claude 和通用 ACP 对普通 `task` 只合并同一次父执行中，队首已经收到、连续且显式指定 `independent=true` 的普通新建任务。只有一项时立即分派，迟到的请求留到下一批。`task_id` 续接、非独立任务、参数错误、审批、提问、目录查询、查回、绘图和群星监督动作都会截断批次。Core 逐项核验权限与预算。重放官方多子批次时，按原注册、父边和父执行序号核对每一项，只接受按序排列、仍有效且不重复的直接新建准入。[任务解析](../../internal/driver/workflow_task.go) · [批次重放](../../internal/core/tree_scheduler.go)
+
+显式 [`task_batch`](tools.md#普通任务分派) 独占队列中的一个位置，与前后请求分别调度。三个后端共用[解析与分派](../../internal/driver/task_batch.go)。按需审批时，每项决定绑定父任务本次执行、请求、原下标和参数指纹。超时的待审批项以拒绝关闭并向调用方报告超时。通过审批且未到期的项只提交一次，Core 仍逐项准入，一次让出父槽，恢复后按原下标汇总。
+
+宿主从收到请求时为每项单独计时。`task` 和 `task_batch` 默认上限 30 分钟，其他宿主工具默认 10 分钟，更短的调用限制、祖先预算与后端截止仍生效。排队、等待同批任务和父任务重新获槽均计入时限。Driver 排空暂存事件、逐项复核归属和截止后，按原顺序写回。已完成的子任务即使在等待回包时到期，也保留真实终态，单项超时不取消兄弟。父任务恢复失败、结果数量不符或交付结果未知时停止回包，不自动重发。[时限与结果](../../internal/driver/task.go)
+
+通用 ACP 的 MCP 请求撤回按本次请求生效。撤回 `task_batch` 只撤回该请求未结算的项，并抑制整组迟回。准入前撤回会阻止创建，准入后只取消尚未结算的对应子树，清除该范围的待审批和提问。用户通过 `cancel_task` 取消时仍须匹配工作区、树、运行、任务和本次准入序号。[子树撤回](../../internal/core/scheduler.go) · [用户取消](../../internal/core/task_cancel.go)
+
+父任务持槽完成本批准入和拒绝。有子项获准时，Core 在一次调度决定中登记父任务等待的批次、归还父槽并将获准子项送入就绪队列。最后一个子项结算后，仍有效的父任务进入队尾，重新获槽且确认 `running` 后才能交付结果、继续推理或执行后续工具。等待期间树保留运行租约，父调用保持后端会话打开。单槽下，`Native → Codex → Native`、`Native → Claude → Codex` 和 `Native → Claude → Native` 均可由根和子节点逐级让槽，孙节点结算后逐级唤醒并返回。[执行槽与取消](../../internal/core/scheduler.go) · [批次分派与唤醒](../../internal/core/scheduler_turn.go)
+
+已准入的子任务在首次获槽前超时、耗尽预算或被撤回时，如果后续准入占用树锁超过该子任务的收尾截止，仍有效的父任务可补记已确认未提交的取消标记和启动前终态。整轮状态查询照常等待树锁释放并核对记录。子任务的截止不延长，届时仍在写入或确认提交的操作仍会报告超时。提交结果未知时必须核实，不能自动重写。
 
 ### Core 人工交互
 
-启用人工交互时，Core 为每次根或已准入的子调用绑定同步 `Approve` 和 `Ask` 回调。Codex 与 Claude Code 还可通过 `AskGroup` 为同一次原生请求的多道题登记一个待项。账本统一记录 `approval` 和 `question`。Codex 与 Claude 原生审批和提问、ACP 权限审批和通用程序表单、Native `ask_user` 和工作流人工门均可由协商 IPC 2.0 `core` 组的客户端查询和应答。Core TUI 在 `F6` 面板中呈现待项，可用 `←` / `→` 切卡。[Windows 桌面窗口](installation.md#处理审批与提问)在“待处理”中逐项展开和应答。审批所需效果位必须在该次调用经祖先、模式、Driver 和 worktree 限制后的有效权限内。树账本记录归属和状态元数据，审批摘要、题面、选项与答案经内存中的交互详情或应答通道传递。[交互入口](../../internal/core/interaction.go) · [IPC 人工交互](#本机-ipc-线协议)
+启用人工交互时，Core 为主任务或已准入子任务的每次执行绑定同步 `Approve` 和 `Ask` 回调。Codex 与 Claude Code 还可通过 `AskGroup` 为同一次原生请求的多道题登记一个待处理项。账本统一记录 `approval` 和 `question`。Codex 与 Claude 原生审批和提问、ACP 权限审批和通用程序表单、Native `ask_user` 和工作流人工门均可由协商 IPC 2.0 `core` 组的客户端查询和应答。Core TUI 在 `F6` 面板中呈现待审批、待回答卡片，可用 `←` / `→` 切卡。[Windows 桌面窗口](installation.md#处理审批与提问)在“待处理”中逐项展开和应答。审批所需效果位必须在本次执行经祖先、模式、Driver 和 worktree 限制后的有效权限内。树账本记录归属和状态元数据，审批摘要、题面、选项与答案经内存中的交互详情或应答通道传递。[交互入口](../../internal/core/interaction.go) · [IPC 人工交互](#本机-ipc-线协议)
 
-Core 从已提交父边及调用序号生成从根到发起任务的完整 `lineage`。每项为 `(task_id, admission_seq)`，其中序号以十进制字符串编码。根使用 `run.started` 的序号，子任务使用当次 `task.admitted` 的序号。混合树中的孙节点发起 Native `ask_user` 或官方审批与提问时，客户端得到根、子、孙三段 `lineage`。交互 ID 是 `interaction.requested` 提交序号的十进制字符串，在同一棵树跨轮唯一。[归属校验](../../internal/core/tree_interaction.go)
+Core 从已提交父边及准入序号生成从根到发起任务的完整 `lineage`。每项为 `(task_id, admission_seq)`，其中序号以十进制字符串编码。根使用 `run.started` 的序号，子任务使用当次 `task.admitted` 的序号。混合树中的孙节点发起 Native `ask_user` 或官方审批与提问时，客户端得到根、子、孙三段 `lineage`。交互 ID 是 `interaction.requested` 提交序号的十进制字符串，在同一棵树跨轮唯一。例如“审批 #29”由路径末尾的“子任务 bbbbbbbb… · 执行 #18”发起，29 只标识这次审批。[归属校验](../../internal/core/tree_interaction.go)
 
-确认 `interaction.requested` 后，Core 将持槽调用投影为人工 `waiting`，登记待项并让槽。等待期间保留调用及其租约。同代客户端可按 `(tree_id, task_id, kind, id)` 应答，Core 在树锁下对待项执行单次比较并交换（CAS）。确认 `interaction.answered` 时移除占位，将仍有效的原调用送入 FIFO 队尾。应答回执可在原调用重新获槽前返回。原调用获槽、确认 `task.state(running)` 且通过取消与截止检查后，才从其回调收到应答。归属不符或已消费时返回 `interaction_not_pending`。[请求与消费](../../internal/core/interaction.go)
+确认 `interaction.requested` 后，Core 将持槽的任务投影为人工 `waiting`，登记待处理项并让槽。等待期间保留本次执行及其租约。同代客户端可按 `(tree_id, task_id, kind, id)` 应答，Core 在树锁下对待处理项执行单次比较并交换（CAS）。确认 `interaction.answered` 时移除占位，将仍有效的原任务送入 FIFO 队尾。应答回执可在原任务重新获槽前返回。原任务获槽、确认 `task.state(running)` 且通过取消与截止检查后，才从其回调收到应答。归属不符或已消费时返回 `interaction_not_pending`。[请求与消费](../../internal/core/interaction.go)
 
-从请求确认并让槽到重新获槽，只暂停发起调用的 `max_duration` 计时，包含应答后在 FIFO 中排队的时间。Native 以完整 `driver.ParentRef` 定位根时钟或当次子调用配额。对无 Driver 计量的调用，Core 用相同的余量口径采样和判断到期。仍在运行的兄弟及等待子批次的祖先继续计时，祖先到期可级联取消。`timeout_ms` 固化的 `budget.deadline`、继承的祖先截止及工具绝对截止继续按墙钟推进。[按调用计量](../../internal/agent/budget.go) · [Core 调度时钟](../../internal/core/scheduler.go)
+从请求确认并让槽到重新获槽，只暂停发起方本次执行的 `max_duration` 计时，包含应答后在 FIFO 中排队的时间。Native 以完整 `driver.ParentRef` 定位根时钟或子任务本次执行的配额。对无 Driver 计量的执行，Core 用相同的余量口径采样和判断到期。仍在运行的兄弟及等待子批次的祖先继续计时，祖先到期可级联取消。`timeout_ms` 固化的 `budget.deadline`、继承的祖先截止及工具绝对截止继续按墙钟推进。[按次执行计量](../../internal/agent/budget.go) · [Core 调度时钟](../../internal/core/scheduler.go)
 
 Codex、Claude 和 ACP 调用让槽时，其受管进程继续运行。原生审批回包要等到用户应答、调用重新获槽且复核通过后才交付。Codex 同轮已经并发派发的其他免审批工具可以继续运行。[Codex 原生审批与提问](#codex-原生审批与提问) · [Claude 原生审批与提问](#claude-原生审批与提问) · [ACP 原生审批](#acp-原生审批)
 
@@ -416,7 +428,7 @@ Codex、Claude 和 ACP 调用让槽时，其受管进程继续运行。原生审
 
 Core 核验检出 OID、工作区与 Git 登记身份并确认 `worktree.allocated` 提交后，才将目录交给 Native。子会话、文件工具、项目规则和技能使用该目录，共享后代沿用目录和权限上限。已确认的目录跨任务完成、失败、取消、空闲退出和 Core 重启保留。按原父节点续接时，Core 核验目录、目标仓及登记。目录可有未提交的改动，detached HEAD 可停留在固定基线或指向其后代提交。绑定失效时在启动子任务前报错。保存成果后，可从目标仓用 `git worktree remove` 显式清理。[分配与续接](../../internal/core/worktree.go) · [Native 子会话](../../internal/agent/feature_task.go)
 
-未要求审批的 Codex 和 Claude 父节点可派发隔离的 Native 子节点。Core 按需取得工作区 Engine，将 Native 子会话绑定到宿主父 `task_id` 和实际工作区。选择官方 Driver 的子节点申请独立 worktree 或继承隔离目录时，Core 在准入阶段返回 `permission_unsupported`。[隔离准入](../../internal/core/tree_tasks.go) · [Native 后端装配](../../internal/core/task_backends.go)
+未要求审批的 Codex 和 Claude 父节点可分派隔离的 Native 子节点。Core 按需取得工作区 Engine，将 Native 子会话绑定到宿主父 `task_id` 和实际工作区。选择官方 Driver 的子节点申请独立 worktree 或继承隔离目录时，Core 在准入阶段返回 `permission_unsupported`。[隔离准入](../../internal/core/tree_tasks.go) · [Native 后端装配](../../internal/core/task_backends.go)
 
 Core 通过 `StartTrackedWithCleanup` 启动全部自有 Git 命令，包括探查、核验和检出。检出进程启动后，根退出或工作取消即触发整树强停。Core 确认整树退出并取得 Git 根进程的等待结果后，才继续交付或定点回滚本次分配的目录及 Git 登记。提交结果不明时先用 `ConfirmEvent` 核实。取消、到期或关停时，进程回收、回滚和日志确认共用首次有效触发起 3 秒的截止 `D`。写者退出无法确认、回滚失败或提交归属无法确认时，Core 封住受影响的执行入口，报告目录键及未决状态，保留可能已交付的成果。[Git 进程回收](../../internal/core/worktree_git.go) · [日志确认与回滚](../../internal/core/worktree.go)
 
@@ -447,7 +459,7 @@ Core 通过 `StartTrackedWithCleanup` 启动全部自有 Git 命令，包括探�
 
 方法按所属组、连接类别及运行模式授权，`ping` 可用于主连接和诊断专线。`unsubscribe` 只能撤销本连接创建的订阅，按原订阅方法校验能力组。`subscribe` 需要 `core`，`workflow_subscribe` 需要 `workflows`。诊断专线只用 `logs_unsubscribe` 退订。条件字段另查契约。例如 `start_turn.attachments` 和 `root_history.include_media` 需要 `media`，`start_turn.profile_ref` 需要 `profiles`。获得某个组仍须满足具体方法和字段的限制。缺少必需组时客户端停止握手流程，缺少操作授权时拒绝该操作，返回 `unsupported_command`。[TUI 握手](../../cmd/starscode/tui.go) · [CLI 握手](../../cmd/starscode/turn_ipc.go) · [握手校验](../../internal/coreclient/client.go)
 
-TUI 的 `--continue` 使用 `latest_root`，会话列表使用 `list_roots`，`F6` 查看待项，`F7` 查询当轮交接详情，`F8` 查看和管理[共享资料](#轮次交接请求)。真正断线时重拨已有端点，按新的 `hello_ack` 更新能力。客户端仅在同一实例用原请求 ID 和参数重试一次写命令。换代后可按原键[只读核实回执](#跨重启核实写回执)。[Core 连接](../../cmd/starscode/core_connection.go) · [交接面板](../../internal/tui/core_handoff.go)
+TUI 的 `--continue` 使用 `latest_root`，会话列表使用 `list_roots`，`F6` 查看待审批和待回答项，`F7` 查询当轮交接详情，`F8` 查看和管理[共享资料](#轮次交接请求)。真正断线时重拨已有端点，按新的 `hello_ack` 更新能力。允许重试的写命令仅在同一实例用原请求 ID 和参数重试一次。交接启动丢失响应时，只按原键[核实命令回执](#跨重启核实写回执)，再按原对话和轮次核对交接回执。即使连接到同一实例，也不会再次提交交接正文。[Core 连接](../../cmd/starscode/core_connection.go) · [交接面板](../../internal/tui/core_handoff.go)
 
 **自带提示词语言。** 桌面桥在请求快照前填入开窗时确定的 `prompt_language`，覆盖九个入口。普通发轮与交接使用 `start_turn`（直发或票据）、`prepare_handoff` 和 `read_shared_context`（指定目标时）。模板与工作流使用 `profile_preflight`、`workflow_preflight`、`workflow_start` 和 `workflow_decide`。模型规则使用 `model_rule_preview` 和 `model_rule_save`，保存时字段位于 `draft` 内。原文读取和回执查询不需要语言参数。
 
@@ -477,11 +489,13 @@ TUI 的 `--continue` 使用 `latest_root`，会话列表使用 `list_roots`，`F
 
 `get_command_receipt` 属于 `core` 组，只读。外层请求使用当前实例和新的查询 ID。`params` 中的 `origin_instance` 是原写请求的实例 ID，`request_id` 和 `method` 是原写请求的 ID 与写方法。查询还要具备原方法和相应授权。返回 `command_receipt.state`，取值为 `pending`、`done` 或 `unknown`。只有 `done` 带 `reply`，它是脱敏后的基础结果帧或错误帧的 JSON 字符串，不含长度头，完整帧最多 1024 字节。`done` 表示已有确定回执，具体成功或失败以该帧为准。找不到对应记录时返回 `not_found`，不能据此推断原请求未执行。
 
-调用方在送出写请求前保留这三个标识。Go 客户端使用 [GetCommandReceipt](../../internal/coreclient/commands.go)，桌面主窗口使用 [get_command_receipt](../../desktop/ui/src/bridge.ts)。查询无需携带原正文或凭据。客户端要核对 `reply` 内的 `request_id` 与原写请求一致。`pending` 可稍后再查，`unknown` 须人工核实副作用，不能换一个写请求 ID 自动补发。
+调用方在送出写请求前保留这三个标识。Go 客户端使用 [GetCommandReceipt](../../internal/coreclient/commands.go)，桌面主窗口使用 [get_command_receipt](../../desktop/ui/src/bridge.ts)。查询无需携带原正文或凭据。客户端要核对 `reply` 内的 `request_id` 与原写请求一致。`pending` 可稍后再查，`unknown` 须人工核实副作用，不能换一个写请求 ID 自动补发。已协商交接版本的续轮和交接回执要求查询连接重新协商该版本，并满足原有授权。
+
+交接启动回执首次确认了原树的 `run_id` 后，后续核实仍须匹配该轮次。交接详情暂缺时保留这条证据。若后续回执改为拒绝或换了轮次，继续冻结原尝试。`base_seq` 是准备时的树头，`base_seq + 1` 是 `run.started` 的序号。只有更晚的 `handoff.applied` 才能作为交接生效的依据。[原轮次核实](../../internal/coreclient/handoff.go) · [桌面回执校验](../../desktop/ui/src/shared-wire.ts)
 
 删树后仍可查询。仅退休旧实例结算已满 14 天的回执。未决和未知结果不会自动退休。请求正文和凭据不写入回执表。临时 Core 的回执随实例退出而消失。[只读查询与授权](../../internal/localipc/command_receipt.go) · [单源契约](../../protocol/ipc-contract.json)
 
-协商 `core` 后，可调用 `turn_rules`查询已提交日志，包括冷树。请求带 `tree_id`、`run_id` 和 `after_seq`。每页返回下一条根或子任务调用的起始记录，含 `task_id`、`start_seq`、起始摘要 `rules`（如有记录）和截至本次查询所见树头的投递 `state`。`after_seq` 从 `"0"` 开始，后续用返回的 `start_seq` 续查，两者均为十进制字符串。相同 `task_id` 的多次调用可用 `start_seq` 区分。`[]` 表示已读完，未协商该能力时查询返回 `unsupported_command`。[查询格式](../../internal/localipc/rules.go) · [规则状态投影](../../internal/core/tree_rules.go)
+协商 `core` 后，可调用 `turn_rules` 查询已提交日志，包括冷树。请求带 `tree_id`、`run_id` 和 `after_seq`。每页返回下一条主任务或子任务的模型尝试起始记录，含 `task_id`、`start_seq`、起始摘要 `rules`（如有记录）和截至本次查询所见树头的投递 `state`。`after_seq` 从 `"0"` 开始，后续用返回的 `start_seq` 续查，两者均为十进制字符串。同一任务的不同尝试可用 `start_seq` 区分。规则页没有 `admission_seq`，仅凭尝试起始无法确定子任务的执行号。`[]` 表示已读完，未协商该能力时查询返回 `unsupported_command`。[查询格式](../../internal/localipc/rules.go) · [规则状态投影](../../internal/core/tree_rules.go)
 
 树快照在 `pending` 中给出 `{kind, id, task_id}` 占位。同代任一协商 `core` 的连接都可凭占位查询和应答，发起端断连后也可接管。
 
@@ -514,11 +528,11 @@ Core 将每个写入回执限制为 1 KiB，含 4 字节长度头。桌面桥按
 - `plan.entries` 的状态为 `pending`、`in_progress` 或 `completed`，优先级可为 `high`、`medium` 或 `low`。`commands.commands` 的名称须唯一，描述和输入提示可省略。两类列表各限 128 项，文本合计最多 64 KiB，单项文本字段最多 4096 字节，命令名最多 128 字节。
 - `notification` 包含级别 `info`、`warning` 或 `error` 和非空白消息。
 
-同时协商 `core` 和 `profiles` 后，普通角色首次调用的选模记录可带 `event.candidate`，与 `payload` 并列。缓存按物理序号保留基础帧和带提示的帧，两份编码都计入字节上限。实时投递和补发均按当前连接的权限选一份。缺少候选权限时，`candidate.switched` 仍用原序号通知，载荷仅含 `run_id` 和 `task_id`。快照不包含候选过程。[订阅分发](../../internal/localipc/subscription.go) · [字段校验](../../internal/localipc/candidate.go)
+同时协商 `core` 和 `profiles` 后，普通角色首次执行的选模记录可带 `event.candidate`，与 `payload` 并列。缓存按物理序号保留基础帧和带提示的帧，两份编码都计入字节上限。实时投递和补发均按当前连接的权限选一份。缺少候选权限时，`candidate.switched` 仍用原序号通知，载荷仅含 `run_id` 和 `task_id`。快照不包含候选过程。[订阅分发](../../internal/localipc/subscription.go) · [字段校验](../../internal/localipc/candidate.go)
 
 无论是否协商候选能力，Go 和桌面桥都会逐层检查事件 `payload`，包括数组中的对象。每个对象的键经 JSON 解码后必须唯一，且不能使用保留键 `candidate`、`candidate_count`、`candidate_exhausted`、`session_binding`、`initial_prompt` 或 `fallbacks`。正文字符串中出现这些单词不影响显示。
 
-TUI 用 `root_view` 打开已提交的根轮首屏，从 `head_seq` 订阅后续事件。CLI 用 `turn_rules` 查根轮的起始序号，从该序号之后订阅。协商 `profiles` 时还包括起始事件。CLI 按 `run_id` 过滤事件。`attach` 先查指定轮次的 `status`，以装载冷树并识别已经结束的轮次。快照缺少轮次 ID，CLI 收到后再次查询目标轮的状态。确认仍活动时才展示文本快照，已结束时报告终态。跟随期间，Core 查询到终态后用 `status.head_seq` 返回此时已发布的树头。状态回执可能先于待确认的批次到达。CLI 继续处理批次，直到目标 `run.finished` 或该树头。缺少结束事件时，文本模式报告已知终态，JSON 模式报告流不完整。CLI 用 `get_interaction` 核对待项详情的轮次归属，只展示匹配的待项。[TUI 首屏查询](../../internal/tui/core_commands.go) · [CLI 事件跟随](../../cmd/starscode/turn_stream.go)
+TUI 用 `root_view` 打开已提交的根轮首屏，从 `head_seq` 订阅后续事件。CLI 用 `turn_rules` 查根轮的起始序号，从该序号之后订阅。协商 `profiles` 时还包括起始事件。CLI 按 `run_id` 过滤事件。`attach` 先查指定轮次的 `status`，以装载冷树并识别已经结束的轮次。快照缺少轮次 ID，CLI 收到后再次查询目标轮的状态。确认仍活动时才展示文本快照，已结束时报告终态。跟随期间，Core 查询到终态后用 `status.head_seq` 返回此时已发布的树头。状态回执可能先于待确认的批次到达。CLI 继续处理批次，直到目标 `run.finished` 或该树头。缺少结束事件时，文本模式报告已知终态，JSON 模式报告流不完整。CLI 用 `get_interaction` 核对待处理项的轮次归属，只展示匹配的审批和提问。[TUI 首屏查询](../../internal/tui/core_commands.go) · [CLI 事件跟随](../../cmd/starscode/turn_stream.go)
 
 ### 会话媒体
 
@@ -582,7 +596,7 @@ Go 客户端可用 `HelloAck.Supports(localipc.GroupMedia)` 检查视频能力�
 
 - `profile_preflight(workspace, ref, parent?, prompt_language?)` 的 `ref` 为 `{scope,profile_id,revision}`。按文本输入和文本输出预检，返回权限上限、可解析的选择及状态和原因。引用过期或被遮蔽返回 `profile_conflict`。行星缺父调用时为 `parent_required`，可传 `parent={tree_id,run_id,task_id,admission_seq}` 核验活动父调用，此时沿用父轮语言，序号用十进制字符串。等待独立检出时为 `worktree_checkout_required`。[角色预检](../../internal/core/profile_preflight.go)
 - `workflow_preflight(workspace, workflow_ref, main_model?, prompt_language?)` 的引用为 `{scope,workflow_id,revision}`。图本身过期或被遮蔽返回 `workflow_conflict`。全图共用一次快照，先核恒星，再按其有效权限、审批要求、委派能力和子节点准入规则检查每颗行星。结果按 `node_id` 列出可解析的 `driver`、`state` 和 `reason`。角色失效只在对应节点报 `blocked/profile_conflict`。ACP 和 Antigravity CLI 行星报 `permission_unsupported`，Codex 或 Claude 严格只读报 `strict_plan_unsupported`。预检和执行按[实际端口](configuration.md#媒体端口示例)核验角色和模型，未声明端口的方向按文本检查。恒星最多一个媒体输出，行星最多一个媒体输入和一个媒体输出。超出限制或模型不能处理所需模态时返回 `modality_unsupported`。人工门不受模型输入数量限制。[工作流预检](../../internal/core/workflows_preflight.go)
-- 恒星不能派发时，`blocked` 区分缺少派发权 `star_task_missing`、全局关闭 `task_disabled`、深度或节点上限 `tree_depth_limit`、`tree_node_limit` 和后端不支持委派 `host_tasks_unsupported`。仅受该恒星连带阻断的行星报 `parent_delegation_blocked`。独立的模型、只读或审批错误仍按同一快照和候选父调用判定。可准入但父级收窄权限时为 `conditional/parent_permission_narrowed`。这些原因只细分工作流预检，不改变启动准入或授予权限。[结果校验](../../internal/localipc/workflows_result.go) · [改绑指南](configuration.md#浏览与预检工作流)
+- 恒星不能分派时，`blocked` 区分缺少分派权 `star_task_missing`、全局关闭 `task_disabled`、深度或节点上限 `tree_depth_limit`、`tree_node_limit` 和后端不支持委派 `host_tasks_unsupported`。仅受该恒星连带阻断的行星报 `parent_delegation_blocked`。独立的模型、只读或审批错误仍按同一快照和候选父调用判定。可准入但父级收窄权限时为 `conditional/parent_permission_narrowed`。这些原因只细分工作流预检，不改变启动准入或授予权限。[结果校验](../../internal/localipc/workflows_result.go) · [改绑指南](configuration.md#浏览与预检工作流)
 - 工作流中的行星尚需真实父调用时为 `parent_call_required`，人工门为 `human_approval_required`。隔离行星通过静态准入后只检查已知嵌套及根目录 `.git` 标记，待核验时为 `worktree_check_required`。实际检出、提交和目录内规则留到执行时核验。
 
 ### 工作流运行与控制
@@ -595,7 +609,7 @@ Go 客户端可用 `HelloAck.Supports(localipc.GroupMedia)` 检查视频能力�
 | 查看 | `workflow_view`、`workflow_subscribe` | 分页读取同一树头的图，再按图状态序号订阅 |
 | 控制 | `workflow_decide`、`workflow_resolve_run` | 处理挂起决策或裁决失租轮次，成功返回 `{}` |
 
-**运行时绑定。** 角色显式指定的后端与模型不可替换。自动分配的恒星优先使用本次 `main_model`，其次是图中恒星的 `model`，都省略时按整图约束筛选并[选模](configuration.md#自动分配模型)。启动时冻结恒星绑定和行星预选。使用自动分配、图中未指定且没有人工覆盖的就绪行星，可由恒星在[首次派发](tools.md#工作流监督)时指定候选。Core 核验职责、权限、端口、连接和预算后，按节点[冻结实际绑定](database.md#工作流实例与产物)。返工和冷恢复沿用该绑定。[角色绑定](../../internal/core/profile_binding.go) · [行星模型](../../internal/core/workflow_planet.go)
+**运行时绑定。** 角色显式指定的后端与模型不可替换。自动分配的恒星优先使用本次 `main_model`，其次是图中恒星的 `model`，都省略时按整图约束筛选并[选模](configuration.md#自动分配模型)。启动时冻结恒星绑定和行星预选。使用自动分配、图中未指定且没有人工覆盖的就绪行星，可由恒星在[首次分派](tools.md#工作流监督)时指定候选。Core 核验职责、权限、端口、连接和预算后，按节点[冻结实际绑定](database.md#工作流实例与产物)。返工和冷恢复沿用该绑定。[角色绑定](../../internal/core/profile_binding.go) · [行星模型](../../internal/core/workflow_planet.go)
 
 1. **选图并启动。** 用 `workflow_get` 取目标工作区的有效引用，可先做[逐节点预检](#模板接口与预检)。向 `workflow_start(workspace, workflow_ref, input, main_model?, seed_attachment?, prompt_language?)` 传入工作区绝对路径、`{scope,workflow_id,revision}` 和非空白用户输入。恒星声明图片或视频输出时，须另传 `seed_attachment={port_id,media_id}`，匹配该端口和[已上传的原件](#会话媒体)。恒星只通过宿主转交种子，不接收媒体字节，无需模型识图、绘图或视频理解能力。Core 按当前配置核对整图和所有角色，版本失效时返回 `workflow_conflict` 或 `profile_conflict`。首次提交前[冻结整图和角色](database.md#工作流实例与产物)，以后每次调用仍在实际执行目录合成当轮规则。普通 `start_turn` 和交接不能续接工作流树。[启动](../../internal/core/workflow_start.go)
 2. **跟踪进度。** 用 `workspace` 和 `tree_id` [读取并订阅图](#工作流快照与订阅)。恒星通过[五个宿主动作](tools.md#工作流监督)推进。遇到等待中的人工门，另用 `core` 组的交互方法 查询并应答审批。缺少实际审批桥时，带门的图在启动前返回 `approval_unavailable`。
@@ -651,7 +665,18 @@ Go 客户端可用 `Client.WatchWorkflow` 串行接收完整的只读 `WorkflowS
 
 `config_get` 与 `config_catalog` 都投影实例的 `display_name`、`enabled` 和 `usage_access`。[编辑](../../internal/providerconfig/edit.go)按字段是否提交合并，显式 `false` 不会丢失。缺省分别取实例 ID、启用和允许用量访问（`usage_access=true`）。停用实例仍保留在目录中，各项能力按 `instance_disabled` 阻止准入。新执行、候选与续接核验实例状态，已启动轮次继续使用原快照。显示名称和用量授权不用于选择实例。保存字段不会主动发起配额请求。
 
-目录按 Driver 注册、静态 Profile 和权限准入给出 `allowed`、`blocked` 或 `conditional` 和原因码。官方严格只读受 `strict_plan_unsupported` 限制，Kimi Code 和 Antigravity CLI 不能作为子节点或派发宿主任务。通用 ACP 的子节点与派发能力取决于实例、权限和树上限。合并规则非空不影响 ACP 或 Antigravity CLI 准入。通用 ACP 续接仍须支持恢复（`acp_resume_required`）。新 worktree 要求持久 Core 和有写权限的 Native 子节点。工作区 Git 条件仍需现场核验，禁止嵌套，禁用 Shell 和 MCP。目录不探测外部服务或登录状态。[目录投影](../../internal/core/config_catalog.go)
+目录按 Driver 注册、静态 Profile 和权限准入给出 `allowed`、`blocked` 或 `conditional` 和原因码。官方严格只读受 `strict_plan_unsupported` 限制，Kimi Code 和 Antigravity CLI 不能作为子节点或分派宿主任务。通用 ACP 的子节点与分派能力取决于实例、权限和树上限。合并规则非空不影响 ACP 或 Antigravity CLI 准入。两类 ACP 的恢复能力均须初始化核实（`acp_resume_required`）。新 worktree 要求持久 Core 和有写权限的 Native 子节点。工作区 Git 条件仍需现场核验，禁止嵌套，禁用 Shell 和 MCP。目录不探测外部服务或登录状态。[目录投影](../../internal/core/config_catalog.go)
+
+协商成功后，`config_catalog.items[].capabilities.continuity` 列出静态上限，`prepare_handoff.continuity` 按本次目标、绑定和工具注册细化。目录的 `resume` 与明细同源。`handoff` 只汇总文字和签收，任一缺失即 `blocked/handoff_unsupported`，有待核实的条件则沿用该条件。根轮不可用时六项和汇总沿用根轮阻断原因。`allowed` 的原因固定为 `supported`，`blocked` 列出阻断原因，`conditional` 的 `conditions` 只含与原因同名的一项。六项相互独立。[能力计算](../../internal/core/continuity.go) · [响应校验](../../internal/localipc/continuity.go)
+
+| 能力 | 目录和本次准备的差异 |
+| --- | --- |
+| `resume` | 普通续聊。无恢复入口为 `resume_unavailable`。ACP 初始化前为 `acp_resume_required`。 |
+| `progress_proof` | 切回所需的末轮证明。无法核实为 `progress_proof_unsupported`，缺当前证据为 `resume_point_missing`。预览复用时仍有 `progress_verification_required` 条件。 |
+| `structured_history` | 接收结构化历史。当前均为 `structured_history_unsupported`。 |
+| `text_context` | 接收文字，缺失为 `text_context_unsupported`。Kimi Code 须满足 `acp_resume_required`。 |
+| `context_recall` | 主 Agent 查回。未实现为 `context_recall_unsupported`，有实现时目录标注 `recall_registration_required`，准备时按实际注册放行或阻断该项。 |
+| `delivery_receipt` | 可靠签收，缺失为 `delivery_receipt_unsupported`。Kimi Code 同样须满足 `acp_resume_required`。 |
 
 `saved_revision` 是本代 Core 用私有密钥对活动文件名、配置和 `env` 的存在状态、长度及内容计算的 HMAC，不覆盖进程变量或外部引用文件。`runtime_revision` 只返回已加载且匹配当前保存版本的修订，否则为 `null`。读写与每轮取快照共用配置锁。每次写入只发布一个文件，模型、连接和本地凭据的 `config_write` 返回 `saved_revision` 与 `restart_required=false`。成功后再取快照采用新版，在途调用继续使用原版。版本过期返回 `config_conflict`，已有文件时初始化返回 `config_exists`。配置和凭据错误分别为 `config_invalid`、`credential_invalid`，引用冲突分别为 `config_in_use`、`credential_in_use`。不安全目标返回 `config_unsafe`，一般读写失败返回 `config_io_error`。断连后，Go 客户端仅在同代使用原请求 ID 和首次发送的参数重取写回执，实例改变时不重发凭据。[管理入口](../../internal/core/config.go) · [编辑与首次设置](configuration.md#本机配置管理)
 
@@ -669,11 +694,13 @@ Go 客户端可用 `Client.WatchWorkflow` 串行接收完整的只读 `WorkflowS
 
 ### 官方配额查询
 
-持久 Core 在 `inspection` 组提供 `official_quota_read`。[桌面桥](../../desktop/ui/src/bridge.ts)通过检查短连接准备单次票据，提交 `provider_id`、`expected_revision`、必填布尔 `refresh` 和可选 `timeout_ms`。关闭视图时按票据取消。同一提供方实例检查互斥。仅已保存、启用且 `usage_access=true` 的实例可查，手动刷新同样受限。关闭用量访问或停用实例的配置保存后，立即阻断该实例的配额查询并清除对应缓存。
+持久 Core 在 `inspection` 组提供 `official_quota_read`。[桌面桥](../../desktop/ui/src/bridge.ts)通过检查短连接准备单次票据，提交 `provider_id`、`expected_revision`、必填布尔 `refresh` 和可选 `timeout_ms`。最后一个查看该结果的界面离开时，客户端按票据取消仍在进行的查询。同一提供方实例检查互斥。仅已保存、启用且 `usage_access=true` 的实例可查，手动刷新同样受限。关闭用量访问或停用实例的配置保存后，立即阻断该实例的配额查询并清除对应缓存。
 
-[会话概览与配额页](../../desktop/ui/src/official-quotas.ts)只自动查询已同步且允许用量访问的当前本机 Codex 或 Antigravity CLI。交接待签收或签收未明时暂停。自动查询传 `refresh=false`，手动刷新传 `true`。桌面[查询缓存](../../desktop/ui/src/discovery-cache.ts)与 Core 的配额快照分别计时。Core 在读前及发布前复核保存版本与授权。Codex 通过 `account/rateLimits/read` 合并默认与分类窗口，按 `100 - usedPercent` 计剩余比例，将 Unix 秒转成 `resets_at`。仅在安装、账号身份和修订均可核实时复用同实例内存结果，最长一分钟，遇更早重置提前失效。Antigravity 以禁止自动更新的进程环境运行 `usage --json`，将 `remaining_fraction` 转成百分比，保留有效的 `reset_time`，不跨查询复用。两种重置时间均按 RFC3339 读取。其他不支持的产品返回 `unsupported`。[Core 门禁与快照](../../internal/core/inspection_quota.go) · [配额线协议](../../internal/localipc/quota.go)
+[官方配额页](../../desktop/ui/src/official-quotas.ts)在可见时自动读取全部已获准的本机 Codex 和 Antigravity CLI 实例，不依赖会话选择或交接状态。会话概览只读取当前已同步的获准实例，等待交接回执或交接投递未确认时暂停。新发起的自动查询传 `refresh=false`，手动刷新传 `true`。单卡、全页和概览对同一来源的相同查询共用在途请求。桌面[查询缓存](../../desktop/ui/src/discovery-cache.ts)与 Core 的配额快照分别计时。Core 在读前及发布前复核保存版本与授权。Codex 通过 `account/rateLimits/read` 合并默认与分类窗口，按 `100 - usedPercent` 计剩余比例，将 Unix 秒转成 `resets_at`。仅在安装、账号身份和修订均可核实时复用同实例内存结果，最长一分钟，遇更早重置提前失效。Antigravity 以禁止自动更新的进程环境运行 `usage --json`，将 `remaining_fraction` 转成百分比，保留有效的 `reset_time`，不跨查询复用。两种重置时间均按 RFC3339 读取。其他不支持的产品返回 `unsupported`。[Core 门禁与快照](../../internal/core/inspection_quota.go) · [配额线协议](../../internal/localipc/quota.go)
 
 返回值含实例、保存版本、检查时间、产品、状态与 `groups[].buckets[]`。窗口可带 `window_duration_mins`，剩余比例未知时 `remaining_percent=null`。不以凭据到期日推算套餐到期。配额原文、账号标识、令牌和认证路径不写入会话、日志或模型输入。
+
+发起查询时，Core 从缓存撤下旧读数，只保留身份核对信息。Codex 的登录类型只能用于识别变化。没有可核实的账号标识时，即使类型相同也不复用读数。已确认换号、登录失效、程序或认证范围变化时，读取失败会返回 `auth_required`，桌面端清除旧读数并提示核对登录与账号。查询的[脱敏诊断记录](database.md#core-诊断日志)保留结果和耗时。
 
 ### 实例检查与元数据刷新
 
@@ -795,7 +822,7 @@ Go 客户端可用 `Client.WatchWorkflow` 串行接收完整的只读 `WorkflowS
 
 | 方法 | 能力组 | 返回内容 |
 | --- | --- | --- |
-| `profile_usage(after_id?, limit?)` | `profiles` | 所有已记录项目的 `usage`。按角色类型、作用域和 ID 汇总，工作区和项目层还区分 `workspace_key`。每项含十进制字符串 `calls`、`reported_calls` 和可选的 `total_tokens`。客户端合并所有页后再计算占比。[统计口径](../../internal/core/profile_usage.go) |
+| `profile_usage(after_id?, limit?)` | `profiles` | 所有已记录项目的 `usage`。按角色类型、作用域和 ID 汇总，工作区和项目层还区分 `workspace_key`。每项含十进制字符串 `calls`、`reported_calls` 和可选的 `total_tokens`。`calls` 按实际启动的执行计次，续接启动另计，重新获槽和角色候选切换不重复计次。`reported_calls` 只计上报过正数 Token 的执行，零值和仅上报费用的记录仍保留在树中。客户端合并所有页后再计算占比。[统计口径](../../internal/core/profile_usage.go) |
 | `list_workflow_runs(workspace, after_id?, limit?)` | `workflows` | 仅返回当前项目未归档的 `runs`，包含工作流引用、树与轮次标识、更新时间、执行状态以及适用的待处理事项和当前节点。`interaction_pending` 标记活动轮是否有待处理的审批或提问，无交互正文。失租和流程决策优先显示，判定与[完整执行图](../../internal/core/workflow_view.go)相同。 |
 | `list_workflow_sessions(view, after_id?, limit?, include_model?)` | `workflows` 和 `core` | 跨已登记项目读取 `workflow_sessions`。按 `active`、`ended` 或 `archived` 筛选，再按树 ID 分页，每页最多 50 条。含项目、分支、目录、树头、标题、工作流名和状态等摘要，可选 `model_ref`。 |
 
@@ -819,7 +846,7 @@ Go 客户端可用 `Client.WatchWorkflow` 串行接收完整的只读 `WorkflowS
 
 逐轮统计复用[历史读取](../../internal/core/root_history.go)的授权与冷装载流程。Core 在树锁内核对可见轮次和起止序号，释放锁后顺序读取该轮事件。尚未装载的树仍需先校验整树。翻页沿用同一个截止序号，查看新进展时重新查询。
 
-主连接的 `turn_usage(workspace, tree_id, run_id, head_seq, offset?)` 属于 `profiles`，还需 `core`。持久和临时模式均可按需查询。[Core](../../internal/core/turn_usage.go) 核对工作区、轮次可见性和树头，读取至指定树头或轮末，以较早者为准。`value.turn_usage` 回显树、轮、树头和偏移，包含根起始序号、状态、生效选择、可选交接状态、整轮汇总和 1–64 行尝试记录。序号和计数用十进制字符串，首个偏移默认为 `"0"`。后续页保持树头不变，沿用返回的 `next_offset`，末页省略。整轮汇总不随翻页累加。[协议校验](../../internal/localipc/turn_usage.go) · [桌面详情](../../desktop/ui/src/turn-usage.ts)
+主连接的 `turn_usage(workspace, tree_id, run_id, head_seq, offset?)` 属于 `profiles`，还需 `core`。持久和临时模式均可按需查询。[Core](../../internal/core/turn_usage.go) 核对工作区、轮次可见性和树头，读取至指定树头或轮末，以较早者为准。`value.turn_usage` 回显树、轮、树头和偏移，包含轮次起始序号、状态、生效选择、可选交接状态、整轮汇总和 1–64 行尝试记录。序号和计数用十进制字符串，首个偏移默认为 `"0"`。后续页保持树头不变，沿用返回的 `next_offset`，末页省略。整轮汇总不随翻页累加。子任务的 `admission_seq` 是执行号，`start_seq` 是尝试起始，`first_call_seq` 标记该组首次模型调用。未启动时省略尝试起始，未上报用量时保留未知值。[协议校验](../../internal/localipc/turn_usage.go) · [桌面详情](../../desktop/ui/src/turn-usage.ts)
 
 `profiles` 组的 `model_usage` 接受 UTC 日期 `date_from`、`date_to`、64 位十六进制项目键 `workspace_id`、`provider_id`、`model_id`、`purpose`、`after_id` 和 `limit`，均可省略。用途为 `chat`、`role`、`subtask`、`workflow`、`compact`、`handoff`、`drawing`、`routing`。首请求省略游标，后续原样传回 `next_after_id`，直至省略。每页最多检查 50 条独立选模记录或任务树。即使本页为空也可能还有下一页。任一页 `partial=true` 均需提示统计不完整。
 
@@ -859,8 +886,8 @@ Go 客户端可用 `Client.WatchWorkflow` 串行接收完整的只读 `WorkflowS
 | `archived_at`、`pinned_at` | 可选且互斥。已归档或已置顶时，`core` 组返回相应事件的时间。 |
 | `selection` | 当前生效的 `driver`、`provider`、`model`、`role`、`requested_mode`、`effective_mode`、`effective_permission` 和原始 `backend_ref`。 |
 | `handoff_state` | 交接轮的 `pending`、`applied` 或 `unconfirmed`。普通轮省略。只有提交 `handoff.applied` 后，根绑定才切换到目标。 |
-| `tree_state`、`pending` | 按投影原序返回至多 256 个节点，每节点至多一个审批或提问占位。空数组编码为 `[]`。节点含 `task_id`、`parent_task_id` 和 `state`，根的父 ID 为空字符串。待项含 `kind`、`id` 和 `task_id`。 |
-| `root_reply` | `{text, truncated}`，取根任务的可见正文前缀，最多 8192 UTF-8 字节并保留完整字符。无正文时为 `{"text":"","truncated":false}`。 |
+| `tree_state`、`pending` | 按投影原序返回至多 256 个节点，每节点至多一个审批或提问占位。空数组编码为 `[]`。节点含 `task_id`、`parent_task_id` 和 `state`，根的父 ID 为空字符串。节点快照不含子任务的执行号。待处理项含 `kind`、`id` 和 `task_id`。 |
+| `root_reply` | `{text, truncated}`，取主任务的可见正文前缀，最多 8192 UTF-8 字节并保留完整字符。无正文时为 `{"text":"","truncated":false}`。 |
 
 查询缺树、非根记录或目录身份失配均返回无详情的 `not_found`。缺少已记录绑定的过渡树返回 `unsupported_session`。已提交的活动轮缺少本代匹配租约时返回 `run_unresolved`，包括 Core 换代后仍无终态的旧轮。数据库读写失败、提交无法确认或树已被冻结时返回 `storage_error`。关停返回 `core_closing`。[Core 首屏查询](../../internal/core/root_view.go) · [冷树确认](database.md#首屏回放与确认)
 
@@ -872,7 +899,7 @@ Go 客户端可用 `Client.WatchWorkflow` 串行接收完整的只读 `WorkflowS
 
 [本机命令](../../internal/localipc/checkpoint.go) `turn_diff`、`rewind_preview` 和 `rewind_apply` 只在持久 Core 的 `core` 组开放。三者绑定 `workspace`、`tree_id`、`run_id`、`head_seq`。差异按 `offset` 翻页，同页的 `entry_id` 用于读文件。预览不修改代码或对话。应用携带一次性 `token` 和 `scope`，可选 `code`、`conversation`、`both`。树头更新、替换预览、换实例后需重新预览。
 
-[应用回滚](../../internal/core/checkpoint_ipc.go)在树锁内拒绝活动轮、待决交互和未知投递。两侧均预检后，先逐文件复核并发布代码，再追加审计事件。`code_partial` 表示已发布部分路径、对话未变，`applied` 给出已发布数量。`code_applied_only` 表示代码已还原、审计写入失败且对话未变。`code_applied_log_unknown` 表示代码已还原、审计提交仍需核实。收到 `turn.rewound` 通知后客户端重新获取当前投影。旧树头仍按当时的可见范围读取。
+[应用回滚](../../internal/core/checkpoint_ipc.go)时，若仍有活动轮、待处理的审批或提问，或投递结果未知，Core 会在树锁内拒绝回滚。两侧均预检后，先逐文件复核并发布代码，再追加审计事件。`code_partial` 表示已发布部分路径、对话未变，`applied` 给出已发布数量。`code_applied_only` 表示代码已还原、审计写入失败且对话未变。`code_applied_log_unknown` 表示代码已还原、审计提交仍需核实。收到 `turn.rewound` 通知后客户端重新获取当前投影。旧树头仍按当时的可见范围读取。
 
 `workflow_gate_preview` 和 `workflow_gate_answer` 属于 `workflows` 组。[授权检查](../../internal/core/workflow_gate_review.go)绑定工作区、树、监督轮、门和审批号。预览按完整输入版本匹配，不能指定磁盘路径。只有拒绝裁决可附私有返工文字。
 
@@ -890,6 +917,12 @@ Go 客户端可用 `Client.WatchWorkflow` 串行接收完整的只读 `WorkflowS
 - 单轮正文放不进 1 MiB 整帧时，先返回该轮元数据及 `body_pending=true`，用 `root_turn_items` 补齐。传 `run_id`、`section=body` 或 `process`，从 `item_index="0"`、`offset="0"` 开始，依次使用 `next` 到 `eof=true`。两区独立编号，长文本按 UTF-8 字节偏移在完整字符边界分片。正文区按项序号合并回复与通知，过程区按需读取思考和工具展示记录。[分片预算](../../internal/core/root_turn_items.go)
 - 读取输入需显式指定 `include_input=true`，过程区不接受输入请求。轮次页的 `include_media=true` 另需 `media` 组。角色候选记录另需 `profiles` 组，回退和引导通知归 `core` 组。持久树的[轮次索引](database.md#轮次索引)只保存定位和摘要。
 
+### 工具调用关联
+
+客户端在 `core` 组内单独调用只读的 `tool_call_capabilities`，参数和成功结果均为 `{"version":1}`。它和交接能力分别协商。仅当前连接协商成功后新建的订阅、`root_history`、`task_history` 与 `root_turn_items` 查询可收到 `tool_call_seq`。旧 Core 返回 `unsupported_command` 时沿用原格式。重连须重新协商，已有订阅保留建立时的格式。
+
+`tool_call_seq` 是本次 `tool_start` 的事件序号，用正十进制字符串表示。后续 `tool_progress` 和 `tool_end` 沿用它，各事件自己的序号仍决定先后顺序。客户端在同一对话、轮次和任务执行内按此编号配对。某页只有结束记录时也能显示该调用编号。旧记录缺少编号时显示关联不确定，同名或相邻都不足以认定是同一次调用。[协议校验](../../internal/localipc/tool_call.go) · [存储与重放](database.md#轮次索引)
+
 ### 根线程历史查询
 
 持久和临时 Core 都在 `core` 组提供 `root_history`。客户端在写帧前、服务端在解析专属参数前核对双方能力。缺少能力返回 `unsupported_command`，旧实例优先返回 `instance_changed`。查询可复用请求 ID，且无需登记写回执。[能力门控](../../internal/localipc/protocol.go) · [类型化查询](../../internal/coreclient/commands.go)
@@ -900,9 +933,9 @@ Go 客户端可用 `Client.WatchWorkflow` 串行接收完整的只读 `WorkflowS
 
 成功结果的 `value` 仅含 `root_history`，带回 `tree_id`、`head_seq`、查询指定的 `run_id`（如有）、升序 `records` 和 `has_more`。两条续页游标 `next_before_seq`、`next_after_seq` 分别取本页实际覆盖的最小和最大物理序号。若这一段全是内部或子任务记录，`records` 为 `[]`，仍返回游标。`has_more` 表示请求方向仍有物理事件。到达空端点时返回 `records: []`、`has_more: false`，并省略两条游标。Core 从离游标最近的一端加入连续记录，首条放不下的事件留待下一页。按最长 64 字节请求 ID、实际游标和 JSON 转义计量，含 4 字节头的整帧最多 1 MiB。[结果格式](../../internal/localipc/root_history.go) · [分页预算](../../internal/core/root_history.go)
 
-记录含 `seq`、UTC RFC3339Nano `at`、`run_id` 和 `type`。投影 `run.started`、带终态 `state` 的 `run.finished`，以及根任务 `delta`、`thinking`、`assistant_end`、`tool_start`、`tool_progress` 和 `tool_end` 的展示字段。普通根轮收到迟到的官方权限拒绝，或尝试切换的官方备用模型在启动时拒绝权限时，失败的 `run.finished` 可带 `reason=official_permission_unavailable`，不返回原始错误。历史页还会包含 Claude 的 `model_fallback` 提示，`text` 仅为 `session` 或 `local`。无需额外请求参数。工具名 `tool` 取自本条已提交事件，缺名时省略。`ask_user` 工具记录投影类型与工具名，问答详情由人工交互 IPC 按其生命周期提供。[历史投影](../../internal/core/root_history.go) · [人工交互账本](database.md#人工交互账本)
+记录含 `seq`、UTC RFC3339Nano `at`、`run_id` 和 `type`。投影 `run.started`、带终态 `state` 的 `run.finished`，以及主任务 `delta`、`thinking`、`assistant_end`、`tool_start`、`tool_progress` 和 `tool_end` 的展示字段。普通根轮收到迟到的官方权限拒绝，或尝试切换的官方备用模型在启动时拒绝权限时，失败的 `run.finished` 可带 `reason=official_permission_unavailable`，不返回原始错误。历史页还会包含 Claude 的 `model_fallback` 提示，`text` 仅为 `session` 或 `local`。无需额外请求参数。工具名 `tool` 取自本条已提交事件，缺名时省略。`ask_user` 工具记录投影类型与工具名，问答详情由人工交互 IPC 按其生命周期提供。[历史投影](../../internal/core/root_history.go) · [人工交互账本](database.md#人工交互账本)
 
-同时协商 `profiles` 时，普通多模型角色的根历史可在首次 `run.started`、`candidate.switched` 和候选耗尽的 `run.finished` 上返回 `candidate`。它包含原准入序号 `admission_seq`、来源 `source="profile"` 和截至该行的有序 `steps`。每项只列后端、模型引用、强度、原因及重复项对应的序号，不包含未尝试的后续模型。没有候选权限时省略该字段和切换行，翻页仍按原物理序号计算。[公开字段](../../internal/core/candidate_projection.go)
+同时协商 `profiles` 时，普通多模型角色的根历史可在首次 `run.started`、`candidate.switched` 和角色候选已耗尽时的 `run.finished` 上返回 `candidate`。它包含原准入序号 `admission_seq`、来源 `source="profile"` 和截至该行的有序 `steps`。每项只列后端、模型引用、强度、原因及重复项对应的序号，不包含未尝试的后续模型。没有候选权限时省略该字段和切换行，翻页仍按原物理序号计算。[公开字段](../../internal/core/candidate_projection.go)
 
 仅当请求显式指定 `include_input=true` 且具备 `core` 组时，Core 才在原有 `run.started` 记录上附加 `input`，每个物理序号仍至多一条记录。独立的 `include_media=true` 另需 `media` 组，只在生成图片的成功 `run.finished` 上附加 `media` 引用。两项均省略或为 `false` 时只需 `core` 组。[输入读取](#任务历史与取消) · [媒体预览](#会话媒体)
 
@@ -918,17 +951,17 @@ TUI 以 `root_view` 返回的 `head_seq` 为历史树头，从该序号发起订
 
 ### 任务历史与取消
 
-协商 `core` 后，调用 `task_history(workspace, tree_id, task_id, head_seq, admission_seq?, before_seq?, after_seq?)`。Core 先核实工作区归属。`value.task_history` 只展示该节点的输入、已公开的助手输出、工具展示字段、生命周期和直属子调用链接。子调用启动前失败的 `task.state` 可带[受限原因码](database.md#任务树准入与重放) `reason`。任务历史还会显示与根历史格式一致的官方回退提示。省略 `admission_seq` 可跨轮查看同一节点的历次调用，传入则只看指定的一次。[历史投影](../../internal/core/task_history.go) · [返回字段](../../internal/localipc/task_history_result.go)
+协商 `core` 后，调用 `task_history(workspace, tree_id, task_id, head_seq, admission_seq?, before_seq?, after_seq?)`。Core 先核实工作区归属。`value.task_history` 只展示该节点的输入、已公开的助手输出、工具展示字段、生命周期和直属子任务的执行链接。子任务启动前失败的 `task.state` 可带[受限原因码](database.md#任务树准入与重放) `reason`。任务历史还会显示与根历史格式一致的官方回退提示。省略 `admission_seq` 可跨轮查看同一节点的历次执行，传入则只看指定的一次。[历史投影](../../internal/core/task_history.go) · [返回字段](../../internal/localipc/task_history_result.go)
 
-从 `task_id=tree_id` 的根开始。根调用的 `admission_seq` 是 `run.started` 的序号，子调用取 `task.admitted` 的序号。早期 v2 中没有独立准入记录的 Native 叶节点，沿用重放确认的 `task_start` 序号。遇到 `child.admitted` 时，外层 `admission_seq` 属于父调用。用该记录的 `run_id`、`child.task_id` 和 `child.admission_seq` 定位子调用，逐级查到更深节点。节点续接会取得新的准入序号。
+完整的 `(tree_id, task_id)` 标识任务，从 `task_id=tree_id` 的主任务开始查。主任务的 `admission_seq` 是 `run.started` 的轮次起始序号，子任务的执行号取 `task.admitted` 的序号。早期 v2 中没有独立准入记录的 Native 叶节点，沿用重放确认的 `task_start` 序号。遇到 `child.admitted` 时，外层 `admission_seq` 属于父任务的本次执行。用该记录的 `run_id`、`child.task_id` 和 `child.admission_seq` 在同一棵树内定位子任务的本次执行，逐级查到更深节点。节点续接会取得新的准入序号。
 
-同时协商 `core` 和 `profiles` 时，任务历史使用与根历史相同的候选字段。子任务的初选、切换和耗尽分别附在自己的 `task.admitted`、`candidate.switched` 和失败的 `task_end` 上。一次调用内的切换共用原准入序号，父页的 `child.admitted` 仅提供链接。
+同时协商 `core` 和 `profiles` 时，任务历史使用与根历史相同的候选字段。子任务的初选、切换和耗尽分别附在自己的 `task.admitted`、`candidate.switched` 和失败的 `task_end` 上。一次执行内的角色候选切换共用原准入序号，每次切换开始新的模型尝试，父页的 `child.admitted` 仅提供链接。
 
 和[根历史](#根线程历史查询)一样，翻页期间固定 `head_seq`。首屏从树头本条向旧读，`before_seq` 和 `after_seq` 互斥且不含游标本身。每页覆盖最多 64 条物理事件，记录升序，含 4 字节头的整帧最多 1 MiB。两个游标分别取实际覆盖的最小和最大序号。即使过滤后 `records=[]`，只要 `has_more=true` 就按方向用 `next_before_seq` 或 `next_after_seq` 续查。[分页实现](../../internal/core/root_history.go)
 
 可读取的 `input` 给出归档字节数 `bytes`，不超过 8 KiB 时附带 `text`。更长时用同一能力调用 `history_input_read(workspace, tree_id, run_id, task_id, admission_seq, head_seq, offset)`。字节偏移 `offset` 从整数 0 开始，每次返回最多 64 KiB 的完整 UTF-8 文本 `text`，用 `next_offset` 续读至 `eof=true`。偏移等于长度时返回空串和 EOF，越过末尾或落在字符内部返回 `invalid_cursor`。身份不匹配或该次没有归档正文时返回 `not_found`。[输入归档与隐私](database.md#输入归档与隐私) · [Go 历史查询](../../internal/coreclient/task_history.go)
 
-`core` 组提供 `cancel_task(workspace, tree_id, run_id, task_id, admission_seq)`。Core 只受理本代活动轮中仍开放的非根调用，取消该次调用和活动后代，兄弟分支继续，已到期的截止原因优先。根调用、归属或轮次不匹配、旧准入、已在收尾或已完成的调用均返回无详情的 `not_found`。成功回执 `{}` 只表示受理，最终结果以已提交的 `task_end` 或启动前的终态 `task.state` 为准。取消整轮仍用 `cancel_run`。[调用校验](../../internal/core/task_cancel.go) · [取消调度](../../internal/core/scheduler.go) · [Go 命令](../../internal/coreclient/commands.go)
+`core` 组提供 `cancel_task(workspace, tree_id, run_id, task_id, admission_seq)`。Core 只受理本代活动轮中尚未封闭的子任务执行，取消本次执行及其活动后代，兄弟分支继续，已到期的截止原因优先。主任务、归属或轮次不匹配、旧准入、已在收尾或已完成的执行均返回无详情的 `not_found`。成功回执 `{}` 只表示受理，最终结果以已提交的 `task_end` 或启动前的终态 `task.state` 为准。取消整轮仍用 `cancel_run`。[执行校验](../../internal/core/task_cancel.go) · [取消调度](../../internal/core/scheduler.go) · [Go 命令](../../internal/coreclient/commands.go)
 
 ### 运行中引导
 
@@ -946,23 +979,34 @@ TUI 以 `root_view` 返回的 `head_seq` 为历史树头，从该序号发起订
 
 ### 轮次交接请求
 
-交接查询、准备和提交以及**共享资料**都使用 `core` 组。Core 从握手取得查回授权，客户端不能传授权位。终端、桌面和 Core 应一起升级，旧客户端没有共享字段或长帧的兼容转换。[能力门控](../../internal/localipc/protocol.go) · [共享字段](../../internal/localipc/shared_context.go)
+交接查询、准备和提交以及**共享资料**都使用 `core` 组。Core 从握手取得查回授权，客户端不能传授权位。IPC 2.0 在原组内只读协商交接版本。收到匹配请求的成功响应后仅当前连接生效，重连须重新协商。旧 Core 返回 `unsupported_command` 时沿用原路径。未协商时省略 `continuity`，不开放新增的交接路径。目录仍使用 `profiles` 组，协商无需额外组。[能力门控](../../internal/localipc/protocol.go) · [共享字段](../../internal/localipc/shared_context.go)
 
 | 方法 | 参数与结果 |
 | --- | --- |
+| `handoff_capabilities` | 请求参数和成功结果均为 `{"version":1}`。不修改握手字段或权限组。 |
 | `read_shared_context` | 传 `workspace, tree_id, head_seq`，可加 `target={driver,model,action,mode}`、`prompt_language`、`run_id`、`path`、`keyword`、`cursor`。返回 `shared_context={head_seq,items,next_cursor?}`，每页最多 32 片。游标绑定实例、树头、条件和目标。 |
 | `update_shared_context` | 传 `workspace, tree_id, base_head_seq, ref, op`，操作为 `pin/unpin/confirm/correct/withdraw/exclude/restore`，仅 `correct` 必带非空 `text`，最多 4 KiB。核对最新树头、空闲根和来源版本，成功返回 `{}`。 |
-| `prepare_handoff` | 传 `workspace, tree_id, driver, model`，可带 `provider, mode, permission_tier, effort, body, context, prompt_language, system_prompt, subagent_model, skip_history_media`。只读结果含 `source, target, base_seq, body, bytes, sha256, confirmation_sha256`，共享预览另有 `plan`。 |
+| `prepare_handoff` | 传 `workspace, tree_id, driver, model`，可带 `provider, mode, permission_tier, effort, body, context, prompt_language, system_prompt, subagent_model, skip_history_media`。只读结果含 `source, target, base_seq, body, bytes, sha256, confirmation_sha256`，共享预览另有 `plan`。协商后还返回上述六项 `continuity`。 |
 | `start_turn` | 带 `workspace`、完整 `input`、原树 ID 作为 `session_id`、准备时的目标、选项和相同的 `prompt_language`，另带 `handoff` 确认。起始事件提交后返回 `tree_id, run_id`。 |
 | `get_turn_handoff` | 传 `tree_id, run_id`。返回 `handoff` 元数据、`state` 和 `effective_binding`。普通轮返回 `{"handoff":null}`。未协商完整共享能力时不返回 `reason` 和 `import`。 |
 
-**查看资料。** 序号用十进制字符串。每项含 `ref, run_id, task_id, admission_seq, kind, state, pinned, confirmed` 和可选的 `path, excerpt`。来源类型为 `input/steer/reply/tool/child`。未指定目标时按当前绑定筛选。指定目标时四个字段均必填，`mode` 使用预览结果的 `target.requested_mode`（`agent` 或 `plan`）。Core 根据该模式、角色和权限上限重新计算目标有效权限，筛选后区分 `eligible`、`known` 和 `excluded`。换模式须从第一页重查。排除项仅保留恢复标记，不返回正文和路径，不参与路径和关键词匹配。用户按来源管理，按片段选排。[资料查询](../../internal/core/shared_context.go)与[主 Agent 只读查回](tools.md#查回共享资料)使用不同读口和分页限额。
+**查看资料。** 序号用十进制字符串。每项含 `ref, run_id, task_id, admission_seq, kind, state, pinned, confirmed` 和可选的 `path, excerpt`。桌面端和 TUI `F8` 将 `input`、`steer`、`reply`、`tool`、`child` 分别显示为用户要求、引导、历史发言、工具证据、子任务结果。未指定目标时按当前绑定筛选。指定目标时四个字段均必填，`mode` 使用预览结果的 `target.requested_mode`（`agent` 或 `plan`）。Core 根据该模式、角色和权限上限重新计算目标有效权限，筛选后区分 `eligible`、`known` 和 `excluded`。换模式须从第一页重查。排除项仅保留恢复标记，不返回正文和路径，不参与路径和关键词匹配。用户按来源管理，按片段选排。[资料查询](../../internal/core/shared_context.go)与[主 Agent 只读查回](tools.md#查回共享资料)使用不同读口和分页限额。
+
+**查回与分页。** `ref` 直接定位资料。按轮次查回时先限定该轮的序号范围，按路径查回时先筛选可能包含路径的来源。偏移仍按可见的匹配片段计数。连续翻页只保留下一片的引用和查询校验信息，跳页、条件或过滤策略变化时重新计数。资料管理页另核对固定树头。
+
+Core 在会话锁内分批取出已完成轮次的来源和状态，释放锁后读取正文、检查完整内容、匹配条件并编码。显示截断的回答从已提交的正文片段重建检查。查回提交和签收前分别复核活动轮次、权限、来源版本、撤回、排除和预算。只有收到完整回执才把资料记为目标已知。[分页扫描](../../internal/core/shared_scan.go) · [查回与签收](../../internal/core/recall.go)
 
 **准备与确认。** `context={input_bytes,input_sha256,include?,exclude?,fresh?}` 绑定新问题的 UTF-8 长度和 SHA-256。选排数组为片段引用。`plan={action,reason?,sent,skipped,omitted_count,import?}` 中，`sent` 是拟发原片，`skipped` 为删改或排除项，自动省略只计数。首次 `open` 送筛选正文，已核实的 `resume` 默认跳过已知版本。只有 `replace` 提供暂停原因和 `import={refs,mode,model?,reason?}`，有序 `refs` 为确认导入范围，此时 `sent=[]`。`body, bytes, sha256` 描述待确认材料。只压缩 Core 重建后完整匹配的唯一编号块，手写文字单列为仅给最终目标的引文。根据来源区分原始工具输出与对话文字，用户编辑或对话中的代码块、diff 和命令可保留，凭据仍会拦截。[选材](../../internal/core/shared_draft.go) · [导入准备](../../internal/core/handoff_import.go)
 
-缺原生末轮证据用 `resume_point_missing`，无法核实末轮的驱动用 `resume_unsupported`，撤回所涉线程用 `context_withdrawn`。证据缺失不能证明发生过外部续写。只有现场核验失败且确定未发的 `handoff_resume_unverified` 可用 `fresh:true` 重新准备替代交接，须匹配原失败尝试、源、旧目标和问题并保留删项。它不能强制任意新开。 桌面端允许 Core 为不同 Native 模型返回符合条件的替代预览，不把普通直连换模当成替代。相同后端和模型只在 `context_withdrawn` 或 Codex 的 `handoff_history_unverified` 时允许替代。[预览校验](../../desktop/ui/src/shared-wire.ts) · [桌面桥复核](../../desktop/src-tauri/src/wire/types/shared_context.rs)
+**选材与顺序。** Core 先按优先级在预算内选材，再按原始来源序号和数字片号从小到大生成草稿。确认或更正保留来源原来的位置。手改正文保持原样，完整保留的编号块按来源顺序进入 `sent` 或 `import.refs`，显式选回的位置也按这份清单计算。确认绑定最终清单和正文字节。重启后按原记录核验顺序与回执，不重新选材或生成摘要。
 
-手改正文后重新准备。`start_turn.handoff` 带 `confirmed:true`、`base_seq`、`body`、`confirmation_sha256`，共享交接再带原 `context` 和 `action`。仅 `replace` 在用户选择“压缩并新开会话”时同时带 `confirm_new:true`，一次确认完成。客户端不能指定 `backend_ref`或恢复进度，也不能自行提交摘要成品。确认散列绑定实例、工作区、树头、新轮提示词语言、源和目标、动作和原因、旧目标证据、选排、材料与新问题校验值、规则、权限与审批、强度、工具注册、压缩路由和预算。树租约内重算，不匹配须重新准备。同代重试写命令要求相同的请求 ID、参数和授权。换代后只能按原键[只读核实](#跨重启核实写回执)。[消息校验](../../internal/localipc/handoff.go) · [确认散列](../../internal/core/handoff.go) · [回执恢复](../../internal/coreclient/commands.go)
+自动选材时，若同轮已选的主回复与成功的普通子任务结果均完整且逐字相同，Core 省略重复的子任务摘录并计入 `omitted_count`。显式选中、固定、确认、更正、独立工作树、截断、跨轮或只部分相同的资料不适用。省略不会产生该片段的送达回执或排除记录，原始证据仍可按权限[查回](tools.md#查回共享资料)。
+
+缺原生末轮证据用 `resume_point_missing`，可普通恢复但无法核实末轮用 `resume_unsupported`，无普通恢复能力用 `resume_unavailable`，撤回所涉线程用 `context_withdrawn`。这里核验的是交接后切回原线程的条件。例如 Claude Code 可按会话 ID 普通续聊，切回时却无法证明末轮未变。证据缺失不能证明发生过外部续写。只有现场核验失败且确定未发的 `handoff_resume_unverified` 可用 `fresh:true` 重新准备替代交接，须匹配原失败尝试、源、旧目标和问题并保留删项。它不能强制任意新开。桌面端允许 Core 为不同 Native 模型返回符合条件的替代预览，不把普通直连换模当成替代。除 `context_withdrawn` 和 Codex 的 `handoff_history_unverified` 外，协商后可为没有恢复能力的同一目标准备替代。[预览校验](../../desktop/ui/src/shared-wire.ts) · [桌面桥复核](../../desktop/src-tauri/src/wire/types/shared_context.rs)
+
+通用 ACP 可能到初始化时才明确没有恢复方法。此时协商后的普通文字续轮在下发问题前以 `resume_unavailable` 拒绝，不产生新轮或自动换线程。只有同一实例、工作区、树头、原绑定、目标、配置、授权和问题摘要仍匹配时，才可只读准备 `replace`，再由用户确认新开。此路径省略 `fresh`。其他错误、未知投递和不匹配的回执均不能作为凭据。[续轮判断](../../internal/core/turn.go) · [替代准入](../../internal/core/handoff_plan.go)
+
+手改正文后重新准备。`start_turn.handoff` 带 `confirmed:true`、`base_seq`、`body`、`confirmation_sha256`，共享交接再带原 `context` 和 `action`。仅 `replace` 在用户选择“继续切换并发送”时同时带 `confirm_new:true`，一次确认完成。客户端不能指定 `backend_ref` 或恢复进度，也不能自行提交摘要成品。确认散列绑定实例、工作区、树头、新轮提示词语言、源和目标、动作和原因、旧目标证据、选排、材料与新问题校验值、规则、权限与审批、强度、工具注册、压缩路由和预算。树租约内重算，不匹配须重新准备。同代重试写命令要求相同的请求 ID、参数和授权。换代后只能按原键[只读核实](#跨重启核实写回执)。[消息校验](../../internal/localipc/handoff.go) · [确认散列](../../internal/core/handoff.go) · [回执恢复](../../internal/coreclient/commands.go)
 
 **受限交接。** 冻结角色可仅带问题长度与摘要探询，返回不含 `plan` 的预览，提交不带共享字段。使用冻结角色时，只自动节选上轮状态、模型及最多 4 KiB 可见回复。未走共享计划的无模板普通树，仅在允许基础交接时自动取首轮目标和最近最多 32 轮输入、已送达引导与可见回复。[共享资料自动选材](../../internal/core/shared_draft.go)另按最近 16 轮筛选一般摘录，手选、固定、更正、已确认项和首轮目标单独考虑。无模板普通对话即使只取节选，也先核对该轮的输入、引导、委派和回复全文。关联输入受限或回复全文未通过检查时隐藏该轮回复。所有预览在写出前复核会话和树头，排队期间撤回、排除或删除会使旧预览失效。已有目标的恢复检查、排除、更正和撤回仍生效。[基础节选](../../internal/core/handoff_history.go) · [准入检查](../../internal/core/handoff_plan.go)
 
@@ -977,12 +1021,12 @@ TUI 以 `root_view` 返回的 `head_seq` 为历史树头，从该序号发起订
 | `model` → `local` | `false` | 可选调用或预算不足为 `unavailable`，摘要输入超窗为 `overflow`。 |
 | `model` → `local` | `true` | 调用失败或独立超时为 `failed`，输出不合格为 `invalid`，调用超窗或成品放不下为 `overflow`。 |
 
-只有自动压缩开启且用户[指定了压缩模型](configuration.md#交接时的压缩)时，Core 才可调用一次该模型生成摘要。输出最多 2048 个 token，模型上限更低时取较小值。超时取 15 秒和剩余时间一半中的较小值。Core 在获得执行槽后核对租约和取消状态，Native 为主请求预留步数，并在组装首个请求时检查窗口。对于官方目标，Core 在调用 `RunTurn` 前封存成品，只把成品作为交接正文传给驱动。
+只有自动压缩开启且用户[指定了压缩模型](configuration.md#交接时的压缩)时，Core 才可调用一次该模型生成摘要。[压缩请求](../../internal/driver/native/import.go)按来源顺序提供已授权的完整编号块，要求突出用户最新更正、已确认的决定、当前目标和尚未完成的工作，标注来源并区分过时说法。输出最多 4096 个 token，模型上限更低时取较小值。超时取 30 秒和剩余时间一半中的较小值。Core 在获得执行槽后核对租约和取消状态，Native 为主请求预留步数，并在组装首个请求时检查窗口。对于官方目标，Core 在调用 `RunTurn` 前封存成品，只把成品作为交接正文传给驱动。
 
-**本地精简。** [ImportSummary](../../internal/contextpack/import.go) 只接收按优先级排列的已筛选片段和字节预算。当前算法按顺序从每个编号片段取前 240 个字符，过长时加省略号。摘录总预算从最多 8 KiB 开始，若目标窗口装不下，Core 继续缩短摘录。媒体提示、手写引文和新问题独立保留。5 MiB 是交接正文的传输上限。无材料时使用空标记。仍然超窗时停止。取消、根任务超时、失去租约或身份与权限失效时停止交接。[执行与回退](../../internal/core/scheduler_import.go) · [结果校验](../../internal/localipc/handoff_import.go)
+**本地精简。** [本地摘录](../../internal/contextpack/import.go)与模型失败后的回退使用同一批获准编号块，每块最多取前 240 个字符，过长时加省略号。摘录总预算从最多 24 KiB 开始。若目标窗口装不下，每次缩减都按原选材优先级分配字节，再按来源顺序排列摘录。优先级只保留在内存中。媒体提示、手写引文和新问题独立保留。5 MiB 是交接正文的传输上限。无材料时使用空标记。仍然超窗时停止。取消、主任务超时、失去租约或身份与权限失效时停止交接。[执行与回退](../../internal/core/scheduler_import.go) · [结果校验](../../internal/localipc/handoff_import.go)
 
-- `pending` 表示仍待签收，`unconfirmed` 表示已结算但没有签收，两者的 `effective_binding` 均取源。只有 `applied` 表示目标签收并切换绑定，压缩交接此时必有 `result`。签收摘要仅按来源记录可能已暴露，未收到的原片仍可查回。[存储与重放](database.md#轮次交接记录)
-- 若同一实例、树、轮次和确认摘要相符，源绑定仍生效，最新终态为 `unconfirmed`，且有 `import` 但无 `result` 和交接 `reason`，可以确认目标未收。压缩服务仍可能已经调用并计费。`handoff_context_overflow` 也表示本次明确未发。仅可恢复草稿与选择，重新准备并确认。
+- “等待交接回执”（`pending`）表示等待签收，“交接投递未确认”（`unconfirmed`）表示已结算但未取得签收回执。两者的 `effective_binding` 都是原绑定。“交接已生效”（`applied`）表示接手方已签收并切换绑定，压缩交接此时必有 `result`。签收摘要仅按来源记录可能已暴露，未收到的原片仍可查回。[存储与重放](database.md#轮次交接记录)
+- 若同一实例、树、轮次和确认摘要相符，原绑定仍生效，最新终态为 `unconfirmed`，且有 `import` 但无 `result` 和交接 `reason`，可以确认接手方未收。压缩服务仍可能已经调用并计费。`handoff_context_overflow` 也表示本次明确未发。仅可恢复草稿与选择，重新准备并确认。
 - 已有成品却无可靠的未发证据、`handoff_delivery_unconfirmed`、回执缺失或不符时，不自动重发、改投或申请替代。先核实原轮回执。人工裁决失租只结算轮次，无法证明目标未收。[终态判定](../../internal/core/scheduler_turn.go) · [桌面核对](../../desktop/ui/src/handoff-recovery.ts) · [TUI 核对](../../internal/tui/core_shared_handoff.go)
 
 #### 交接大小与并发
@@ -1067,17 +1111,17 @@ Tauri 2 仅授权 Windows 内置本地页使用下列类型化命令，窗口和
 | [工作流进度](installation.md#查看工作流进度) | `workflow_view`、`workflow_subscribe`、`workflow_applied`、`unsubscribe` | `workflows` 读取冻结图并跟随状态，`workflow_applied` 仅在本地桥确认应用进度 |
 | [工作流决策](installation.md#处理工作流决策)与[失租裁决](installation.md#裁决失租轮次) | `workflow_decide`、`workflow_resolve_run` | 通过 `workflows`，窗口只接受已核实的图待项，成功值为 `{}` |
 | [诊断日志](installation.md#查看诊断日志) | `logs_subscribe`、`logs_query`、`logs_applied`、`logs_unsubscribe` | 通过独立专线订阅、翻页和退订，`logs_applied` 仅向本地桥确认已应用的推送 |
-| 树订阅 | `subscribe_open`、`subscribe_applied`、`unsubscribe` | 跟随轮次、父子任务与人工待项状态，实时显示根回复、思考和工具记录 |
+| 树订阅 | `subscribe_open`、`subscribe_applied`、`unsubscribe` | 跟随轮次、父子任务与待处理项状态，实时显示根回复、思考和工具记录 |
 | 根输出历史 | `root_turns`、`root_turn_items`、`root_history` | [按轮次翻页、展开执行过程和返回当前流](installation.md#阅读根输出与历史)。实时补读使用事件历史，输入和媒体另行授权 |
 | [轮次规则](installation.md#核对本轮模型与规则) | `turn_rules` | 经 `core` 按起始序号读取已提交的来源摘要和应用状态，不返回规则正文 |
 | [逐轮用量](installation.md#查看逐轮用量) | `turn_usage` | 经 `profiles` 和 `core` 按固定树头核对根绑定、各次尝试、调用和计量范围 |
 | [运行中引导](#运行中引导) | `steer_turn`、`withdraw_steer`、`get_turn_steers` | [引导草稿与状态](../../desktop/ui/src/steering.ts)、[消息与历史标记](../../desktop/ui/src/steer-card.ts) |
-| [工作台概览](installation.md#切换工作台) | `profile_usage`、`list_workflow_sessions` | [按树逐页汇总角色调用或跨项目工作流会话](#工作区与会话管理) |
-| [任务历史](#任务历史与取消) | `task_history`、`history_input_read` | 在右栏任务树中[查看历次调用](installation.md#逐级查看任务历史)，按需分片读取用户输入或委派指令 |
+| [工作台概览](installation.md#切换工作台) | `profile_usage`、`list_workflow_sessions` | [按树逐页汇总角色执行次数或跨项目工作流会话](#工作区与会话管理) |
+| [任务历史](#任务历史与取消) | `task_history`、`history_input_read` | 在右栏任务树中[查看历次执行](installation.md#逐级查看任务历史)，按需分片读取用户输入或委派指令 |
 | [用量与配额](installation.md#用量与配额) | `official_quota_read`、`model_usage` | [按授权读取官方窗口](#官方配额查询)，[汇总模型与缓存](#模型用量查询) |
 | [项目与会话状态](installation.md#项目与会话状态) | `workspace_git_summary`、`open_workspace_folder`、`list_external_editors`、`open_in_external_editor` | Git 摘要走 Core。Windows 主窗口可将[核验过的本机目录](../../desktop/src-tauri/src/editor.rs)交给资源管理器，不需要会话。也可用自动检测的编辑器或指定本机 `.exe` 绝对路径。启动前核验可执行文件、活动连接、已订阅的 `tree_id` 与 Core 核实的项目根。固定参数直接交给进程，不经 Shell。 |
 | [项目改动](installation.md#查看项目改动) | `workspace_diff` | 仅传所选主仓或一级独立子仓的根目录和可选条目标识，读取当前清单和点选的差异 |
-| 单次子任务取消 | `cancel_task` | 通过 `core` 组取消指定调用及其活动后代 |
+| 取消本次执行 | `cancel_task` | 通过 `core` 组取消子任务的指定执行及其活动后代 |
 | 轮次控制与交接 | `start_turn`、`cancel_run`、`prepare_handoff`、`get_turn_handoff` | [新建与续轮](installation.md#新建线程与发送下一轮)、[整轮取消](installation.md#取消与结果核实)、[文字交接、可选编辑及只读查询](installation.md#预览与确认交接)。[带角色新建](installation.md#在新对话中选用角色)复用 `start_turn`，传 `profile_ref` 需 `profiles` 和 `core` |
 | [共享资料](#轮次交接请求) | `read_shared_context`、`update_shared_context` | [查找与管理来源](installation.md#管理共享资料)、交接预览中按目标查选，使用 `core` 组 |
 | 审批与提问 | `get_interaction`、`answer_approval`、`answer_question` | [核对任务路径、逐项审批和回答问题](installation.md#处理审批与提问) |
@@ -1098,7 +1142,7 @@ Tauri 2 仅授权 Windows 内置本地页使用下列类型化命令，窗口和
 
 [会话操作](../../desktop/ui/src/session-actions.ts)通过已核实的基准树头提交。归档后可撤销，窗口先核对该树仍停留在本次归档的树头。[已归档会话](../../desktop/ui/src/archived-sessions.ts)按项目分页，可恢复或确认永久删除。普通失租轮次使用最新列表树头裁决。忙碌、树头冲突或结果未知时须先核实。删除成功或收到 `delete_incomplete` 时，窗口移除该树及其草稿，停止跟随并刷新列表。后者的[续清入口](../../desktop/ui/src/session-delete.ts)仅保留在本窗口，用户再次确认后用原参数和新请求 ID 继续清理。[Core 删除记录](database.md#会话删除)独立于窗口。
 
-Core 通过[首屏查询](#根线程首屏查询)核实工作区归属。在概览中点本轮子任务数打开任务树。输入区的子任务摘要按节点统计本轮总数、活动数和失败数，不计根任务，可定位首个失败节点。窗口按 `task_id` 和 `parent_task_id` 展开父子关系，新轮开始时重置树和待项。切换工作区、树或返回新对话草稿时，窗口忽略旧视图的迟到结果，用 `subscribe_open` 返回的逻辑 ID 退订。[任务与待项状态更新](../../desktop/ui/src/projection.ts) · [任务树展开与状态显示](../../desktop/ui/src/tree.ts)
+Core 通过[首屏查询](#根线程首屏查询)核实工作区归属。在概览中点本轮子任务数打开任务树。输入区的子任务摘要按节点统计本轮总数、活动数和失败数，不计主任务，可“定位首个失败子任务”。窗口按 `task_id` 和 `parent_task_id` 展开父子关系，新轮开始时重置树和待处理项。切换工作区、树或返回新对话草稿时，窗口忽略旧视图的迟到结果，用 `subscribe_open` 返回的逻辑 ID 退订。[任务与待处理项状态更新](../../desktop/ui/src/projection.ts) · [任务树展开与状态显示](../../desktop/ui/src/tree.ts)
 
 [右侧状态栏](../../desktop/ui/src/inspector.ts)在已打开项目的对话工作台中默认显示概览。窗口宽度达到 `68rem` 时可[停靠、调宽或收起](../../desktop/ui/src/inspector-dock.ts)，更窄时由顶部摘要行打开浮层。任务树、历史轮次和项目改动在同一栏切换，点“← 概览”返回。布局变化时[输出区](../../desktop/ui/src/output.ts)保留阅读位置。[只读 Diff](../../desktop/ui/src/workspace-diff.ts)按仓库分别记住文件和阅读位置，重开时重新读取。引用可见差异行仅修改普通对话草稿，不写 Git、不提交应答或发送消息。审批卡片只打开主仓，不解析审批摘要里的路径。切换项目、会话或连接时清空位置，旧请求的迟到结果不会覆盖新视图。
 
@@ -1106,11 +1150,11 @@ Core 通过[首屏查询](#根线程首屏查询)核实工作区归属。在概�
 
 [对象菜单](../../desktop/ui/src/context-menu.ts)在执行前核实原对象。[Windows 主窗](../../desktop/src-tauri/src/webview_menu.rs)过滤网页菜单和浏览器快捷键，保留编辑区原生编辑与选区复制。[后台任务提醒](../../desktop/ui/src/desktop-notifications.ts)按设置观察已知任务，仅给 Windows 发送[通用状态和语言](../../desktop/src-tauri/src/desktop/notification.rs)。
 
-[概览](../../desktop/ui/src/workspace-status.ts)按仓库列出 Git 分支和增删行数，每行可直达对应工作树的差异。官方配额按组列出当前实例的全部窗口，过期读数清空。窄窗摘要取首个已知且未过期的剩余比例。上下文按根轮次和绑定序号隔离，只显示非估算的已用量和窗口大小，窗口为正且用量为零仍是有效读数，`cleared: true` 单独清除读数。
+[概览](../../desktop/ui/src/workspace-status.ts)按仓库列出 Git 分支和增删行数，每行可直达对应工作树的差异。官方配额按组列出当前实例的全部窗口，达到重置时间的窗口清空。短暂失败时，上一次读数标为过期并保留采样时间，不计入摘要。窄窗摘要取首个已知且未过期的剩余比例。上下文按根轮次和绑定序号隔离，只显示非估算的已用量和窗口大小，窗口为正且用量为零仍是有效读数，`cleared: true` 单独清除读数。
 
 [命令面板](../../desktop/ui/src/command-palette.ts)由顶栏搜索、`Ctrl+K` 或 `Cmd+K` 唤起。检索已加载项目和会话、工作台、设置与配色，32 位十六进制 ID 可直达树或当前会话的轮次。检索项使用文本节点，键盘焦点限制在面板内，取消时回到原控件。跳转保留设置离页检查。
 
-“跳到下一项待处理”使用当前会话的实时待项以及已加载的普通会话和群星摘要。执行和异步定位时，重新比对工作区、当前会话状态与群星进度。目标已经处理或用户切到别处时，旧命令不再移动焦点。一个请求中的多道题共用一次定位，跳转本身不提交应答，也不额外扫描项目。
+“跳到下一个待处理项”使用当前会话的实时待处理项以及已加载的普通会话和群星摘要。执行和异步定位时，重新比对工作区、当前会话状态与群星进度。目标已经处理或用户切到别处时，旧命令不再移动焦点。一个请求中的多道题共用一次定位，跳转本身不提交应答，也不额外扫描项目。
 
 [待办与失败清单](../../desktop/ui/src/review-queue.ts)按本窗口已加载的授权项目与会话归组。只有当前已同步的任务树或工作流进度能补充子任务和节点失败详情。跳转时重新核对目标，清单不执行审批、决策或重试。
 
@@ -1124,17 +1168,17 @@ Core 通过[首屏查询](#根线程首屏查询)核实工作区归属。在概�
 
 最新正文末尾的[运行状态](../../desktop/ui/src/reply-activity.ts)收起当前轮的思考、工具和子任务进展，展开可看明细。增量更新保留展开状态，减少动态效果偏好会停用脉冲动画。最新回复常显操作条，其他消息悬停或聚焦后可复制原始 Markdown、查看轮次，符合交接条件时可选择目标模型。桌面按本轮 `run.started.at` 计算经过时间，包括排队和等待人工答复的时间。计时器只更新本地显示，不触发网络请求或重发，也不参与 Core 运行预算。进入旧历史时隐藏实时状态。状态依据可核实的事件，不能从长时间没有正文推断官方程序正在重试。
 
-默认跨轮读取。[对话输出区](../../desktop/ui/src/output.ts)向上接近顶端时按 `next_before_start_seq` 加载更早一页，前插后按高度差补偿滚动位置，另一端发生淘汰时以事件序号定位。向下到底复用被淘汰页面的原游标，读取更晚一页。加载失败显示手动重试入口，右下角的返回按钮可退出旧页或指定轮次并回到最新输出。最多保留 3 页历史，同时只请求 1 页。已有 3 页时，插入新页会从另一端移除一页。实时输出单独保留有界的尾部。窗口按事件序号保留阅读位置和折叠状态，实时与历史正文都用[受限 Markdown](../../desktop/ui/src/markdown.ts)渲染，支持竖线表格，禁用原始 HTML 执行和外部资源加载。有过程记录的轮次结束后显示一行[执行过程](../../desktop/ui/src/turn-process.ts)，展开或定位告警时才补读历史过程。[工具活动](../../desktop/ui/src/tool-activity.ts)按轮次、准入序号和连续事件序号分组折叠，分别统计调用、进度和结果，异常单列，不按名称猜测调用与结果配对，`ask_user` 只显示阶段和工具名。[历史分页与实时记录](../../desktop/ui/src/history.ts) · [输出区控件](../../desktop/ui/index.html)
+默认跨轮读取。[对话输出区](../../desktop/ui/src/output.ts)向上接近顶端时按 `next_before_start_seq` 加载更早一页，前插后按高度差补偿滚动位置，另一端发生淘汰时以事件序号定位。向下到底复用被淘汰页面的原游标，读取更晚一页。加载失败显示手动重试入口，右下角的返回按钮可退出旧页或指定轮次并回到最新输出。最多保留 3 页历史，同时只请求 1 页。已有 3 页时，插入新页会从另一端移除一页。实时输出单独保留有界的尾部。窗口按事件序号保留阅读位置和折叠状态，实时与历史正文都用[受限 Markdown](../../desktop/ui/src/markdown.ts)渲染，支持竖线表格，禁用原始 HTML 执行和外部资源加载。有过程记录的轮次结束后显示一行[执行过程](../../desktop/ui/src/turn-process.ts)，展开或定位告警时才补读历史过程。[工具活动](../../desktop/ui/src/tool-activity.ts)按轮次和任务执行区分记录，分别统计调用、进度和结果。交错事件保留原位置，同一[工具调用编号](#工具调用关联)的各段联动展开或收起。缺少编号时提示关联不确定。异常单列，`ask_user` 不显示问答正文，查回工具的结果标注内容已隐藏。[历史分页与实时记录](../../desktop/ui/src/history.ts) · [输出区控件](../../desktop/ui/index.html)
 
-[工具活动](../../desktop/ui/src/tool-activity.ts)合并同轮、同次任务调用中相邻的记录，进度条数与调用次数分开。官方工具的公开状态不携带原始参数、输出、错误或私有证据。[Codex](../../internal/driver/codex/events.go) 的 Shell 非零退出计为失败。[Claude Code](../../internal/driver/claude/projection.go) 和 [Kimi Code](../../internal/driver/acp/projection.go) 仅对可核实的工具结果显示完成或失败。缺少结果不能推断成功。
+[工具活动](../../desktop/ui/src/tool-activity.ts)合并同一轮、同一次执行中相邻的记录，进度条数与调用次数分开。官方工具的公开状态不携带原始参数、输出、错误或私有证据。[Codex](../../internal/driver/codex/events.go) 的 Shell 非零退出计为失败。[Claude Code](../../internal/driver/claude/projection.go) 和 [Kimi Code](../../internal/driver/acp/projection.go) 仅对可核实的工具结果显示完成或失败。缺少结果不能推断成功。
 
-协商 `profiles` 后，[角色候选提示](../../desktop/ui/src/candidate-notice.ts)按原准入序号归属到一次调用。初选显示已跳过的项和选中的目标。后续仅展示本次拒绝、跳过和切换或耗尽的部分，Claude 自身的回退提示保持独立。桌面桥按连接核验字段与权限，窗口跨页核对候选顺序。每次新准入都会划分调用边界，即使这一轮没有候选提示，也不能将此前调用的换模记录归入本轮。根切换时通过 `root_view` 校准顶部绑定。重新连接后若候选权限改变，窗口清除旧视图并重新读取，迟到的旧响应不再生效。[桥接校验](../../desktop/src-tauri/src/wire/types/candidate.rs) · [会话重开](../../desktop/ui/src/session.ts)
+协商 `profiles` 后，[角色候选提示](../../desktop/ui/src/candidate-notice.ts)按原准入序号归属到一次执行。初选显示已跳过的项和选中的目标。后续仅展示本次拒绝、跳过和切换或耗尽的部分，Claude 自身的回退提示保持独立。桌面桥按连接核验字段与权限，窗口跨页核对候选顺序。每次新准入都开始新的执行，即使本次没有候选提示，也不能沿用上一次执行的换模记录。根切换时通过 `root_view` 校准顶部绑定。重新连接后若候选权限改变，窗口清除旧视图并重新读取，迟到的旧响应不再生效。[桥接校验](../../desktop/src-tauri/src/wire/types/candidate.rs) · [会话重开](../../desktop/ui/src/session.ts)
 
 取得 `core` 组后，窗口请求 `include_input=true`，在 `run.started` 处展示归档输入。实时起轮事件不带正文，窗口按该轮 ID 单独查询，以起始序号为上界，异步补读起始记录。补读不移动分页上界。此时“最近一次发送回执”只显示树 ID 和轮次 ID。受限或未记录的输入仅显示状态。[用户输入与分片校验](../../desktop/ui/src/history-input.ts)
 
 有 `root_history` 和 `media_read` 时，窗口独立请求 `include_media=true`，只接受同树、已完成的 `run.finished` 上的生成图引用。实时流中成功结束的轮次，以该轮 ID、终态序号 `F` 和 `after_seq=F−1` 单行补读，`head_seq=F`。引用合并到原行，没有图片时保留原样。补读和翻页共用一个请求位置。
 
-右栏任务树中的[任务历史](../../desktop/ui/src/task-history.ts)只需 `task_history`。进入时固定当前树头，按节点读取历次调用，按 `admission_seq` 筛选单次。沿 `child.admitted` 的 `child.task_id` 和 `child.admission_seq` 逐级读取子调用，核对所属轮次。根输入与委派指令共用分片读取逻辑。历史不改变实时任务树和操作目标。[调用记录与子任务链接](../../desktop/ui/src/task-history-rows.ts)
+右栏任务树中的[任务历史](../../desktop/ui/src/task-history.ts)只需 `task_history`。进入时固定当前树头，按节点读取历次执行，按 `admission_seq` 筛选本次执行。沿 `child.admitted` 的 `child.task_id` 和 `child.admission_seq` 逐级读取子任务的对应执行，核对所属轮次。根输入与委派指令共用分片读取逻辑。历史不改变实时任务树和操作目标。[执行记录与子任务链接](../../desktop/ui/src/task-history-rows.ts)
 
 [对话输入区](../../desktop/ui/src/composer.ts)用 `config_catalog(view=running)` 跨页核对主模型对应的实例和后端。[普通首轮](../../desktop/ui/src/turn.ts)带上主模型完整引用、后端和提供方，发送前复核继承或手选的目标。角色首发再次预检，固定角色复核模型、后端与权限，自动分配只复核准入、模式和绑定类型。发送时可随角色引用传入本次模型和[临时选项](../../desktop/ui/src/task-options.ts)。已显示的继承项变化时保留草稿并提示用户。续轮默认沿用根绑定，由 Core 先核对[原连接](database.md#轮次绑定与规则记录)，不使用新会话目录拦截旧引用。[切换模型](../../desktop/ui/src/model-picker.ts)按当前用途显示限制，选择只进入草稿。缺少目录能力或读取失败时仍可手填。原连接失效且保留身份摘要时可换模型接手，未核实投递时禁止改投。
 
@@ -1194,11 +1238,11 @@ Core 通过[首屏查询](#根线程首屏查询)核实工作区归属。在概�
 
 已有线程须追上订阅边界才能续轮、准备交接或取消。整轮取消确认绑定当前实例、视图、树 ID 和活动轮次 ID，确认后才调用 `cancel_run`。按旧轮次 ID 查阅输出或交接详情均不改变操作目标。切换视图、断线和关窗不会触发取消。[窗口订阅与恢复](../../desktop/ui/src/session.ts)
 
-[单次取消](../../desktop/ui/src/task-cancel.ts)只针对当前活动轮仍开放的非根调用。`cancel_task` 属于 `core` 组，还须核实工作区、任务路径和准入序号。若当前投影缺少序号，窗口可用 `task_history` 从已应用的树头[向前查找最近准入](../../desktop/ui/src/task-cancel-history.ts)。无法核实时禁止提交。轮次或准入变化后原确认失效。`not_found` 只核实原调用，不改投新调用或整轮。两种取消的成功回执都只表示已受理，终态以 Core 记录为准。
+[取消本次执行](../../desktop/ui/src/task-cancel.ts)只针对当前活动轮仍开放的子任务执行。`cancel_task` 属于 `core` 组，还须核实工作区、任务路径和准入序号。若当前投影缺少序号，窗口可用 `task_history` 从已应用的树头[向前查找最近准入](../../desktop/ui/src/task-cancel-history.ts)。无法核实时禁止提交。轮次或准入变化后原确认失效。收到 `not_found` 后只核实本次执行，不改投后续执行或整轮。两种取消的成功回执都只表示已受理，终态以 Core 记录为准。
 
-窗口仅在发送或预览时调用只读的 `prepare_handoff`。已确认 `effort_locked=false` 且具备完整共享能力时，可先预览或在发送时自动准备。仅 `open` 和 `resume` 可直接提交。`replace` 须核对压缩范围与收件人，明确确认新开。未满足直发条件时须先预览确认。编辑后须重新准备。两条路径均复核实例、工作区、树、轮次、源绑定、目标选择、任务输入和 `base_seq`，再按[交接请求](#轮次交接请求)向 `start_turn` 提交确认。两步都需要 `core`。窗口在 `handoff.applied` 后切换绑定。`get_turn_handoff` 只需 `turn_handoff`，按树和轮次 ID 查询，普通轮返回空记录。[预览与详情](../../desktop/ui/src/handoff.ts) · [回执关联与恢复](../../desktop/ui/src/handoff-recovery.ts) · [桥接能力检查](../../desktop/src-tauri/src/wire.rs)
+窗口仅在发送或预览时调用只读的 `prepare_handoff`。已确认 `effort_locked=false` 且具备完整共享能力时，可先预览或在发送时自动准备。仅 `open` 和 `resume` 可直接提交。`replace` 须核对压缩范围与接手方，明确确认新开。未满足直发条件时须先预览确认。编辑后须重新准备。两条路径均复核实例、工作区、树、轮次、原绑定、接手方选择、任务输入和 `base_seq`，再按[交接请求](#轮次交接请求)向 `start_turn` 提交确认。两步都需要 `core`。等待交接回执或交接投递未确认时保留原绑定。窗口在交接已生效（`handoff.applied`）后切换绑定。`get_turn_handoff` 只需 `turn_handoff`，按树和轮次 ID 查询，普通轮返回空记录。[预览与详情](../../desktop/ui/src/handoff.ts) · [回执关联与恢复](../../desktop/ui/src/handoff-recovery.ts) · [桥接能力检查](../../desktop/src-tauri/src/wire.rs)
 
-[待项卡片](../../desktop/ui/src/interactions.ts)来自当前轮的 `pending`。按分类一次显示一张卡，同一轮收起后可从计数重新打开。窗口连接到 Core、协商到 `core` 且追上订阅边界后，自动按树、任务、类型和编号调用 `get_interaction`。每张卡片单独管理手动收展、详情请求、回答草稿和提交状态。显示详情和提交应答前均核对实例、视图、树、活动轮、待项身份和完整 `lineage`。根的 `admission_seq` 须等于 `start_seq`，路径须逐级匹配父子关系、已知准入序号和发起任务。迟到的详情不能覆盖其他卡片。[Core 人工交互](#core-人工交互)
+[待处理卡片](../../desktop/ui/src/interactions.ts)来自当前轮的 `pending`。按分类一次显示一张卡，同一轮收起后可从计数重新打开。窗口连接到 Core、协商到 `core` 且追上订阅边界后，自动按树、任务、类型和编号调用 `get_interaction`。每张卡片单独管理手动收展、详情请求、回答草稿和提交状态。显示详情和提交应答前均核对实例、视图、树、活动轮、待处理项身份和完整 `lineage`。根的 `admission_seq` 须等于 `start_seq`，路径须逐级匹配父子关系、已知准入序号和发起任务。迟到的详情不能覆盖其他卡片。[Core 人工交互](#core-人工交互)
 
 对话内每个待项只有一份提交表单。未提交的答案和选项按待项身份保存在窗口内存。切回原树后须重新核实详情，换实例、待项失效或删除会话时清除相应草稿。[群星人工门](../../desktop/ui/src/workflow-progress.ts)先核对当前节点和待项，从进度面板定位到同一张审批卡片，定位不释放图订阅。
 
@@ -1208,7 +1252,7 @@ Core 通过[首屏查询](#根线程首屏查询)核实工作区归属。在概�
 
 卡片以纯文本显示任务路径、审批摘要和影响（`effects`）或题面与选项。只有点“允许本次”或“拒绝”才提交 `allow` 或 `deny`。允许手输时先取手输原文，否则按原选项顺序和对应分隔符组装答案。多题只在末题提交整组。窗口阻止同一待项重复提交，收到 `interaction.answered` 或 `interaction_not_pending` 时移除对应卡片。[应答接口](../../desktop/ui/src/bridge.ts) · [权限位](../../internal/driver/selection.go)
 
-配置、凭据、模型提示词保存、会话管理、共享资料修改、单次子任务取消、角色和工作流模板写入、带角色的首次发送、媒体上传、带附件发送、绘图、生成图另存、工作流启动与控制都先向 Rust 预留一次性请求 ID，再用该 ID 提交已确认的参数。已协商 `core` 或 `media` 时，包括纯文本、带角色、带附件和交接在内的普通发轮都使用受限票据。视频双权限齐备时，非交接的普通续轮即使只发文字，也必须走同一票据和脱敏链路。每次上传、每片写入、视频提交与发轮各自预留，逐步复核连接、目标和草稿，区分未提交（`write_not_submitted`）、明确拒绝和结果未知。上传结果未知时停在上传步骤，保留该步请求 ID，用户须重选原件。[提交与回执](../../desktop/ui/src/bridge.ts)
+配置、凭据、模型提示词保存、会话管理、共享资料修改、取消子任务的本次执行、角色和工作流模板写入、带角色的首次发送、媒体上传、带附件发送、绘图、生成图另存、工作流启动与控制都先向 Rust 预留一次性请求 ID，再用该 ID 提交已确认的参数。已协商 `core` 或 `media` 时，包括纯文本、带角色、带附件和交接在内的普通发轮都使用受限票据。视频双权限齐备时，非交接的普通续轮即使只发文字，也必须走同一票据和脱敏链路。每次上传、每片写入、视频提交与发轮各自预留，逐步复核连接、目标和草稿，区分未提交（`write_not_submitted`）、明确拒绝和结果未知。上传结果未知时停在上传步骤，保留该步请求 ID，用户须重选原件。[提交与回执](../../desktop/ui/src/bridge.ts)
 
 配置初始化与修改、凭据写删、模型提示词保存、角色或工作流保存、会话改名、引导与撤回、整组回答在丢失回执后不重发。可按原实例、请求 ID 和方法[查询原回执](#跨重启核实写回执)。其他写命令（含普通发轮、审批和单题应答）遇到传输中断时，桥仅在重连同一实例并通过原授权检查后，使用冻结的原请求恢复一次。仍无法确认时返回带原请求 ID 的 `run_unresolved`。窗口不自行重发。[Rust 桥](../../desktop/src-tauri/src/bridge.rs) · [连接与路由](../../desktop/src-tauri/src/client.rs)
 
@@ -1248,7 +1292,7 @@ Native 子会话通过 `task` 执行并复用 Engine。工作目录默认继承�
 
 ## 上下文与压缩
 
-Native 的普通推理请求以两条 system 消息开头。第一条按顺序包含基础指令与版本、原样插入的非空 `RuleBundle.Text`、有界技能目录。绑定角色模板时即使规则正文为空也使用中性的 StarsCode 身份。提示词语言、身份、版本、规则、目录和目录额度相同时，第一条消息跨轮逐字节相同。第二条包含 UTC 日期、工作区、模型、模式、已设置的角色和模式限制，普通调用还按实际注册表加入主代理或子代理的职责及工具说明，具备 `Task` 权限时加入委派提示。
+Native 的普通推理请求以两条 system 消息开头。第一条按顺序包含基础指令与版本、原样插入的非空 `RuleBundle.Text`、有界技能目录。绑定角色模板时即使规则正文为空也使用中性的 StarsCode 身份。提示词语言、身份、版本、规则、目录和目录额度相同时，第一条消息跨轮逐字节相同。第二条包含 UTC 日期、工作区、模型、模式、已设置的角色和模式限制，普通调用还按实际注册表加入主 Agent 或子代理的职责及工具说明，具备 `Task` 权限时加入委派提示。
 
 运行开始构造这两条消息，并用于每次工具步骤、压缩重建和超限重试。工具定义按名称排序并每轮估算一次。两条 system 消息之后依次追加旧的原生回放或文本摘要、必要的续接提示，以及按会话内 ID 增量读取的未归档记录。本地 token 估算包含原始协议状态。参阅[提示词与历史](../../internal/agent/prompt.go)和[技能目录额度](skills.md#文件技能)。
 
@@ -1294,4 +1338,4 @@ Engine 关闭先封住新运行和 MCP 连接发布，通知正在运行的任�
 
 关闭本机 stdio MCP 服务时，客户端先尝试中断进行中的读写，再请求终止进程树，随后关闭输入管道并等待退出。即使 Windows 写管道不支持截止时间，也会保留输入端到进程树终止请求结束，避免服务因提前读到 EOF 而先行退出。若只能回收根进程、等待超时或输出管道仍被占用，诊断会保留实际回收范围与错误。[stdio MCP 关停](../../internal/mcp/stdio.go)
 
-Core TUI 将已提交的事件投影为根输出块、任务树状态和人工待项。`Ctrl+O` 浏览根输出，`F5` 查看多级任务树，`F6` 查看人工待项。运行中的输入作为所属树的下一轮草稿，终态后由用户按 Enter 发送。[TUI 快捷键](usage.md#快捷键与命令) · [流事件投影](../../internal/tui/core_stream.go)
+Core TUI 将已提交的事件投影为根输出块、任务树状态和待处理项。`Ctrl+O` 浏览根输出，`F5` 查看多级任务树，`F6` 查看待审批和待回答项，`F7` 核对交接记录，`F8` 查看共享资料。子任务短称取 `task_id` 前八位并加省略号，选中后可核对完整 ID。只有收到对应的执行记录才显示执行号，冷快照缺失时不推算。运行中的输入作为所属树的下一轮草稿，终态后由用户按 Enter 发送。[TUI 快捷键](usage.md#快捷键与命令) · [流事件投影](../../internal/tui/core_stream.go)

@@ -2,7 +2,7 @@
 
 **StarsCode gives each model its own prompt.** Models connected via API and official coding agents work together in one local workbench, each with instructions tailored to the work it does.
 
-[简体中文](README.zh.md) · [Download StarsCode](https://github.com/yyZe0122/StarsCode/releases/latest) · [Quick start](docs/wiki/installation.md) · [Documentation](docs/wiki/README.md)
+[简体中文](README.zh.md) · [Windows x64 desktop + terminal](https://github.com/yyZe0122/StarsCode/releases/latest) · [Terminal only](docs/wiki/installation.md#包管理器) · [Quick start](docs/wiki/installation.md#下载) · [Documentation](docs/wiki/README.md)
 
 ## Prompts by model and project
 
@@ -25,9 +25,9 @@ StarsCode applies the right prompt when a chat starts, a model changes or a suba
 
 ## Official coding agents on the same team
 
-StarsCode integrates with [Codex, Claude Code, Kimi Code and Antigravity CLI](docs/wiki/configuration.md#官方-agent-实例) and supports [ACP-compatible coding agents](docs/wiki/configuration.md#通用-acp-程序). The native agent, Codex and Claude Code can [delegate subtasks to each other](docs/wiki/tools.md#普通任务分派). A shared task tree tracks each assignment and its results.
+StarsCode integrates with [Codex, Claude Code, Kimi Code and Antigravity CLI](docs/wiki/configuration.md#官方-agent-实例) and supports [ACP-compatible coding agents](docs/wiki/configuration.md#通用-acp-程序). The native agent, Codex and Claude Code can [delegate subtasks to each other](docs/wiki/tools.md#普通任务分派). In new sessions, Codex, Claude Code and compatible ACP agents with permission to delegate can assign several independent subtasks at once. Follow each one in the task tree or cancel it without stopping the others.
 
-When a different agent takes over, requirements, progress and review notes can [travel with the conversation](docs/wiki/installation.md#预览与确认交接). A preview lets you choose which text to share.
+When you switch agents, you can [preview and choose what to share](docs/wiki/installation.md#预览与确认交接). If the agent can’t resume its session or StarsCode can’t verify the original thread when you switch back, you can confirm a new backend thread and continue in the same StarsCode chat with the requirements, progress and review notes you selected.
 
 <details>
 <summary>Example · Three agents fix out-of-order search results</summary>
@@ -53,4 +53,9 @@ In this example, a reviewer can send work back for changes. Human approval is op
 - **Tasks outlive the window.** The desktop and terminal share local sessions. Work continues when the desktop app closes and can [resume in the terminal](docs/wiki/usage.md#跨端续聊与接管).
 - **Lightweight by design.** The desktop app uses Windows WebView2. The local core starts on demand and exits when idle. [Memory measurements under parallel workloads](docs/wiki/faq.md#桌面内存占用)
 
-[Windows x64 desktop](docs/wiki/installation.md#windows-桌面安装包) · [Terminal for Windows, macOS and Linux](docs/wiki/installation.md#首次启动) · [FAQ](docs/wiki/faq.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Apache-2.0](LICENSE)
+## Install StarsCode
+
+- **Desktop and terminal on Windows x64.** The [desktop installer](docs/wiki/installation.md#windows-桌面安装包) includes the GUI and `starscode.exe`, which runs the TUI, CLI and local Core. It leaves `PATH` unchanged. You don’t need a separate terminal install.
+- **Terminal only.** Use [Scoop](docs/wiki/installation.md#包管理器) on Windows or [Homebrew](docs/wiki/installation.md#包管理器) on macOS and Linux systems that support this cask. You can also use an [install script](docs/wiki/installation.md#下载发布包的安装器) or a [standalone archive](docs/wiki/installation.md#终端压缩包).
+
+[First run](docs/wiki/installation.md#首次启动) · [FAQ](docs/wiki/faq.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Apache-2.0](LICENSE)
