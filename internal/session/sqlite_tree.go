@@ -92,9 +92,32 @@ func (s *SQLiteStore) Append(ctx context.Context, d TreeDelta) (TreeEvent, error
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		return event, fmt.Errorf("%w: %w", ErrTreeCommitUnknown, err)
+		return s.failedTreeCommit(ctx, d.TreeID, event, err)
 	}
 	return event, nil
+}
+
+func (s *SQLiteStore) failedTreeCommit(ctx context.Context, id string, event TreeEvent, err error) (TreeEvent, error) {
+	// database/sql may have started rollback (ErrTxDone), or SQLite itself
+	// may report cancellation. Never classify a wrapped or joined failure
+	// as cancellation just because the caller has also stopped.
+	if stopped := ctx.Err(); stopped != nil && (err == stopped || err == sql.ErrTxDone) {
+		// The sole connection is returned after commit or rollback. Check
+		// both boundaries in one snapshot. A new tree has neither row.
+		check, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		defer cancel()
+		var head, last int64
+		readErr := s.db.QueryRowContext(check, `SELECT
+			coalesce((SELECT head_seq FROM trees WHERE tree_id=?1 AND deleting_at IS NULL),0),
+			coalesce((SELECT max(seq) FROM events WHERE tree_id=?1),0)`, id).Scan(&head, &last)
+		if readErr != nil {
+			return event, fmt.Errorf("%w: %w (rollback check: %w)", ErrTreeCommitUnknown, err, readErr)
+		}
+		if check.Err() == nil && head == event.Seq-1 && last == head {
+			return TreeEvent{}, stopped
+		}
+	}
+	return event, fmt.Errorf("%w: %w", ErrTreeCommitUnknown, err)
 }
 
 // The first write is the compare-and-swap. A failed comparison cannot

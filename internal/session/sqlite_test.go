@@ -2,6 +2,7 @@ package session
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"database/sql/driver"
@@ -11,7 +12,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"modernc.org/sqlite"
 )
 
 var sqliteEpoch = time.Date(2026, 12, 1, 8, 0, 0, 0, time.FixedZone("UTC+8", 8*3600))
@@ -467,6 +471,121 @@ func TestSQLiteCASAndFixedHead(t *testing.T) {
 	}
 	if _, err := s.ReadEvents(ctx, start.TreeID, 1, 3, 3); !errors.Is(err, ErrTreeCorrupt) {
 		t.Fatalf("undetected gap: %v", err)
+	}
+}
+
+func TestSQLiteAppendCanceledAtCommit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := openTestSQLite(t, "", true)
+		start := testStart(NewID())
+		appendSQLite(t, s, start)
+		key := testCommand()
+		if _, _, err := s.RegisterCommand(t.Context(), key, sqliteEpoch); err != nil {
+			t.Fatal(err)
+		}
+		d := testDelta(start.TreeID, 1, "driver.event")
+		d.Title = new("uncommitted")
+		d.Receipt = &CommandResult{CommandKey: key, Reply: []byte("ok"), CompletedAt: sqliteEpoch}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		conn, err := s.db.Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var commits int
+		err = conn.Raw(func(raw any) error {
+			raw.(sqlite.HookRegisterer).RegisterCommitHook(func() int32 {
+				commits++
+				cancel()
+				synctest.Wait() // Let the driver observe cancellation before rolling back.
+				return 1
+			})
+			return nil
+		})
+		if err := errors.Join(err, conn.Close()); err != nil {
+			t.Fatal(err)
+		}
+		if row, err := s.Append(ctx, d); commits != 1 || row.Seq != 0 || err != context.Canceled {
+			t.Fatalf("commit attempts = %d, row = %+v, err = %v", commits, row, err)
+		}
+		if tree, err := s.GetTree(t.Context(), d.TreeID); err != nil || tree.HeadSeq != 1 || tree.Title != "" {
+			t.Fatalf("canceled tree update: %+v %v", tree, err)
+		}
+		var count int
+		if err := s.db.QueryRow("SELECT count(*) FROM events WHERE tree_id=?", d.TreeID).Scan(&count); err != nil || count != 1 {
+			t.Fatalf("events after cancellation: %d %v", count, err)
+		}
+		if r, err := s.GetCommandReceipt(t.Context(), key.OriginInstance, key.RequestID, key.Method); err != nil || r.State != "pending" {
+			t.Fatalf("canceled receipt: %+v %v", r, err)
+		}
+	})
+}
+
+func TestSQLiteCanceledCommitCheckTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := openTestSQLite(t, "", true)
+		conn, err := s.db.Conn(t.Context()) // Hold the only connection past the read deadline.
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		row, err := s.failedTreeCommit(ctx, NewID(), TreeEvent{Seq: 1}, context.Canceled)
+		if closeErr := conn.Close(); closeErr != nil {
+			t.Fatal(closeErr)
+		}
+		if row.Seq != 1 || !errors.Is(err, ErrTreeCommitUnknown) || !errors.Is(err, context.Canceled) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("unverified creation: %+v %v", row, err)
+		}
+	})
+}
+
+func TestSQLiteFailedTreeCommitEvidence(t *testing.T) {
+	s := openTestSQLite(t, t.TempDir(), false)
+	start := testStart(NewID())
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	expired, stop := context.WithDeadline(t.Context(), time.Time{})
+	defer stop()
+	if row, err := s.failedTreeCommit(expired, start.TreeID, TreeEvent{Seq: 1}, context.DeadlineExceeded); row.Seq != 0 || err != context.DeadlineExceeded {
+		t.Fatalf("expired creation: %+v %v", row, err)
+	}
+	d := testDelta(start.TreeID, 1, "driver.event")
+	candidate := TreeEvent{Seq: 2, At: sqliteTime(d.At), Type: d.Type, Payload: d.Payload}
+	unknown := func(ctx context.Context, cause error) {
+		t.Helper()
+		row, err := s.failedTreeCommit(ctx, d.TreeID, candidate, cause)
+		if !errors.Is(err, ErrTreeCommitUnknown) || !errors.Is(err, cause) || row.Seq != candidate.Seq ||
+			row.At != candidate.At || row.Type != candidate.Type || !bytes.Equal(row.Payload, candidate.Payload) {
+			t.Fatalf("lost candidate or failure: %+v %v", row, err)
+		}
+	}
+	unknown(ctx, context.Canceled) // An existing tree cannot disappear.
+	appendSQLite(t, s, start)
+	if row, err := s.failedTreeCommit(ctx, d.TreeID, candidate, sql.ErrTxDone); row.Seq != 0 || err != context.Canceled {
+		t.Fatalf("automatic rollback: %+v %v", row, err)
+	}
+	fault := errors.New("commit failed")
+	unknown(t.Context(), fault)
+	unknown(t.Context(), context.Canceled)
+	unknown(ctx, fault)
+	unknown(ctx, errors.Join(context.Canceled, fault))
+	appendSQLite(t, s, d)
+	unknown(ctx, context.Canceled)
+	if _, err := s.ConfirmEvent(t.Context(), d.TreeID, candidate); err != nil {
+		t.Fatal(err)
+	}
+	candidate.Payload = []byte(`{"other":true}`)
+	unknown(ctx, context.Canceled)
+	if _, err := s.ConfirmEvent(t.Context(), d.TreeID, candidate); !errors.Is(err, ErrTreeCommitUnknown) {
+		t.Fatalf("confirmed a conflicting event: %v", err)
+	}
+	if _, err := s.db.Exec("UPDATE trees SET head_seq=1 WHERE tree_id=?", d.TreeID); err != nil {
+		t.Fatal(err)
+	}
+	unknown(ctx, context.Canceled) // The old head alone cannot disprove a write.
+	if _, err := s.ConfirmEvent(t.Context(), d.TreeID, candidate); !errors.Is(err, ErrTreeCorrupt) {
+		t.Fatalf("accepted event beyond head: %v", err)
 	}
 }
 
