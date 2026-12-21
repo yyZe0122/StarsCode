@@ -1,9 +1,12 @@
 package tui
 
 import (
+	"context"
 	"slices"
+	"strings"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/yyZe0122/starscode/v2/internal/coreclient"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 )
 
@@ -17,6 +20,8 @@ type coreSharedAttempt struct {
 	localReason         string
 	selection           coreTurnSelection
 	context             localipc.HandoffContext
+	check               *coreclient.HandoffCheck
+	prevRun, restored   string
 }
 
 func contextWithSkips(ctx localipc.HandoffContext, plan *localipc.HandoffPlan) localipc.HandoffContext {
@@ -40,7 +45,7 @@ func removeSharedRef(list []string, ref string) []string {
 func (m *coreModel) finishSharedStart(w *coreWork) tea.Cmd {
 	a := w.attempt
 	if w.result.err == nil {
-		if a != nil && w.result.started.RunID == m.root.RunID && w.result.started.TreeID == m.root.TreeID &&
+		if a != nil && a.action != "" && w.result.started.RunID == m.root.RunID && w.result.started.TreeID == m.root.TreeID &&
 			a.instance == m.client.Negotiated().InstanceID {
 			a.turn = m.turnView().RunParams
 			m.attempt = a
@@ -57,6 +62,10 @@ func (m *coreModel) finishSharedStart(w *coreWork) tea.Cmd {
 		return nil
 	}
 	switch code := coreErrorCode(w.result.err); code {
+	case localipc.CodeResumeUnavailable:
+		if w.handoffBase == 0 && w.head == m.root.HeadSeq && w.source == m.binding.selection && m.canCheckResume(w.selection) {
+			return m.previewReplacement(w.input, w.selection, true)
+		}
 	case "context_withdrawn", "handoff_history_unverified":
 		if a == nil && w.handoffBase == 0 && (code == "context_withdrawn" || m.root.Selection.Driver == "codex") {
 			// Fresh is reserved for a failed live resume check with an unsent request.
@@ -67,7 +76,7 @@ func (m *coreModel) finishSharedStart(w *coreWork) tea.Cmd {
 			return m.reprepareHandoff(a, w.input, "handoff_resume_unverified")
 		}
 	case "handoff_context_overflow":
-		if a != nil {
+		if a != nil && a.action != "" {
 			return m.reprepareHandoff(a, w.input, "handoff_context_overflow")
 		}
 	}
@@ -97,15 +106,76 @@ func (m *coreModel) matchesSharedAttempt(p *coreHandoffInfo) bool {
 	if a == nil || a.turn != p.turn.RunParams {
 		return true
 	}
+	return a.instance == p.instance && a.matches(r)
+}
+
+func (a *coreSharedAttempt) matches(r *localipc.TurnHandoffRecord) bool {
 	// A newly opened target gets its backend reference only after confirmation.
 	actual := r.HandoffMetadata
 	if a.meta.Target.BackendRef == "" {
 		actual.Target.BackendRef = ""
 	}
-	return a.instance == p.instance && a.meta == actual && (a.action == "replace") == (r.Import != nil) &&
+	return a.meta == actual && (a.action == "replace") == (r.Import != nil) &&
 		(r.Import == nil || a.mode == r.Import.Mode && a.model == r.Import.Model &&
 			(a.mode != "local" || r.Import.Result == nil || r.Import.Result.Reason == a.localReason)) &&
 		(r.Reason != "handoff_resume_unverified" && r.Reason != "handoff_history_unverified" || a.action == "resume")
+}
+
+const handoffCheckNotice = "run_unresolved · 交接结果未知，按 F7 核实原回执，勿重发或改投"
+
+func (m *coreModel) recheckHandoff(a *coreSharedAttempt) tea.Cmd {
+	if m.work != nil || m.resume != nil || m.phase != coreReady && m.phase != coreBlocked {
+		return nil
+	}
+	m.setPanel(coreNoPanel)
+	m.selectionNotice("正在核对原交接回执")
+	client, dial := m.client, m.cfg.Redial
+	reconnect := m.phase == coreBlocked && dial != nil
+	w := &coreWork{kind: coreCheckHandoff, attempt: a, draftKey: m.draftKey, selection: a.selection, turn: m.turnView()}
+	return m.begin(w, func(ctx context.Context) coreWorkResult {
+		r := coreWorkResult{}
+		if reconnect {
+			next, changed, err := redialCore(ctx, client, dial)
+			if err != nil {
+				return coreWorkResult{err: localipc.Error{Code: localipc.CodeRunUnresolved}}
+			}
+			client, r.client, r.instanceChanged = next, next, changed
+		}
+		started, record, err := client.CheckHandoffStart(ctx, a.check)
+		if err == nil && !a.matches(record) {
+			err = localipc.Error{Code: localipc.CodeRunUnresolved}
+		}
+		r.started, r.err = started, err
+		return r
+	})
+}
+
+func (m *coreModel) finishHandoffCheck(w *coreWork) tea.Cmd {
+	a, r := w.attempt, w.result
+	if a != m.pendingHandoffs[w.draftKey] || coreErrorCode(r.err) == "run_unresolved" {
+		m.notice = handoffCheckNotice
+		return nil
+	}
+	delete(m.pendingHandoffs, w.draftKey)
+	delete(m.unresolved, w.draftKey)
+	if m.phase == coreBlocked {
+		// The subscription may already have projected this start or a newer one.
+		m.phase = coreRebuilding
+	}
+	if r.err != nil {
+		m.notice = coreTurnError(r.err, true)
+		return nil
+	}
+	// Retire only the restored copy. Edits made during verification belong
+	// to the following turn and are never submitted by a receipt lookup.
+	if a.restored != "" && m.input.Value() == a.restored {
+		m.input.SetValue(strings.TrimPrefix(strings.TrimPrefix(a.restored, a.input), "\n"))
+		m.input.CursorEnd()
+	}
+	m.consumeSelection(w)
+	m.notice = "已核实原轮次，交接签收以 F7 详情为准"
+	m.acceptStart(r.started, a.prevRun, a.meta.BaseSeq)
+	return m.finishSharedStart(w)
 }
 
 const importIncomplete = "import_incomplete"
@@ -138,7 +208,7 @@ func (m *coreModel) checkSharedReceipt(p *coreHandoffInfo) {
 	if outcome.reason != reason || !unsentHandoff(reason) {
 		outcome.reason = "handoff_delivery_unconfirmed"
 		m.handoffOutcomes[p.turn.RunParams] = outcome
-		p.notice = "投递未知，请核实原回执，勿重发或改投"
+		p.notice = "交接投递未确认，请核实原回执，勿重发或改投"
 		return
 	}
 	if !original {
@@ -189,18 +259,20 @@ func sharedReason(code string) string {
 	switch code {
 	case "context_withdrawn":
 		return "原线程已收到撤回资料，无法抹去外部副本"
+	case localipc.CodeResumeUnavailable:
+		return "接手方无法恢复原会话，即使使用同一模型也将新开后端线程"
 	case "resume_unsupported":
-		return "该后端不支持核实原线程末轮"
+		return "切回时，接手方无法核实原线程末轮。普通续聊按原会话的恢复能力处理"
 	case "resume_point_missing":
 		return "缺少可靠的原线程末轮记录"
 	case "handoff_resume_unverified":
-		return "无法核实原线程，可能已改动、回退或无法找到"
+		return "无法核实原线程末轮，可能已改动、回退或无法找到"
 	case "handoff_history_unverified":
-		return "交接已送达 Codex，原线程历史未通过核验。请勿重发原问题，核对资料后可确认新开线程"
+		return "Codex 已签收交接，但原线程历史未通过核验。请勿重发原问题，核对资料后可确认新开线程"
 	case "handoff_context_overflow":
 		return "窗口不足，请减少资料或缩短问题"
 	case "handoff_delivery_unconfirmed":
-		return "投递未知，勿重复发送或改投"
+		return "交接投递未确认，勿重复发送或改投"
 	}
 	return ""
 }

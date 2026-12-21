@@ -176,6 +176,7 @@ async fn update_resume_revokes_unsent_frame_and_ephemeral_link_cannot_pause() {
             "mode":"ephemeral", "capabilities":["core"], "instance_id":FIRST}),
         )
         .await;
+        capabilities(&mut server, FIRST, false, false).await;
     };
     let (ack, ()) = tokio::join!(within(bridge.connect()), hello);
     assert_eq!(ack.unwrap().mode, crate::Mode::Ephemeral);
@@ -183,6 +184,63 @@ async fn update_resume_revokes_unsent_frame_and_ephemeral_link_cannot_pause() {
     assert!(bridge.pause_for_update(&peer).is_err());
     bridge.close();
     expect_eof(&mut server).await;
+}
+
+#[tokio::test]
+async fn quota_diagnostics_only_correlate_matching_core_errors() {
+    let fixture = Fixture::new();
+    let bridge = fixture.bridge();
+    let instance = FIRST.parse().unwrap();
+    let mut main = fixture.server(true);
+    connected(&bridge, &mut main, &["inspection"]).await;
+    for matched in [true, false] {
+        let mut short = fixture.server(false);
+        let ticket = bridge
+            .reserve_inspection(crate::InspectionMethod::OfficialQuotaRead, &instance)
+            .unwrap();
+        let params = serde_json::from_value(json!({
+            "provider_id":"private", "expected_revision":"a".repeat(64), "refresh":true
+        }))
+        .unwrap();
+        let reply = async {
+            hello_ack(&mut short, FIRST, &["inspection"]).await;
+            let req = read_json(&mut short).await;
+            assert_eq!(req["method"], "official_quota_read");
+            assert_eq!(req["request_id"], json!(ticket));
+            let id = if matched { ticket.as_str() } else { "other" };
+            send(
+                &mut short,
+                json!({"kind":"error", "request_id":id, "code":"inspection_busy", "detail":"private",
+                       "failure":{"code":"command_failed","category":"unclassified","source":"core","stage":"command","retryable":false}}),
+            )
+            .await;
+            expect_eof(&mut short).await;
+        };
+        let (response, ()) = tokio::join!(
+            within(bridge.official_quota_read(ticket.clone(), params)),
+            reply
+        );
+        let error = response.unwrap_err();
+        assert_eq!(error.request_id.as_ref(), Some(&ticket));
+        let encoded = serde_json::to_value(&error).unwrap();
+        assert!(!encoded.to_string().contains("private"));
+        if matched {
+            assert_eq!(error.code, "inspection_busy");
+            assert_eq!(encoded["failure"]["code"], "command_failed");
+            let expected = crate::wire::types::inspection_correlation_id(
+                &instance,
+                "official_quota_read",
+                &ticket,
+            );
+            assert!(expected.is_some());
+            assert_eq!(encoded["correlation_id"], json!(expected));
+        } else {
+            assert_eq!(error.code, "protocol_error");
+            assert!(encoded.get("correlation_id").is_none());
+        }
+    }
+    bridge.close();
+    expect_eof(&mut main).await;
 }
 
 #[tokio::test]
@@ -221,7 +279,7 @@ async fn update_pause_keeps_both_kinds_of_inspection_write_on_their_own_pipes() 
             }
         };
         let reply = async {
-            handshake(&mut short, FIRST, &["inspection"]).await;
+            hello_ack(&mut short, FIRST, &["inspection"]).await;
             let req = read_json(&mut short).await;
             assert_eq!(req["request_id"], json!(ticket));
             assert_eq!(bridge.pause_for_update(&peer).unwrap_err().code, "busy");
@@ -235,6 +293,7 @@ async fn update_pause_keeps_both_kinds_of_inspection_write_on_their_own_pipes() 
         let (err, ()) = tokio::join!(within(request), reply);
         assert_eq!(err.code, "cancelled");
         assert_eq!(err.request_id, Some(ticket));
+        assert!(err.correlation_id.is_none());
     }
     bridge.pause_for_update(&peer).unwrap();
     expect_update_exit(&mut server).await;

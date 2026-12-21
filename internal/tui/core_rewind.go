@@ -34,7 +34,7 @@ func (m *coreModel) openRewind() tea.Cmd {
 		return nil
 	}
 	if m.root.TreeID == "" || m.busy() || m.phase != coreReady || m.work != nil || len(m.root.Pending) > 0 || m.root.ArchivedAt != "" {
-		m.selectionNotice("请先打开空闲、未归档且没有待决交互的会话")
+		m.selectionNotice("请先打开空闲、未归档且没有待处理项的会话")
 		return nil
 	}
 	m.setPanel(coreNoPanel)
@@ -154,13 +154,13 @@ func (p *coreRewindPanel) lines(width int) ([]string, []string) {
 		return []string{"正在读取回滚预览…"}, []string{"Esc 取消"}
 	}
 	turn := p.turns[p.index]
-	title := fmt.Sprintf("回到 #%d 轮前 · %s · %s", turn.StartSeq, turn.StartedAt, turn.State)
+	title := fmt.Sprintf("回到此轮之前 · 轮次起始 #%d · %s · %s", turn.StartSeq, turn.StartedAt, taskStateName(turn.State))
 	if p.plan.Token == "" {
-		text := turn.RunID
+		text := "轮次 ID " + turn.RunID
 		if turn.Input != nil {
 			text = cleanCoreText(answerLine.Replace(turnInputText(turn.Input)))
 		}
-		return []string{title, ansi.Truncate(text, width, "…")}, []string{"↑ ↓ 选择轮次（从最近开始） · Enter 预览 · Esc 取消"}
+		return append(coreWrappedLines(title, width), ansi.Truncate(text, width, "…")), []string{"↑ ↓ 选择轮次（从最近开始） · Enter 预览 · Esc 取消"}
 	}
 	rows := []string{title, fmt.Sprintf("所选轮次及以后共 %d 轮。原始审计记录保留。", p.plan.TurnCount)}
 	if p.plan.NativeOnly {

@@ -245,6 +245,13 @@ func (s *treeState) checkRootSelection(row startRecord, history v2DriverRules) e
 }
 
 func (s *treeState) checkTaskOutput(row outputRecord, history v2DriverRules) error {
+	if !s.validToolCall(row.Event) {
+		return errors.New("invalid tool call binding")
+	}
+	if e := row.Event; e.Type == driver.EventMessagePreview && (s.selection.Driver != "codex" || s.workflow != nil ||
+		len(e.Text) > 32<<10 || e != (driver.Event{Type: driver.EventMessagePreview, Text: e.Text})) {
+		return errors.New("invalid Codex root message preview")
+	}
 	if e := row.Event; e.Type == driver.ModelFallback && (!e.IsModelFallback() || s.calls[s.outputTaskID(e)].selection.Driver != "claude") {
 		return errors.New("invalid Claude Code model fallback notice")
 	}

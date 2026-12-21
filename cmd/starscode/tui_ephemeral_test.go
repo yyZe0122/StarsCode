@@ -170,7 +170,7 @@ func TestEphemeralTUIEnablesNativeQuestionsWithoutOpeningPersistentCore(t *testi
 	terminal.waitFor(t, ctx, done, "grandchild question")
 	checkFiles()
 	sendKeys("answer for grandchild\r")
-	terminal.waitFor(t, ctx, done, "completed")
+	terminal.waitFor(t, ctx, done, "已完成")
 
 	list, err := tempClient.ListRoots(ctx, localipc.ListRootsParams{Workspace: workspace})
 	if err != nil || len(list.Roots) != 1 {

@@ -123,16 +123,17 @@ func (c *Core) checkProfileRootModel(snapshot *providerconfig.Snapshot, workspac
 }
 
 type rootCandidate struct {
-	selection  driver.Selection
-	ceiling    *driver.Selection // A replacement candidate has no backend ref yet.
-	prior      sessionBinding
-	limit      *driver.Permission
-	limits     treeLimits
-	profile    profileRecord
-	template   *agentprofile.ProfileV1
-	star       *workflow.Node
-	candidate  *profileCandidate
-	candidates *profileCandidates
+	selection        driver.Selection
+	checkBindingOnly bool              // Validate an old handoff target without requiring an actual Resume.
+	ceiling          *driver.Selection // A replacement candidate has no backend ref yet.
+	prior            sessionBinding
+	limit            *driver.Permission
+	limits           treeLimits
+	profile          profileRecord
+	template         *agentprofile.ProfileV1
+	star             *workflow.Node
+	candidate        *profileCandidate
+	candidates       *profileCandidates
 }
 
 func (base rootCandidate) requested(snapshot *providerconfig.Snapshot, params localipc.StartTurnParams, handoff bool) (driver.Selection, error) {
@@ -307,7 +308,7 @@ func (c *Core) admitRoot(snapshot *providerconfig.Snapshot, params localipc.Star
 	selected.PermissionRules = snapshot.PermissionRules.Summary()
 	selected, err = selected.Admit(adapter.caps, driver.Admission{
 		Ancestor: ancestor, Requested: requested, Ceiling: ceiling,
-		NodeLimit: base.limit, Resume: resuming, ApprovalBridge: c.bindInteractions != nil,
+		NodeLimit: base.limit, Resume: resuming && !base.checkBindingOnly, ApprovalBridge: c.bindInteractions != nil,
 	})
 	if err != nil {
 		return rootChoice{}, selectionFailure(err)

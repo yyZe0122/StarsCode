@@ -38,7 +38,7 @@ func TestCoreTUIQuestionGroupEditsStayLocalUntilFinalAnswer(t *testing.T) {
 	d, other := tuiGroupDetail(first), tuiGroupDetail(second)
 	m.Update(tuiInteractionReply(t, peer, ask, d.InteractionParams, d))
 	card := m.currentInteraction()
-	tuiViewContains(t, m, "提问 1/3", "仅点选", "explanation")
+	tuiViewContains(t, m, "提问 #"+d.ID, "第 1/3 题", "仅点选", "explanation")
 	m.Update(tea.PasteMsg{Content: "ignore"})
 	if card.editor.text != "" || strings.Contains(m.interactionText(), "手输") || tuiPress(m, tea.KeyEnter) != nil || card.group.index != 0 {
 		t.Fatal("submitted or advanced a missing choice")

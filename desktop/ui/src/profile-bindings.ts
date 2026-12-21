@@ -35,11 +35,11 @@ export function bindingProblem(p: ProfileRequirements, ack: Negotiated, driver: 
         "This driver cannot enforce partial write permissions. Choose a model that supports the current limits.");
     }
     if ((driver === "acp" || driver === "antigravity") && (p.kind !== "star" || permissions.includes("task"))) {
-      return t("ACP 和 Antigravity 仅支持无宿主派发的恒星对话。", "ACP and Antigravity require a star without host delegation.");
+      return t("ACP 和 Antigravity 仅支持不分派子任务的恒星对话。", "ACP and Antigravity require a star without host delegation.");
     }
   }
   if (!item) return "";
-  const checks: (keyof CatalogCapabilities)[] = [p.kind === "star" ? "root" : "child"];
+  const checks: Exclude<keyof CatalogCapabilities, "continuity">[] = [p.kind === "star" ? "root" : "child"];
   if (p.role === "web") checks.push("web");
   if (p.role === "explore") checks.push("explore");
   if (readonly) checks.push("plan");

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -12,6 +14,110 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
+
+func TestNativeToolStartPrivacy(t *testing.T) {
+	const read = `{"path" : "ord\u0069nary.txt"}`
+	const task = `{"prompt":"child"}`
+	provider := worktreeProvider(t, func(w http.ResponseWriter, _ *http.Request, _ selectionWireRequest, user string, last providerapi.Message) {
+		switch {
+		case last.Role == providerapi.RoleTool:
+			writeSelectionReply(w, "finished")
+		case user == "root":
+			writeSelectionReply(w, "",
+				worktreeTool("write", "SENSITIVE-id", `{"path":"denied.txt","content":"SENSITIVE-\u006bey"}`),
+				worktreeTool("shell", "command", `{"command":"echo SENSITIVE-key"}`),
+				worktreeTool("read", "ordinary", read),
+				worktreeTask("delegate", task))
+		case user == "child":
+			writeSelectionReply(w, "",
+				worktreeTool("mcp_demo", "nested", `{"arguments":{"items":[{"value":"SENSITIVE-\u006bey"}]}}`),
+				worktreeTool("mcp_demo", "duplicate", `{"value":"SENSITIVE-\u006bey","v\u0061lue":"safe"}`),
+				worktreeTool("mcp_demo", "header", `{"headers":{"Authoriz\u0061tion":"Bearer SENSITIVE-header"}}`),
+				worktreeTool("mcp_demo", "text", `{"note":"one\nCookie\u003a SENSITIVE-cookie"}`))
+		default:
+			t.Error("unexpected Native input")
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	})
+	config, dir := configHome(t), t.TempDir()
+	writeSelectionConfig(t, config, fmt.Sprintf(`{"model":"test/model","provider":{"test":{"protocol":"openai-chat",
+		"options":{"baseURL":%q,"apiKey":"SENSITIVE-key"},"models":{"model":{}}}},"mcp":{"enabled":false},
+		"permissions":{"ask":["write"],"deny":["shell"]},"chat":%s}`, provider.URL, taskTreeChat(2, 8, 16)))
+	db, listener := historyDiskLog(t, config), newTestListener()
+	c := startTestCore(t, config, listener, db, openNative)
+	run := worktreeStart(t, c, dir, "root", nil)
+	pending := awaitTaskInteraction(t, c, run, localipc.ApprovalKind)
+	sub := versionedPeer(t, listener, localipc.GroupCore)
+	negotiateToolCalls(t, sub)
+	if got := subscribeWire(t, sub, "events", run.TreeID, 0); got.Mode != "replay" {
+		t.Fatal("missing events before approval")
+	}
+	if err := answerFixture(c, pending, "deny"); err != nil {
+		t.Fatal(err)
+	}
+	awaitTurn(t, listener, run, completed)
+	if _, err := os.Stat(filepath.Join(dir, "denied.txt")); !os.IsNotExist(err) {
+		t.Fatal("denied write created a file or could not be checked")
+	}
+
+	rows := readTree(t, db, run.TreeID)
+	var child string
+	for _, row := range rows {
+		got := readWire(t, sub).(localipc.Event).Event
+		if got.Seq != row.Seq || !bytes.Equal(got.Payload, expectedTreePayload(t, row)) {
+			t.Fatalf("subscription differs from stored event %d", row.Seq)
+		}
+		if bytes.Contains(row.Payload, []byte("SENSITIVE-")) {
+			t.Errorf("private data reached stored event and subscription at %d", row.Seq)
+		}
+		if row.Type == taskAdmitted {
+			record, err := decodeTreeRecord(row)
+			if err != nil {
+				t.Fatal(err)
+			}
+			child = record.(taskAdmissionRecord).TaskID
+		}
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cold := newTestListener()
+	startTestCore(t, config, cold, historyDiskLog(t, config), openNative)
+	peer := versionedPeer(t, cold, localipc.GroupCore)
+	negotiateToolCalls(t, peer)
+	visible := map[string]string{"read": read, "task": task}
+	open := make(map[int64]string)
+	var starts []string
+	check := func(seq, call int64, kind, tool, text string) {
+		t.Helper()
+		if tool == "" {
+			return
+		}
+		if kind == "tool_start" {
+			starts = append(starts, tool)
+			open[seq] = tool
+			if call != seq || text != visible[tool] {
+				t.Errorf("unexpected %s call number or argument display in history at %d", tool, seq)
+			}
+			return
+		}
+		if kind != "tool_end" || open[call] != tool || tool == "write" && !strings.Contains(text, "permission_denied") {
+			t.Errorf("unexpected %s call number or result at %d", tool, seq)
+		}
+		delete(open, call)
+	}
+	head := int64(len(rows))
+	for _, r := range historyPage(t, peer, localipc.RootHistoryParams{Workspace: dir, TreeID: run.TreeID, HeadSeq: head}).Records {
+		check(r.Seq, r.ToolCallSeq, r.Type, r.Tool, r.Text)
+	}
+	frame := callWire(t, peer, "child", localipc.TaskHistory, localipc.TaskHistoryParams{Workspace: dir, TreeID: run.TreeID, TaskID: child, HeadSeq: head})
+	for _, r := range resultWire[localipc.TaskHistoryResult](t, frame, "child").TaskHistory.Records {
+		check(r.Seq, r.ToolCallSeq, r.Type, r.Tool, r.Text)
+	}
+	if len(open) != 0 || !slices.Equal(starts, []string{"write", "shell", "read", "task", "mcp_demo", "mcp_demo", "mcp_demo", "mcp_demo"}) {
+		t.Fatalf("unexpected history calls %v, still open %v", starts, open)
+	}
+}
 
 func TestNativeTaskToolInputPrivacy(t *testing.T) {
 	const ordinary = `{"kind": "explore", "prompt" : "普通\u6307令"}`
@@ -53,6 +159,7 @@ func TestNativeTaskToolInputPrivacy(t *testing.T) {
 	rows := readTree(t, log, run.TreeID)
 	head := int64(len(rows))
 	sub := versionedPeer(t, listener, localipc.GroupCore)
+	negotiateToolCalls(t, sub)
 	if got := subscribeWire(t, sub, "events", run.TreeID, 0); got.Mode != "replay" || got.HeadSeq != head {
 		t.Fatal("missing ordinary tree replay")
 	}
@@ -95,6 +202,9 @@ func TestNativeTaskToolInputPrivacy(t *testing.T) {
 	peer := versionedPeer(t, listener, localipc.GroupCore)
 	page := historyPage(t, peer, localipc.RootHistoryParams{Workspace: dir, TreeID: run.TreeID, HeadSeq: head})
 	for _, record := range page.Records {
+		if record.ToolCallSeq != 0 {
+			t.Fatal("unnegotiated root history included a tool call number")
+		}
 		if strings.Contains(record.Text, "SENSITIVE-") {
 			t.Fatalf("exposed delegation in root history at %d", record.Seq)
 		}

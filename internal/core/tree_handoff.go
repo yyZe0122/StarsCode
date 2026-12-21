@@ -120,13 +120,16 @@ func (s *treeState) checkHandoffStart(row startRecord, next driver.Selection, hi
 		h.ConfirmationSHA256 != confirmed.forBinding(row.OfficialScope, row.Binding).ConfirmationSHA256 {
 		return errors.New("handoff does not match the committed source and confirmation")
 	}
-	if !s.handoffSwitch(next) ||
+	source, known := history[s.selection.Driver]
+	sameReplacement := h.Action == "replace" && h.Reason == localipc.CodeResumeUnavailable &&
+		h.Previous != nil && *h.Previous == h.Source && s.allowsShared()
+	if !s.handoffSwitch(next) && !sameReplacement ||
 		h.Action != "resume" && s.backendRefUsed("", next, row.OfficialScope) ||
-		!history[next.Driver].handoff || !history[s.selection.Driver].handoff ||
+		!history[next.Driver].handoff || !known || !source.handoff && h.Delivery == nil ||
 		row.SchedulerVersion != schedulerVersion || row.Rules == nil {
 		return errors.New("invalid committed handoff target")
 	}
-	if err := s.checkHandoffPlan(row, next); err != nil {
+	if err := s.checkHandoffPlan(row, next, history[next.Driver]); err != nil {
 		return err
 	}
 	return history[next.Driver].checkHandoffProfile(row)
@@ -145,13 +148,22 @@ func (s *treeState) checkHandoffReceipt(row handoffReceiptRecord) error {
 	}
 	if !ok || s.active != row.RunID || row.TaskID != root || row.StartSeq != call.seq ||
 		row.BackendRef != call.selection.BackendRef || row.SHA256 != expected ||
-		attempt.appliedSeq != 0 || call.state != running || s.cancelledScope(root) || !s.rulesReady(root) {
+		attempt.appliedSeq != 0 || call.state != running || s.cancelledScope(root) || !s.rulesReady(root) ||
+		call.selection.Driver == v2Antigravity && call.mainCall == 0 {
 		return errors.New("handoff receipt does not match the active, unapplied root start and rules")
 	}
-	return checkV2HandoffConversation(call.selection, row.AgyConversationID, s.rootBackends)
+	return checkV2HandoffConversation(call.selection, row.AgyConversationID, attempt.record.Action == "resume", s.rootBackends)
 }
 
-func (s *treeState) checkHandoffPlan(row startRecord, next driver.Selection) error {
+// Use the same frozen eligibility check before previewing Open and on replay.
+// Local ACP can disclose the lack of a method only for the current binding.
+func (b rootBackend) permitsUnavailableReplacement(next sessionBinding, profile *acpProfileRecord, rule v2DriverRule, current bool) bool {
+	return (!rule.nativeResume || current && b.acpProfile.localCommand()) &&
+		b.binding.same(next) && b.binding.ACPModeSHA256 == next.ACPModeSHA256 &&
+		(profile == nil && b.acpProfile == (acpProfileRecord{}) || profile != nil && *profile == b.acpProfile)
+}
+
+func (s *treeState) checkHandoffPlan(row startRecord, next driver.Selection, rule v2DriverRule) error {
 	h := row.Handoff
 	if err := s.checkHandoffAccess(next, h.RequestSHA256); err != nil {
 		return err
@@ -169,7 +181,7 @@ func (s *treeState) checkHandoffPlan(row startRecord, next driver.Selection) err
 		}
 		return nil
 	}
-	if next.Role != s.selection.Role || (h.Action == "replace") != (h.Delivery.Import != nil) ||
+	if !s.allowsShared() || next.Role != s.selection.Role || (h.Action == "replace") != (h.Delivery.Import != nil) ||
 		!ruleHashPattern.MatchString(h.Delivery.PolicySHA256) || row.Budget == nil || h.Delivery.BudgetSHA256 != row.Budget.handoffHash() {
 		return driver.InvalidHandoff
 	}
@@ -181,7 +193,7 @@ func (s *treeState) checkHandoffPlan(row startRecord, next driver.Selection) err
 		h.RequestSHA256 != handoffQuestion(row.Input.Ref.Bytes, row.Input.Ref.SHA256)) {
 		return driver.InvalidHandoff
 	}
-	old, point, err := s.resumeTarget(next)
+	old, point := s.resumeTarget(next, rule)
 	if old.Seq == 0 {
 		if h.Action != "open" || h.Previous != nil || h.Point != nil || h.Reason != "" {
 			return driver.InvalidHandoff
@@ -202,7 +214,7 @@ func (s *treeState) checkHandoffPlan(row startRecord, next driver.Selection) err
 	}
 	switch h.Action {
 	case "resume":
-		if err != nil || h.Reason != "" || h.Point == nil || *h.Point != point || next.BackendRef != previous.BackendRef ||
+		if !rule.nativeResume || point == (driver.ResumePoint{}) || h.Reason != "" || h.Point == nil || *h.Point != point || next.BackendRef != previous.BackendRef ||
 			!bound.binding.same(row.Binding) {
 			return driver.HandoffResumeUnverified
 		}
@@ -218,7 +230,20 @@ func (s *treeState) checkHandoffPlan(row startRecord, next driver.Selection) err
 				}
 			}
 		}
-		reason := s.replacementReason(old, point)
+		resume := rule.nativeResume
+		if h.Reason == localipc.CodeResumeUnavailable {
+			if !bound.permitsUnavailableReplacement(row.Binding, row.ACPProfile, rule, old == h.Source) {
+				return driver.BindingMismatch
+			}
+			resume = false
+		}
+		reason := s.replacementReason(old, point, resume, rule.validProgress != nil)
+		// Older Antigravity bindings did not produce progress. Retain their
+		// confirmed replacement reason without granting a resume.
+		if next.Driver == v2Antigravity && h.Reason == localipc.CodeResumeUnsupported &&
+			reason == "resume_point_missing" && bound.progressRun == "" {
+			reason = localipc.CodeResumeUnsupported
+		}
 		if reason == "" {
 			reason = string(driver.HandoffResumeUnverified)
 		}

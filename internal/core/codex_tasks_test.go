@@ -235,6 +235,7 @@ func TestCodexHostSingleSlotMixedTreeAndResume(t *testing.T) {
 	if len(admissions) != 2 || len(starts) != 2 || len(ends) != 2 ||
 		admissions[0].Selection.Driver != codex.ID || admissions[0].Selection.Model != "work/vendor/model" ||
 		admissions[0].Selection.BackendRef != "" || admissions[0].Selection.Permission != driver.AllEffects ||
+		!admissions[0].Binding.HostTools.TaskBatchRegistered || admissions[1].Binding.HostTools.TaskBatchRegistered ||
 		admissions[1].Selection.Permission != driver.MutatingEffects || admissions[1].Selection.Driver != driver.NativeID ||
 		starts[0].Event.TaskID != middle.TaskID || !codex.ValidThreadID(starts[0].Selection.BackendRef) ||
 		ends[0].Event.TaskID != leaf.TaskID || ends[1].Event.TaskID != middle.TaskID {

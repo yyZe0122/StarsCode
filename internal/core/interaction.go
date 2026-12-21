@@ -23,11 +23,12 @@ const (
 )
 
 type interactionWait struct {
-	ctx      context.Context
-	deadline time.Time
-	detail   localipc.InteractionDetail
-	ready    chan struct{}
-	answers  []string
+	ctx          context.Context
+	deadline     time.Time
+	taskDeadline time.Time // approval cutoff for one child, never the parent's wall deadline
+	detail       localipc.InteractionDetail
+	ready        chan struct{}
+	answers      []string
 }
 
 func privateQuestionEvent(event driver.Event) bool {
@@ -93,7 +94,7 @@ func (c *Core) interactionOptions(call *scheduledCall, opts *driver.TurnOptions)
 		row := interactionRequestRecord{Effects: &req.Effects}
 		row.Kind = localipc.ApprovalKind
 		detail := localipc.InteractionDetail{Effects: new(uint8(req.Effects)), Summary: req.Summary}
-		answers, err := c.requestDriverInteraction(ctx, call, id, row, detail)
+		answers, err := c.requestDriverInteraction(ctx, call, id, row, detail, req.TaskDeadline)
 		if err != nil {
 			return "", err
 		}
@@ -109,7 +110,7 @@ func (c *Core) interactionOptions(call *scheduledCall, opts *driver.TurnOptions)
 			Question: req.Question, Options: slices.Clone(req.Options), Descriptions: slices.Clone(req.Descriptions), Multiple: &req.Multiple,
 			ChoiceOnly: req.ChoiceOnly, AnswerSeparator: answerSeparator(id, req),
 		}
-		answers, err := c.requestDriverInteraction(ctx, call, id, row, detail)
+		answers, err := c.requestDriverInteraction(ctx, call, id, row, detail, time.Time{})
 		if err != nil {
 			return "", err
 		}
@@ -134,7 +135,7 @@ func (c *Core) interactionOptions(call *scheduledCall, opts *driver.TurnOptions)
 			// no shared options or private per-question metadata.
 			row := interactionRequestRecord{OptionCount: new(0), Multiple: new(false)}
 			row.Kind = localipc.QuestionKind
-			return c.requestDriverInteraction(ctx, call, id, row, localipc.InteractionDetail{Questions: group})
+			return c.requestDriverInteraction(ctx, call, id, row, localipc.InteractionDetail{Questions: group}, time.Time{})
 		}
 	}
 	opts.Tasks.BindInteractionClock = func(clock driver.InteractionClock) {
@@ -157,7 +158,7 @@ func (c *Core) interactionOptions(call *scheduledCall, opts *driver.TurnOptions)
 	}
 }
 
-func (c *Core) requestDriverInteraction(ctx context.Context, call *scheduledCall, driverID string, row interactionRequestRecord, detail localipc.InteractionDetail) ([]string, error) {
+func (c *Core) requestDriverInteraction(ctx context.Context, call *scheduledCall, driverID string, row interactionRequestRecord, detail localipc.InteractionDetail, taskDeadline time.Time) ([]string, error) {
 	t := call.run.tree
 	if !t.mu.lockUntil(ctx) {
 		err := context.Cause(ctx)
@@ -168,12 +169,12 @@ func (c *Core) requestDriverInteraction(ctx context.Context, call *scheduledCall
 	if t.lease.Load() != call.run || t.state.calls[call.ref.TaskID].selection.Driver != driverID {
 		return nil, errInteractionNotPending
 	}
-	return c.requestInteraction(ctx, call, row, detail)
+	return c.requestInteraction(ctx, call, row, detail, taskDeadline)
 }
 
 // The caller holds the tree lock, so a gate's version check and request
 // share the same critical section. Release it while waiting for the human.
-func (c *Core) requestInteraction(ctx context.Context, call *scheduledCall, row interactionRequestRecord, detail localipc.InteractionDetail) (_ []string, resultErr error) {
+func (c *Core) requestInteraction(ctx context.Context, call *scheduledCall, row interactionRequestRecord, detail localipc.InteractionDetail, taskDeadline time.Time) (_ []string, resultErr error) {
 	t, ref := call.run.tree, call.ref
 	// Cancellation during the wait cannot undo a confirmed request.
 	requested := false
@@ -201,7 +202,7 @@ func (c *Core) requestInteraction(ctx context.Context, call *scheduledCall, row 
 	if call.clock == nil {
 		preSample, preMetered = call.sampleMeter()
 	}
-	wait := &interactionWait{ctx: ctx, deadline: deadline, ready: make(chan struct{})}
+	wait := &interactionWait{ctx: ctx, deadline: deadline, taskDeadline: taskDeadline, ready: make(chan struct{})}
 	c.mu.Lock()
 	call.wait = wait
 	if preMetered {
@@ -286,6 +287,26 @@ func (c *Core) requestInteraction(ctx context.Context, call *scheduledCall, row 
 	c.mu.Unlock()
 	t.mu.Unlock()
 
+	// An expired task approval fails closed through the same ledger as an
+	// explicit denial. The worker must regain its slot before it can go on.
+	expired := false
+	if !taskDeadline.IsZero() {
+		select {
+		case <-call.ctx.Done():
+		case <-wait.ready:
+		case <-time.After(time.Until(taskDeadline)):
+			t.mu.Lock()
+			if wait.detail.ID == row.ID && call.ctx.Err() == nil && t.lease.Load() == call.run {
+				answer := interactionAnswerRecord{interactionRecord: row.interactionRecord, Decision: new(driver.Deny)}
+				if err := c.commitWithConfirmation(call.ctx, call.cleanup, t, interactionAnswered, answer); err != nil {
+					return nil, err
+				}
+				c.resumeInteraction(call, wait, []string{string(driver.Deny)})
+				expired = true
+			}
+			t.mu.Unlock()
+		}
+	}
 	granted := c.waitSlot(call, wait.ready)
 	t.mu.Lock()
 	if t.problem != nil {
@@ -331,6 +352,9 @@ func (c *Core) requestInteraction(ctx context.Context, call *scheduledCall, row 
 	// Choosing the return value while holding the scheduler lock makes
 	// delivery and cancellation of this invocation mutually exclusive.
 	c.clearInteractionLocked(call)
+	if expired {
+		return nil, context.DeadlineExceeded
+	}
 	return wait.answers, nil
 }
 
@@ -463,19 +487,23 @@ func (c *Core) answerInteraction(command context.Context, p localipc.Interaction
 			}
 			return err
 		}
-		wait.answers, wait.detail = answers, localipc.InteractionDetail{}
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		if c.interactionAllowedLocked(call, time.Now()) {
-			c.ready = append(c.ready, slotGrant{call, wait.ready})
-			c.grantSlotsLocked()
-		}
+		c.resumeInteraction(call, wait, answers)
 		return nil
 	})
 	if !recorded {
 		c.recordInteractionDiagnostic(diagnostics.InteractionAnswer, ref, turnDiagnosticResult(err))
 	}
 	return err
+}
+
+func (c *Core) resumeInteraction(call *scheduledCall, wait *interactionWait, answers []string) {
+	wait.answers, wait.detail = answers, localipc.InteractionDetail{}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.interactionAllowedLocked(call, time.Now()) {
+		c.ready = append(c.ready, slotGrant{call, wait.ready})
+		c.grantSlotsLocked()
+	}
 }
 
 func (c *Core) withPendingInteraction(p localipc.InteractionParams, answering bool, run func(*scheduledCall, *interactionWait) error) error {
@@ -527,7 +555,8 @@ func (c *Core) withPendingInteraction(p localipc.InteractionParams, answering bo
 		return errInteractionNotPending
 	}
 	lineage, _, err := s.interactionPath(call.ref, c.history)
-	if err != nil || call.wait.detail.InteractionParams != p || call.wait.detail.RunID != r.id ||
+	if err != nil || !call.wait.taskDeadline.IsZero() && !time.Now().Before(call.wait.taskDeadline) ||
+		call.wait.detail.InteractionParams != p || call.wait.detail.RunID != r.id ||
 		!slices.Equal(call.wait.detail.Lineage, lineage) {
 		return errInteractionNotPending
 	}

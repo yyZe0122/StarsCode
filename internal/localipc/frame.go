@@ -487,6 +487,10 @@ func checkRequestParams(method string, params any) error {
 		return checkTypedRequestParams(params, func(p DeleteRootParams) error {
 			return checkFrameStrings(p.Workspace, p.TreeID)
 		})
+	case HandoffCapabilities:
+		return checkTypedRequestParams(params, func(p HandoffCapabilitiesParams) error { return checkContinuityVersion(p.Version) })
+	case ToolCallCapabilities:
+		return checkTypedRequestParams(params, func(p ToolCallCapabilitiesParams) error { return checkToolCallVersion(p.Version) })
 	case PrepareHandoff:
 		return checkTypedRequestParams(params, func(p PrepareHandoffParams) error {
 			if err := checkTurnOverrides(p.SystemPrompt, p.SubagentModel); err != nil {
@@ -1017,7 +1021,22 @@ func checkResultValue(value any) error {
 		if v != nil {
 			return checkResultValue(*v)
 		}
+	case HandoffCapabilitiesResult:
+		return checkContinuityVersion(v.Version)
+	case *HandoffCapabilitiesResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
+	case ToolCallCapabilitiesResult:
+		return checkToolCallVersion(v.Version)
+	case *ToolCallCapabilitiesResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
 	case PrepareHandoffResult:
+		if err := v.checkContinuity(); err != nil {
+			return err
+		}
 		if v.Plan != nil && v.Plan.Import != nil {
 			if err := checkFrameStrings(v.Plan.Import.Model); err != nil {
 				return err

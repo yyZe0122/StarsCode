@@ -23,12 +23,15 @@ func TestCodexHostSerialQueueAndBufferedNotifications(t *testing.T) {
 	first.Fault = "null-namespace"
 	second := fixtureTask(`"42"`, `{"prompt":"second","kind":"explore","independent":true}`)
 	second.CallID = "item-second"
+	rejected := fixtureTask("43", `{"prompt":"reject","model":"missing/none","independent":true}`)
+	cancelledCall := fixtureTask("44", `{"prompt":"cancel","independent":true}`)
+	rejected.Expect, cancelledCall.Expect = "failure", "failure"
 	f := newCodexTaskFixture(t, map[string]codexfixture.HostTurn{"queue": {
-		Calls: []codexfixture.HostCall{first, second}, Behavior: "interleave", Tokens: 17, Text: "ordered parent text",
+		Calls: []codexfixture.HostCall{first, rejected, cancelledCall, second}, Behavior: "interleave", Tokens: 17, Text: "ordered parent text",
 	}})
 	f.setup.Approval = true
 	provider := worktreeProvider(t, func(w http.ResponseWriter, _ *http.Request, _ selectionWireRequest, input string, last providerapi.Message) {
-		if input == "first" && last.Role == providerapi.RoleUser {
+		if (input == "first" || input == "cancel") && last.Role == providerapi.RoleUser {
 			writeSelectionReply(w, "", worktreeTool("ask_user", "gate", `{"question":"release first child"}`))
 			return
 		}
@@ -64,15 +67,28 @@ func TestCodexHostSerialQueueAndBufferedNotifications(t *testing.T) {
 	if err := c.AnswerQuestion(localipc.QuestionParams{TreeID: question.TreeID, TaskID: question.TaskID, QuestionID: question.ID, Answer: "go"}); err != nil {
 		t.Fatal(err)
 	}
+	pending := awaitTaskInteraction(t, c, run, localipc.QuestionKind)
+	detail, err := c.GetInteraction(pending)
+	if err != nil || len(detail.Interaction.Lineage) != 2 || len(taskTreeView(t, c, run.TreeID).TreeState) != 4 {
+		t.Fatal("the two accepted requests did not share one dispatch", err)
+	}
+	if err := c.CancelTask(localipc.CancelTaskParams{Workspace: f.work, TreeID: run.TreeID, RunID: run.RunID,
+		TaskID: pending.TaskID, AdmissionSeq: detail.Interaction.Lineage[1].AdmissionSeq}); err != nil {
+		t.Fatal(err)
+	}
 	f.finish(t, run, completed)
 	replies := codexReplies(t, f.codexCase)
 	var ids []string
 	for _, reply := range replies {
 		ids = append(ids, reply.ID)
 	}
-	if !slices.Equal(ids, []string{`42`, `31`, `"qs"`, `"42"`}) || taskReply(t, replies[0])["result"] != "first done" || taskReply(t, replies[3])["result"] != "second done" {
+	if !slices.Equal(ids, []string{`42`, `31`, `"qs"`, `43`, `44`, `"42"`}) || taskReply(t, replies[0])["result"] != "first done" ||
+		taskReply(t, replies[3])["error"] == "" || taskReply(t, replies[3])["task_id"] != "" ||
+		taskReply(t, replies[4])["task_id"] != pending.TaskID || taskReply(t, replies[4])["error"] != "cancelled" ||
+		taskReply(t, replies[5])["result"] != "second done" {
 		t.Fatalf("responses did not follow typed IDs and arrival order: %+v", replies)
 	}
+	var batches []int
 	var childEnded, resumed, flushed, parentApproval int64
 	var deltas strings.Builder
 	var usage, samples int
@@ -100,6 +116,9 @@ func TestCodexHostSerialQueueAndBufferedNotifications(t *testing.T) {
 				}
 			}
 		case taskStateRecord:
+			if rec.TaskID == run.TreeID && rec.State == waiting {
+				batches = append(batches, len(rec.Children))
+			}
 			if rec.TaskID == run.TreeID && rec.State == running && childEnded != 0 && resumed == 0 {
 				resumed = row.Seq
 			}
@@ -109,6 +128,11 @@ func TestCodexHostSerialQueueAndBufferedNotifications(t *testing.T) {
 			}
 		}
 	}
+	if !slices.Equal(batches, []int{1, 2}) {
+		t.Fatalf("wrong batch boundaries: %v", batches)
+	}
+	cold, _ := f.open(t, f.log, worktreeTestHooks{})
+	requireStatus(t, cold, localipc.RunParams(run), completed)
 	if childEnded == 0 || childEnded >= resumed || resumed >= flushed || flushed >= parentApproval ||
 		deltas.String() != "ordered parent text" || usage != 17 || samples != 1 {
 		t.Fatalf("wrong notification flush: child end %d, parent running %d, usage %d at %d (%d samples), approval %d, text %q",

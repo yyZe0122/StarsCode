@@ -99,7 +99,7 @@ type lostTurnReply struct {
 
 func (c *lostTurnReply) Write(p []byte) (int, error) {
 	c.writes++
-	if c.writes == 2 { // The handshake succeeds, but the first command receipt is lost.
+	if c.writes == 4 { // Hello and both probes succeed, then the first business reply is lost.
 		_ = c.Conn.Close()
 		return 0, io.ErrClosedPipe
 	}
@@ -200,6 +200,10 @@ func TestCLIHandshakeIPC20(t *testing.T) {
 			if err := localipc.WriteFrame(peer, ack); err != nil {
 				t.Fatal(err)
 			}
+			if ack.Allows(localipc.HandoffCapabilities) {
+				tuiPeerResult(t, peer, localipc.HandoffCapabilities, localipc.HandoffCapabilitiesParams{Version: 1}, localipc.HandoffCapabilitiesResult{Version: 1})
+				tuiPeerResult(t, peer, localipc.ToolCallCapabilities, localipc.ToolCallCapabilitiesParams{Version: 1}, localipc.ToolCallCapabilitiesResult{Version: 1})
+			}
 			frame, err = localipc.ReadFrame(peer)
 			if tc.missing == localipc.GroupCore {
 				if !errors.Is(err, io.EOF) || frame != nil {
@@ -240,6 +244,7 @@ func TestCLIContinueUsesLatestRootWithoutSelectionOverrides(t *testing.T) {
 		{name: "unsupported stays visible", err: "unsupported_command", noCap: true},
 		{name: "busy tree stays visible", root: localipc.LatestRootResult{RootID: fixtureTree}, err: "run_busy"},
 		{name: "unresolved saved turn stays visible", root: localipc.LatestRootResult{RootID: fixtureTree}, err: "run_unresolved"},
+		{name: "unsent continuation requires confirmation in TUI", root: localipc.LatestRootResult{RootID: fixtureTree}, err: "resume_unavailable"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			cwd, err := os.Getwd()
@@ -263,7 +268,7 @@ func TestCLIContinueUsesLatestRootWithoutSelectionOverrides(t *testing.T) {
 					if test.root.RootID != "" {
 						wantRoot = &test.root.RootID
 					}
-					want := localipc.StartTurnParams{Workspace: cwd, Input: "objective", SessionID: wantRoot, AllowRecall: true, NoProfileCandidates: true}
+					want := localipc.StartTurnParams{Workspace: cwd, Input: "objective", SessionID: wantRoot, AllowRecall: true, NoProfileCandidates: true, Continuity: true}
 					if !reflect.DeepEqual(p, want) {
 						t.Errorf("start_turn params = %+v, want %+v", p, want)
 					}
@@ -286,6 +291,9 @@ func TestCLIContinueUsesLatestRootWithoutSelectionOverrides(t *testing.T) {
 			err = runTurnCommand(t.Context(), "run", []string{"--continue", "objective"}, &out, &diagnostics, fixtureTurnOpen(t, server))
 			if test.err != "" {
 				assertTurnCode(t, err, string(test.err))
+				if test.err == "resume_unavailable" && (starts.Load() != 1 || !strings.Contains(err.Error(), "not sent") || !strings.Contains(err.Error(), "starscode --session "+fixtureTree)) {
+					t.Fatalf("missing the original session and unsent status: %v", err)
+				}
 				if (test.noCap || test.err == "storage_error") && starts.Load() != 0 {
 					t.Fatal("start_turn ran after latest_root failed")
 				}
@@ -368,6 +376,21 @@ func TestCLIWriteReceiptRecoveryStaysInTheSameGeneration(t *testing.T) {
 				}
 				var output, diagnostics bytes.Buffer
 				err = runTurnCommand(ctx, command, args, &output, &diagnostics, connector.open)
+				probes, toolProbes := 0, 0
+				requests = slices.DeleteFunc(requests, func(r localipc.Request) bool {
+					if r.Method == localipc.ToolCallCapabilities {
+						toolProbes++
+						return true
+					}
+					if r.Method != localipc.HandoffCapabilities {
+						return false
+					}
+					probes++
+					return true
+				})
+				if probes != toolProbes || probes != 2 && scenario != "missing Core" || probes != 1 && scenario == "missing Core" {
+					t.Fatalf("handoff probes = %d, tool call probes = %d, expected one each per connection", probes, toolProbes)
+				}
 				if resolves != 1 || firstDials != 1 || redials != 1 || launches.Load() != 0 || executions.Load() != 1 {
 					t.Fatalf("resolve=%d initial=%d redial=%d launch=%d executions=%d, error=%v", resolves, firstDials, redials, launches.Load(), executions.Load(), err)
 				}

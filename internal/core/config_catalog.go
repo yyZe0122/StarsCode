@@ -13,6 +13,7 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/diagnostics"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/driver/acp"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
@@ -49,6 +50,9 @@ func (c *Core) ConfigCatalog(p localipc.ConfigCatalogParams) (result localipc.Co
 	cursor := func(index int) string {
 		offset := strconv.Itoa(index)
 		mac := hmac.New(sha256.New, c.configKey[:])
+		if p.Continuity {
+			mac.Write([]byte("continuity-v1\x00"))
+		}
 		mac.Write([]byte("catalog\x00" + p.View + "\x00" + basis + "\x00" + revision + "\x00" + offset))
 		return offset + "." + hex.EncodeToString(mac.Sum(nil))
 	}
@@ -78,7 +82,7 @@ func (c *Core) ConfigCatalog(p localipc.ConfigCatalogParams) (result localipc.Co
 				continue
 			}
 			item := localipc.CatalogItem{DisplayName: inst.DisplayName, Enabled: inst.Enabled, UsageAccess: inst.UsageAccess, ProviderID: inst.ID, Driver: inst.Driver, Manual: inst.Manual,
-				Name: inst.Models[key], Capabilities: c.catalogCapabilities(data, inst, key)}
+				Name: inst.Models[key], Capabilities: c.catalogCapabilities(data, inst, key, p.Continuity)}
 			if key != "" {
 				item.Model = inst.ID + "/" + key
 				for _, level := range c.declaredEfforts(revision, inst, key) {
@@ -108,10 +112,14 @@ func blocked(reason string) localipc.Capability {
 	return localipc.Capability{State: "blocked", Reason: reason}
 }
 
-func (c *Core) catalogCapabilities(data providerconfig.CatalogData, inst providerconfig.CatalogInstance, key string) localipc.CatalogCapabilities {
+func (c *Core) catalogCapabilities(data providerconfig.CatalogData, inst providerconfig.CatalogInstance, key string, continuity bool) localipc.CatalogCapabilities {
 	if !inst.Enabled {
 		b := blocked("instance_disabled")
-		return localipc.CatalogCapabilities{Root: b, Plan: b, Explore: b, Child: b, HostTasks: b, Resume: b, Handoff: b, Web: b, Worktree: b}
+		out := localipc.CatalogCapabilities{Root: b, Plan: b, Explore: b, Child: b, HostTasks: b, Resume: b, Handoff: b, Web: b, Worktree: b}
+		if continuity {
+			out.Continuity = continuityCapabilities(driver.Capabilities{}, b, "")
+		}
+		return out
 	}
 	a, known := c.drivers.lookup(inst.Driver)
 	caps := a.caps
@@ -119,13 +127,7 @@ func (c *Core) catalogCapabilities(data providerconfig.CatalogData, inst provide
 	if inst.Driver == providerconfig.ACPDriver {
 		profile, ok := agentenv.DescribeACPProfile(inst.Profile)
 		profileMissing = !ok
-		limits := profile.Capabilities
-		caps.StrictPlan = caps.StrictPlan && limits.StrictPlan
-		caps.HostTasks = caps.HostTasks && limits.HostTasks
-		caps.CanBeChild = caps.CanBeChild && profile.Name == providerconfig.LocalCommandACPProfile
-		caps.NeedsApprovalBridge = caps.NeedsApprovalBridge || limits.NeedsApprovalBridge
-		caps.NativeResume = caps.NativeResume && limits.NativeResume
-		caps.SupportsHandoff = caps.SupportsHandoff && limits.SupportsHandoff
+		acp.RestrictProfile(&caps, profile)
 	}
 	requested := data.Permissions
 	if !caps.HostTasks || data.Depth == 0 {
@@ -161,14 +163,20 @@ func (c *Core) catalogCapabilities(data providerconfig.CatalogData, inst provide
 	root := admit(driver.Agent, driver.RoleGeneral)
 	out := localipc.CatalogCapabilities{Root: root, Plan: admit(driver.Plan, driver.RoleGeneral), Explore: admit(driver.Agent, driver.RoleExplore),
 		Child: root, HostTasks: root, Resume: root, Handoff: root}
-	if inst.Profile == providerconfig.LocalCommandACPProfile && root.State == "allowed" {
-		out.Resume.Conditions = []string{"acp_resume_required"}
-	}
-	if !caps.NativeResume {
-		out.Resume = blocked("resume_unsupported")
-	}
-	if !caps.NativeResume || !caps.SupportsHandoff {
-		out.Handoff = blocked("handoff_unsupported")
+	if continuity {
+		out.Continuity = continuityCapabilities(caps, root, inst.Profile)
+		out.Resume = out.Continuity.Resume
+		out.Handoff = out.Continuity.HandoffCapability(root)
+	} else {
+		if inst.Profile == providerconfig.LocalCommandACPProfile && root.State == "allowed" {
+			out.Resume.Conditions = []string{"acp_resume_required"}
+		}
+		if !caps.NativeResume {
+			out.Resume = blocked("resume_unsupported")
+		}
+		if !caps.NativeResume || !caps.AcceptsHandoff() {
+			out.Handoff = blocked("handoff_unsupported")
+		}
 	}
 	switch {
 	case data.Permissions&driver.Task == 0:

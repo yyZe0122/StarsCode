@@ -74,7 +74,8 @@ const usage = `starscode — local coding agent
 Configuration: $STARSCODE_HOME or ~/.starscode. No daemon is required.
 Agent mode executes tools directly. Plan mode is read-only. Type / in the TUI to browse commands.
 Use --role with general, explore (read-only), or an exact configured name. Use --role=-NAME for a leading dash.
-A session keeps its initial role.
+Omit --role to keep the current role when continuing. On ordinary turns, run --role can request a different role.
+The TUI keeps the current role when continuing. Choosing a role does not select a role template.
 `
 
 func splitCommand(args []string) (string, []string) {

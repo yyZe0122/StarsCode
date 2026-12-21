@@ -7,6 +7,8 @@ fn result(value: Value) -> Value {
 
 fn ack() -> Negotiated {
     Negotiated {
+        handoff_continuity: false,
+        tool_call_sequences: false,
         major: MAJOR,
         minor: MINOR,
         mode: Mode::Persistent,
@@ -62,6 +64,104 @@ fn preview() -> Value {
         "bytes":7,"sha256":lower_hex(&Sha256::digest(b"summary")),"confirmation_sha256":"b".repeat(64),
         "plan":{"action":"replace","reason":"resume_point_missing","sent":[],"skipped":["4:4:1"],"omitted_count":2,
             "import":{"mode":"model","model":"compact/provider/name","refs":["2:3:1"]}}})
+}
+
+#[test]
+fn handoff_continuity_is_closed_and_bound_to_negotiation() {
+    let mut enabled = ack();
+    enabled.handoff_continuity = true;
+    let yes = json!({"state":"allowed","reason":"supported"});
+    let acp = json!({"state":"conditional","reason":"acp_resume_required","conditions":["acp_resume_required"]});
+    let blocked = |reason: &str| json!({"state":"blocked","reason":reason});
+    let continuity = json!({
+        "resume":acp,"progress_proof":blocked("progress_proof_unsupported"),
+        "structured_history":blocked("structured_history_unsupported"),"text_context":acp,
+        "context_recall":blocked("context_recall_unsupported"),"delivery_receipt":acp
+    });
+    let caps = json!({"root":yes,"plan":yes,"explore":yes,"child":yes,"host_tasks":yes,
+        "worktree":yes,"web":yes,"resume":acp,"handoff":acp,"continuity":continuity});
+    let catalog = |c: &Value| {
+        result(json!({"catalog":{"view":"running","basis":"running",
+        "main":"test/m","items":[{"provider_id":"test","driver":"acp","model":"test/m","manual":true,"capabilities":c}]}}))
+    };
+    let parsed = parse(&catalog(&caps)).unwrap();
+    parsed.check_shared_context(&enabled).unwrap();
+    assert!(parsed.check_shared_context(&ack()).is_err());
+    for field in [
+        "resume",
+        "progress_proof",
+        "structured_history",
+        "text_context",
+        "context_recall",
+        "delivery_receipt",
+    ] {
+        let mut bad = caps.clone();
+        bad["continuity"].as_object_mut().unwrap().remove(field);
+        assert!(parse(&catalog(&bad)).is_err(), "{field}");
+    }
+    for (field, value) in [
+        (
+            "delivery_receipt",
+            json!({"state":"allowed","reason":"delivery_receipt_unsupported"}),
+        ),
+        ("progress_proof", blocked("supported")),
+        ("context_recall", Value::Null),
+        ("structured_history", blocked("text_context_unsupported")),
+        (
+            "text_context",
+            json!({"state":"conditional","reason":"acp_resume_required"}),
+        ),
+        (
+            "text_context",
+            json!({"state":"conditional","reason":"acp_resume_required","conditions":[]}),
+        ),
+        (
+            "resume",
+            json!({"state":"conditional","reason":"acp_resume_required","conditions":["other"]}),
+        ),
+        ("extra", yes.clone()),
+    ] {
+        let mut bad = caps.clone();
+        bad["continuity"][field] = value;
+        assert!(parse(&catalog(&bad)).is_err(), "{field}");
+    }
+    for field in ["resume", "handoff", "root"] {
+        let mut bad = caps.clone();
+        bad[field] = blocked("instance_disabled");
+        assert!(parse(&catalog(&bad)).is_err(), "{field}");
+    }
+    let mut old = caps;
+    old.as_object_mut().unwrap().remove("continuity");
+    old["resume"] = json!({"state":"allowed","reason":"supported","conditions":["legacy"]});
+    let parsed = parse(&catalog(&old)).unwrap();
+    parsed.check_shared_context(&ack()).unwrap();
+    assert!(parsed.check_shared_context(&enabled).is_err());
+
+    let mut value = preview();
+    assert!(
+        parse(&result(value.clone()))
+            .unwrap()
+            .check_shared_context(&enabled)
+            .is_err()
+    );
+    value["source"]["selection"]["driver"] = json!("acp");
+    value["target"] = value["source"]["selection"].clone();
+    value["target"]
+        .as_object_mut()
+        .unwrap()
+        .remove("backend_ref");
+    value["plan"]["reason"] = json!("resume_unavailable");
+    assert!(parse(&result(value.clone())).is_err());
+    value["continuity"] = continuity;
+    assert!(parse(&result(value.clone())).is_err());
+    value["continuity"]["resume"] = blocked("resume_unavailable");
+    value["continuity"]["text_context"] = yes.clone();
+    value["continuity"]["delivery_receipt"] = yes;
+    let parsed = parse(&result(value.clone())).unwrap();
+    parsed.check_shared_context(&enabled).unwrap();
+    assert!(parsed.check_shared_context(&ack()).is_err());
+    value["continuity"]["delivery_receipt"] = blocked("delivery_receipt_unsupported");
+    assert!(parse(&result(value)).is_err());
 }
 
 #[test]
@@ -250,6 +350,32 @@ fn strict_plan_probe_and_delivery_reason() {
     receipt["state"] = json!("unconfirmed");
     receipt["reason"] = json!("private");
     assert!(parse(&result(json!({"handoff":receipt}))).is_err());
+}
+
+#[test]
+fn applied_handoff_must_follow_run_started_even_at_the_sequence_limit() {
+    let mut receipt = preview();
+    receipt.as_object_mut().unwrap().remove("plan");
+    receipt.as_object_mut().unwrap().remove("body");
+    receipt["state"] = json!("applied");
+    receipt["target"]["backend_ref"] = json!("new");
+    let max = Sequence::MAX.get();
+    for (base, effective, valid) in [
+        (9, 10, false),
+        (9, 11, true),
+        (max - 2, max, true),
+        (max - 1, max, false),
+        (max, max, false),
+    ] {
+        receipt["base_seq"] = json!(base.to_string());
+        receipt["effective_binding"] =
+            json!({"seq":effective.to_string(),"selection":receipt["target"]});
+        assert_eq!(
+            parse(&result(json!({"handoff":receipt}))).is_ok(),
+            valid,
+            "{base} -> {effective}"
+        );
+    }
 }
 
 #[test]

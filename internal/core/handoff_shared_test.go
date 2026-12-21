@@ -908,6 +908,9 @@ func TestSharedHandoffCorruptReplay(t *testing.T) {
 		{"wrong version", func(r *startRecord) { r.Handoff.Delivery.Sent[0] = "1:9:1" }},
 		{"changed question", func(r *startRecord) { r.Handoff.RequestSHA256 = strings.Repeat("a", 64) }},
 		{"new registration on resume", func(r *startRecord) { r.CodexToolsSHA256 = r.Handoff.Point.ToolsSHA256 }},
+		{"changed task batch on resume", func(r *startRecord) {
+			r.Binding.HostTools.TaskBatchRegistered = !r.Binding.HostTools.TaskBatchRegistered
+		}},
 	} {
 		r := claudeRecord[startRecord](t, rows[start])
 		tc.change(&r)

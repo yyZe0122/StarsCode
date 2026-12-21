@@ -203,15 +203,23 @@ func TestCodexConcurrentNotificationsSurviveApproval(t *testing.T) {
 	want := []driver.Event{
 		{Type: "tool_start", Tool: "shell"},
 		{Type: "tool_start", Tool: "web"},
-		{Type: "delta", Text: "甲"},
+		{Type: driver.EventMessagePreview, Text: "甲"},
 		{Type: "tool_end", Tool: "web", Text: "completed"},
 		{Type: "usage", Usage: &providerapi.Usage{Reported: codexUsageFields, InputTokens: 7, OutputTokens: 3, TotalTokens: 13, CacheReadTokens: 2, CacheWriteTokens: 1}},
-		{Type: "delta", Text: "乙"},
+		{Type: driver.EventMessagePreview},
+		{Type: "delta", Text: "甲乙"},
 		{Type: "usage", Usage: &providerapi.Usage{Reported: codexUsageFields, InputTokens: 9, OutputTokens: 3, TotalTokens: 15, CacheReadTokens: 2, CacheWriteTokens: 1}},
 	}
 	var live []driver.Event
 	for _, row := range captured {
 		live = append(live, row.Event)
+	}
+	// The two starts are checked against their event numbers by captureCodexRun.
+	// The web result must keep its own number while the shell awaits approval.
+	if len(live) == len(want) {
+		want[0].ToolCallSeq = live[0].ToolCallSeq
+		want[1].ToolCallSeq = live[1].ToolCallSeq
+		want[3].ToolCallSeq = live[1].ToolCallSeq
 	}
 	if !reflect.DeepEqual(live, want) {
 		t.Fatalf("live projected events = %+v, want %+v", live, want)

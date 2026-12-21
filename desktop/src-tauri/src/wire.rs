@@ -85,7 +85,22 @@ impl Frame {
     }
 
     pub(crate) fn check_shared_context(&self, ack: &Negotiated) -> BridgeResult<()> {
+        if matches!(self, Self::Error(e) if e.code == "resume_unavailable" && !ack.handoff_continuity)
+        {
+            return Err(BridgeError::protocol("unnegotiated handoff refusal"));
+        }
         if let Self::Result(_, reply) = self {
+            let matches_connection = match reply.as_ref() {
+                Reply::ConfigCatalog(page) => page
+                    .items
+                    .iter()
+                    .all(|item| item.capabilities.continuity.is_some() == ack.handoff_continuity),
+                Reply::PrepareHandoff(v) => v.continuity.is_some() == ack.handoff_continuity,
+                _ => true,
+            };
+            if !matches_connection {
+                return Err(BridgeError::protocol("handoff capability mismatch"));
+            }
             let shared = match reply.as_ref() {
                 Reply::SharedContext(_) => true,
                 Reply::PrepareHandoff(v) => v.plan.is_some(),
@@ -128,6 +143,41 @@ impl Frame {
         };
         if restricted {
             return Err(BridgeError::protocol("steering capability mismatch"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_tool_calls(&self, ack: &Negotiated) -> BridgeResult<()> {
+        if ack.tool_call_sequences {
+            return Ok(());
+        }
+        let numbered = |event: &TreeEvent| -> BridgeResult<bool> {
+            Ok(event.event_type == "driver.event"
+                && decode_json::<Fields>(&event.payload)?
+                    .take::<Fields>("event")?
+                    .0
+                    .contains_key("tool_call_seq"))
+        };
+        let restricted = match self {
+            Self::Event(_, _, event) => numbered(event)?,
+            Self::EventsBatch(_, _, events) => {
+                for event in events {
+                    if numbered(event)? {
+                        return Err(BridgeError::protocol("unnegotiated tool call sequence"));
+                    }
+                }
+                false
+            }
+            Self::Result(_, reply) => match reply.as_ref() {
+                Reply::RootHistory(page) => page.records.iter().any(|r| r.tool_call_seq.is_some()),
+                Reply::TaskHistory(page) => page.records.iter().any(|r| r.tool_call_seq.is_some()),
+                Reply::RootTurnItems(page) => page.items.iter().any(|r| r.tool_call_seq.is_some()),
+                _ => false,
+            },
+            _ => false,
+        };
+        if restricted {
+            return Err(BridgeError::protocol("unnegotiated tool call sequence"));
         }
         Ok(())
     }
@@ -175,6 +225,7 @@ pub(crate) struct Ack {
 #[derive(Debug)]
 pub(crate) enum Reply {
     Empty,
+    CapabilityVersion(ToolCallCapabilitiesResult),
     GetCommandReceipt(GetCommandReceiptResult),
     ListRoots(ListRootsResult),
     ListWorkspaces(ListWorkspacesResult),
@@ -388,6 +439,12 @@ impl Command {
 
     fn validate(&self, ack: Option<&Negotiated>) -> BridgeResult<()> {
         match self {
+            Self::HandoffCapabilities(p) if p.version != 1 => {
+                Err(BridgeError::invalid("unsupported handoff version"))
+            }
+            Self::ToolCallCapabilities(p) if p.version != 1 => {
+                Err(BridgeError::invalid("unsupported tool call version"))
+            }
             Self::GetCommandReceipt(p) => {
                 if !generated::ipc_method(&p.method).is_some_and(|spec| spec.write) {
                     return Err(BridgeError::invalid("receipt requires a write method"));
@@ -571,9 +628,12 @@ impl Command {
 
     pub(crate) fn accepts(&self, reply: &Reply) -> bool {
         match (self, reply) {
+            (Self::HandoffCapabilities(p), Reply::CapabilityVersion(v)) => p.version == v.version,
+            (Self::ToolCallCapabilities(p), Reply::CapabilityVersion(v)) => p.version == v.version,
             (command, Reply::Empty) if command.is_session_write() => true,
             (Self::GetCommandReceipt(p), Reply::GetCommandReceipt(page)) => {
                 let receipt = &page.command_receipt;
+                let start = p.method == "start_turn";
                 let run_write = matches!(
                     p.method.as_str(),
                     "answer_question" | "answer_approval" | "cancel_run"
@@ -586,15 +646,19 @@ impl Command {
                                     && !matches!(
                                         *reply,
                                         Reply::GetCommandReceipt(_)
+                                            | Reply::CapabilityVersion(_)
+                                            | Reply::PrepareHandoff(_)
+                                            | Reply::ConfigCatalog(_)
                                             | Reply::TurnRules(_)
                                             | Reply::TurnUsage(_)
                                     )
                                     && (!run_write || matches!(*reply, Reply::Empty))
+                                    && (!start || matches!(*reply, Reply::StartTurn(_)))
                             }
                             Ok(Frame::Error(err)) => {
                                 err.request_id.as_ref() == Some(&p.request_id)
                                     && err.detail.is_none()
-                                    && (!run_write
+                                    && (!(run_write || start)
                                         || err.diagnostic.is_none()
                                             && err.supported_major.is_none()
                                             && err.failure.is_none()
@@ -797,7 +861,10 @@ fn validate_stream_event(event: &TreeEvent, tree: &CoreId, id: &RequestId, frame
         return Err(BridgeError::protocol("oversized candidate event"));
     }
     // Inspect opaque objects without translating JSON numbers or re-encoding the payload.
-    decode_json::<UniqueKeys<true>>(&event.payload)?;
+    let keys = decode_json::<UniqueKeys<true>>(&event.payload)?;
+    if keys.tool_call && event.event_type != "driver.event" {
+        return Err(BridgeError::protocol("unexpected tool call sequence"));
+    }
     if matches!(
         event.event_type.as_str(),
         "model.called" | "model.measured" | "context.changed" | "turn.rewound" | "backend.progress" | "backend.baseline" | "context.recall" | "context.received" | "handoff.compacted"
@@ -833,7 +900,7 @@ fn validate_stream_event(event: &TreeEvent, tree: &CoreId, id: &RequestId, frame
         }
     }
     event
-        .validate_task_state(tree)
+        .validate_task_state(tree, keys.tool_call)
         .map_err(|_| BridgeError::protocol("invalid task state event"))?;
     event.validate_candidate(tree)
         .map_err(|_| BridgeError::protocol("invalid candidate event"))?;
@@ -975,6 +1042,8 @@ fn verify_ack(ack: Ack) -> BridgeResult<Negotiated> {
         return Err(BridgeError::local("unsupported_command", "Core is missing the core group"));
     }
     Ok(Negotiated {
+        handoff_continuity: false,
+        tool_call_sequences: false,
         mode: ack.mode,
         major: ack.major,
         minor: ack.minor,
@@ -983,7 +1052,47 @@ fn verify_ack(ack: Ack) -> BridgeResult<Negotiated> {
     })
 }
 
-#[cfg(test)]
+// Complete both optional reads before publishing this physical main pipe.
+pub(crate) async fn negotiate_extensions(
+    io: &mut Stream,
+    ack: &mut Negotiated,
+) -> BridgeResult<()> {
+    ack.handoff_continuity = probe(
+        io,
+        ack,
+        Command::HandoffCapabilities(HandoffCapabilitiesParams { version: 1 }),
+    )
+    .await?;
+    ack.tool_call_sequences = probe(
+        io,
+        ack,
+        Command::ToolCallCapabilities(ToolCallCapabilitiesParams { version: 1 }),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn probe(io: &mut Stream, ack: &Negotiated, command: Command) -> BridgeResult<bool> {
+    let id = RequestId::new()?;
+    command.require_capabilities(ack)?;
+    write_ready(io, &encode_request(ack, &id, &command)?).await?;
+    let frame = timeout(FRAME_TIMEOUT, read_ready(io))
+        .await
+        .map_err(|_| BridgeError::local("transport_error", "capability negotiation timed out"))??;
+    match frame {
+        Frame::Result(reply_id, reply) if id == reply_id && command.accepts(&reply) => Ok(true),
+        Frame::Error(e)
+            if e.request_id.as_ref() == Some(&id)
+                && e.code == "unsupported_command"
+                && e.detail.is_none()
+                && e.failure.is_none() =>
+        {
+            Ok(false)
+        }
+        _ => Err(BridgeError::protocol("invalid capability response")),
+    }
+}
+
 pub(crate) async fn read_ready(io: &mut (impl AsyncRead + Unpin)) -> BridgeResult<Frame> {
     read_ready_sized(io, &mut false, || false)
         .await
@@ -1300,6 +1409,8 @@ fn decode_command(
     id: &RequestId,
 ) -> BridgeResult<()> {
     let command = match method {
+        "handoff_capabilities" => Command::HandoffCapabilities(decode_json(raw)?),
+        "tool_call_capabilities" => Command::ToolCallCapabilities(decode_json(raw)?),
         "get_command_receipt" => Command::GetCommandReceipt(decode_json(raw)?),
         "list_roots" => Command::ListRoots(decode_json(raw)?),
         "list_workspaces" => Command::ListWorkspaces(decode_json(raw)?),
@@ -1450,6 +1561,13 @@ fn decode_reply(raw: &RawValue, frame_size: usize, id: &RequestId) -> BridgeResu
         }
         preview.validate()?;
         return Ok(Reply::PrepareHandoff(preview));
+    }
+    if fields.0.contains_key("version") {
+        let value: HandoffCapabilitiesResult = decode_json(raw)?;
+        if value.version != 1 {
+            return Err(BridgeError::protocol("invalid capability version"));
+        }
+        return Ok(Reply::CapabilityVersion(value));
     }
     if fields.0.contains_key("shared_context") {
         let invalid = || BridgeError::protocol("invalid shared context page");
@@ -1899,6 +2017,7 @@ fn decode_error(fields: &mut Fields) -> BridgeResult<BridgeError> {
     if !token(&code)
         || !scope_valid
         || code == "workflow_invalid" && detail.is_some()
+        || code == "resume_unavailable" && (detail.is_some() || failure.is_some())
         || detail
             .as_ref()
             .is_some_and(|text| request_id.is_none() || text.is_empty())
@@ -1908,6 +2027,7 @@ fn decode_error(fields: &mut Fields) -> BridgeResult<BridgeError> {
     Ok(BridgeError {
         code,
         request_id,
+        correlation_id: None,
         detail,
         supported_major,
         diagnostic: None,
@@ -1915,11 +2035,14 @@ fn decode_error(fields: &mut Fields) -> BridgeResult<BridgeError> {
     })
 }
 
-struct UniqueKeys<const EVENT: bool = false>;
+#[derive(Default)]
+struct UniqueKeys<const EVENT: bool = false> {
+    tool_call: bool,
+}
 
 impl<'de, const EVENT: bool> Deserialize<'de> for UniqueKeys<EVENT> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_any(Self)
+        deserializer.deserialize_any(Self::default())
     }
 }
 
@@ -1930,7 +2053,7 @@ impl<'de, const EVENT: bool> Visitor<'de> for UniqueKeys<EVENT> {
         out.write_str("a JSON value with unique object keys")
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self, A::Error> {
+    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<Self, A::Error> {
         let mut seen = HashSet::new();
         while let Some(key) = map.next_key::<String>()? {
             // The negotiated extension is a sibling of payload. No payload
@@ -1940,16 +2063,24 @@ impl<'de, const EVENT: bool> Visitor<'de> for UniqueKeys<EVENT> {
             {
                 return Err(de::Error::custom("private event payload field"));
             }
+            if EVENT && key.eq_ignore_ascii_case("tool_call_seq") {
+                if key != "tool_call_seq" {
+                    return Err(de::Error::custom("invalid tool call field"));
+                }
+                self.tool_call = true;
+            }
             if !seen.insert(key) {
                 return Err(de::Error::custom("duplicate event payload key"));
             }
-            map.next_value::<Self>()?;
+            self.tool_call |= map.next_value::<Self>()?.tool_call;
         }
         Ok(self)
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self, A::Error> {
-        while seq.next_element::<Self>()?.is_some() {}
+    fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<Self, A::Error> {
+        while let Some(value) = seq.next_element::<Self>()? {
+            self.tool_call |= value.tool_call;
+        }
         Ok(self)
     }
 

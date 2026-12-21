@@ -14,5 +14,7 @@ func openTurnIPC(ctx context.Context, connection *coreConnection, command string
 	}
 	return coreclient.Open(ctx, connection.conn, coreclient.Handshake{
 		Capabilities: []string{localipc.GroupCore}, OptionalCapabilities: []string{localipc.GroupProfiles},
+		NegotiateHandoff:   true,
+		NegotiateToolCalls: true,
 	}, redial)
 }

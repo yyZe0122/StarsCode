@@ -145,6 +145,7 @@ type runSummary struct {
 }
 type itemSummary struct {
 	At, Tool, SteerID string
+	ToolCallSeq       int64 `json:"tool_call_seq,string,omitempty"`
 	Issues            []string
 	Candidate         *localipc.CandidateNotice
 	Input             *inputRecord
@@ -185,7 +186,7 @@ func (s *treeState) projectConversation(d *session.TreeDelta, record any) error 
 		if i.LastSeq != seq {
 			return nil
 		}
-		meta, err := json.Marshal(itemSummary{i.At, i.Tool, i.SteerID, i.Issues, i.Candidate, i.input})
+		meta, err := json.Marshal(itemSummary{i.At, i.Tool, i.SteerID, i.ToolCallSeq, i.Issues, i.Candidate, i.input})
 		if err != nil {
 			return err
 		}

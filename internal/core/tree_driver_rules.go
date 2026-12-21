@@ -22,6 +22,7 @@ const (
 	v2UntrackedUsage v2UsageRule = iota
 	v2AdditiveUsage
 	v2InterruptedUsage
+	v2TurnUsage
 	v2NoUsage
 )
 
@@ -37,6 +38,7 @@ type v2DriverRule struct {
 	drawing            bool
 	contextRecall      bool
 	handoff            bool
+	nativeResume       bool // Published ordinary continuation path, independent of progress evidence.
 	requireInteraction bool
 	approvalOnly       bool
 	usage              v2UsageRule
@@ -62,22 +64,26 @@ var v2OfficialRef = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3
 // runtime registry, the supported launch profiles and the current capabilities.
 var publishedV2DriverRules = v2DriverRules{
 	driver.NativeID: {
+		nativeResume:  true,
 		extensions:    driver.Capabilities{ImageInput: true, MaxImagesPerTurn: providerapi.MaxImagesPerTurn, MaxImageBytes: providerapi.MaxInputImageBytes, VideoInput: true, ContextUsage: true},
 		validProgress: driver.ResumePoint.NativeEvidence, name: "Native", canBeChild: true, hostTasks: true, drawing: true, contextRecall: true, handoff: true, validRef: idPattern.MatchString,
 	},
 	"codex": {
+		nativeResume:  true,
 		extensions:    driver.Capabilities{ImageInput: true, MaxImagesPerTurn: 16, MaxImageBytes: 10 << 20, ContextUsage: true},
 		validProgress: driver.ResumePoint.CodexEvidence, registration: v2CodexRegistration,
 		name: "Codex", official: true, canBeChild: true, hostTasks: true, drawing: true, contextRecall: true, handoff: true,
 		validRef: v2OfficialRef.MatchString, checkSelection: checkV2OfficialSelection, usage: v2AdditiveUsage,
 	},
 	"claude": {
+		nativeResume: true,
 		extensions: driver.Capabilities{ImageInput: true, MaxImagesPerTurn: 16, MaxImageBytes: 5 << 20, MaxImageRequestBytes: 20 << 20,
 			ContextUsage: true, Notifications: true},
 		name: "Claude Code", official: true, canBeChild: true, hostTasks: true, drawing: true, contextRecall: true, handoff: true, requireInteraction: true,
 		validRef: v2OfficialRef.MatchString, checkSelection: checkV2OfficialSelection, usage: v2InterruptedUsage,
 	},
 	v2ACPDriver: {
+		nativeResume: true,
 		extensions: driver.Capabilities{ImageInput: true, MaxImagesPerTurn: 64, MaxImageBytes: 10 << 20, MaxImageRequestBytes: 32 << 20,
 			ContextUsage: true, PlanUpdates: true, CommandUpdates: true, Notifications: true},
 		name: "ACP", official: true, canBeChild: true, hostTasks: true, handoff: true, requireInteraction: true, approvalOnly: true, usage: v2NoUsage,
@@ -89,7 +95,8 @@ var publishedV2DriverRules = v2DriverRules{
 		checkSelection: checkV2OfficialSelection,
 	},
 	v2Antigravity: {
-		name: "Antigravity CLI", official: true, handoff: true, usage: v2NoUsage,
+		nativeResume: true, validProgress: driver.ResumePoint.AntigravityEvidence,
+		name: "Antigravity CLI", official: true, handoff: true, usage: v2TurnUsage,
 		validRef: idPattern.MatchString, checkSelection: checkV2RootOnlySelection,
 	},
 }
@@ -146,10 +153,12 @@ func (rule v2DriverRule) checkOfficialStart(row startRecord, bound rootBackend, 
 }
 
 func validAntigravityOutput(e driver.Event) bool {
-	if e.Purpose != "" || e.Usage != nil || e.IsSnapshot() || e.State != "" {
+	if e.Purpose != "" || e.IsSnapshot() || e.State != "" {
 		return false
 	}
 	switch e.Type {
+	case "usage":
+		return e.Usage != nil && e.Tool == "" && e.Text == ""
 	case "delta":
 		// A whitespace-only fragment can separate two words or code lines.
 		return e.Tool == "" && e.Text != "" && !sensitiveInput(e.Text)
@@ -159,16 +168,20 @@ func validAntigravityOutput(e driver.Event) bool {
 	return false
 }
 
-func checkV2HandoffConversation(selected driver.Selection, conversation string, backends map[backendIdentity]rootBackend) error {
+func checkV2HandoffConversation(selected driver.Selection, conversation string, resume bool, backends map[backendIdentity]rootBackend) error {
 	if selected.Driver == v2Antigravity {
 		if !v2OfficialRef.MatchString(conversation) {
 			return errors.New("invalid Antigravity handoff conversation")
 		}
+		key := identityOf(selected)
+		current := backends[key]
+		if resume && current.agyConversationID != conversation {
+			return errors.New("Antigravity resume changed the bound conversation")
+		}
 		// A new host reference alone cannot prove that the CLI opened a
 		// new conversation. Instance aliases can share a login namespace.
-		scope := backends[identityOf(selected)].scope
-		for _, bound := range backends {
-			if bound.scope == scope && bound.agyConversationID == conversation {
+		for id, bound := range backends {
+			if bound.scope == current.scope && bound.agyConversationID == conversation && (!resume || id != key) {
 				return errors.New("Antigravity handoff reused an existing conversation")
 			}
 		}
@@ -253,7 +266,8 @@ func (r v2DriverRule) validHostTools(b sessionBinding, selected driver.Selection
 	if tools == (driver.HostTools{}) {
 		return true
 	}
-	if b.Identity == "" || tools.RecallRegistered && (!root || !r.contextRecall || b.Candidate != nil) {
+	if b.Identity == "" || tools.TaskBatchRegistered && (!tools.TaskRegistered || !tools.ListModelsRegistered) ||
+		tools.RecallRegistered && (!root || !r.contextRecall || b.Candidate != nil) {
 		return false
 	}
 	if selected.Driver == driver.NativeID {
@@ -295,6 +309,14 @@ func v2CodexRegistration(host driver.HostTools, lang promptlang.Language) string
 		return lang.Text("8aee613847f03707a0eb699c24b65da27527a5c8b481303cd1ed33076b77e7f0", "5849ef9817b009ab5f596399d1161f31696d5916aede0ce58880bc97feb6400e")
 	case driver.HostTools{TaskRegistered: true, ListModelsRegistered: true, GenerateImageRegistered: true, RecallRegistered: true}:
 		return lang.Text("b73b14cf0c0d99d57bd46bdcf94befa0390d112edf0798e1bbb272c34eb0057c", "60fc7d424bdbb393d6971ba01dd39ba9a91912a7952e4600f202096a87537a81")
+	case driver.HostTools{TaskRegistered: true, ListModelsRegistered: true, TaskBatchRegistered: true}:
+		return lang.Text("e2bda3d245b888c241461cee9eb78d5c23d756a34026e17af1464a856d3402eb", "7fd76f7ea447f7b42e1f397153eb7ec356a443b716bc48048413630386ec0132")
+	case driver.HostTools{TaskRegistered: true, ListModelsRegistered: true, TaskBatchRegistered: true, GenerateImageRegistered: true}:
+		return lang.Text("007ef7b668ce9592407d88e1675749f72628ca95982d6578ebc2b33abbadc427", "17f7305bdec547f9158b323956a8a0a7d9f68811f0ac571272fdc470ea944132")
+	case driver.HostTools{TaskRegistered: true, ListModelsRegistered: true, TaskBatchRegistered: true, RecallRegistered: true}:
+		return lang.Text("92d58367615f285cf4bc0894245518d2773bb4c7636f0065648522eed9ebe1f6", "b290be7979d036135ba05eb38a37d3a14ac50f60366814463d01d0e6b7d81600")
+	case driver.HostTools{TaskRegistered: true, ListModelsRegistered: true, TaskBatchRegistered: true, GenerateImageRegistered: true, RecallRegistered: true}:
+		return lang.Text("f9c4a8379057451d95d34da44153481220ac8879419332c636aa188fc58b94d1", "7cab9a82538d57a1798a7e316351f695b291f2eddcc766a19892ce07b5c4cfc0")
 	}
 	return ""
 }
@@ -309,7 +331,8 @@ func (r v2DriverRule) checkRegistration(row startRecord, bound rootBackend, know
 			next.Driver == "codex" && codex.RetainedTaskRegistration(host, lang, digest))
 	}
 	if row.CodexToolsSHA256 == "" {
-		if r.registration != nil && (row.Binding.HostTools.RecallRegistered || bound.toolsSHA256 != "") &&
+		if r.registration != nil && (row.Binding.HostTools.RecallRegistered ||
+			row.Binding.HostTools.TaskBatchRegistered && row.Profile == (profileRecord{}) || bound.toolsSHA256 != "") &&
 			(!known || !matches(bound.toolsSHA256, bound.registrationLanguage)) {
 			return driver.BindingMismatch
 		}
@@ -330,6 +353,10 @@ func (r v2DriverRule) checkProgress(point driver.ResumePoint, prior rootBackend,
 	if r.registration != nil {
 		if point.ToolsSHA256 != prior.toolsSHA256 || reused {
 			return errors.New("Codex progress reused a turn or changed registrations")
+		}
+	} else if point.AntigravityEvidence() {
+		if point.AgyStep <= prior.point.AgyStep {
+			return errors.New("Antigravity progress did not advance")
 		}
 	} else if point.LastMessageID <= prior.point.LastMessageID {
 		return errors.New("Native progress did not advance")
@@ -356,6 +383,14 @@ func (r v2DriverRule) checkOutputUsage(e driver.Event, prior providerapi.Usage, 
 	}
 	if r.usage == v2InterruptedUsage {
 		return checkV2ClaudeUsage(prior, recorded, e.Usage)
+	}
+	if r.usage == v2TurnUsage {
+		u := e.Usage
+		const required = providerapi.UsageInput | providerapi.UsageOutput | providerapi.UsageCacheRead | providerapi.UsageTotal
+		if recorded || u.Reported&required != required || u.Has(providerapi.UsageCacheWrite) || u.Cost != (providerapi.Cost{}) ||
+			u.ReasoningTokens > u.OutputTokens || u.TotalTokens-u.PromptTokens() != u.OutputTokens {
+			return errors.New("invalid or repeated Antigravity turn usage")
+		}
 	}
 	if _, ok := addBackendUsage(prior, e.Usage); !ok {
 		return errors.New("invalid committed backend usage")

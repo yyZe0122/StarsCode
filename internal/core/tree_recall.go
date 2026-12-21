@@ -28,8 +28,15 @@ func (s *treeState) recallReady(row recallRecord) bool {
 }
 
 func (s *treeState) checkRecall(row recallRecord) error {
-	if !s.recallReady(row) || s.shared.recallCount >= maxRecallQueries || len(row.Refs) == 0 || len(row.Refs) > maxRecallItems {
+	if s.shared.recallCount >= maxRecallQueries || !s.validRecall(row) {
 		return errInvalidShared
+	}
+	return nil
+}
+
+func (s *treeState) validRecall(row recallRecord) bool {
+	if !s.recallReady(row) || len(row.Refs) == 0 || len(row.Refs) > maxRecallItems {
+		return false
 	}
 	var source, part int64
 	for _, ref := range row.Refs {
@@ -38,11 +45,11 @@ func (s *treeState) checkRecall(row recallRecord) error {
 			s.runEnds[src.run] == 0 || src.run == s.active || src.requires&^s.selection.Permission != 0 ||
 			s.shared.runs[src.run].restricted && src.kind != "input" && src.kind != "steer" ||
 			s.sharedState(src, n, s.selection) == "excluded" {
-			return errInvalidShared
+			return false
 		}
 		source, part = src.seq, n
 	}
-	return nil
+	return true
 }
 
 // A write to a pipe can expose an excerpt even without a completion echo.
@@ -64,7 +71,7 @@ func (s *treeState) applyRecall(seq int64, row recallRecord) {
 
 func (s *treeState) canReceive(seq int64) bool {
 	row, ok := s.shared.pendingRecalls[seq]
-	return ok && s.recallReady(row)
+	return ok && s.validRecall(row)
 }
 
 func (s *treeState) applyReceived(seq int64) {

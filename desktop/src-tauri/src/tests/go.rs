@@ -180,6 +180,12 @@ async fn proxy_handshake(
     let ack = read_bytes(back).await;
     front.write_all(&ack[..3]).await.unwrap();
     front.write_all(&ack[3..]).await.unwrap();
+    for method in ["handoff_capabilities", "tool_call_capabilities"] {
+        let query = read_bytes(front).await;
+        assert_eq!(body(&query)["method"], method);
+        back.write_all(&query).await.unwrap();
+        front.write_all(&read_bytes(back).await).await.unwrap();
+    }
 }
 
 /// Let the real Go server store its first receipt, drop it on the front pipe,
@@ -437,6 +443,7 @@ async fn real_go_core_cold_election_framing_snapshot_history_and_write_receipts(
     let _core = CoreProcess::verified(pid, &executable);
     drop(probe);
     let ack = a_open.unwrap();
+    assert!(ack.tool_call_sequences);
     assert_eq!(b_open.unwrap().instance_id, ack.instance_id);
     assert_eq!(config.ep.dial().await.unwrap().fixture_server_pid(), pid);
     assert!(ack.supports(Capability::Core));
@@ -654,6 +661,35 @@ async fn real_go_core_cold_election_framing_snapshot_history_and_write_receipts(
     let terminal = eventually_view(&a, params, |view| view.state != RunState::Running).await;
     assert_eq!(terminal.state, RunState::Cancelled);
     assert!(terminal.pending.is_empty());
+    let tail = a
+        .root_history(RootHistoryParams {
+            workspace: workspace.workspace(),
+            tree_id: target.tree_id.clone(),
+            head_seq: terminal.head_seq,
+            run_id: Some(target.run_id.clone()),
+            before_seq: None,
+            after_seq: None,
+            include_input: false,
+            include_media: false,
+        })
+        .await
+        .unwrap();
+    let question: Vec<_> = tail
+        .records
+        .iter()
+        .filter(|record| record.tool.as_deref() == Some("ask_user"))
+        .collect();
+    assert_eq!(question.len(), 2);
+    assert!(question[0].seq < question[1].seq);
+    for record in &question {
+        assert_eq!(record.tool_call_seq, Some(question[0].seq));
+        assert!(record.text.as_deref().unwrap_or_default().is_empty());
+    }
+    assert!(
+        !serde_json::to_string(&question)
+            .unwrap()
+            .contains("fixture-question")
+    );
     let listed = a.list_roots(workspace.list_roots()).await.unwrap();
     assert_eq!(listed.roots.len(), 1);
     assert_eq!(listed.roots[0].root_id, target.tree_id);

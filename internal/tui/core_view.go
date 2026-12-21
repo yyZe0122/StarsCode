@@ -30,6 +30,7 @@ func (m *coreModel) setPanel(mode corePanelMode) {
 	}
 	m.stopShared()
 	m.stopSessions()
+	m.stopCatalog()
 	m.modelPicker = nil
 	if m.handoff != nil {
 		m.handoff.stopPrepare()
@@ -180,6 +181,9 @@ func (m *coreModel) selectionText() string {
 		current += " · " + label
 	}
 	lines := []string{current}
+	if m.pendingHandoffs[m.draftKey] != nil {
+		lines = append(lines, handoffCheckNotice)
+	}
 	if m.binding.handoffState != "" && m.client.Negotiated().Supports(localipc.GroupCore) {
 		turn := localipc.RunParams{TreeID: m.root.TreeID, RunID: m.binding.runID}
 		if text := m.handoffOutcomes[turn].summary; text != "" {
@@ -229,7 +233,7 @@ func (m *coreModel) refresh(bottom bool) {
 }
 
 func (m *coreModel) View() tea.View {
-	state := m.root.State
+	state := taskStateName(m.root.State)
 	switch m.phase {
 	case coreOpening:
 		state = "正在打开会话"
@@ -247,17 +251,17 @@ func (m *coreModel) View() tea.View {
 	}
 	footer := []string{state}
 	if n := len(m.root.Pending); n != 0 {
-		pending := fmt.Sprintf("待项 %d", n)
+		pending := fmt.Sprintf("待处理 %d", n)
 		if m.panelMode != coreInteractionPanel {
 			pending += " (F6)"
 		}
 		footer = append(footer, pending)
 	}
 	if id := m.root.TreeID; id != "" {
-		footer = append(footer, id[:min(8, len(id))])
+		footer = append(footer, "会话 "+id[:min(8, len(id))]+"…")
 	}
 	if id := m.root.RunID; id != "" {
-		footer = append(footer, "轮次 "+id[:min(8, len(id))], "F7 交接详情")
+		footer = append(footer, "轮次 "+id[:min(8, len(id))]+"…", "F7 交接详情")
 		if m.client.Negotiated().Supports(localipc.GroupCore) {
 			footer = append(footer, "F8 共享资料")
 		}
@@ -266,7 +270,17 @@ func (m *coreModel) View() tea.View {
 	if panel := m.panelText(); panel != "" {
 		before += accent.Render(panel) + "\n"
 	}
-	before += muted.Render(strings.Repeat("─", m.width)) + "\n"
+	separator := strings.Repeat("─", m.width)
+	if m.output.preview != "" && !m.history.newer {
+		text := strings.Join(strings.Fields(cleanCoreText(m.output.preview)), " ")
+		const label = "临时预览 · "
+		if start := ansi.StringWidth(label+text) - m.width; start > 0 {
+			// Reserve the ellipsis and a cell for a wide character at the cut.
+			text = ansi.TruncateLeft(text, start+2, "…")
+		}
+		separator = ansi.Truncate(label+text, m.width, "…")
+	}
+	before += muted.Render(separator) + "\n"
 	view := tea.NewView(before + m.input.View() + "\n" +
 		accent.Render(ansi.Truncate(cleanCoreText(strings.Join(footer, " · ")), m.width, "…")) + "\n" +
 		accent.Render(m.selectionText()) + "\n" +
@@ -286,15 +300,15 @@ func (m *coreModel) keyHints() string {
 		return m.sharedHints(m.shared)
 	case m.handoff != nil:
 		if m.handoff.stop != nil || m.handoff.stale {
-			return "Esc 放弃"
+			return "Esc 取消"
 		}
 		if m.handoff.editor != nil {
-			return "Enter 重新准备 · Shift+Enter 换行 · Ctrl+U 清空 · Esc 放弃"
+			return "Enter 重新准备 · Shift+Enter 换行 · Ctrl+U 清空 · Esc 取消"
 		}
 		if !m.handoffReady(m.handoff) {
-			return "PgUp/PgDn 滚动 · Esc 放弃"
+			return "PgUp/PgDn 滚动 · Esc 取消"
 		}
-		return "←→ 选择 · Enter 执行 · e 编辑 · PgUp/PgDn 滚动 · Esc 放弃"
+		return "←→ 选择 · Enter 执行 · e 编辑 · PgUp/PgDn 滚动 · Esc 取消"
 	case m.handoffInfo != nil:
 		if m.canRetryHandoff(m.handoffInfo) {
 			return "n 重新预览 · PgUp/PgDn 滚动 · Esc/F7 收起"
@@ -329,7 +343,7 @@ func (m *coreModel) keyHints() string {
 		}
 		return "Esc 收起候选 · Tab 模式"
 	}
-	hints := "Ctrl+L 模型 · Tab 模式 · F5 任务树 · F6 待项 · Ctrl+O 输出 · Ctrl+S 会话"
+	hints := "Ctrl+L 模型 · Tab 模式 · F5 任务树 · F6 待处理 · Ctrl+O 输出 · Ctrl+S 会话"
 	if m.canCancel() {
 		return hints + " · Esc 取消 · Ctrl+C 退出"
 	}

@@ -46,7 +46,7 @@ func readCoreTurns(ctx context.Context, client *coreclient.Client, token coreHis
 	}
 	for _, turn := range page.Turns {
 		if turn.BodyPending {
-			items, err := readTurnSection(ctx, client, localipc.RootTurnItemsParams{
+			items, _, err := readTurnSection(ctx, client, localipc.RootTurnItemsParams{
 				Workspace: workspace, TreeID: p.TreeID, HeadSeq: p.HeadSeq, RunID: turn.RunID,
 				Section: "body", IncludeInput: p.IncludeInput,
 			}, turn.StartSeq, turn.BodyCount)
@@ -135,35 +135,40 @@ func turnInputText(input *localipc.HistoryInput) string {
 var errTurnSection = errors.New("Core 返回的轮次分片与原轮次不匹配")
 
 // Validate the seams between individually checked frames. A partial item
-// retains its original identity, timestamp, tool and issue flags.
-func readTurnSection(ctx context.Context, client *coreclient.Client, p localipc.RootTurnItemsParams, start int64, count int) ([]localipc.TurnItem, error) {
+// retains its original identity, timestamp, tool and issue flags. Only
+// still-open calls can continue past the fixed head.
+func readTurnSection(ctx context.Context, client *coreclient.Client, p localipc.RootTurnItemsParams, start int64, count int) ([]localipc.TurnItem, map[int64]coreToolCall, error) {
 	var items []localipc.TurnItem
 	var text strings.Builder
+	calls := coreToolCalls{after: start}
 	for {
 		result, err := client.RootTurnItems(ctx, p)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		page := result.RootTurnItems
 		if page.StartSeq != start {
-			return nil, errTurnSection
+			return nil, nil, errTurnSection
 		}
 		for _, item := range page.Items {
 			if item.Offset == 0 {
 				if item.ItemIndex != int64(len(items)) || len(items) >= count ||
 					len(items) > 0 && items[len(items)-1].LastSeq >= item.FirstSeq {
-					return nil, errTurnSection
+					return nil, nil, errTurnSection
+				}
+				if !calls.accept(item.ToolCallSeq, item.Type, item.Tool, p.TreeID, start) {
+					return nil, nil, errTurnSection
 				}
 				items = append(items, item)
 			} else {
 				if len(items) == 0 || int64(text.Len()) != item.Offset {
-					return nil, errTurnSection
+					return nil, nil, errTurnSection
 				}
 				prior := items[len(items)-1]
 				if item.ItemIndex != prior.ItemIndex || item.Type != prior.Type || item.FirstSeq != prior.FirstSeq ||
 					item.LastSeq != prior.LastSeq || item.At != prior.At || item.TextBytes != prior.TextBytes ||
-					item.Tool != prior.Tool || !slices.Equal(item.Issues, prior.Issues) {
-					return nil, errTurnSection
+					item.Tool != prior.Tool || item.ToolCallSeq != prior.ToolCallSeq || !slices.Equal(item.Issues, prior.Issues) {
+					return nil, nil, errTurnSection
 				}
 			}
 			if item.Offset != 0 || int64(len(item.Text)) < item.TextBytes {
@@ -176,9 +181,9 @@ func readTurnSection(ctx context.Context, client *coreclient.Client, p localipc.
 		}
 		if page.EOF {
 			if len(items) != count || text.Len() != 0 {
-				return nil, errTurnSection
+				return nil, nil, errTurnSection
 			}
-			return items, nil
+			return items, calls.seen, nil
 		}
 		p.ItemIndex, p.Offset = page.Next.ItemIndex, page.Next.Offset
 	}
@@ -272,6 +277,22 @@ func (m *coreModel) replaceTurnPrefix(reply coreHistoryReply) {
 		old := h.processes[run]
 		if old != nil && old.tree == next.tree && old.start == next.start && old.end != 0 && old.end == next.end {
 			reply.processes[run] = old
+		}
+	}
+	// Keep a selected process item or an explicitly expanded live call in
+	// view. Merely receiving a live event must not trigger a detail read.
+	if p := reply.processes[o.focus.RunID]; m.panelMode == coreOutputPanel && p != nil && p.end != 0 && p != h.processes[o.focus.RunID] {
+		for _, section := range m.outputSections() {
+			if section == nil {
+				continue
+			}
+			for _, b := range section.positionedBlocks {
+				if b.id == o.focus && b.toolCallSeq != 0 && (section == &h.output || b.expanded) {
+					p.resumeSeq, o.focus.seq = b.id.seq, p.end
+					h.setExpanded(&coreOutputBlock{id: o.focus, expanded: true, process: p})
+					break
+				}
+			}
 		}
 	}
 	head := reply.token.head

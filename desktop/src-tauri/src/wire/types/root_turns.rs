@@ -171,6 +171,8 @@ profile_object!(TurnItem {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     tool: Option<String>,
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    tool_call_seq: Option<Sequence>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     issues: Option<Vec<TurnIssueKind>>,
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     candidate: Option<CandidateNotice>,
@@ -279,7 +281,7 @@ impl TurnItem {
             || (self.item_type == SteerApplied) != self.steer_id.is_some()
             || self.item_type != SteerApplied && self.input.is_some()
             || !matches!(self.item_type, ToolStart | ToolProgress | ToolEnd)
-                && (self.tool.is_some() || self.issues.is_some())
+                && (self.tool.is_some() || self.tool_call_seq.is_some() || self.issues.is_some())
         {
             return false;
         }
@@ -291,9 +293,12 @@ impl TurnItem {
             }),
             (Body, SteerApplied) => self.text.is_none()
                 && self.input.as_ref().is_none_or(HistoryInput::valid_steer),
-            (Process, ToolStart) => self.text.is_none(),
+            (Process, ToolStart) => {
+                self.text.is_none() && self.text_bytes == Sequence::ZERO && self.issues.is_none()
+            }
             (Process, ToolProgress | ToolEnd) => {
-                self.tool.as_deref() != Some("ask_user") || self.text.is_none()
+                self.tool.as_deref() != Some("ask_user")
+                    || self.text.is_none() && self.text_bytes == Sequence::ZERO
             }
             _ => false,
         }
@@ -309,6 +314,36 @@ impl RootTurnItemsPage {
             })
         {
             return Err(BridgeError::protocol("invalid turn item fields"));
+        }
+        let mut tools = ToolCallPage::default();
+        for item in &self.items {
+            if let Some(call) = item.tool_call_seq {
+                let kind = match item.item_type {
+                    TurnItemType::ToolStart => HistoryRecordType::ToolStart,
+                    TurnItemType::ToolProgress => HistoryRecordType::ToolProgress,
+                    TurnItemType::ToolEnd => HistoryRecordType::ToolEnd,
+                    _ => return Err(BridgeError::protocol("unexpected tool call sequence")),
+                };
+                let first = &self.items[0];
+                let floor = if first.item_index == Sequence::ZERO {
+                    self.start_seq
+                } else {
+                    first.first_seq
+                };
+                if item.first_seq != item.last_seq
+                    || !tools.accept(
+                        &self.run_id,
+                        item.tool.as_deref(),
+                        kind,
+                        item.first_seq,
+                        call,
+                        self.start_seq,
+                        floor,
+                    )
+                {
+                    return Err(BridgeError::protocol("invalid turn tool call"));
+                }
+            }
         }
         Ok(())
     }

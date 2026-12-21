@@ -240,7 +240,7 @@ func TestCoreTUIRootViewAndRunIsolation(t *testing.T) {
 	if !reflect.DeepEqual(m.root, root) {
 		t.Fatalf("first screen = %+v, want %+v", m.root, root)
 	}
-	tuiViewContains(t, m, "cold", "根回复节选已截断", "待项 1", "fixture/one", "plan")
+	tuiViewContains(t, m, "cold", "根回复节选已截断", "待处理 1", "fixture/one", "plan")
 	// H+1 was committed after the root reply, before the subscription boundary.
 	id := tuiSubscribe(t, peer, tuiTreeA, 5, 6)
 	apply := func(event localipc.TreeEvent) {
@@ -275,7 +275,7 @@ func TestCoreTUIRootViewAndRunIsolation(t *testing.T) {
 		m.root.Selection != r2.Selection || !reflect.DeepEqual(m.root.Pending, []localipc.Pending{p}) {
 		t.Fatalf("R2 projection = %+v", m.root)
 	}
-	tuiViewContains(t, m, "new reply", "fixture/two", "agent", "待项 1")
+	tuiViewContains(t, m, "new reply", "fixture/two", "agent", "待处理 1")
 	if strings.Contains(ansi.Strip(m.View().Content), "cold prefix") {
 		t.Fatal("R1 reply remained in R2")
 	}
@@ -295,7 +295,7 @@ func TestCoreTUIRootViewAndRunIsolation(t *testing.T) {
 	if m.root.RunID != tuiRun1 || m.root.State != "completed" || m.root.RootReply.Text != "" || len(m.root.Pending) != 0 || m.root.Selection.Driver != "" {
 		t.Fatalf("view of older R1 = %+v", m.root)
 	}
-	tuiViewContains(t, m, tuiRun1, "completed")
+	tuiViewContains(t, m, tuiRun1, "已完成")
 }
 
 func TestCoreTUIContinue(t *testing.T) {

@@ -58,9 +58,9 @@ func importRoute(mode, model, reason string) string {
 		return "模型压缩 · " + model
 	}
 	if reason != "" {
-		return "本地压缩 · " + importReason(reason)
+		return "本地精简 · " + importReason(reason)
 	}
-	return "本地压缩"
+	return "本地精简"
 }
 
 func importResult(v *localipc.HandoffImport) string {
@@ -76,7 +76,7 @@ func importResult(v *localipc.HandoffImport) string {
 			text += "，未调用模型"
 		}
 	}
-	return fmt.Sprintf("%s · 成品 %d 字节", text, r.Bytes)
+	return fmt.Sprintf("压缩完成 · %s · 成品 %d 字节", text, r.Bytes)
 }
 
 func (m *coreModel) reportImport(p *coreHandoffInfo) {
@@ -96,7 +96,7 @@ func (m *coreModel) reportImport(p *coreHandoffInfo) {
 				text += " · 压缩模型可能已调用并计费"
 			}
 		} else {
-			text += " · 投递未知，勿重发或改投"
+			text += " · 交接投递未确认，勿重发或改投"
 		}
 	}
 	outcome.summary = text

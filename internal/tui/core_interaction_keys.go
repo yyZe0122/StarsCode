@@ -269,7 +269,7 @@ func (m *coreModel) advanceQuestionGroup(card *coreInteractionCard) tea.Cmd {
 		return nil
 	}
 	if !m.groupReady(card) {
-		card.notice = "正在核实待项"
+		card.notice = "正在核实待处理项"
 		m.refresh(false)
 		return nil
 	}
@@ -359,8 +359,8 @@ func (m *coreModel) finishInteractionAnswer(key coreInteractionKey, err error) {
 	code := coreErrorCode(err)
 	if key.turn.RunParams != turn.RunParams {
 		if code == "run_unresolved" {
-			m.unresolved[key.turn.TreeID] = fmt.Sprintf("run_unresolved · 应答结果未知（会话 %.8s，轮次 %.8s，%s %s，任务 %.8s）",
-				key.turn.TreeID, key.turn.RunID, key.Kind, key.ID, key.TaskID)
+			m.unresolved[key.turn.TreeID] = fmt.Sprintf("run_unresolved · 应答结果未知（会话 %.8s…，轮次 %.8s…，%s，%s）",
+				key.turn.TreeID, key.turn.RunID, interactionName(key.Pending), taskName(key.turn.TreeID, key.TaskID))
 		}
 		return
 	}

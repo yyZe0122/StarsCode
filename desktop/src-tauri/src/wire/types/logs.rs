@@ -194,6 +194,12 @@ wire_object!(
             deserialize_with = "present",
             skip_serializing_if = "Option::is_none"
         )]
+        correlation_id: Option<CoreId>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
         attrs: Option<Attrs>,
     }
 );
@@ -206,8 +212,22 @@ impl Entry {
             && (self.failure.is_none() || !matches!(self.result.as_str(), "ok" | "cancelled"))
             && self.attrs.as_ref().is_none_or(Attrs::valid)
             && (self.result != "unknown_provider" || self.provider_id.is_none())
+            && (self.correlation_id.is_none() || self.component == LogComponent::Inspection)
             && self.component.allows(&self.operation, &self.result)
     }
+}
+
+pub(super) fn logged_inspection(op: &str) -> bool {
+    matches!(
+        op,
+        "provider_probe"
+            | "provider_models_discover"
+            | "preset_models_discover"
+            | "official_cli_check"
+            | "official_models_discover"
+            | "official_setup_check"
+            | "official_quota_read"
+    )
 }
 
 impl LogComponent {
@@ -230,18 +250,13 @@ impl LogComponent {
             "scan" => InjectScan,
             "config_catalog" | "config_get" | "config_apply" | "config_init" | "credential_set"
             | "credential_delete" => Config,
-            "provider_probe"
-            | "provider_models_discover"
-            | "preset_models_discover"
-            | "official_cli_check"
-            | "official_models_discover"
-            | "official_setup_check" => Inspection,
+            _ if logged_inspection(op) => Inspection,
             _ => return false,
         };
         if self != component {
             return false;
         }
-        if op == "official_models_discover" {
+        if matches!(op, "official_models_discover" | "official_quota_read") {
             return matches!(
                 result,
                 "ok" | "failed"
@@ -257,7 +272,8 @@ impl LogComponent {
                     | "unsupported"
                     | "response_invalid"
                     | "response_too_large"
-            );
+            ) || op == "official_quota_read"
+                && matches!(result, "auth_required" | "forbidden" | "remote_unavailable");
         }
         if op == "official_setup_check" {
             return matches!(
@@ -312,6 +328,7 @@ impl LogComponent {
                 op,
                 "provider_probe" | "provider_models_discover" | "preset_models_discover"
             ),
+            "invalid_workspace" => op == "provider_probe",
             "unsupported_profile"
             | "unsupported_driver"
             | "executable_missing"

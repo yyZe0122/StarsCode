@@ -316,6 +316,9 @@ func (c *Core) projectTaskHistory(ctx context.Context, q *taskHistoryQuery, row 
 			return r, false, nil
 		}
 		r.RunID, r.Type = v.RunID, e.Type
+		if q.ToolCalls {
+			r.ToolCallSeq = e.ToolCallSeq
+		}
 		switch e.Type {
 		case "task_start", "task_end":
 			if q.TaskID == q.TreeID {

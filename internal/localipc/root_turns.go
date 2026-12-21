@@ -106,6 +106,7 @@ func (c *serverConn) dispatchRootTurns(ctx context.Context, req Request) error {
 		return err
 	}
 	p.ModelFallbackNotice, p.ProfileModelCandidates, p.Steering = fallback, c.profileCandidates, steering
+	p.ToolCalls = c.toolCalls
 	c.readHistory(ctx, req.RequestID, p.TreeID, func(ctx context.Context) (any, error) {
 		result, err := host.RootTurnItems(ctx, p)
 		if err == nil && !result.Matches(p) {
@@ -159,6 +160,7 @@ func (c *Client) rootTurnsExpectation(id, method string, params any) (any, error
 			return unsupported
 		}
 		p.Workspace = ""
+		p.ToolCalls = c.toolCalls.Load()
 		p.ModelFallbackNotice, p.ProfileModelCandidates, p.Steering = h.Supports(GroupCore), h.Supports(GroupProfiles), h.Supports(GroupCore)
 		want = p
 		return nil

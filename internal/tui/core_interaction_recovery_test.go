@@ -511,7 +511,7 @@ func TestCoreTUIInteractionUnknownAnswerFollowsOriginalTree(t *testing.T) {
 		answers.Load() != 1 || dials.Load() != 2 {
 		t.Fatal("tree A's matching pending card was not verified without replaying its answer")
 	}
-	tuiViewContains(t, m, "run_unresolved", "应答结果未知", "question 9")
+	tuiViewContains(t, m, "run_unresolved", "应答结果未知", "提问 #9", "子任务 dddddddd…")
 	select {
 	case req := <-replayReqs:
 		t.Fatalf("write replay on a changed Core: %+v", req)

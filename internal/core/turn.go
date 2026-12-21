@@ -17,6 +17,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/agentprofile"
 	"github.com/yyZe0122/starscode/v2/internal/diagnostics"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/driver/acp"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
 	"github.com/yyZe0122/starscode/v2/internal/promptlang"
@@ -410,6 +411,9 @@ func (c *Core) startTurnWithOverrides(command context.Context, params localipc.S
 				saved = new(state.rootBackends[identityOf(previous)])
 			}
 		} else {
+			if t.unverified != nil && t.unverified.Reason == localipc.CodeResumeUnavailable {
+				t.unverified = nil
+			}
 			if block := state.reuseBlock(previous); block != "" {
 				return noRun, block
 			}
@@ -470,6 +474,7 @@ func (c *Core) startTurnWithOverrides(command context.Context, params localipc.S
 		c.setRootDirectory(&choice, turnProfileAccess(params), state.workspaceID, len(state.nodes))
 		rootDirectory = choice.spec.Directory
 		head := state.view.Seq
+		var resumeUnavailable bool
 		// The lease reserves this admission. Driver startup and the Native
 		// workspace factory may block and must not hold the tree lock.
 		t.mu.Unlock()
@@ -497,6 +502,7 @@ func (c *Core) startTurnWithOverrides(command context.Context, params localipc.S
 				handle, err = backend.Open(c.life, choice.spec)
 			} else {
 				handle, err = backend.Resume(c.life, previous.BackendRef, choice.spec)
+				resumeUnavailable = err == acp.ErrResumeUnavailable
 			}
 			return err
 		}()
@@ -522,6 +528,18 @@ func (c *Core) startTurnWithOverrides(command context.Context, params localipc.S
 				t.unverified = handoff
 			}
 			reclaim = c.driverStartCleanup(handle, adapter.id, err)
+			if resumeUnavailable && params.Continuity && wf == nil && next == nil && handoff == nil &&
+				handle == nil && reclaim == nil && command.Err() == nil && !params.HasAttachments() && params.ProfileRef == nil &&
+				state.allowsShared() && choice.binding.profile != nil && choice.binding.profile.localCommand() &&
+				saved.acpProfile == *choice.binding.profile && saved.binding.ACPModeSHA256 == binding.ACPModeSHA256 &&
+				selection.Role == state.selection.Role && adapter.caps.AcceptsHandoff() {
+				question := handoffQuestion(len(params.Input), fmt.Sprintf("%x", sha256.Sum256([]byte(params.Input))))
+				if err := state.checkHandoffAccess(selection, question); err != nil {
+					return noRun, selectionFailure(err)
+				}
+				t.unverified = new(c.resumeRejection(state, choice, params, question))
+				return noRun, localipc.CommandError(localipc.CodeResumeUnavailable)
+			}
 			if wf != nil && wf.admissionOnly {
 				wf.admissionOnly = handle == nil && reclaim == nil && adapter.workflowLaunchRejected(err)
 			}

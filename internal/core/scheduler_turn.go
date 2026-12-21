@@ -2,8 +2,11 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/yyZe0122/starscode/v2/internal/diagnostics"
@@ -419,6 +422,9 @@ func (c *Core) emit(call *scheduledCall, event driver.Event) {
 
 func (c *Core) emitAttempt(call *scheduledCall, attempt int, event driver.Event) {
 	t, ref := call.run.tree, call.ref
+	if event.ToolCallSeq != 0 {
+		return // Only Core may assign a public sequence.
+	}
 	if event.IsSnapshot() && (!event.ValidSnapshot(call.adapter.caps) || call.run.workflowProfiles != nil && event.ContextUsage == nil ||
 		c.withholdSnapshot(event, call.run.rootInputMedia)) {
 		return
@@ -429,7 +435,7 @@ func (c *Core) emitAttempt(call *scheduledCall, attempt int, event driver.Event)
 	if !c.canExecute(call) {
 		return
 	}
-	if call.adapter.kind == nativeDriver && (privateQuestionEvent(event) || c.withholdTaskArguments(event)) {
+	if call.adapter.kind == nativeDriver && (privateQuestionEvent(event) || c.withholdNativeArguments(event)) {
 		event.Text = ""
 	}
 	if recallTool(event.Tool) {
@@ -458,16 +464,79 @@ func (c *Core) emitAttempt(call *scheduledCall, attempt int, event driver.Event)
 		}
 		record.ContextBinding = strconv.FormatInt(s.selectionSeq, 10)
 	}
-	if t.state.checkTaskOutput(record, c.history) == nil {
-		if call.parent == nil && event.Type == "tool_end" && event.Tool != "task" && evidence != nil {
-			record.Shared = c.sharedTool(t.state, *evidence)
+	marker := event.ToolCall
+	if marker != nil {
+		if event.Type == "tool_start" {
+			record.Event.ToolCallSeq = s.view.Seq + 1
+		} else {
+			record.Event.ToolCallSeq = marker.StartSeq.Load()
 		}
-		_ = c.commitRunning(call, driverOutput, record)
+	}
+	if s.checkTaskOutput(record, c.history) != nil {
+		return
+	}
+	if marker != nil && event.Type == "tool_start" {
+		// Reserve even against a duplicate start from another tree. Publish
+		// the number to later callbacks only after a confirmed append.
+		if marker.StartSeq.CompareAndSwap(0, -1) {
+			seq := record.Event.ToolCallSeq
+			if c.commitRunning(call, driverOutput, record) != nil {
+				seq = 0
+			}
+			marker.StartSeq.Store(seq)
+		}
+		return
+	}
+	if call.parent == nil && event.Type == "tool_end" && event.Tool != "task" && evidence != nil {
+		record.Shared = c.sharedTool(t.state, *evidence)
+	}
+	_ = c.commitRunning(call, driverOutput, record)
+}
+
+// Native emits arguments before validation or approval. Inspect the original
+// text and the decoded fields together, before committing the public event.
+func (c *Core) withholdNativeArguments(event driver.Event) bool {
+	if event.Type != "tool_start" || event.Text == "" {
+		return false
+	}
+	if c.withholdTaskArguments(event) {
+		return true
+	}
+	raw := event.Text
+	if !strings.ContainsAny(raw, "\\\r\n") {
+		return c.shouldWithholdInput(raw)
+	}
+
+	// Token preserves even shadowed keys. Keep each key beside its value so
+	// escaped header names and assignments still match the input rules.
+	var scan strings.Builder
+	scan.WriteString(raw)
+	scan.WriteByte('\n')
+	d := json.NewDecoder(strings.NewReader(raw))
+	d.UseNumber()
+	for {
+		before := d.InputOffset()
+		token, err := d.Token()
+		if err == io.EOF {
+			return c.shouldWithholdInput(scan.String())
+		}
+		if err != nil {
+			return true
+		}
+		value, ok := token.(string)
+		if !ok {
+			value = strings.TrimLeft(raw[before:d.InputOffset()], ",: \t\r\n")
+		}
+		scan.WriteString(value)
+		if strings.HasPrefix(strings.TrimLeft(raw[d.InputOffset():], " \t\r\n"), ":") {
+			scan.WriteString(": ")
+		} else {
+			scan.WriteByte('\n')
+		}
 	}
 }
 
-// Native emits raw arguments before tool validation and child admission.
-// Only display them when the executor's parser identifies a safe prompt.
+// Keep the executor's additional task checks for enhanced history, too.
 func (c *Core) withholdTaskArguments(event driver.Event) bool {
 	if event.Type != "tool_start" {
 		return false
@@ -585,7 +654,9 @@ func (c *Core) dispatchBatch(ctx context.Context, parent *scheduledCall, batch [
 		return c.dispatchWorkflow(ctx, parent, batch)
 	}
 	for i := range batch {
-		if batch[i].Workflow != nil {
+		work := batch[i]
+		if work.Workflow != nil || parent.adapter.kind == officialDriver && len(batch) > 1 &&
+			(!work.IndependentNew() || strings.TrimSpace(work.Prompt) == "" || work.Run != nil || work.RunWorkflow != nil) {
 			return rejectWorkflowBatch(batch)
 		}
 	}
@@ -830,8 +901,8 @@ func (c *Core) dormantChildren(r *turn, parent *scheduledCall) []*scheduledCall 
 	return dormant
 }
 
-// Only subtree cancellation can hand off a known uncommitted row to a parent.
-// Respect any earlier cutoff on the branch while walking the parent chain.
+// Hand off only known uncommitted rows. A subtree cancellation may walk
+// the parent chain subject to any earlier cutoff on the branch.
 func (c *Core) commitCleanup(call *scheduledCall, typ string, row any) (expired bool, err error) {
 	t := call.run.tree
 	var media *providerapi.MediaRef
@@ -843,9 +914,12 @@ func (c *Core) commitCleanup(call *scheduledCall, typ string, row any) (expired 
 	}
 	for owner := call; owner != nil; owner = owner.parent {
 		var preserve bool
+		// A write begun before the cutoff still owns it through confirmation.
+		owner.cleanup.writing.Store(owner.cleanup.Err() == nil)
 		preserve, err = c.commitTreeRecord(owner.cleanup, t, typ, row, func(event session.TreeEvent) (session.TreeEvent, error) {
 			return c.confirmTreeEvent(owner.cleanup, t, event)
 		})
+		owner.cleanup.writing.Store(false)
 		if preserve && media != nil && !media.IsVideo() {
 			call.image.claim.Seal()
 		}
@@ -855,7 +929,7 @@ func (c *Core) commitCleanup(call *scheduledCall, typ string, row any) (expired 
 		expired = true
 		parent := owner.parent
 		c.mu.Lock()
-		retry := owner.reason == cancelSubtree && parent != nil &&
+		retry := c.canSettleAdmissionLocked(owner) || owner.reason == cancelSubtree && parent != nil &&
 			(parent.cleanup.deadline.IsZero() || !parent.cleanup.deadline.After(owner.cleanup.deadline))
 		c.mu.Unlock()
 		if !retry {

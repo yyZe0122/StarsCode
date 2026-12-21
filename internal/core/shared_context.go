@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"math"
+	"sort"
 	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
@@ -24,11 +25,33 @@ type sharedReader struct {
 	lang       promptlang.Language
 }
 
-func (r sharedReader) restricts(id string) (bool, error) {
+// Once the run ends, both its dependency list and projected reply chunks
+// are immutable. Copy their slice headers, never the active turn or a map.
+type sharedSourceView struct {
+	src  sharedSource
+	run  sharedRun
+	body []projectedTurnItem
+}
+
+func (s *treeState) sharedView(src sharedSource) sharedSourceView {
+	v := sharedSourceView{src: src, run: s.shared.runs[src.run]}
+	if src.reply.Truncated {
+		turns := s.conversation.turns
+		i := sort.Search(len(turns), func(i int) bool { return turns[i].meta.StartSeq >= src.admission })
+		if i < len(turns) {
+			t := turns[i]
+			if t.meta.StartSeq == src.admission && t.meta.EndSeq == src.seq && t.meta.RunID == src.run {
+				v.body = t.body
+			}
+		}
+	}
+	return v
+}
+
+func (r sharedReader) restricts(id string, run sharedRun) (bool, error) {
 	if restricted, ok := r.restricted[id]; ok {
 		return restricted, nil
 	}
-	run := r.s.shared.runs[id]
 	restricted := run.restricted
 	for _, ref := range run.inputs {
 		if restricted {
@@ -47,36 +70,37 @@ func (r sharedReader) restricts(id string) (bool, error) {
 // The visible projection is bounded. A sensitive suffix (including a secret
 // split over several deltas) can invalidate its prefix. Inspect the whole
 // answer before using a truncated projection, or omit it if too large.
-func (r sharedReader) safeReply(src sharedSource) (bool, error) {
+func (r sharedReader) safeReply(v sharedSourceView) (bool, error) {
+	src := v.src
 	if !src.reply.Truncated {
 		return r.c.safeSharedText(src.reply.Text), nil
 	}
+	// The sealed conversation already contains every committed root delta,
+	// including those beyond the visible prefix. Never inspect chunks in
+	// isolation: a credential may straddle chunks or message boundaries.
 	var body strings.Builder
-	for first := src.admission + 1; first < src.seq; {
-		count := int(min(src.seq-first, localipc.RootHistoryPageEvents))
-		rows, err := r.c.log.ReadPage(r.ctx, r.s.view.TreeID, r.s.view.Seq, first, count)
-		if err != nil || len(rows) != count {
+	for _, item := range v.body {
+		if item.Type != "delta" {
+			continue
+		}
+		start := body.Len()
+		for _, chunk := range item.chunks {
+			if err := r.ctx.Err(); err != nil {
+				return false, err
+			}
+			if body.Len()+len(chunk) > driver.MaxHandoffBytes {
+				return false, nil
+			}
+			body.WriteString(chunk)
+		}
+		if int64(body.Len()-start) != item.TextBytes {
 			return false, errStorage
 		}
-		for _, row := range rows {
-			if row.Type != driverOutput {
-				continue
-			}
-			record, err := decodeTreeRecord(row)
-			out, ok := record.(outputRecord)
-			if err != nil || !ok || out.RunID != src.run {
-				return false, errStorage
-			}
-			if out.Event.Type == "delta" && r.s.outputTaskID(out.Event) == r.s.view.TreeID {
-				if body.Len()+len(out.Event.Text) > driver.MaxHandoffBytes {
-					return false, nil
-				}
-				body.WriteString(out.Event.Text)
-			}
-		}
-		first += int64(count)
 	}
-	return strings.HasPrefix(body.String(), src.reply.Text) && r.c.safeSharedText(body.String()), nil
+	if !strings.HasPrefix(body.String(), src.reply.Text) {
+		return false, errStorage
+	}
+	return r.c.safeSharedText(body.String()), nil
 }
 
 // Inputs and replies still contain their original text. Corrections and
@@ -103,11 +127,21 @@ func (r sharedReader) prose(src sharedSource, text, status string) string {
 // available. In particular, neither search nor a guessed ref can distinguish
 // a restricted item from a missing one.
 func (r sharedReader) read(src sharedSource) (text, path string, err error) {
-	if src.withdrawn || src.requires&^r.permission != 0 || r.s.runEnds[src.run] == 0 {
+	if !r.readable(src) {
 		return "", "", nil
 	}
+	return r.readView(r.s.sharedView(src))
+}
+
+func (r sharedReader) readable(src sharedSource) bool {
+	return !src.withdrawn && src.requires&^r.permission == 0 && src.run != r.s.active && r.s.runEnds[src.run] != 0
+}
+
+// No live tree access below this point.
+func (r sharedReader) readView(v sharedSourceView) (text, path string, err error) {
+	src := v.src
 	if src.kind != "input" && src.kind != "steer" {
-		blocked, err := r.restricts(src.run)
+		blocked, err := r.restricts(src.run, v.run)
 		if err != nil || blocked {
 			return "", "", err
 		}
@@ -123,7 +157,7 @@ func (r sharedReader) read(src sharedSource) (text, path string, err error) {
 		return r.prose(src, text, ""), "", nil
 	}
 	if src.kind == "reply" {
-		ok, err := r.safeReply(src)
+		ok, err := r.safeReply(v)
 		if !ok {
 			return "", "", err
 		}
@@ -162,6 +196,31 @@ func (s *treeState) sharedState(src sharedSource, part int64, target driver.Sele
 	return "eligible"
 }
 
+// Admission can load configuration and prompt files. It only needs the
+// current binding and, for an explicit target, that target's resume evidence.
+func (s *treeState) sharedTargetView(t *localipc.SharedContextTarget) *treeState {
+	view := &treeState{selection: s.selection}
+	if t == nil {
+		return view
+	}
+	view.workspace, view.inputVersion = s.workspace, s.inputVersion
+	view.firstBinding, view.limits = s.firstBinding, s.limits
+	current := identityOf(s.selection)
+	view.rootBackends = map[backendIdentity]rootBackend{current: s.rootBackends[current]}
+	provider, _, _ := driver.SplitModelRef(t.Model)
+	key := sharedTargetKey{t.Driver, provider, t.Model}
+	if prev, ok := s.shared.targets[key]; ok {
+		id := identityOf(prev)
+		bound := s.rootBackends[id]
+		view.rootBackends[id] = bound
+		view.shared.targets = map[sharedTargetKey]driver.Selection{key: prev}
+		view.shared.withdrawnBackends = map[backendIdentity]bool{id: s.shared.withdrawnBackends[id]}
+		view.runs = map[string]string{bound.effectiveRun: s.runs[bound.effectiveRun]}
+		view.handoffs = map[string]handoffAttempt{bound.effectiveRun: {reason: s.handoffs[bound.effectiveRun].reason}}
+	}
+	return view
+}
+
 func (c *Core) sharedReadTarget(s *treeState, p localipc.ReadSharedContextParams) (driver.Selection, error) {
 	t := p.Target
 	if t == nil {
@@ -174,7 +233,7 @@ func (c *Core) sharedReadTarget(s *treeState, p localipc.ReadSharedContextParams
 	params := localipc.StartTurnParams{Workspace: s.workspace, Driver: &t.Driver, Model: &t.Model, Mode: &t.Mode,
 		SystemPrompt: p.SystemPrompt, SubagentModel: p.SubagentModel, SkipHistoryMedia: p.SkipHistoryMedia,
 		PromptLanguage: p.PromptLanguage,
-		MediaOutput:    p.MediaOutput, AllowRecall: p.AllowRecall}
+		MediaOutput:    p.MediaOutput, AllowRecall: p.AllowRecall, Continuity: p.Continuity}
 	if checkRootSelection(params) != nil || t.Action != "open" && t.Action != "replace" && t.Action != "resume" {
 		return driver.Selection{}, errInvalidShared
 	}
@@ -190,21 +249,20 @@ func (c *Core) sharedReadTarget(s *treeState, p localipc.ReadSharedContextParams
 	}
 	var choice rootChoice
 	if ok {
-		bound := s.rootBackends[identityOf(prev)]
-		if err := c.verifyConnection(snapshot, prev, bound.binding); err != nil {
-			return driver.Selection{}, err
-		}
 		if t.Action == "resume" && s.reuseBlock(prev) != "" {
 			return driver.Selection{}, errInvalidShared
 		}
 		// As in sharedHandoffChoice, replacing a thread still requires
 		// admission against its original binding and registered tools.
-		choice, err = c.admitRoot(snapshot, params, s.workspace, s.handoffCandidate(prev, bound.binding), false)
+		choice, err = c.checkPreviousTarget(s, snapshot, params, prev)
 		if err != nil {
 			return driver.Selection{}, err
 		}
-		if bound.binding.PermissionMode == "approval" && choice.evidence.PermissionMode != "approval" {
-			return driver.Selection{}, selectionFailure(driver.PermissionUnsupported)
+		if t.Action == "resume" {
+			_, point := s.resumeTarget(prev, c.history[prev.Driver])
+			if !choice.adapter.caps.NativeResume || p.Continuity && (!choice.adapter.caps.ProgressProof || point == (driver.ResumePoint{})) {
+				return driver.Selection{}, errInvalidShared
+			}
 		}
 	}
 	if t.Action != "resume" {
@@ -216,7 +274,7 @@ func (c *Core) sharedReadTarget(s *treeState, p localipc.ReadSharedContextParams
 			return driver.Selection{}, selectionFailure(driver.PermissionUnsupported)
 		}
 	}
-	if !supportsHandoff(choice.adapter) {
+	if !choice.adapter.caps.AcceptsHandoff() || !p.Continuity && !choice.adapter.caps.NativeResume {
 		return driver.Selection{}, errInvalidShared
 	}
 	if err := c.applyTurnPrompt(&choice, params.SystemPrompt); err != nil {
@@ -250,33 +308,61 @@ func (c *Core) ReadSharedContext(ctx context.Context, p localipc.ReadSharedConte
 	if !t.mu.lockUntil(ctx) {
 		return result, context.Cause(ctx)
 	}
-	defer t.mu.Unlock()
 	// Unlike immutable history, this read must catch up even if the client
 	// supplied our cached head: a later event may have withdrawn a source.
 	s, err := c.historyState(ctx, t, math.MaxInt64, w.matches)
 	if err != nil {
+		t.mu.Unlock()
 		return result, err
 	}
 	if s.view.Seq != p.HeadSeq {
+		t.mu.Unlock()
 		return result, errHeadConflict
 	}
 	if !s.allowsShared() {
+		t.mu.Unlock()
 		return result, errInvalidShared
 	}
-	target, err := c.sharedReadTarget(s, p)
+	basis := s.sharedTargetView(p.Target)
+	t.mu.Unlock()
+	target, err := c.sharedReadTarget(basis, p)
 	if err != nil {
 		return result, err
 	}
+	policy := c.sharedReadPolicy()
 	r := sharedReader{c, ctx, s, target.Permission, make(map[string]bool), p.PromptLanguage}
-	page, err := r.page(p, target)
+	q := sharedScan{sharedReader: r, tree: t, target: target, head: p.HeadSeq}
+	page, err := q.page(p)
 	if err != nil {
+		return result, err
+	}
+	if p.Target != nil {
+		current, err := c.sharedReadTarget(basis, p)
+		if err != nil {
+			return result, err
+		}
+		if current != target {
+			return result, errInvalidShared
+		}
+	}
+	if !t.mu.lockUntil(ctx) {
+		return result, context.Cause(ctx)
+	}
+	defer t.mu.Unlock()
+	if _, err := c.historyState(ctx, t, math.MaxInt64, w.matches); err != nil {
+		return result, err
+	}
+	if !policy.matches(c.sharedReadPolicy()) {
+		return result, errInvalidShared
+	}
+	if err := q.check(); err != nil {
 		return result, err
 	}
 	result.SharedContext = page
-	return result, context.Cause(ctx)
+	return result, nil
 }
 
-func (r sharedReader) page(p localipc.ReadSharedContextParams, target driver.Selection) (localipc.SharedContextPage, error) {
+func (q sharedScan) page(p localipc.ReadSharedContextParams) (localipc.SharedContextPage, error) {
 	// Even a fully escaped page (including duplicated relative paths) must
 	// remain within the ordinary 1 MiB frame.
 	const pageSize = 32
@@ -284,61 +370,24 @@ func (r sharedReader) page(p localipc.ReadSharedContextParams, target driver.Sel
 	cursor := p.Cursor
 	p.Cursor = ""
 	encoded, _ := json.Marshal(p)
-	selected, _ := json.Marshal(target)
-	key := bindingHash(r.c.instance, string(encoded), string(selected))
+	selected, _ := json.Marshal(q.target)
+	key := bindingHash(q.c.instance, string(encoded), string(selected))
 	if cursor != "" {
 		ref, hash, _ := strings.Cut(cursor, "/")
-		if bindingHash(key, ref) != hash {
+		if ref == "" || bindingHash(key, ref) != hash {
 			return empty, errInvalidHistoryCursor
 		}
 		cursor = ref
 	}
-	page := localipc.SharedContextPage{HeadSeq: p.HeadSeq, Items: make([]localipc.SharedContextItem, 0, pageSize)}
-	keyword := strings.ToLower(p.Keyword)
-	search := keyword != "" || p.Path != ""
-	for _, id := range r.s.shared.order {
-		src := r.s.shared.sources[id]
-		if p.RunID != "" && p.RunID != src.run || p.Path != "" && src.kind != "tool" ||
-			search && (src.excluded || src.partCount() == 1 && r.s.sharedState(src, 1, target) == "excluded") {
-			continue
-		}
-		text, path, err := r.read(src)
-		if err != nil {
-			return empty, err
-		}
-		if text == "" {
-			continue
-		}
-		for i, excerpt := range sharedParts(text) {
-			part := int64(i + 1)
-			state := r.s.sharedState(src, part, target)
-			// A management marker permits restoration by ref. Its payload
-			// participates in neither the path nor the keyword predicate.
-			if state == "excluded" && search || p.Path != "" && p.Path != path ||
-				keyword != "" && !strings.Contains(strings.ToLower(excerpt), keyword) {
-				continue
-			}
-			ref := src.reference(part)
-			if cursor != "" {
-				if cursor == ref {
-					cursor = ""
-				}
-				continue
-			}
-			if len(page.Items) == pageSize {
-				last := page.Items[pageSize-1].Ref
-				page.NextCursor = last + "/" + bindingHash(key, last)
-				return page, nil
-			}
-			item := localipc.SharedContextItem{Ref: ref, RunID: src.run, TaskID: src.task, AdmissionSeq: src.admission, Kind: src.kind, State: state}
-			if state != "excluded" {
-				item.Pinned, item.Confirmed, item.Path, item.Excerpt = src.pinned, src.confirmed, path, excerpt
-			}
-			page.Items = append(page.Items, item)
-		}
+	items, err := q.collect(driver.RecallArgs{RunID: p.RunID, Path: p.Path, Keyword: p.Keyword}, cursor, pageSize+1)
+	if err != nil {
+		return empty, err
 	}
-	if cursor != "" {
-		return empty, errInvalidHistoryCursor
+	page := localipc.SharedContextPage{HeadSeq: p.HeadSeq, Items: items}
+	if len(items) > pageSize {
+		last := items[pageSize-1].Ref
+		page.Items = items[:pageSize:pageSize]
+		page.NextCursor = last + "/" + bindingHash(key, last)
 	}
 	return page, nil
 }
@@ -354,19 +403,36 @@ func (c *Core) UpdateSharedContext(command context.Context, p localipc.UpdateSha
 			return errInvalidShared
 		}
 		r := sharedReader{c, c.life, s, s.selection.Permission, make(map[string]bool), ""}
-		text, _, err := r.read(src)
+		if !r.readable(src) {
+			return errInvalidShared
+		}
+		view := s.sharedView(src)
+		t.mu.Unlock()
+		policy := c.sharedReadPolicy()
+		text, _, err := r.readView(view)
+		var correction sharedExcerpt
+		if p.Op == "correct" && len(p.Text) <= sharedPartBytes {
+			correction = c.privateSharedProse(p.Text)
+		}
+		t.mu.Lock()
 		if err != nil {
 			return err
 		}
 		if text == "" || part > int64(sharedPartCount(len(text))) {
 			return errInvalidShared
 		}
+		// The idle lease and the base head were only a snapshot during I/O.
+		if t.lease.Load() != nil {
+			return errRunBusy
+		}
+		if err := c.checkIdleRoot(t, w, p.BaseHeadSeq, false); err != nil {
+			return err
+		}
+		if t.state != s || s.selection.Permission != r.permission || !policy.matches(c.sharedReadPolicy()) {
+			return errInvalidShared
+		}
 		change := contextChange{RunID: src.run, TaskID: src.task, AdmissionSeq: src.admission, Ref: p.Ref, Op: p.Op}
 		if p.Op == "correct" {
-			if len(p.Text) > sharedPartBytes {
-				return localipc.CommandError("invalid_input")
-			}
-			correction := c.privateSharedProse(p.Text)
 			if correction.text == "" {
 				return localipc.CommandError("invalid_input")
 			}

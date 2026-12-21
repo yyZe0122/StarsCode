@@ -366,6 +366,9 @@ func (c *Core) projectRootHistory(ctx context.Context, p localipc.RootHistoryPar
 			return display, false, nil
 		}
 		display.Type, display.RunID = e.Type, value.RunID
+		if p.ToolCalls {
+			display.ToolCallSeq = e.ToolCallSeq
+		}
 		var visible bool
 		display.Text, display.Tool, visible = c.historyDisplay(e, p.IncludeInput || p.IncludeMedia, p.ModelFallbackNotice)
 		return display, visible, nil

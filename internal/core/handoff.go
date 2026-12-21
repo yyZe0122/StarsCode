@@ -61,7 +61,7 @@ func (c *Core) PrepareHandoff(params localipc.PrepareHandoffParams) (localipc.Pr
 		SystemPrompt: params.SystemPrompt, SubagentModel: params.SubagentModel, SkipHistoryMedia: params.SkipHistoryMedia,
 		PermissionTier: params.PermissionTier,
 		PromptLanguage: params.PromptLanguage,
-		MediaOutput:    params.MediaOutput, VideoInput: params.VideoInput, AllowRecall: params.AllowRecall,
+		MediaOutput:    params.MediaOutput, VideoInput: params.VideoInput, AllowRecall: params.AllowRecall, Continuity: params.Continuity,
 		NoProfileCandidates: params.NoProfileCandidates, NoAntigravity: params.NoAntigravity}
 	snapshot, err := c.acquireBoundSnapshot(state, target, nil, true)
 	if err != nil {
@@ -75,11 +75,15 @@ func (c *Core) PrepareHandoff(params localipc.PrepareHandoffParams) (localipc.Pr
 	if !c.server.BindHandoffTree(params) {
 		return result, selectionFailure(driver.InvalidHandoff)
 	}
-	return localipc.PrepareHandoffResult{HandoffMetadata: prepared.record.view(prepared.choice.spec.Selection),
-		Body: prepared.body, Plan: prepared.plan}, nil
+	result = localipc.PrepareHandoffResult{HandoffMetadata: prepared.record.view(prepared.choice.spec.Selection),
+		Body: prepared.body, Plan: prepared.plan}
+	if params.Continuity {
+		result.Continuity = prepared.continuity()
+	}
+	return result, nil
 }
 
-func (c *Core) checkHandoffTarget(state *treeState, params localipc.StartTurnParams) (driver.Selection, error) {
+func (c *Core) checkHandoffTarget(state *treeState, params localipc.StartTurnParams, shared bool) (driver.Selection, error) {
 	if state.workflow != nil || !state.handoffBoundary() || params.Driver == nil || params.Model == nil {
 		return driver.Selection{}, selectionFailure(driver.InvalidHandoff)
 	}
@@ -87,23 +91,28 @@ func (c *Core) checkHandoffTarget(state *treeState, params localipc.StartTurnPar
 		return driver.Selection{}, selectionFailure(err)
 	}
 	targetAdapter, targetKnown := c.drivers.lookup(*params.Driver)
-	sourceAdapter, sourceKnown := c.drivers.lookup(state.selection.Driver)
-	if !targetKnown || !sourceKnown {
+	if !targetKnown {
 		return driver.Selection{}, selectionFailure(driver.UnknownDriver)
 	}
-	if !supportsHandoff(targetAdapter) || !supportsHandoff(sourceAdapter) {
+	extended := params.Continuity && shared && state.allowsShared()
+	if !extended {
+		source, ok := c.drivers.lookup(state.selection.Driver)
+		if !ok {
+			return driver.Selection{}, selectionFailure(driver.UnknownDriver)
+		}
+		if !source.caps.NativeResume || !source.caps.AcceptsHandoff() || !targetAdapter.caps.NativeResume {
+			return driver.Selection{}, selectionFailure(driver.HandoffUnsupported)
+		}
+	}
+	if !targetAdapter.caps.AcceptsHandoff() {
 		return driver.Selection{}, selectionFailure(driver.HandoffUnsupported)
 	}
 	provider, _, _ := driver.SplitModelRef(*params.Model)
 	target := driver.Selection{Driver: *params.Driver, Model: *params.Model, Provider: provider}
-	if !state.handoffSwitch(target) {
+	if !extended && !state.handoffSwitch(target) {
 		return driver.Selection{}, selectionFailure(driver.BindingMismatch)
 	}
 	return target, nil
-}
-
-func supportsHandoff(adapter driverAdapter) bool {
-	return adapter.caps.SupportsHandoff && adapter.caps.NativeResume
 }
 
 func (s *treeState) handoffSwitch(target driver.Selection) bool {
@@ -162,6 +171,9 @@ func (r handoffRecord) forBinding(scope officialScope, b sessionBinding) handoff
 		}
 		if b.HostTools.RecallRegistered {
 			r.ConfirmationSHA256 = bindingHash(r.ConfirmationSHA256, "recall_context", "true")
+		}
+		if b.HostTools.TaskBatchRegistered {
+			r.ConfirmationSHA256 = bindingHash(r.ConfirmationSHA256, "task_batch", "true")
 		}
 	}
 	return r

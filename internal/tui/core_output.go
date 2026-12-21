@@ -1,13 +1,14 @@
 package tui
 
 import (
-	"charm.land/glamour/v2"
+	"fmt"
 	"slices"
 	"sort"
 	"strings"
 	"time"
 	"unicode"
 
+	"charm.land/glamour/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
@@ -26,7 +27,9 @@ type coreOutputSource struct {
 type coreOutputBlock struct {
 	id               coreBlockID
 	lastSeq          int64
+	toolCallSeq      int64
 	kind, tool, text string
+	toolNote         string
 	candidate        string // plain text, separate from assistant content
 	process          *coreTurnProcess
 	sealed, expanded bool
@@ -90,17 +93,43 @@ func (s *coreOutputSection) blockAt(row int) (*coreOutputBlock, int) {
 	blocks := s.visibleBlocks()
 	i := sort.Search(len(blocks), func(i int) bool { return blocks[i].end > row })
 	b := &blocks[i]
-	return b, row - (b.end - b.rows() - 1)
+	within := row - (b.end - b.rows() - 1)
+	if b.process != nil && b.expanded && within > 0 && within <= b.process.details.rows() {
+		return b.process.details.blockAt(within - 1)
+	}
+	return b, within
+}
+
+// A process sits between its disclosure and the run metadata. Use the same
+// row offsets for keyboard navigation and viewport anchors.
+func (s *coreOutputSection) positionedBlocks(yield func(int, *coreOutputBlock) bool) {
+	for i := range s.visibleBlocks() {
+		b := &s.blocks[i]
+		at := b.end - b.rows() - 1
+		if !yield(at, b) {
+			return
+		}
+		if b.process != nil && b.expanded {
+			for j := range b.process.details.blocks {
+				item := &b.process.details.blocks[j]
+				if !yield(at+item.end-item.rows(), item) {
+					return
+				}
+			}
+		}
+	}
 }
 
 type coreOutput struct {
 	coreOutputSection
+	calls coreToolCalls
 	// Older peers can only restore a known pinned run from its local projection.
-	reply  strings.Builder
-	ended  bool
-	focus  coreBlockID
-	reveal bool
-	tick   *time.Timer
+	reply   strings.Builder
+	preview string
+	ended   bool
+	focus   coreBlockID
+	reveal  bool
+	tick    *time.Timer
 
 	bytes      int
 	tailLost   bool
@@ -117,7 +146,7 @@ func (o *coreOutput) firstLive() int {
 
 func (m *coreModel) resetOutput() {
 	m.stopPaint()
-	m.output = coreOutput{}
+	m.output = coreOutput{calls: coreToolCalls{after: m.root.HeadSeq}}
 	m.addReplyExcerpt()
 }
 
@@ -212,6 +241,17 @@ func (m *coreModel) projectRootOutput(seq int64, event driver.Event) bool {
 	b := o.tail()
 	history := m.supportsRootHistory()
 	switch event.Type {
+	case driver.EventMessagePreview:
+		if m.root.State != "running" || event.TaskID != "" || m.root.Selection.Driver != "codex" || m.tasks.cancelled[m.root.TreeID] {
+			return false
+		}
+		if event.Text == "" {
+			o.preview = ""
+		} else {
+			text := []rune(o.preview + event.Text)
+			o.preview = string(text[max(0, len(text)-256):])
+		}
+		return true
 	case "delta", "thinking":
 		if event.Text == "" {
 			return false
@@ -242,17 +282,14 @@ func (m *coreModel) projectRootOutput(seq int64, event driver.Event) bool {
 			m.addOutput(seq, event.Type, "", event.Text, true)
 		}
 	case "tool_start", "tool_progress", "tool_end":
-		if event.Tool == "ask_user" || m.turnsCapable && event.Type == "tool_start" {
+		if hideToolText(event.Type, event.Tool) {
 			event.Text = ""
 		}
-		if !history && event.Type == "tool_progress" && b != nil && !b.sealed && b.kind == event.Type && b.tool == event.Tool {
-			o.bytes += len(event.Text) - len(b.text)
-			b.text, b.width = event.Text, 0
-			b.layout(m.width, &m.paintStats)
-			o.indexFrom(len(o.blocks) - 1)
-		} else {
-			m.addOutput(seq, event.Type, event.Tool, event.Text, event.Type != "tool_progress" || history)
+		block := coreOutputBlock{kind: event.Type, tool: event.Tool, text: event.Text, toolCallSeq: event.ToolCallSeq, sealed: true}
+		if event.ToolCallSeq != 0 {
+			block.expanded = m.history.expanded[coreBlockID{m.turnView().RunParams, event.ToolCallSeq}].expanded
 		}
+		m.addBlock(seq, block)
 	}
 	return false
 }
@@ -283,7 +320,7 @@ func (m *coreModel) sealOutput() {
 }
 
 func (b *coreOutputBlock) foldable() bool {
-	return b.process != nil || b.kind == "thinking" || b.kind == "tool_start" || b.kind == "tool_end"
+	return b.process != nil || b.kind == "thinking" || b.toolCallSeq != 0 || b.kind == "tool_start" || b.kind == "tool_end"
 }
 
 func (b *coreOutputBlock) lineCount() int { return b.prefixLines + len(b.lines) }
@@ -299,7 +336,7 @@ func (b *coreOutputBlock) rows() int {
 	if b.process != nil {
 		rows := b.lineCount() + 1
 		if b.expanded {
-			rows += len(b.process.lines)
+			rows += len(b.process.lines) + b.process.details.rows()
 		}
 		return rows
 	}
@@ -339,7 +376,7 @@ func (b *coreOutputBlock) row(i, width int, focused bool) string {
 			if i < len(b.process.lines) {
 				return b.process.lines[i]
 			}
-			i -= len(b.process.lines)
+			i -= len(b.process.lines) + b.process.details.rows()
 		}
 	} else if b.kind == "thinking" {
 		i-- // The first row is the disclosure label.
@@ -354,16 +391,51 @@ func (b *coreOutputBlock) label() string {
 	switch b.kind {
 	case "thinking":
 		return "思考"
-	case "tool_start":
-		return appendOutputLabel("调用", outputToolName(b.tool))
-	case "tool_end":
-		return appendOutputLabel("结果", outputToolName(b.tool))
+	case "tool_start", "tool_progress", "tool_end":
+		label := toolEventLabel(b.kind, b.tool, b.toolCallSeq, b.id.seq)
+		if b.kind == "tool_end" && b.text == "" && (b.tool == "mcp__starscode__task" || b.tool == "mcp__starscode__task_batch" || b.tool == "task_batch") {
+			label += " · 未附分派明细"
+		}
+		return label + b.toolNote
 	default:
 		return ""
 	}
 }
 
+func recallTool(name string) bool {
+	return name == "recall_context" || name == "mcp__starscode__recall_context"
+}
+
+func hideToolText(kind, name string) bool {
+	return kind == "tool_start" || name == "ask_user" || recallTool(name)
+}
+
+func toolEventLabel(kind, name string, call, seq int64) string {
+	label := "工具调用 · 关联不确定"
+	if call > 0 {
+		label = fmt.Sprintf("工具调用 #%d", call)
+	}
+	switch kind {
+	case "tool_start":
+		label += " · 开始"
+	case "tool_progress":
+		label += " · 进度"
+	case "tool_end":
+		label += " · 结果"
+		if recallTool(name) {
+			label += " · 内容已隐藏"
+		}
+	}
+	return appendOutputLabel(label, outputToolName(name)) + fmt.Sprintf(" · 事件 #%d", seq)
+}
+
 func outputToolName(name string) string {
+	switch name {
+	case "task", "mcp__starscode__task":
+		return "分派子任务 (task)"
+	case "task_batch", "mcp__starscode__task_batch":
+		return "批量分派子任务 (task_batch)"
+	}
 	if strings.TrimSpace(cleanCoreText(name)) == "" {
 		return "工具（名称未记录）"
 	}
@@ -414,7 +486,7 @@ func (b *coreOutputBlock) layout(width int, stats *corePaintStats) {
 	}
 	body := cleanCoreText(b.text)
 	if b.process != nil {
-		b.process.layout(width)
+		b.process.layout(width, stats)
 	}
 	switch b.kind {
 	case driver.ModelFallback:
@@ -433,10 +505,12 @@ func (b *coreOutputBlock) layout(width int, stats *corePaintStats) {
 			body += "\n… 根回复节选已截断 …"
 		}
 	case "tool_progress":
-		label := appendOutputLabel("进度", outputToolName(b.tool))
-		body = strings.TrimSpace(body)
-		b.lines = []string{ansi.Truncate(appendOutputLabel(label, body[strings.LastIndexByte(body, '\n')+1:]), width, "…")}
-		return
+		if b.toolCallSeq == 0 {
+			body = strings.TrimSpace(body)
+			b.lines = []string{ansi.Truncate(appendOutputLabel(b.label(), body[strings.LastIndexByte(body, '\n')+1:]), width, "…")}
+			return
+		}
+		fallthrough
 	case "tool_start", "tool_end":
 		// The disclosure label is drawn independently of the cached body.
 		b.lines = []string{""}
@@ -448,7 +522,7 @@ func (b *coreOutputBlock) layout(width int, stats *corePaintStats) {
 		if body != "" {
 			body = "\n" + body
 		}
-		body = "轮次 " + b.id.RunID + body
+		body = "轮次 ID " + b.id.RunID + body
 	case "run.finished":
 		body = "轮次 · " + body
 	}
@@ -515,21 +589,28 @@ func (m *coreModel) outputSections() [2]*coreOutputSection {
 }
 
 func (m *coreModel) outputKey(pressed string) bool {
-	sections := m.outputSections()
-	var candidates []coreBlockID
-	for _, s := range sections {
+	type target struct {
+		section *coreOutputSection
+		block   *coreOutputBlock
+	}
+	focus := m.output.focus
+	if m.history.output.hiddenLast && focus == m.history.output.tail().id {
+		focus = m.output.blocks[m.output.firstLive()].id
+	}
+	var candidates []target
+	i := -1
+	for _, s := range m.outputSections() {
 		if s == nil {
 			continue
 		}
-		for i := range s.visibleBlocks() {
-			if b := &s.blocks[i]; b.foldable() && b.rows() != 0 {
-				candidates = append(candidates, b.id)
+		for _, b := range s.positionedBlocks {
+			if b.foldable() && b.rows() != 0 {
+				if b.id == focus {
+					i = len(candidates)
+				}
+				candidates = append(candidates, target{s, b})
 			}
 		}
-	}
-	i := slices.Index(candidates, m.output.focus)
-	if i < 0 && m.history.output.hiddenLast && m.output.focus == m.history.output.tail().id {
-		i = slices.Index(candidates, m.output.blocks[m.output.firstLive()].id)
 	}
 	if i < 0 {
 		if len(candidates) == 0 {
@@ -544,30 +625,46 @@ func (m *coreModel) outputKey(pressed string) bool {
 	case "down":
 		i = min(len(candidates)-1, i+1)
 	}
-	m.output.focus = candidates[i]
-	m.output.reveal = true
-	if pressed == "enter" {
-		for _, s := range sections {
-			if s == nil {
-				continue
-			}
-			for i := range s.visibleBlocks() {
-				b := &s.blocks[i]
-				if b.id == m.output.focus {
-					b.expanded = !b.expanded
-					if s == &m.history.output {
-						m.history.setExpanded(b)
-					} else if b.prefix != nil {
-						h := &m.history.output
-						b.prefix.expanded = b.expanded
-						m.history.setExpanded(b.prefix)
-						h.indexFrom(len(h.blocks) - 1)
-					}
-					s.indexFrom(i)
-					return true
-				}
+	s, b := candidates[i].section, candidates[i].block
+	m.output.focus, m.output.reveal = b.id, true
+	if pressed != "enter" {
+		return true
+	}
+	if b.toolCallSeq != 0 {
+		m.toggleToolCall(b)
+		return true
+	}
+	b.expanded = !b.expanded
+	if s == &m.history.output {
+		m.history.setExpanded(b)
+	} else if b.prefix != nil {
+		h := &m.history.output
+		b.prefix.expanded = b.expanded
+		m.history.setExpanded(b.prefix)
+		h.indexFrom(len(h.blocks) - 1)
+	}
+	s.indexFrom(0)
+	return true
+}
+
+// Keep each event at its own scroll anchor. A disclosure belongs to the
+// start sequence, including pieces on other pages or across the live seam.
+func (m *coreModel) toggleToolCall(focus *coreOutputBlock) {
+	expanded := !focus.expanded
+	toggle := func(section *coreOutputSection) {
+		for i := range section.blocks {
+			b := &section.blocks[i]
+			if b.id.RunParams == focus.id.RunParams && b.toolCallSeq == focus.toolCallSeq {
+				b.expanded = expanded
 			}
 		}
+		section.indexFrom(0)
 	}
-	return true
+	// A live event can be toggled while the loaded prefix is folded.
+	if p := m.history.processes[focus.id.RunID]; p != nil {
+		toggle(&p.details)
+	}
+	toggle(&m.history.output)
+	toggle(&m.output.coreOutputSection)
+	m.history.setExpanded(focus)
 }

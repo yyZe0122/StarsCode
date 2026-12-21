@@ -312,7 +312,7 @@ func decodeRequest(o object, mode requestParamsMode, frameBytes int) (Frame, err
 	if req.Method == PrepareHandoff && payloadBytes-encodedTextBytes(params["body"]) > MaxPayloadBytes {
 		return nil, ErrFrameSize
 	}
-	if mode == deferGatedParams && (interactionMethod(req.Method) || handoffQuery(req.Method)) {
+	if mode == deferGatedParams && (interactionMethod(req.Method) || handoffQuery(req.Method) || req.Method == ToolCallCapabilities) {
 		req.Params = params
 		return req, nil
 	}
@@ -334,6 +334,18 @@ func decodeParams(method string, o object, raw json.RawMessage) (any, error) {
 		return Empty{}, o.decode(nil, nil)
 	case GetCommandReceipt:
 		return decodeReceiptParams(o)
+	case HandoffCapabilities:
+		var p HandoffCapabilitiesParams
+		if err := o.decode(map[string]any{"version": &p.Version}, nil); err != nil {
+			return nil, err
+		}
+		return p, checkContinuityVersion(p.Version)
+	case ToolCallCapabilities:
+		var p ToolCallCapabilitiesParams
+		if err := o.decode(map[string]any{"version": &p.Version}, nil); err != nil {
+			return nil, err
+		}
+		return p, checkToolCallVersion(p.Version)
 	case LatestRoot:
 		return decodeLatestRootParams(o)
 	case RootView:
@@ -552,6 +564,14 @@ func decodeResult(o object, frameBytes int) (Frame, error) {
 	}
 
 	switch {
+	case value["version"] != nil:
+		// Both v1 probes have the same result shape. Client.Read resolves
+		// the result type using the outstanding request on this connection.
+		var v HandoffCapabilitiesResult
+		if err := value.decode(map[string]any{"version": &v.Version}, nil); err != nil {
+			return nil, err
+		}
+		result.Value, err = v, checkContinuityVersion(v.Version)
 	case value["shared_context"] != nil:
 		var v ReadSharedContextResult
 		err = value.decode(map[string]any{"shared_context": &v.SharedContext}, nil)
@@ -863,7 +883,7 @@ func (s *Server) WaitWrites(ctx context.Context) error {
 
 func (s *Server) registerWrite(req Request) (*receipt, string) {
 	var handoffError string
-	var videoInput, mediaOutput, allowRecall, antigravity, profileCandidates bool
+	var videoInput, mediaOutput, allowRecall, antigravity, profileCandidates, continuity bool
 	var config configGrants
 	switch p := req.Params.(type) {
 	case ConfigInitParams:
@@ -878,6 +898,7 @@ func (s *Server) registerWrite(req Request) (*receipt, string) {
 		videoInput, mediaOutput, antigravity, profileCandidates = p.Grants.VideoInput, p.Grants.MediaOutput, !p.Grants.NoAntigravity, !p.Grants.NoProfileCandidates
 	case StartTurnParams:
 		allowRecall = p.AllowRecall
+		continuity = p.Continuity && p.SessionID != nil
 		if p.Handoff != nil {
 			handoffError = p.handoffError()
 		}
@@ -892,7 +913,7 @@ func (s *Server) registerWrite(req Request) (*receipt, string) {
 	case WorkflowDecideParams:
 		profileCandidates = p.Action != "terminate" && !p.NoProfileCandidates
 	}
-	grants := commandGrants(videoInput, mediaOutput, allowRecall, antigravity, profileCandidates, config)
+	grants := commandGrants(videoInput, mediaOutput, allowRecall, antigravity, profileCandidates, config, continuity)
 	return s.admitWrite(req, grants, handoffError)
 }
 
@@ -943,6 +964,13 @@ func executeWrite(ctx context.Context, host Host, req Request) (any, error) {
 		return Empty{}, workflowControlError(host.(workflowsControlHost).WorkflowResolveRun(p))
 	case StartTurnParams:
 		result, err := host.StartTurn(p)
+		if errors.Is(err, CommandError(CodeResumeUnavailable)) {
+			if !p.Continuity || p.SessionID == nil || p.Handoff != nil || p.HasAttachments() || p.ProfileRef != nil ||
+				err != CommandError(CodeResumeUnavailable) || result != (StartTurnResult{}) {
+				return nil, CommandError(CodeRunUnresolved)
+			}
+			return nil, err
+		}
 		if p.Handoff != nil && p.Handoff.Context != nil {
 			return result, startReceiptError(methodStartTurn, sharedContextError(err))
 		}
@@ -997,6 +1025,10 @@ func encodeReply(id string, value any, err error, maxFrameBytes int) (legacy, de
 	var commandErr CommandError
 	issue, workflowInvalid := err.(*workflow.ValidationError)
 	switch {
+	case err == CommandError(CodeResumeUnavailable):
+		// Only the exact pre-prompt rejection can authorize a fresh preview.
+		// Its live reply and retained receipt must be the same bare error.
+		return errorReply(id, CodeResumeUnavailable), nil
 	case workflowInvalid:
 		// A validated graph diagnostic is part of the base workflow reply.
 		frame = Error{RequestID: id, Code: "workflow_invalid", Diagnostic: issue}

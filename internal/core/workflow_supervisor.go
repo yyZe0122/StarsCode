@@ -177,7 +177,7 @@ func (c *Core) applyWorkflowAction(ctx context.Context, root *scheduledCall, wor
 		if err != nil {
 			return err
 		}
-		_, err = c.requestInteraction(ctx, root, row, detail)
+		_, err = c.requestInteraction(ctx, root, row, detail, time.Time{})
 		return err
 	default:
 		return driver.InvalidSelection

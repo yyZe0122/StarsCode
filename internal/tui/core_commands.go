@@ -25,6 +25,7 @@ const (
 	coreAnswer
 	coreUpdateShared
 	coreRewind
+	coreCheckHandoff
 )
 
 // There is one command that can replace the connection at a time. The stream
@@ -39,6 +40,8 @@ type coreWork struct {
 	draftKey    string
 	selection   coreTurnSelection
 	prevRun     string
+	head        int64
+	source      localipc.HandoffSelection
 	handoffBase int64 // confirmed tree head, zero for an ordinary start
 	attempt     *coreSharedAttempt
 	target      CoreTarget
@@ -56,6 +59,7 @@ type coreWorkResult struct {
 	client          *coreclient.Client
 	rewind          localipc.CheckpointReply
 	started         localipc.StartTurnResult
+	check           *coreclient.HandoffCheck
 	root            localipc.RootViewSnapshot
 	binding         coreRootBinding
 	list            localipc.ListRootsResult
@@ -100,6 +104,8 @@ func (m *coreModel) finishWork(w *coreWork) tea.Cmd {
 	reconnected := r.client != nil && r.client != m.client
 	if reconnected {
 		m.detach()
+		m.continuity = nil
+		m.stopCatalog()
 		m.recheckQuestionGroups(r.instanceChanged)
 		if r.instanceChanged {
 			m.attempt = nil
@@ -125,8 +131,9 @@ func (m *coreModel) finishWork(w *coreWork) tea.Cmd {
 		lostCandidates := oldCaps.Supports(localipc.GroupProfiles) && !newCaps.Supports(localipc.GroupProfiles)
 		// Display grants change encoded page sizes and therefore the cursors
 		// needed to reconstruct an evicted page at the same head.
-		turnsChanged := m.turnsCapable && (turnInputAllowed(oldCaps) != turnInputAllowed(newCaps) ||
-			oldCaps.Supports(localipc.GroupProfiles) != newCaps.Supports(localipc.GroupProfiles))
+		turnsChanged := m.client.ToolCallsNegotiated() != r.client.ToolCallsNegotiated() ||
+			m.turnsCapable && (turnInputAllowed(oldCaps) != turnInputAllowed(newCaps) ||
+				oldCaps.Supports(localipc.GroupProfiles) != newCaps.Supports(localipc.GroupProfiles))
 		_ = m.client.Close()
 		m.client = r.client
 		if lostCandidates {
@@ -203,6 +210,8 @@ func (m *coreModel) finishWork(w *coreWork) tea.Cmd {
 				m.acceptStart(r.started, w.prevRun, replayAfter)
 			}
 			infoCmd = m.finishSharedStart(w)
+		case coreCheckHandoff:
+			infoCmd = m.finishHandoffCheck(w)
 		case coreRewind:
 			m.closePanel()
 			m.notice = rewindOutcome(r)
@@ -216,7 +225,7 @@ func (m *coreModel) finishWork(w *coreWork) tea.Cmd {
 				if r.err == nil {
 					m.notice = "共享资料已更新，按 F8 重新读取"
 				} else {
-					m.writeError(r.err)
+					m.writeError(r.err, false)
 					if coreErrorCode(r.err) == "run_unresolved" {
 						m.notice = "共享资料更改结果未知，请重新打开会话核实，勿重复提交"
 					}
@@ -229,7 +238,7 @@ func (m *coreModel) finishWork(w *coreWork) tea.Cmd {
 				} else {
 					// coreclient reports a lost write receipt as run_unresolved.
 					m.cancelSent = coreErrorCode(r.err) == "run_unresolved"
-					m.writeError(r.err)
+					m.writeError(r.err, false)
 				}
 			}
 		}
@@ -248,25 +257,26 @@ func (m *coreModel) restoreRejectedDraft(w *coreWork) {
 		draft = m.input.Value()
 	}
 	// A late reply with an uncertain outcome leaves newer edits intact.
+	var restored string
 	if !late || rejected || draft == "" {
-		input := w.input
+		restored = w.input
 		if draft != "" {
-			input += "\n" + draft
+			restored += "\n" + draft
 		}
 		if current {
-			m.input.SetValue(input)
+			m.input.SetValue(restored)
 			m.input.CursorEnd()
 		} else {
-			m.drafts[w.draftKey] = input
+			m.drafts[w.draftKey] = restored
 		}
 	}
 	switch {
 	case !current || late && code == "run_unresolved":
-		m.unresolved[w.draftKey] = coreTurnError(err)
+		m.unresolved[w.draftKey] = coreTurnError(err, w.handoffBase != 0)
 	case !late || code == string(driver.BindingMismatch) && w.draftKey != "" && w.draftKey == m.root.TreeID:
-		m.writeError(err)
+		m.writeError(err, w.handoffBase != 0)
 	case rejected:
-		m.notice = coreTurnError(err)
+		m.notice = coreTurnError(err, w.handoffBase != 0)
 	}
 	if w.handoffBase == 0 {
 		return
@@ -274,13 +284,18 @@ func (m *coreModel) restoreRejectedDraft(w *coreWork) {
 	switch code {
 	case "handoff_delivery_unconfirmed":
 		if current && !late {
-			m.notice = "交接投递未知，请重新打开会话后按 F7 核实，勿重复发送或改投"
+			m.notice = "交接投递未确认，请重新打开会话后按 F7 核实，勿重复发送或改投"
 			m.phase = coreBlocked
 			m.detach()
 		}
 	case "run_unresolved":
+		if a := w.attempt; a != nil {
+			a.check, a.prevRun = w.result.check, w.prevRun
+			a.restored = restored
+			m.pendingHandoffs[w.draftKey] = a
+		}
 		if late || !current {
-			m.notice = fmt.Sprintf("run_unresolved · 会话 %.8s 的交接结果未知", w.draftKey)
+			m.notice = fmt.Sprintf("run_unresolved · 会话 %.8s… 的交接投递未确认", w.draftKey)
 			m.refresh(false)
 		}
 	case "run_busy", string(driver.InvalidHandoff):
@@ -297,14 +312,19 @@ func (m *coreModel) restoreRejectedDraft(w *coreWork) {
 	}
 }
 
-func coreTurnError(err error) string {
+func coreTurnError(err error, handoff bool) string {
 	switch code := coreErrorCode(err); code {
+	case "run_unresolved":
+		if handoff {
+			return handoffCheckNotice
+		}
+		return err.Error()
 	case "head_conflict", "invalid_cursor":
 		return "共享资料已更新，请按 F8 重新读取 · " + code
 	case "invalid_shared_context":
 		return "共享资料或选排不可用，请核对权限、排除项和当前版本 · " + code
 	case "handoff_delivery_unconfirmed":
-		return "交接投递未知，按 F7 核实，勿重复发送 · " + code
+		return "交接投递未确认，按 F7 核实原回执，勿重复发送或改投 · " + code
 	case "handoff_context_overflow":
 		return "交接超出上下文窗口，请减少资料或缩短问题 · " + code
 	case "handoff_resume_unverified":
@@ -314,14 +334,19 @@ func coreTurnError(err error) string {
 	case "context_withdrawn":
 		return "原线程含撤回资料，不能继续使用，外部已收到的副本无法抹去 · " + code
 	case "profile_candidates_exhausted":
-		return "角色候选模型已用尽，请检查角色配置和可用额度 · " + code
+		return "角色候选已耗尽，请检查角色配置和可用额度 · " + code
 	case "session_archived":
 		return "会话已归档，只能查看。请先恢复会话，或用 /new 新建会话 · " + code
 	case "session_binding_missing":
 		return "缺少连接身份摘要，历史只读。请用 /new 新建会话 · " + code
 	case "session_connection_changed":
 		return "原连接已删除或变更，续聊暂停。可选择其他连接并确认文字交接，或恢复原连接。不会自动重发 · " + code
+	case localipc.CodeResumeUnavailable:
+		return "无法恢复原会话，问题未发送。请核对交接预览，确认后才会新开后端线程 · " + code
 	case string(driver.ResumeUnsupported):
+		if handoff {
+			return sharedReason(code) + " · " + code
+		}
 		return "程序不支持恢复会话，已有历史会保留。可换模型交接或用 /new 新建，不会自动重发 · " + code
 	case "runtime_directory_error":
 		return "无法使用本机 Codex 运行目录，请检查目录和访问权限 · " + code
@@ -332,8 +357,8 @@ func coreTurnError(err error) string {
 	}
 }
 
-func (m *coreModel) writeError(err error) {
-	m.notice = coreTurnError(err)
+func (m *coreModel) writeError(err error, handoff bool) {
+	m.notice = coreTurnError(err, handoff)
 	switch coreErrorCode(err) {
 	case "run_unresolved":
 		m.detach()
@@ -374,6 +399,7 @@ func (m *coreModel) loadView() tea.Cmd {
 			return r
 		}
 		if phase == coreReconnecting && !changed &&
+			c.ToolCallsNegotiated() == next.ToolCallsNegotiated() &&
 			c.Negotiated().Supports(localipc.GroupProfiles) == next.Negotiated().Supports(localipc.GroupProfiles) {
 			return coreWorkResult{client: next, replay: true}
 		}

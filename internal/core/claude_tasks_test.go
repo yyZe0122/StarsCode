@@ -125,7 +125,8 @@ func TestClaudeRootTaskRegistrationFrozen(t *testing.T) {
 			run := handoffStart(t, peer, "open", f.params("first root", nil))
 			requireClaudeReclaimed(t, finishClaudeCase(t, hot, peer, run, completed))
 			start := claudeRecord[startRecord](t, readTree(t, f.log, run.TreeID)[0])
-			if !start.Binding.HostTools.RecallRegistered || start.Binding.HostTools.TaskRegistered != tc.registered {
+			if !start.Binding.HostTools.RecallRegistered || start.Binding.HostTools.TaskRegistered != tc.registered ||
+				start.Binding.HostTools.TaskBatchRegistered != tc.registered {
 				t.Fatalf("wrong independent recall and task grants: %+v", start.Binding.HostTools)
 			}
 			claudeLaunchProfile(t, f, 0, "startup", start.Selection.BackendRef, true)

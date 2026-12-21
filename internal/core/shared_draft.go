@@ -107,6 +107,8 @@ func (s *treeState) applySharedDelivery(target driver.Selection, d *sharedDelive
 
 type sharedBlock struct {
 	ref, text string
+	seq, part int64
+	rank      int
 }
 
 func (src sharedSource) block(lang promptlang.Language, part int64, text string) sharedBlock {
@@ -134,7 +136,8 @@ func (src sharedSource) block(lang promptlang.Language, part int64, text string)
 		text += replyCutFor(lang)
 	}
 	ref := src.reference(part)
-	return sharedBlock{ref, "[" + ref + "] " + label + "\n" + handoffQuote(text) + "\n[/" + ref + "]\n"}
+	return sharedBlock{ref: ref, seq: src.seq, part: part,
+		text: "[" + ref + "] " + label + "\n" + handoffQuote(text) + "\n[/" + ref + "]\n"}
 }
 
 type sharedCandidate struct {
@@ -254,6 +257,7 @@ func (c *Core) selectSharedDraft(s *treeState, lang promptlang.Language, target 
 	slots := localipc.MaxSharedContextRefs - len(request.Exclude)
 	selected := 0
 	var blocks []sharedBlock
+	replies := make(map[string]string)
 	// A selected fragment must not pull the rest of an old exchange into
 	// scope, or allow an unselected part to consume its reserved space.
 	for _, candidate := range s.sharedCandidates(explicit) {
@@ -301,9 +305,27 @@ func (c *Core) selectSharedDraft(s *treeState, lang promptlang.Language, target 
 				plan.OmittedCount++
 				continue
 			}
+			// Ordinary replies rank ahead of ordinary children. Compare only
+			// complete, admitted text, before quoting normalizes line endings.
+			if !chosen && !src.pinned && !src.confirmed && !src.corrected && !src.isolated && !src.prefix {
+				switch src.kind {
+				case "reply":
+					if !src.reply.Truncated && src.partCount() == 1 {
+						replies[src.run] = text
+					}
+				case "child":
+					// The status line can itself force a second excerpt cut.
+					_, result, ok := strings.Cut(text, "\n")
+					if src.status == completed && ok && len(result) == src.ref.Bytes && result == replies[src.run] {
+						plan.OmittedCount++
+						continue
+					}
+				}
+			}
 			if !chosen {
 				refBudget -= len(ref) + 3
 			}
+			block.rank = len(blocks)
 			blocks = append(blocks, block)
 			remaining -= len(block.text)
 			slots--
@@ -312,6 +334,11 @@ func (c *Core) selectSharedDraft(s *treeState, lang promptlang.Language, target 
 	if selected+len(plan.Skipped) != len(choices) {
 		return "", empty, nil, errInvalidShared
 	}
+	// Selection consumes the budgets in priority order. From here on the
+	// draft, receipts and restore indices use the original source positions.
+	slices.SortFunc(blocks, func(a, b sharedBlock) int {
+		return cmp.Or(cmp.Compare(a.seq, b.seq), cmp.Compare(a.part, b.part))
+	})
 	var draft strings.Builder
 	draft.WriteString(notice)
 	if len(blocks) == 0 {
@@ -355,6 +382,9 @@ func (c *Core) selectSharedDraft(s *treeState, lang promptlang.Language, target 
 		retained.WriteString(header)
 	}
 	var restored []int
+	if material != nil {
+		material.priority = make([]int, len(blocks))
+	}
 	for _, block := range blocks {
 		if !changed || intact[block.ref] {
 			if choices[block.ref] {
@@ -364,6 +394,7 @@ func (c *Core) selectSharedDraft(s *treeState, lang promptlang.Language, target 
 				}
 			}
 			if material != nil {
+				material.priority[block.rank] = len(material.blocks)
 				material.blocks = append(material.blocks, block.text)
 			}
 			plan.Sent = append(plan.Sent, block.ref)
@@ -372,6 +403,9 @@ func (c *Core) selectSharedDraft(s *treeState, lang promptlang.Language, target 
 			}
 		} else {
 			plan.Skipped = append(plan.Skipped, block.ref)
+			if material != nil {
+				material.priority[block.rank] = -1
+			}
 		}
 	}
 	// Deleting complete blocks alone leaves no unattributed material.

@@ -33,6 +33,9 @@ func (c *Core) packRootTurnItems(ctx context.Context, p localipc.RootTurnItemsPa
 		if err != nil {
 			return zero, err
 		}
+		if !p.ToolCalls {
+			item.ToolCallSeq = 0
+		}
 		offset = 0
 		next := item.NextCursor()
 		raw, err := json.Marshal(item)
@@ -112,10 +115,11 @@ func indexedTurnItems(ctx context.Context, db *session.SQLiteStore, tree, run, s
 		for _, r := range rows {
 			text := cache[len(items)]
 			var meta itemSummary
-			if r.ItemIndex != int64(len(items)) || r.FirstSeq != text.FirstSeq || r.LastSeq != text.LastSeq || r.Kind != text.Type || r.TextBytes != text.TextBytes || json.Unmarshal(r.Meta, &meta) != nil {
+			if r.ItemIndex != int64(len(items)) || r.FirstSeq != text.FirstSeq || r.LastSeq != text.LastSeq || r.Kind != text.Type || r.TextBytes != text.TextBytes ||
+				json.Unmarshal(r.Meta, &meta) != nil || meta.ToolCallSeq != text.ToolCallSeq || meta.Tool != text.Tool {
 				return nil, errStorage
 			}
-			item := localipc.TurnItem{Type: r.Kind, At: meta.At, FirstSeq: r.FirstSeq, LastSeq: r.LastSeq, TextBytes: r.TextBytes, Text: text.Text, Tool: meta.Tool, SteerID: meta.SteerID, Issues: meta.Issues, Candidate: meta.Candidate}
+			item := localipc.TurnItem{Type: r.Kind, At: meta.At, FirstSeq: r.FirstSeq, LastSeq: r.LastSeq, TextBytes: r.TextBytes, Text: text.Text, Tool: meta.Tool, ToolCallSeq: meta.ToolCallSeq, SteerID: meta.SteerID, Issues: meta.Issues, Candidate: meta.Candidate}
 			items = append(items, projectedTurnItem{TurnItem: item, input: meta.Input, chunks: slices.Clip(text.chunks), ends: slices.Clip(text.ends)})
 		}
 	}

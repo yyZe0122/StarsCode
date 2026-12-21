@@ -44,6 +44,7 @@ func (c *Client) RootHistory(ctx context.Context, params localipc.RootHistoryPar
 	params.Steering = c.Negotiated().Supports(localipc.GroupCore)
 	params.ModelFallbackNotice = c.Negotiated().Supports(localipc.GroupCore)
 	params.ProfileModelCandidates = c.Negotiated().Supports(localipc.GroupProfiles)
+	params.ToolCalls = c.ToolCallsNegotiated()
 	value, _, err := query[localipc.RootHistoryResult](ctx, c, localipc.RootHistory, params)
 	if err == nil && !value.Matches(params) {
 		return localipc.RootHistoryResult{}, localipc.Error{Code: "protocol_error"}
@@ -132,6 +133,13 @@ func commandResult[T any](method string, reply commandReply) (T, error) {
 // StartTurn returns the client carrying the receipt. After recovery the
 // returned client owns the new connection and can follow the run immediately.
 func (c *Client) StartTurn(ctx context.Context, params localipc.StartTurnParams) (localipc.StartTurnResult, *Client, error) {
+	started, next, _, err := c.StartTurnChecked(ctx, params, nil)
+	return started, next, err
+}
+
+// StartTurnChecked also compares a recovered handoff with the caller's preview.
+// Keep the returned check for every subsequent lookup of an unresolved start.
+func (c *Client) StartTurnChecked(ctx context.Context, params localipc.StartTurnParams, matches func(*localipc.TurnHandoffRecord) bool) (localipc.StartTurnResult, *Client, *HandoffCheck, error) {
 	params.SessionID = copyOptional(params.SessionID)
 	params.Driver = copyOptional(params.Driver)
 	params.Provider = copyOptional(params.Provider)
@@ -148,14 +156,19 @@ func (c *Client) StartTurn(ctx context.Context, params localipc.StartTurnParams)
 	}
 	params.ProfileRef = copyOptional(params.ProfileRef)
 	params.Attachments = copyOptional(params.Attachments)
-	v, next, err := write[localipc.StartTurnResult](ctx, c, "start_turn", params)
+	check := c.handoffCheck(params)
+	v, next, err := writeChecked[localipc.StartTurnResult](ctx, c, "start_turn", params, check, matches)
 	ack := c.Negotiated()
+	if e, ok := err.(localipc.Error); ok && e.Code == localipc.CodeResumeUnavailable &&
+		(!c.handoff || params.SessionID == nil || params.Handoff != nil || params.ProfileRef != nil || params.HasAttachments()) {
+		return v, nil, check, localipc.Error{RequestID: e.RequestID, Code: localipc.CodeRunUnresolved}
+	}
 	if params.Handoff != nil && params.Handoff.Context != nil {
 		err = sharedContextError(err)
 	} else if params.ProfileRef != nil || params.NeedsMediaPrivacy(ack.Supports(localipc.GroupMedia), ack.Supports(localipc.GroupMedia)) {
 		err = profileUseError(err)
 	}
-	return v, next, err
+	return v, next, check, err
 }
 
 func (c *Client) SteerTurn(ctx context.Context, p localipc.SteerTurnParams) (localipc.SteerTurnResult, *Client, error) {
@@ -231,11 +244,27 @@ func copyOptional[T any](p *T) *T {
 }
 
 func write[T any](ctx context.Context, c *Client, method string, params any) (T, *Client, error) {
+	return writeChecked[T](ctx, c, method, params, nil, nil)
+}
+
+func writeChecked[T any](ctx context.Context, c *Client, method string, params any, check *HandoffCheck, matches func(*localipc.TurnHandoffRecord) bool) (T, *Client, error) {
 	var zero T
 	id := newID()
+	if check != nil {
+		check.requestID = id
+	}
 	reply := c.exchange(ctx, id, method, params)
+	turn, starting := params.(localipc.StartTurnParams)
 	if !reply.unknown {
 		value, err := commandResult[T](method, reply)
+		if turn.Handoff != nil {
+			started, _ := any(value).(localipc.StartTurnResult)
+			e, _ := err.(localipc.Error)
+			if err == nil && (turn.SessionID == nil || started.TreeID != *turn.SessionID || !handoffRunID.MatchString(started.RunID)) ||
+				uncertainHandoff(e.Code) {
+				return zero, nil, localipc.Error{RequestID: id, Code: localipc.CodeRunUnresolved}
+			}
+		}
 		if err != nil {
 			return zero, nil, err
 		}
@@ -246,10 +275,9 @@ func write[T any](ctx context.Context, c *Client, method string, params any) (T,
 		// without disclosing the answers to a second connection.
 		return zero, nil, localipc.Error{RequestID: id, Code: "run_unresolved"}
 	}
-	turn, starting := params.(localipc.StartTurnParams)
 	before := c.Negotiated()
 	videoUpload := method == localipc.MediaUploadBegin || method == localipc.MediaUploadChunk || method == localipc.MediaUploadCommit
-	shared := method == localipc.UpdateSharedContext || turn.Handoff != nil && turn.Handoff.Context != nil
+	shared := method == localipc.UpdateSharedContext || turn.Handoff != nil
 	privateWrite := method == localipc.RewindApply || method == localipc.WorkflowGateAnswer || shared || videoUpload || method == localipc.MediaUpload || method == localipc.MediaExport ||
 		starting && (turn.ProfileRef != nil || turn.NeedsMediaPrivacy(before.Supports(localipc.GroupMedia), before.Supports(localipc.GroupMedia))) ||
 		method == localipc.SteerTurn || method == localipc.WithdrawSteer || method == localipc.CancelTask || method == localipc.RenameRoot || method == localipc.DeleteRoot ||
@@ -296,6 +324,10 @@ func write[T any](ctx context.Context, c *Client, method string, params any) (T,
 		_ = next.Close()
 		return unresolved("shared context capability changed")
 	}
+	if starting && turn.SessionID != nil && c.handoff != next.handoff {
+		_ = next.Close()
+		return unresolved("continuation capabilities changed")
+	}
 	if method == localipc.SteerTurn && (before.Supports(localipc.GroupMedia) != after.Supports(localipc.GroupMedia) ||
 		before.Supports(localipc.GroupProfiles) != after.Supports(localipc.GroupProfiles) || before.SupportsAntigravity() != after.SupportsAntigravity()) {
 		_ = next.Close()
@@ -322,7 +354,20 @@ func write[T any](ctx context.Context, c *Client, method string, params any) (T,
 	if c.discarded.Err() != nil {
 		cancel()
 	}
-	reply = next.exchange(dialCtx, id, method, params)
+	if turn.Handoff != nil {
+		started, record, err := next.CheckHandoffStart(dialCtx, check)
+		if err != nil {
+			_ = next.Close()
+			return zero, nil, err
+		}
+		if matches != nil && !matches(record) {
+			_ = next.Close()
+			return unresolved("handoff receipt conflicts with the preview")
+		}
+		reply = commandReply{frame: localipc.Result{RequestID: id, Value: started}}
+	} else {
+		reply = next.exchange(dialCtx, id, method, params)
+	}
 	value, err := commandResult[T](method, reply)
 	if err == nil {
 		return value, next, nil

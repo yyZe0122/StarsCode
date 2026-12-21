@@ -20,7 +20,6 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
-	"github.com/yyZe0122/starscode/v2/internal/session"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
@@ -188,8 +187,8 @@ func TestCodexCancelDeadlineAndClose(t *testing.T) {
 			switch test.behavior {
 			case "hold":
 				waitCodexFixture(t, func() bool {
-					return slices.ContainsFunc(readCodexTree(t, f.log, run.TreeID), func(row session.TreeEvent) bool {
-						return row.Type == driverOutput && strings.Contains(string(row.Payload), `"text":"ready"`)
+					return slices.ContainsFunc(codexOutputs(t, readCodexTree(t, f.log, run.TreeID))[run.RunID], func(row outputRecord) bool {
+						return row.Event == (driver.Event{Type: driver.EventMessagePreview, Text: "ready"})
 					})
 				})
 			case "no-turn-id":
@@ -217,6 +216,13 @@ func TestCodexCancelDeadlineAndClose(t *testing.T) {
 				}
 			}
 			finish := f.finish(t, run, test.state)
+			if test.behavior == "hold" {
+				for _, row := range codexOutputs(t, readCodexTree(t, f.log, run.TreeID))[run.RunID] {
+					if row.Event.Type == "delta" {
+						t.Fatalf("cancelled preview became a reply: %+v", row.Event)
+					}
+				}
+			}
 			wantCause := context.Canceled
 			switch test.trigger {
 			case "deadline":

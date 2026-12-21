@@ -27,13 +27,20 @@ pub(crate) struct Client {
 
 impl Client {
     pub(crate) async fn open(io: Pipe) -> BridgeResult<Arc<Self>> {
-        Self::open_with_router(io, Arc::default()).await
+        Self::open_with_router(io, Arc::default(), true).await
     }
 
-    async fn open_with_router(pipe: Pipe, router: Arc<Router>) -> BridgeResult<Arc<Self>> {
+    async fn open_with_router(
+        pipe: Pipe,
+        router: Arc<Router>,
+        main: bool,
+    ) -> BridgeResult<Arc<Self>> {
         let server = pipe.server.clone();
         let mut io: Stream = Box::new(pipe);
-        let negotiated = wire::negotiate(&mut io).await?;
+        let mut negotiated = wire::negotiate(&mut io).await?;
+        if main {
+            wire::negotiate_extensions(&mut io, &mut negotiated).await?;
+        }
         let (writes, input) = mpsc::channel(1);
         tokio::spawn(pump(io, router.clone(), input, negotiated.clone()));
         Ok(Arc::new(Self {
@@ -439,7 +446,7 @@ impl Inspection<'_> {
     }
 
     pub(crate) async fn open(&self, io: Pipe) -> BridgeResult<Arc<Client>> {
-        Client::open_with_router(io, self.router.clone()).await
+        Client::open_with_router(io, self.router.clone(), false).await
     }
 }
 
@@ -504,12 +511,16 @@ pub(crate) enum ExchangeError {
     Unsent(BridgeError),
     Received(BridgeError),
     Lost(BridgeError),
+    UnverifiedHandoff(BridgeError, CoreId),
 }
 
 impl ExchangeError {
     pub(crate) fn into_error(self) -> BridgeError {
         match self {
-            Self::Unsent(err) | Self::Received(err) | Self::Lost(err) => err,
+            Self::Unsent(err)
+            | Self::Received(err)
+            | Self::Lost(err)
+            | Self::UnverifiedHandoff(err, _) => err,
         }
     }
 }
@@ -1213,6 +1224,7 @@ async fn pump(io: Stream, router: Arc<Router>, mut input: mpsc::Receiver<Packet>
                 if let Err(err) = frame.and_then(|(frame, size)| {
                     frame.check_candidates(&ack)?;
                     frame.check_steering(&ack)?;
+                    frame.check_tool_calls(&ack)?;
                     frame.check_shared_context(&ack)?;
                     frame.check_session_status(&ack)?;
                     router.route(frame, size)

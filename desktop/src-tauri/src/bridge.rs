@@ -83,6 +83,31 @@ pub struct Bridge {
     inner: Arc<Inner>,
 }
 
+// Window-local evidence from the read-only recovery of one reserved write.
+// The Core error frame stays closed and cannot supply this field.
+#[derive(Debug, Serialize)]
+pub struct WriteFailure {
+    #[serde(flatten)]
+    pub error: BridgeError,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accepted_run_id: Option<CoreId>,
+}
+
+impl From<BridgeError> for WriteFailure {
+    fn from(error: BridgeError) -> Self {
+        Self {
+            error,
+            accepted_run_id: None,
+        }
+    }
+}
+
+impl From<WriteFailure> for BridgeError {
+    fn from(failure: WriteFailure) -> Self {
+        failure.error
+    }
+}
+
 impl Bridge {
     /// The native host supplies the trusted absolute executable path.
     pub fn new(executable: PathBuf) -> BridgeResult<Self> {
@@ -231,9 +256,22 @@ impl Bridge {
         &self,
         params: GetCommandReceiptParams,
     ) -> BridgeResult<GetCommandReceiptResult> {
-        let Reply::GetCommandReceipt(result) = self.query(Command::GetCommandReceipt(params)).await? else {
+        let client = self.inner.current()?;
+        let start = params.method == "start_turn";
+        if start && client.negotiated.instance_id != params.origin_instance {
+            return Err(BridgeError::local(
+                "instance_changed",
+                "original instance required",
+            ));
+        }
+        let Reply::GetCommandReceipt(result) =
+            client.query(Command::GetCommandReceipt(params)).await?
+        else {
             unreachable!()
         };
+        if start && !Arc::ptr_eq(&client, &self.inner.current()?) {
+            return Err(BridgeError::local("instance_changed", "connection changed"));
+        }
         Ok(result)
     }
 
@@ -1515,8 +1553,16 @@ impl Bridge {
     pub async fn start_reserved_turn(
         &self,
         ticket: RequestId,
-        mut params: StartTurnParams,
+        params: StartTurnParams,
     ) -> BridgeResult<StartTurnResult> {
+        Ok(self.submit_turn(ticket, params).await?)
+    }
+
+    pub async fn submit_turn(
+        &self,
+        ticket: RequestId,
+        mut params: StartTurnParams,
+    ) -> Result<StartTurnResult, WriteFailure> {
         if params.attachments.is_some() && params.input.trim().is_empty() {
             params.input.clear();
         }
@@ -1679,11 +1725,12 @@ impl Bridge {
         ticket: RequestId,
         command: Command,
         sanitize: fn(BridgeError) -> BridgeError,
-    ) -> BridgeResult<Reply> {
+    ) -> Result<Reply, WriteFailure> {
         // Only the first attempt can establish that no frame was sent.
         let unsent = |_| BridgeError {
             code: "write_not_submitted".into(),
             request_id: None,
+            correlation_id: None,
             detail: None,
             supported_major: None,
             diagnostic: None,
@@ -1694,8 +1741,12 @@ impl Bridge {
         self.send_write(client, request)
             .await
             .map_err(|error| match error {
-                ExchangeError::Unsent(err) => unsent(err),
-                other => sanitize(other.into_error()),
+                ExchangeError::Unsent(err) => unsent(err).into(),
+                ExchangeError::UnverifiedHandoff(err, run) => WriteFailure {
+                    error: sanitize(err),
+                    accepted_run_id: Some(run),
+                },
+                other => sanitize(other.into_error()).into(),
             })
     }
 
@@ -1744,6 +1795,75 @@ impl Bridge {
             .connect(Some(&client))
             .await
             .map_err(|err| unresolved(&err))?;
+        if let Command::StartTurn(params) = request.command.as_ref()
+            && let Some(handoff) = &params.handoff
+        {
+            // A repeated body, even with the same ID, could start a second
+            // handoff. Resolve this attempt only by reading its two receipts.
+            if next.negotiated != client.negotiated {
+                return Err(unresolved(&lost));
+            }
+            let key = GetCommandReceiptParams {
+                origin_instance: client.negotiated.instance_id.clone(),
+                request_id: request.id.clone(),
+                method: request.command.method().into(),
+            };
+            let Ok(Reply::GetCommandReceipt(page)) =
+                next.query(Command::GetCommandReceipt(key)).await
+            else {
+                return Err(unresolved(&lost));
+            };
+            let receipt = page.command_receipt;
+            let (CommandReceiptState::Done, Some(raw)) = (receipt.state, receipt.reply) else {
+                return Err(unresolved(&lost));
+            };
+            // Command::accepts already checked the original ID, method, size
+            // and closed frame. Match the tree and the reviewed material too.
+            let reply = match crate::wire::decode(raw.as_bytes()) {
+                Ok(crate::wire::Frame::Result(_, reply)) if request.command.accepts(&reply) => {
+                    *reply
+                }
+                Ok(crate::wire::Frame::Error(err))
+                    if !matches!(
+                        err.code.as_str(),
+                        "run_unresolved"
+                            | "storage_error"
+                            | "receipt_too_large"
+                            | "invalid_result"
+                            | "deadline_exceeded"
+                            | "protocol_error"
+                            | "request_id_conflict"
+                            | "not_found"
+                            | "handoff_delivery_unconfirmed"
+                            | "instance_changed"
+                            | "resume_unavailable"
+                    ) && (err.code != "handoff_resume_unverified"
+                        || handoff.action == Some(HandoffAction::Resume))
+                        && self.inner.current().is_ok_and(|c| Arc::ptr_eq(&c, &next)) =>
+                {
+                    return Err(ExchangeError::Received(err));
+                }
+                _ => return Err(unresolved(&lost)),
+            };
+            let Reply::StartTurn(start) = &reply else {
+                unreachable!()
+            };
+            let run = RunParams {
+                tree_id: start.tree_id.clone(),
+                run_id: start.run_id.clone(),
+            };
+            if let Ok(Reply::TurnHandoff(Some(record))) =
+                next.query(Command::GetTurnHandoff(run)).await
+                && self.inner.current().is_ok_and(|c| Arc::ptr_eq(&c, &next))
+                && record.matches_start(params, handoff)
+            {
+                return Ok(reply);
+            }
+            return Err(ExchangeError::UnverifiedHandoff(
+                unresolved(&lost).into_error(),
+                start.run_id.clone(),
+            ));
+        }
         match next.exchange(&request).await {
             Ok(reply) => Ok(reply),
             Err(err @ ExchangeError::Received(_)) => Err(err),

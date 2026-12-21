@@ -3,6 +3,7 @@ import { validBusinessId } from "./business-id";
 import { officialEffortDriver, validThoughtLevel } from "./effort";
 import { maxContextRefs, maxHandoffBytes, maxInputBytes, permissionTiers } from "./types";
 import type {
+  CatalogCapabilities, CatalogCapability, HandoffContinuity,
   HandoffConfirmation, HandoffContext, HandoffImport, HandoffImportPlan, HandoffPlan, HandoffSelection, Negotiated,
   PermissionRuleSummary, PrepareHandoffParams, PreparedHandoff, ReadSharedContextParams, SharedContextPage,
   StartTurnParams, TurnHandoff, UpdateSharedContextParams,
@@ -13,16 +14,74 @@ export function supportsShared(ack: Negotiated) {
   return supportsMethod(ack, "read_shared_context");
 }
 
+export function supportsContinuity(ack?: Negotiated) {
+  return ack?.handoff_continuity === true && supportsMethod(ack, "handoff_capabilities");
+}
+
 const encoder = new TextEncoder();
 const maxSeq = 9223372036854775807n;
 const actions = ["open", "resume", "replace"];
-const replacements = ["handoff_resume_unverified", "handoff_history_unverified", "resume_point_missing", "resume_unsupported", "context_withdrawn"];
+const replacements = ["handoff_resume_unverified", "handoff_history_unverified", "resume_point_missing", "resume_unsupported", "resume_unavailable", "context_withdrawn"];
 const drivers = ["native", "codex", "claude", "acp", "antigravity"];
 
 function fields(value: object, required: string[], optional: string[] = []) {
   return !!value && typeof value === "object" && !Array.isArray(value)
     && required.every(k => Object.hasOwn(value, k))
     && Object.entries(value).every(([k, v]) => (required.includes(k) || optional.includes(k)) && v != null);
+}
+
+const continuityFields = ["resume", "progress_proof", "structured_history", "text_context", "context_recall", "delivery_receipt"] as const;
+
+function allowed(c: CatalogCapability) {
+  return fields(c, ["state", "reason"]) && c.state === "allowed" && c.reason === "supported";
+}
+
+function blocked(c: CatalogCapability, reason: string) {
+  return fields(c, ["state", "reason"]) && c.state === "blocked" && c.reason === reason;
+}
+
+function conditional(c: CatalogCapability, reason: string) {
+  return fields(c, ["state", "reason", "conditions"]) && c.state === "conditional" && c.reason === reason
+    && Array.isArray(c.conditions) && c.conditions.length === 1 && c.conditions[0] === reason;
+}
+
+function validContinuity(v: HandoffContinuity, preview: boolean) {
+  if (!fields(v, [...continuityFields])) return false;
+  const { progress_proof: proof, context_recall: recall } = v;
+  const acp = (c: CatalogCapability, reason: string) => allowed(c) || blocked(c, reason) || conditional(c, "acp_resume_required");
+  return acp(v.resume, "resume_unavailable") && acp(v.text_context, "text_context_unsupported")
+    && acp(v.delivery_receipt, "delivery_receipt_unsupported")
+    && (allowed(v.structured_history) || blocked(v.structured_history, "structured_history_unsupported"))
+    && (allowed(proof) || blocked(proof, "progress_proof_unsupported") || preview &&
+      (conditional(proof, "progress_verification_required")
+        || ["resume_point_missing", "handoff_history_unverified", "handoff_resume_unverified", "context_withdrawn"].some(reason => blocked(proof, reason))))
+    && (blocked(recall, "context_recall_unsupported") || (preview
+      ? allowed(recall) || blocked(recall, "recall_registration_required") : conditional(recall, "recall_registration_required")));
+}
+
+export function validCatalogContinuity(caps: CatalogCapabilities, ack: Negotiated) {
+  if (!supportsContinuity(ack)) return !caps || !("continuity" in caps);
+  const v = caps?.continuity;
+  if (!v || !fields(v, [...continuityFields])) return false;
+  const { root, resume, handoff } = caps;
+  if (root?.state === "blocked") {
+    return typeof root.reason === "string" && /^[a-z][a-z0-9_.-]*$/.test(root.reason) && root.reason !== "supported"
+      && [root, resume, handoff, ...continuityFields.map(k => v[k])].every(c => blocked(c, root.reason));
+  }
+  if (!allowed(root) || !validContinuity(v, false)) return false;
+  const same = (c: CatalogCapability, expected: CatalogCapability) => expected.state === "allowed" ? allowed(c)
+    : expected.state === "blocked" ? blocked(c, expected.reason) : conditional(c, expected.reason);
+  return same(resume, v.resume) && (v.text_context.state === "blocked" || v.delivery_receipt.state === "blocked"
+    ? blocked(handoff, "handoff_unsupported")
+    : same(handoff, v.text_context.state === "conditional" ? v.text_context : v.delivery_receipt));
+}
+
+function validPreviewContinuity({ continuity: v, plan }: PreparedHandoff, ack?: Negotiated) {
+  if (!supportsContinuity(ack)) return v === undefined && plan?.reason !== "resume_unavailable";
+  return !!v && validContinuity(v, true) && v.text_context.state !== "blocked" && v.delivery_receipt.state !== "blocked"
+    && (plan?.action !== "resume" || v.resume.state !== "blocked" && v.progress_proof.state !== "blocked")
+    && (plan?.reason !== "resume_unavailable" || v.resume.state === "blocked")
+    && (plan?.reason !== "resume_unsupported" || v.resume.state !== "blocked" && v.progress_proof.state === "blocked");
 }
 
 function id(s: string) {
@@ -171,7 +230,7 @@ function selection(s: HandoffSelection) {
 const metadata = ["source", "target", "base_seq", "bytes", "sha256", "confirmation_sha256"];
 function validMetadata(v: PreparedHandoff | TurnHandoff) {
   return fields(v.source, ["seq", "selection"]) && selection(v.source.selection) && !!v.source.selection.backend_ref
-    && selection(v.target) && v.source.selection.role === v.target.role
+    && selection(v.target) && v.source.selection.role === v.target.role && sameRules(v.source.selection.permission_rules, v.target.permission_rules)
     && seq(v.base_seq) && seq(v.source.seq) && BigInt(v.source.seq) <= BigInt(v.base_seq)
     && Number.isInteger(v.bytes) && v.bytes > 0 && v.bytes <= maxHandoffBytes && hash(v.sha256) && hash(v.confirmation_sha256);
 }
@@ -200,8 +259,9 @@ function validImport(route: HandoffImport, applied: boolean) {
   return r.reason === "overflow" || (r.attempted ? r.reason === "failed" || r.reason === "invalid" : r.reason === "unavailable");
 }
 
-export function validPreview(v: PreparedHandoff, p: PrepareHandoffParams) {
-  if (!fields(v, [...metadata, "body"], ["plan"]) || !validMetadata(v) || !text(v.body) || encoder.encode(v.body).length !== v.bytes
+export function validPreview(v: PreparedHandoff, p: PrepareHandoffParams, ack?: Negotiated) {
+  if (!fields(v, [...metadata, "body"], ["plan", "continuity"]) || !validPreviewContinuity(v, ack)
+    || !validMetadata(v) || !text(v.body) || encoder.encode(v.body).length !== v.bytes
     || v.target.driver !== p.driver || v.target.model !== p.model || p.mode && v.target.requested_mode !== p.mode
     || permissionTiers.indexOf(v.target.permission_tier) > permissionTiers.indexOf(p.permission_tier ?? (p.mode === "plan" ? "plan" : "full"))
     || !!v.target.backend_ref !== (v.plan?.action === "resume")) return false;
@@ -217,7 +277,8 @@ export function validPreview(v: PreparedHandoff, p: PrepareHandoffParams) {
     if (!plan.reason || !replacements.includes(plan.reason) || !plan.import || !validImportPlan(plan.import)
       || !Array.isArray(plan.sent) || plan.sent.length || !!c.fresh !== (plan.reason === "handoff_resume_unverified")
       || unverified && v.target.driver !== "codex"
-      || source.driver === v.target.driver && source.model === v.target.model && plan.reason !== "context_withdrawn" && !unverified
+      || source.driver === v.target.driver && source.model === v.target.model && plan.reason !== "context_withdrawn"
+        && plan.reason !== "resume_unavailable" && !unverified
       || source.driver === "native" && v.target.driver === "native" && plan.reason === "resume_unsupported") return false;
   } else if ("reason" in plan || "import" in plan || c.fresh) return false;
   const selected = plan.import?.refs ?? plan.sent;
@@ -235,7 +296,7 @@ export function validReceipt(v: TurnHandoff, ack: Negotiated) {
       ? v.state === "applied" && v.target.driver === "codex" && !("import" in v)
         && (v.source.selection.driver !== v.target.driver || v.source.selection.model !== v.target.model)
       : v.state === "unconfirmed" && ["handoff_resume_unverified", "handoff_context_overflow", "handoff_delivery_unconfirmed"].includes(v.reason)))
-    && (v.state === "applied" ? !!v.target.backend_ref && BigInt(v.effective_binding.seq) > BigInt(v.base_seq)
+    && (v.state === "applied" ? !!v.target.backend_ref && BigInt(v.effective_binding.seq) > BigInt(v.base_seq) + 1n
       && sameSelection(v.target, v.effective_binding.selection) : ["pending", "unconfirmed"].includes(v.state)
       && v.effective_binding.seq === v.source.seq && sameSelection(v.source.selection, v.effective_binding.selection));
 }

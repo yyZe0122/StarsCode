@@ -3,7 +3,6 @@ package tui
 import (
 	"fmt"
 	"slices"
-	"strings"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
@@ -15,7 +14,8 @@ type coreTurnProcess struct {
 	end         int64
 	summary     localipc.TurnProcessSummary
 	loading     *coreStream
-	details     string
+	details     coreOutputSection
+	resumeSeq   int64
 	problem     string
 	lines       []string
 }
@@ -24,7 +24,8 @@ type coreProcessReply struct {
 	stream  *coreStream
 	process *coreTurnProcess
 	run     string
-	details string
+	blocks  []coreOutputBlock
+	open    map[int64]coreToolCall
 	err     error
 }
 
@@ -57,20 +58,27 @@ func (p *coreTurnProcess) label() string {
 	// Keep warnings ahead of routine counts on narrow terminals.
 	for _, issue := range s.Issues {
 		label += fmt.Sprintf(" · %s %d", processIssueLabel(issue.Kind), issue.Count)
+		if issue.Kind == "failed" {
+			label += fmt.Sprintf("（首条事件 #%d）", issue.FirstSeq)
+		}
 	}
 	if s.ThinkingBlocks != 0 {
 		label += fmt.Sprintf(" · 思考 %d", s.ThinkingBlocks)
 	}
 	if s.ToolCalls+s.ToolProgress+s.ToolResults != 0 {
-		label += fmt.Sprintf(" · 调用 %d · 进度 %d · 结果 %d", s.ToolCalls, s.ToolProgress, s.ToolResults)
+		label += fmt.Sprintf(" · 工具调用 %d · 进度 %d · 结果 %d", s.ToolCalls, s.ToolProgress, s.ToolResults)
 	}
 	return label
 }
 
-func (p *coreTurnProcess) layout(width int) {
+func (p *coreTurnProcess) layout(width int, stats *corePaintStats) {
 	switch {
-	case p.details != "":
-		p.lines = coreWrappedLines(p.details, width)
+	case len(p.details.blocks) != 0:
+		p.lines = nil
+		for i := range p.details.blocks {
+			p.details.blocks[i].layout(width, stats)
+		}
+		p.details.indexFrom(0)
 	case p.problem != "":
 		p.lines = coreWrappedLines(cleanCoreText(p.problem), width)
 	default:
@@ -100,19 +108,19 @@ func (m *coreModel) requestProcessFor(id coreBlockID) tea.Cmd {
 	h := &m.history
 	p := h.processes[id.RunID]
 	intent := h.expanded[id]
-	if !p.matchesBlock(id) || !intent.expanded || intent.processStart != p.start || p.details != "" || m.stream == nil || p.loading == m.stream {
+	if !p.matchesBlock(id) || !intent.expanded || intent.processStart != p.start || len(p.details.blocks) != 0 || m.stream == nil || p.loading == m.stream {
 		return nil
 	}
 	stream, client := m.stream, m.client
 	p.loading, p.problem = stream, ""
-	p.layout(m.width)
+	p.layout(m.width, &m.paintStats)
 	h.output.indexFrom(0)
 	params := localipc.RootTurnItemsParams{
 		Workspace: m.cfg.Workspace, TreeID: id.TreeID, RunID: id.RunID, HeadSeq: p.head, Section: "process",
 	}
 	start, end, summary := p.start, p.end, p.summary
 	return func() tea.Msg {
-		items, err := readTurnSection(stream.ctx, client, params, start, summary.ItemCount)
+		items, open, err := readTurnSection(stream.ctx, client, params, start, summary.ItemCount)
 		if err == nil {
 			if end != 0 && items[len(items)-1].LastSeq >= end {
 				err = errTurnSection
@@ -124,38 +132,40 @@ func (m *coreModel) requestProcessFor(id coreBlockID) tea.Cmd {
 				}
 			}
 		}
-		return coreProcessReply{stream: stream, process: p, run: id.RunID, details: processText(items), err: err}
+		reply := coreProcessReply{stream: stream, process: p, run: id.RunID, open: open, err: err}
+		if err == nil {
+			reply.blocks = processBlocks(id.RunParams, items, end != 0, open)
+		}
+		return reply
 	}
 }
 
-func processText(items []localipc.TurnItem) string {
-	var text strings.Builder
+func processBlocks(turn localipc.RunParams, items []localipc.TurnItem, complete bool, open map[int64]coreToolCall) []coreOutputBlock {
+	blocks := make([]coreOutputBlock, 0, len(items))
 	for _, item := range items {
-		if text.Len() > 0 {
-			text.WriteString("\n\n")
+		b := coreOutputBlock{
+			id: coreBlockID{turn, item.FirstSeq}, lastSeq: item.LastSeq, kind: item.Type,
+			tool: item.Tool, toolCallSeq: item.ToolCallSeq, sealed: true,
 		}
-		label := "思考"
-		switch item.Type {
-		case "tool_start":
-			label = "调用"
-		case "tool_progress":
-			label = "进度"
-		case "tool_end":
-			label = "结果"
-		}
-		if item.Type != "thinking" {
-			label = appendOutputLabel(label, outputToolName(item.Tool))
+		if !hideToolText(item.Type, item.Tool) {
+			b.text = item.Text
 		}
 		for _, issue := range item.Issues {
-			label = appendOutputLabel(label, processIssueLabel(issue))
+			b.toolNote += " · " + processIssueLabel(issue)
 		}
-		text.WriteString(label)
-		if item.Text != "" {
-			text.WriteByte('\n')
-			text.WriteString(cleanCoreText(item.Text))
+		if item.ToolCallSeq == 0 {
+			// Keep thoughts and unlinked records readable in full, including
+			// multiline progress. There is no call to toggle for these rows.
+			if b.text != "" {
+				b.text = "\n" + b.text
+			}
+			b.text, b.kind = b.label()+b.text, "process"
+		} else if _, missing := open[item.ToolCallSeq]; complete && item.Type == "tool_start" && missing {
+			b.toolNote = " · 未见结果"
 		}
+		blocks = append(blocks, b)
 	}
-	return text.String()
+	return blocks
 }
 
 func (m *coreModel) applyProcess(reply coreProcessReply) {
@@ -164,14 +174,34 @@ func (m *coreModel) applyProcess(reply coreProcessReply) {
 		return
 	}
 	anchor := m.outputAnchor()
-	p.loading = nil
+	resume := p.resumeSeq
+	p.loading, p.resumeSeq = nil, 0
+	if reply.err == nil && p.end == 0 && reply.run == m.root.RunID &&
+		(p.start != m.root.StartSeq || !m.output.calls.joinRoot(p.tree, reply.open)) {
+		reply.err = errTurnSection
+	}
+	restored := false
 	if reply.err != nil {
 		p.problem = "读取执行过程失败 · " + reply.err.Error()
 	} else {
-		p.details = reply.details
+		// A live continuation may have been toggled during the read.
+		p.details.blocks = reply.blocks
+		for i := range p.details.blocks {
+			b := &p.details.blocks[i]
+			if b.toolCallSeq != 0 {
+				b.expanded = m.history.expanded[coreBlockID{b.id.RunParams, b.toolCallSeq}].expanded
+				if b.id.seq == resume && m.panelMode == coreOutputPanel && p.matchesBlock(m.output.focus) && m.history.expanded[m.output.focus].expanded {
+					m.output.focus, m.output.reveal, restored = b.id, true, true
+				}
+			}
+		}
 	}
-	p.layout(m.width)
+	p.layout(m.width, &m.paintStats)
 	m.history.output.indexFrom(0)
+	if restored {
+		m.refresh(false)
+		return
+	}
 	m.refreshOutputFrame()
 	m.restoreOutputAnchor(anchor, false)
 }

@@ -37,7 +37,7 @@ type handoffHost interface {
 }
 
 func handoffQuery(method string) bool {
-	return method == PrepareHandoff || method == GetTurnHandoff
+	return method == HandoffCapabilities || method == PrepareHandoff || method == GetTurnHandoff
 }
 
 func validHandoffBody(body string) bool {
@@ -141,6 +141,16 @@ func (p *HandoffConfirmation) UnmarshalJSON(raw []byte) error {
 }
 
 func (s *HandoffSelection) UnmarshalJSON(raw []byte) error {
+	return s.decode(raw, false)
+}
+
+type negotiatedHandoffTarget HandoffSelection
+
+func (s *negotiatedHandoffTarget) UnmarshalJSON(raw []byte) error {
+	return (*HandoffSelection)(s).decode(raw, true)
+}
+
+func (s *HandoffSelection) decode(raw []byte, negotiatedTarget bool) error {
 	o, err := parseObject(raw)
 	if err != nil {
 		return err
@@ -154,6 +164,10 @@ func (s *HandoffSelection) UnmarshalJSON(raw []byte) error {
 		"permission_tier": &s.PermissionTier, "permission_rules": (*PermissionRuleSummary)(&s.PermissionRules),
 	}, map[string]any{"backend_ref": &s.BackendRef}); err != nil {
 		return err
+	}
+	// Once decoded, an explicit empty reference would look like an omission.
+	if negotiatedTarget && o["backend_ref"] != nil && strings.TrimSpace(s.BackendRef) == "" {
+		return errContinuity
 	}
 	return checkHandoffSelection(*s)
 }
@@ -176,16 +190,21 @@ func (m *HandoffMetadata) fields() map[string]any {
 func decodePreparedHandoff(o object) (PrepareHandoffResult, error) {
 	var p PrepareHandoffResult
 	fields := p.HandoffMetadata.fields()
+	if o["continuity"] != nil {
+		fields["target"] = (*negotiatedHandoffTarget)(&p.Target)
+	}
 	fields["body"] = (*unicodeText)(&p.Body)
-	if err := o.decode(fields, map[string]any{"plan": &p.Plan}); err != nil {
+	if err := o.decode(fields, map[string]any{"plan": &p.Plan, "continuity": &p.Continuity}); err != nil {
+		return p, err
+	}
+	if err := p.checkContinuity(); err != nil {
 		return p, err
 	}
 	if err := checkHandoffMetadata(p.HandoffMetadata); err != nil {
 		return p, err
 	}
 	if plan := p.Plan; plan != nil && (p.BaseSeq < 1 || p.Source.Seq < 1 || p.Source.Seq > p.BaseSeq ||
-		!driver.ValidProfileRevision(p.ConfirmationSHA256) || !validSharedRefs(p.BaseSeq, plan.selected(), plan.Skipped) ||
-		plan.Reason == string(driver.HandoffHistoryUnverified) && (p.Target.Driver != "codex" || p.Target.BackendRef != "")) {
+		!driver.ValidProfileRevision(p.ConfirmationSHA256) || !validSharedRefs(p.BaseSeq, plan.selected(), plan.Skipped)) {
 		return PrepareHandoffResult{}, errSharedContext
 	}
 	body, err := driver.NewHandoff(p.Body)
@@ -229,7 +248,9 @@ func (r *TurnHandoffRecord) UnmarshalJSON(raw []byte) error {
 			return errSharedContext
 		}
 	case HandoffApplied:
-		if r.Effective.Seq <= r.BaseSeq || r.Effective.Selection != r.Target || r.Target.BackendRef == "" {
+		// The first event after the preview is run.started. Both sequences
+		// are nonnegative, so subtracting also works at the int64 limit.
+		if r.Effective.Seq-r.BaseSeq <= 1 || r.Effective.Selection != r.Target || r.Target.BackendRef == "" {
 			return errSharedContext
 		}
 	default:

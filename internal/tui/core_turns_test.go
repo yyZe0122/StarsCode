@@ -84,7 +84,7 @@ func TestCoreTUITerminalProcessSurvivesTurnRefresh(t *testing.T) {
 	}
 	running("stale running details")
 	p := tuiHistoryBlock(t, m, 3).process
-	if p == nil || p.details != "" || tuiHistoryBlock(t, m, 3).expanded || m.requestProcessFor(runningID) != nil {
+	if p == nil || len(p.details.blocks) != 0 || tuiHistoryBlock(t, m, 3).expanded || m.requestProcessFor(runningID) != nil {
 		t.Fatal("first terminal projection inherited the running disclosure")
 	}
 
@@ -132,7 +132,7 @@ func TestCoreTUITerminalProcessReentersWindow(t *testing.T) {
 	}
 	restore := w.processRead(reenter(), 7, 9)
 	old("evicted details")
-	if b := tuiHistoryBlock(t, m, 9); !b.expanded || b.process.loading == nil || b.process.details != "" {
+	if b := tuiHistoryBlock(t, m, 9); !b.expanded || b.process.loading == nil || len(b.process.details.blocks) != 0 {
 		t.Fatal("late details replaced the reloaded process")
 	}
 	restore("restored details")

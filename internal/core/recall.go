@@ -26,58 +26,26 @@ type recallPage struct {
 	NextOffset int          `json:"next_offset,omitempty"`
 }
 
-// The committed sources are already ordered by event sequence. Count only
-// visible matches, reading one extra match to decide whether a cursor exists.
-func (r sharedReader) recallPage(a driver.RecallArgs) (string, []string, error) {
+type recallRead struct {
+	body string
+	refs []string
+	next string
+}
+
+func (q sharedScan) readRecall(a driver.RecallArgs, seek string) (recallRead, error) {
 	if a.Offset < 0 || a.Path != "" && !validSharedPath(a.Path) ||
 		a.Ref == "" && a.RunID == "" && a.Path == "" && strings.TrimSpace(a.Keyword) == "" ||
 		a.Ref != "" && (a.Offset != 0 || a.RunID != "" || a.Path != "" || a.Keyword != "") {
-		return "", nil, driver.InvalidSelection
+		return recallRead{}, driver.InvalidSelection
 	}
-	s := r.s
-	order := s.shared.order
-	if a.Ref != "" {
-		src, part, ok := s.shared.resolve(a.Ref)
-		if !ok || s.sharedState(src, part, s.selection) == "excluded" {
-			return `{"items":[]}`, nil, nil
-		}
-		order = []int64{src.seq}
+	matches, err := q.collect(a, seek, maxRecallItems+1)
+	if err != nil {
+		return recallRead{}, driver.RecallFailed
 	}
-	items := make([]recallItem, 0, maxRecallItems+1)
-	skip, keyword := a.Offset, strings.ToLower(a.Keyword)
-sources:
-	for _, id := range order {
-		if r.ctx.Err() != nil {
-			return "", nil, driver.RecallFailed
-		}
-		src := s.shared.sources[id]
-		if src.withdrawn || src.excluded || src.run == s.active || s.runEnds[src.run] == 0 ||
-			src.requires&^r.permission != 0 || a.RunID != "" && src.run != a.RunID {
-			continue
-		}
-		text, path, err := r.read(src)
-		if err != nil {
-			return "", nil, driver.RecallFailed
-		}
-		if text == "" {
-			continue
-		}
-		for i, part := range sharedParts(text) {
-			n := int64(i + 1)
-			if s.sharedState(src, n, s.selection) == "excluded" || a.Ref != "" && src.reference(n) != a.Ref ||
-				a.Path != "" && path != a.Path || keyword != "" && !strings.Contains(strings.ToLower(part), keyword) {
-				continue
-			}
-			if skip > 0 {
-				skip--
-				continue
-			}
-			items = append(items, recallItem{Ref: src.reference(n), RunID: src.run, Kind: src.kind, Path: path,
-				Excerpt: sharedHeaderFor(r.lang) + handoffQuote(part)})
-			if len(items) > maxRecallItems {
-				break sources
-			}
-		}
+	items := make([]recallItem, len(matches))
+	for i, m := range matches {
+		items[i] = recallItem{Ref: m.Ref, RunID: m.RunID, Kind: m.Kind, Path: m.Path,
+			Excerpt: sharedHeaderFor(q.lang) + handoffQuote(m.Excerpt)}
 	}
 	// Account for JSON escaping and the actual continuation field. Move
 	// entire excerpts to the next page, never split a receipted part.
@@ -88,16 +56,28 @@ sources:
 		}
 		body, _ := json.Marshal(page)
 		if len(body) <= maxRecallBytes {
-			refs := make([]string, count)
+			read := recallRead{body: string(body), refs: make([]string, count)}
 			for i, item := range page.Items {
-				refs[i] = item.Ref
+				read.refs[i] = item.Ref
 			}
-			return string(body), refs, nil
+			if count < len(items) {
+				read.next = items[count].Ref
+			}
+			return read, nil
 		}
 		if count == 1 {
-			return "", nil, driver.RecallFailed
+			return recallRead{}, driver.RecallFailed
 		}
 	}
+}
+
+// Keep one seek hint per invocation. It never stores a query or result body.
+// A different filter, visibility policy or random offset counts from scratch.
+type recallCursor struct {
+	filter string
+	offset int
+	ref    string
+	policy sharedReadPolicy
 }
 
 // The tree lock is held when the invocation is assembled. A handoff may
@@ -116,6 +96,14 @@ func (c *Core) recallContext(call *scheduledCall) driver.RecallContext {
 	}
 	selected, attempt := current.selection, len(current.rejectedTargets)
 	root := recallRecord{RunID: ref.RunID, TaskID: ref.TaskID, StartSeq: ref.Seq, BackendRef: selected.BackendRef}
+	var cursor recallCursor // protected by t.mu
+	lock := func(ctx context.Context) bool {
+		if ctx.Err() != nil || call.ctx.Err() != nil {
+			return false
+		}
+		_, id, err := directoryInfo(r.workspace)
+		return err == nil && id == r.workspaceID && t.mu.lockUntil(ctx)
+	}
 	// Revalidate under the tree lock for each read and each receipt.
 	ready := func(ctx context.Context) bool {
 		if ctx.Err() != nil || call.ctx.Err() != nil || t.lease.Load() != r || t.problem != nil ||
@@ -128,35 +116,49 @@ func (c *Core) recallContext(call *scheduledCall) driver.RecallContext {
 			len(s.calls[ref.TaskID].rejectedTargets) != attempt || s.workspaceID != r.workspaceID || s.workspace != r.workspace {
 			return false
 		}
-		_, id, err := directoryInfo(r.workspace)
-		if err != nil || id != r.workspaceID {
-			return false
-		}
 		at, budget := c.sampleBudget(r, s, path)
 		deadline, limited := ctx.Deadline()
 		return budget.available(at) && (!limited || at.Before(deadline)) && ctx.Err() == nil && c.canExecute(call)
 	}
 	return func(ctx context.Context, args driver.RecallArgs) (driver.RecallResult, error) {
 		var empty driver.RecallResult
-		if !t.mu.lockUntil(ctx) {
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		stop := context.AfterFunc(call.ctx, cancel)
+		defer stop()
+		filter := bindingHash(args.RunID, args.Path, args.Keyword)
+		policy := c.sharedReadPolicy()
+		if !lock(ctx) {
 			return empty, driver.RecallFailed
 		}
-		defer t.mu.Unlock()
 		if !ready(ctx) || call.recallQueries >= maxRecallQueries {
+			t.mu.Unlock()
 			return empty, driver.RecallFailed
 		}
 		call.recallQueries++
 		reader := sharedReader{c, ctx, t.state, selected.Permission, make(map[string]bool), r.promptLanguage}
-		body, refs, err := reader.recallPage(args)
-		if err != nil || !ready(ctx) {
+		q := sharedScan{sharedReader: reader, tree: t, target: selected, lease: r}
+		hint := cursor
+		t.mu.Unlock()
+
+		var seek string
+		if args.Offset > 0 && args.Offset == hint.offset && filter == hint.filter && hint.policy.matches(policy) {
+			seek = hint.ref
+		}
+		read, err := q.readRecall(args, seek)
+		if err != nil || !lock(ctx) {
 			return empty, driver.RecallFailed
 		}
-		page := driver.RecallResult{JSON: body}
-		if len(refs) == 0 {
+		defer t.mu.Unlock()
+		if !policy.matches(c.sharedReadPolicy()) || q.check() != nil || !ready(ctx) {
+			return empty, driver.RecallFailed
+		}
+		page := driver.RecallResult{JSON: read.body}
+		if len(read.refs) == 0 {
 			return page, nil
 		}
 		row := root
-		row.Refs = refs
+		row.Refs = read.refs
 		if c.commitRunning(call, contextRecall, row) != nil || ctx.Err() != nil || call.ctx.Err() != nil {
 			return empty, driver.RecallFailed
 		}
@@ -164,6 +166,9 @@ func (c *Core) recallContext(call *scheduledCall) driver.RecallContext {
 		deadline, limited := ctx.Deadline()
 		if limited && !time.Now().Before(deadline) {
 			return empty, driver.RecallFailed
+		}
+		if read.next != "" {
+			cursor = recallCursor{filter, args.Offset + len(read.refs), read.next, policy}
 		}
 		// The driver's short-lived tool context ends on return. The original
 		// deadline and the scheduled root still constrain later acknowledgments.
@@ -174,7 +179,7 @@ func (c *Core) recallContext(call *scheduledCall) driver.RecallContext {
 				live, cancel = context.WithDeadline(live, deadline)
 				defer cancel()
 			}
-			if !t.mu.lockUntil(live) {
+			if !lock(live) {
 				return driver.RecallFailed
 			}
 			defer t.mu.Unlock()

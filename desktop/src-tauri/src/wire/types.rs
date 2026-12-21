@@ -17,6 +17,8 @@ pub struct BridgeError {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_id: Option<RequestId>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<CoreId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supported_major: Option<u32>,
@@ -31,6 +33,7 @@ impl BridgeError {
         Self {
             code: code.into(),
             request_id: None,
+            correlation_id: None,
             detail: Some(detail.into()),
             supported_major: None,
             diagnostic: None,
@@ -251,6 +254,11 @@ pub struct Negotiated {
     pub minor: u32,
     pub instance_id: CoreId,
     pub capabilities: Vec<Capability>,
+    // Desktop-only result of the read on this main pipe. Never a hello grant.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub handoff_continuity: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub tool_call_sequences: bool,
 }
 
 impl Negotiated {
@@ -410,6 +418,25 @@ mod workspace_diff;
 pub use workspace_diff::*;
 mod workspace_git_summary;
 pub use workspace_git_summary::*;
+
+wire_object!(
+    pub struct HandoffCapabilitiesParams {
+        version: u32,
+    }
+);
+wire_object!(
+    pub struct HandoffCapabilitiesResult {
+        version: u32,
+    }
+);
+wire_object!(
+    pub struct ToolCallCapabilitiesParams {
+        version: u32,
+    }
+);
+// Both probes use the same closed reply shape. The pending request ID
+// distinguishes their responses, even when one probe is unsupported.
+pub type ToolCallCapabilitiesResult = HandoffCapabilitiesResult;
 
 wire_object!(
     pub struct GetCommandReceiptParams {
@@ -1311,6 +1338,23 @@ wire_object!(
         web: CatalogCapability,
         resume: CatalogCapability,
         handoff: CatalogCapability,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        continuity: Option<HandoffContinuity>,
+    }
+);
+
+wire_object!(
+    pub struct HandoffContinuity {
+        resume: CatalogCapability,
+        progress_proof: CatalogCapability,
+        structured_history: CatalogCapability,
+        text_context: CatalogCapability,
+        context_recall: CatalogCapability,
+        delivery_receipt: CatalogCapability,
     }
 );
 
@@ -1324,6 +1368,7 @@ wire_enum!(
 );
 
 wire_object!(
+    #[derive(PartialEq, Eq)]
     pub struct CatalogCapability {
         state: CatalogCapabilityState,
         reason: String,
@@ -1335,6 +1380,110 @@ wire_object!(
         conditions: Option<Vec<String>>,
     }
 );
+
+impl CatalogCapability {
+    fn allowed(&self) -> bool {
+        self.state == CatalogCapabilityState::Allowed
+            && self.reason == "supported"
+            && self.conditions.is_none()
+    }
+
+    fn blocked(&self, reason: &str) -> bool {
+        self.state == CatalogCapabilityState::Blocked
+            && self.reason == reason
+            && self.conditions.is_none()
+    }
+
+    fn conditional(&self, reason: &str) -> bool {
+        self.state == CatalogCapabilityState::Conditional
+            && self.reason == reason
+            && matches!(self.conditions.as_deref(), Some([condition]) if condition == reason)
+    }
+}
+
+impl HandoffContinuity {
+    fn valid(&self, preview: bool) -> bool {
+        let proof = &self.progress_proof;
+        let recall = &self.context_recall;
+        let acp = |v: &CatalogCapability, reason: &str| {
+            v.allowed() || v.blocked(reason) || v.conditional("acp_resume_required")
+        };
+        acp(&self.resume, "resume_unavailable")
+            && acp(&self.text_context, "text_context_unsupported")
+            && acp(&self.delivery_receipt, "delivery_receipt_unsupported")
+            && (self.structured_history.allowed()
+                || self
+                    .structured_history
+                    .blocked("structured_history_unsupported"))
+            && (proof.allowed()
+                || proof.blocked("progress_proof_unsupported")
+                || preview
+                    && (proof.conditional("progress_verification_required")
+                        || [
+                            "resume_point_missing",
+                            "handoff_history_unverified",
+                            "handoff_resume_unverified",
+                            "context_withdrawn",
+                        ]
+                        .iter()
+                        .any(|reason| proof.blocked(reason))))
+            && (recall.blocked("context_recall_unsupported")
+                || if preview {
+                    recall.allowed() || recall.blocked("recall_registration_required")
+                } else {
+                    recall.conditional("recall_registration_required")
+                })
+    }
+
+    fn valid_catalog(&self, caps: &CatalogCapabilities) -> bool {
+        use CatalogCapabilityState::*;
+        let root = &caps.root;
+        if root.state == Blocked {
+            return super::token(&root.reason)
+                && root.reason != "supported"
+                && root.conditions.is_none()
+                && [
+                    &self.resume,
+                    &self.progress_proof,
+                    &self.structured_history,
+                    &self.text_context,
+                    &self.context_recall,
+                    &self.delivery_receipt,
+                    &caps.resume,
+                    &caps.handoff,
+                ]
+                .into_iter()
+                .all(|v| v == root);
+        }
+        root.allowed()
+            && self.valid(false)
+            && caps.resume == self.resume
+            && match (self.text_context.state, self.delivery_receipt.state) {
+                (Blocked, _) | (_, Blocked) => caps.handoff.blocked("handoff_unsupported"),
+                (Conditional, _) => caps.handoff == self.text_context,
+                _ => caps.handoff == self.delivery_receipt,
+            }
+    }
+
+    fn permits(&self, plan: Option<&HandoffPlan>) -> bool {
+        use CatalogCapabilityState::Blocked;
+        self.valid(true)
+            && self.text_context.state != Blocked
+            && self.delivery_receipt.state != Blocked
+            && plan.is_none_or(|p| match (p.action, p.reason.as_deref()) {
+                (HandoffAction::Resume, _) => {
+                    self.resume.state != Blocked && self.progress_proof.state != Blocked
+                }
+                (_, Some("resume_unavailable")) => {
+                    self.resume.state == Blocked && self.resume.reason == "resume_unavailable"
+                }
+                (_, Some("resume_unsupported")) => {
+                    self.resume.state != Blocked && self.progress_proof.state == Blocked
+                }
+                _ => true,
+            })
+    }
+}
 
 wire_object!(
     pub struct TreeNode {
@@ -1464,6 +1613,8 @@ profiles::profile_object!(
         run_id: CoreId,
         #[serde(rename = "type")]
         record_type: HistoryRecordType,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        tool_call_seq: Option<Sequence>,
         #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
         steer_id: Option<RequestId>,
         #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -1623,6 +1774,12 @@ wire_object!(
 wire_object!(
     pub struct PreparedHandoff {
         #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        continuity: Option<HandoffContinuity>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
         plan: Option<HandoffPlan>,
         source: HandoffBinding,
         target: HandoffSelection,
@@ -1641,6 +1798,10 @@ impl PreparedHandoff {
             || !self.source.selection.valid_handoff_to(&self.target)
             || self.target.backend_ref.is_some() != self.plan.as_ref().is_some_and(|p| p.action == HandoffAction::Resume)
             || self.plan.as_ref().is_some_and(|p| !p.valid(self))
+            || self
+                .continuity
+                .as_ref()
+                .is_some_and(|v| !v.permits(self.plan.as_ref()))
             || !valid_handoff_body(&self.body)
             || self.bytes != self.body.len()
             || self.sha256 != lower_hex(&Sha256::digest(self.body.as_bytes()))
@@ -1850,6 +2011,14 @@ impl CatalogPage {
             return Err(BridgeError::protocol("invalid catalog source or cursor"));
         }
         for item in &self.items {
+            let caps = &item.capabilities;
+            if let Some(v) = &caps.continuity
+                && !v.valid_catalog(caps)
+            {
+                return Err(BridgeError::protocol(
+                    "invalid catalog handoff capabilities",
+                ));
+            }
             let model_valid = item.model.as_ref().is_none_or(|reference| {
                 reference.split_once('/').is_some_and(|(provider, model)| {
                     provider == item.provider_id && !model.is_empty()
@@ -2124,6 +2293,43 @@ fn matches_history_cursors(
     ends_at_cursor && more == (first.get() > 1)
 }
 
+// A page may start inside a call. Once it has ended, no later record
+// on the page can reference it, even if the tool names are identical.
+#[derive(Default)]
+struct ToolCallPage<'a>(HashMap<Sequence, (&'a CoreId, &'a str, bool)>);
+
+impl<'a> ToolCallPage<'a> {
+    fn accept(
+        &mut self,
+        run: &'a CoreId,
+        tool: Option<&'a str>,
+        kind: HistoryRecordType,
+        seq: Sequence,
+        call: Sequence,
+        admission: Sequence,
+        first: Sequence,
+    ) -> bool {
+        use HistoryRecordType::*;
+        if tool.is_none_or(str::is_empty)
+            || call <= admission
+            || !match kind {
+                ToolStart => call == seq,
+                ToolProgress | ToolEnd => call < seq,
+                _ => false,
+            }
+        {
+            return false;
+        }
+        let name = tool.unwrap_or_default();
+        match self.0.insert(call, (run, name, matches!(kind, ToolEnd))) {
+            Some((owner, prior, ended)) => {
+                !ended && owner == run && prior == name && !matches!(kind, ToolStart)
+            }
+            None => matches!(kind, ToolStart) || call < first,
+        }
+    }
+}
+
 impl RootHistoryPage {
     pub(super) fn validate(&self) -> BridgeResult<()> {
         let Some((first, last)) = history_bounds(
@@ -2138,6 +2344,7 @@ impl RootHistoryPage {
         };
         let mut previous = first.get() - 1;
         let mut chain = candidate::CandidateChain::default();
+        let mut tools = ToolCallPage::default();
         let mut admission = None;
         for record in &self.records {
             use HistoryRecordType::*;
@@ -2157,6 +2364,21 @@ impl RootHistoryPage {
             // Even an ordinary start without a notice ends the preceding candidate chain.
             if matches!(record.record_type, RunStarted) {
                 admission = Some((&record.run_id, record.seq));
+            }
+            if let Some(call) = record.tool_call_seq {
+                if admission.is_some_and(|(owner, _)| owner != &record.run_id)
+                    || !tools.accept(
+                        &record.run_id,
+                        record.tool.as_deref(),
+                        record.record_type,
+                        record.seq,
+                        call,
+                        admission.map_or(Sequence::ZERO, |(_, seq)| seq),
+                        first,
+                    )
+                {
+                    return Err(BridgeError::protocol("invalid root tool call"));
+                }
             }
             if let Some(notice) = &record.candidate {
                 let stage = match record.record_type {

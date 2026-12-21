@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
@@ -14,21 +15,23 @@ import (
 // The scheduler and cancellation decisions use Core.mu. The committed tree
 // uses turnTree.mu. A tree writer may take Core.mu, never the reverse.
 type scheduledCall struct {
-	run      *turn
-	ref      driver.ParentRef
-	parent   *scheduledCall
-	adapter  driverAdapter
-	binding  driverBinding
-	ctx      *workContext
-	cancel   context.CancelCauseFunc
-	cleanup  *callCleanup
-	deadline *time.Timer
-	done     chan struct{}
-	settle   func(driver.TaskResult) // protected by turnTree.mu
-	wait     *interactionWait        // writes hold both locks; either lock allows reads
-	clock    driver.InteractionClock // protected by turnTree.mu
-	meter    driver.BudgetMeter      // protected by turnTree.mu
-	image    *imageGeneration        // one invocation's private output
+	run          *turn
+	ref          driver.ParentRef
+	parent       *scheduledCall
+	adapter      driverAdapter
+	binding      driverBinding
+	ctx          *workContext
+	cancel       context.CancelCauseFunc
+	cleanup      *callCleanup
+	deadline     *time.Timer
+	withdraw     context.Context // Per-RPC cancellation is bound to this admission only.
+	stopWithdraw func() bool
+	done         chan struct{}
+	settle       func(driver.TaskResult) // protected by turnTree.mu
+	wait         *interactionWait        // writes hold both locks; either lock allows reads
+	clock        driver.InteractionClock // protected by turnTree.mu
+	meter        driver.BudgetMeter      // protected by turnTree.mu
+	image        *imageGeneration        // one invocation's private output
 
 	directory     driver.TaskDirectory // this attempt's advertised profiles, protected by turnTree.mu
 	childFinal    *sharedExcerpt       // verified terminal answer for this attempt, protected by turnTree.mu
@@ -66,6 +69,7 @@ type callCleanup struct {
 	deadline time.Time
 	timer    *time.Timer
 	expired  bool
+	writing  atomic.Bool // Serialized by the tree lock, observed by Status without it.
 }
 
 func (ctx *callCleanup) Deadline() (time.Time, bool) {
@@ -211,6 +215,9 @@ func (c *Core) expireCallLocked(call *scheduledCall, now time.Time) {
 	if call.parent != nil {
 		c.expireCallLocked(call.parent, now)
 	}
+	if !call.retired && !call.sealed && call.reason == "" && call.withdraw != nil && call.withdraw.Err() != nil {
+		c.cancelCallLocked(call, cancelSubtree, driver.Cancellation{At: now, Cause: context.Canceled})
+	}
 	if deadline := call.nextDeadline(); !call.retired && call.reason == "" && !deadline.IsZero() && !deadline.After(now) {
 		if deadline.Equal(call.wallDeadline()) {
 			c.cancelCallLocked(call, cancelDeadline, driver.Cancellation{At: deadline, Cause: context.DeadlineExceeded})
@@ -218,6 +225,21 @@ func (c *Core) expireCallLocked(call *scheduledCall, now time.Time) {
 			c.cancelCallLocked(call, cancelFailure, driver.Cancellation{At: deadline, Cause: driver.TaskBudgetExceeded})
 		}
 	}
+}
+
+// Bind after the admission commit. The synchronous check covers withdrawal
+// during the append, and every subsequent grant and start checks it again.
+func (c *Core) bindWithdrawalLocked(call *scheduledCall, withdraw context.Context) {
+	call.withdraw = withdraw
+	call.stopWithdraw = context.AfterFunc(withdraw, func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if !call.retired && !call.sealed {
+			c.expireCallLocked(call, time.Now())
+			c.grantSlotsLocked()
+		}
+	})
+	c.expireCallLocked(call, time.Now())
 }
 
 func withinCall(candidate, ancestor *scheduledCall) bool {
@@ -391,6 +413,19 @@ func (c *Core) CancelSubtree(ref driver.ParentRef) error {
 
 const errTeardownDeadline = localipc.CommandError("deadline_exceeded")
 
+// Admission can hold the tree lock past another item's cutoff. A child
+// that never got a slot has no executor to reclaim. Its live parent can
+// still record a known uncommitted cancellation and pre-start state.
+func (c *Core) canSettleAdmissionLocked(call *scheduledCall) bool {
+	parent := call.parent
+	if parent == nil || !call.grantedAt.IsZero() || call.cleanup.writing.Load() || !parent.cleanup.deadline.IsZero() {
+		return false
+	}
+	return (call.reason == cancelDeadline || call.reason == cancelSubtree ||
+		call.reason == cancelFailure && errors.Is(context.Cause(call.ctx), driver.TaskBudgetExceeded)) &&
+		c.allowedLocked(parent)
+}
+
 func (c *Core) runningCommand(t *turnTree, id string, cancel bool) (bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -410,7 +445,7 @@ func (c *Core) runningCommand(t *turnTree, id string, cancel bool) (bool, error)
 		return true, nil
 	}
 	for _, call := range r.calls {
-		if d := call.cleanup.deadline; !call.retired && !d.IsZero() && !time.Now().Before(d) {
+		if d := call.cleanup.deadline; !call.retired && !d.IsZero() && !time.Now().Before(d) && !c.canSettleAdmissionLocked(call) {
 			return true, commandError(errTeardownDeadline, context.DeadlineExceeded)
 		}
 	}
@@ -438,6 +473,10 @@ func (c *Core) sealCallLocked(call *scheduledCall, err error) string {
 
 func (c *Core) retireCallLocked(call *scheduledCall) {
 	call.retired = true
+	if call.stopWithdraw != nil {
+		call.stopWithdraw()
+		call.stopWithdraw, call.withdraw = nil, nil
+	}
 	if call.deadline != nil {
 		call.deadline.Stop()
 	}

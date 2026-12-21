@@ -31,7 +31,7 @@ func startTUIImport(t *testing.T, fresh bool) (*tuiHandoffWire, localipc.TurnHan
 	v.Plan = &localipc.HandoffPlan{Action: "replace", Reason: reason, Sent: []string{}, Skipped: []string{"2:2:1"},
 		Import: &localipc.HandoffImportPlan{Refs: []string{"1:1:1"}, Mode: "model", Model: "private/summary"}}
 	m.Update(w.handoffReply(t, preview, localipc.PrepareHandoff, req, localipc.Result{Value: v}))
-	tuiViewContains(t, m, "压缩并新开会话", "› 放弃", "private/summary", "可能另行计费")
+	tuiViewContains(t, m, "继续切换并发送", "› 取消", "private/summary", "可能另行计费")
 	write := tuiConfirmHandoff(m)
 	start := tuiRequest(t, w.peer, "start_turn")
 	p := start.Params.(localipc.StartTurnParams)
@@ -76,7 +76,7 @@ func TestCoreTUIImportReportsActualResultWithoutPanel(t *testing.T) {
 			if m.handoffInfo != nil || m.binding.selection != r.Source.Selection {
 				t.Fatal("compaction opened F7 or switched before delivery")
 			}
-			tuiViewContains(t, m, "交接待投递", "成品 24 字节", tc.label)
+			tuiViewContains(t, m, "等待交接回执", "压缩完成", "成品 24 字节", tc.label)
 			w.applyEvent(t, tuiEvent(t, tuiTreeA, 6, "handoff.applied", map[string]any{"run_id": tuiChild, "start_seq": 4, "backend_ref": r.Target.BackendRef, "sha256": r.Import.Result.SHA256}))
 			w.applyEvent(t, tuiEvent(t, tuiTreeA, 7, "run.finished", map[string]any{"run_id": tuiChild, "state": "failed"}))
 			tuiViewContains(t, m, "交接已生效", tc.label)
@@ -85,7 +85,7 @@ func TestCoreTUIImportReportsActualResultWithoutPanel(t *testing.T) {
 			}
 			r.State, r.Effective = localipc.HandoffApplied, localipc.HandoffBinding{Seq: 6, Selection: r.Target}
 			m.Update(w.handoffReply(t, tuiPress(m, tea.KeyF7), localipc.GetTurnHandoff, m.turnView().RunParams, localipc.Result{Value: localipc.TurnHandoffResult{Handoff: &r}}))
-			tuiViewContains(t, m, "成品 sha256 "+r.Import.Result.SHA256, "确认材料", r.SHA256)
+			tuiViewContains(t, m, "成品 SHA-256 "+r.Import.Result.SHA256, "确认材料", r.SHA256)
 		})
 	}
 }
@@ -117,7 +117,7 @@ func TestCoreTUIImportUnsentRecovery(t *testing.T) {
 				v.Plan.Reason = "handoff_resume_unverified"
 			}
 			m.Update(w.handoffReply(t, tuiPress(m, tea.KeyEnter), localipc.PrepareHandoff, req, localipc.Result{Value: v}))
-			tuiViewContains(t, m, "› 放弃", "压缩并新开会话", "排除编号 2:2:1")
+			tuiViewContains(t, m, "› 取消", "继续切换并发送", "排除编号 2:2:1")
 			tuiPress(m, tea.KeyEnter)
 			if w.starts.Load() != count || m.input.Value() != "new question" {
 				t.Fatal("retry sent without renewed consent")
@@ -141,7 +141,7 @@ func TestCoreTUIImportChangedProductStaysLocked(t *testing.T) {
 			r.Import.Result.SHA256, r.Reason = strings.Repeat("d", 64), "handoff_context_overflow"
 		}
 		m.Update(w.importReply(t, &r))
-		tuiViewContains(t, m, "投递未知")
+		tuiViewContains(t, m, "交接投递未确认")
 		if m.input.Value() != "" || w.starts.Load() != 1 {
 			t.Fatal("inconsistent product allowed another attempt")
 		}

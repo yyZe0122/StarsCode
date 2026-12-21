@@ -14,11 +14,12 @@ type sharedContextReply struct {
 	method, tree, run, driver, model, mode string
 	head                                   int64
 	fresh, edited, filtered, resume        bool
+	basic, continuity                      bool
 	include, exclude                       []string
 }
 
 func (p PrepareHandoffParams) previewReply() sharedContextReply {
-	w := sharedContextReply{method: PrepareHandoff, driver: p.Driver, model: p.Model}
+	w := sharedContextReply{method: PrepareHandoff, driver: p.Driver, model: p.Model, continuity: p.Continuity}
 	if p.Mode != nil {
 		w.mode = *p.Mode
 	}
@@ -50,7 +51,13 @@ func (w sharedContextReply) matches(value any) bool {
 	case Empty:
 		return w.method == UpdateSharedContext
 	case PrepareHandoffResult:
-		if w.method != PrepareHandoff || v.Target.Driver != w.driver || v.Target.Model != w.model ||
+		if w.method != PrepareHandoff || (v.Continuity != nil) != w.continuity || v.checkContinuity() != nil {
+			return false
+		}
+		if w.basic {
+			return v.Plan == nil && (!w.continuity || v.Target.Driver == w.driver && v.Target.Model == w.model)
+		}
+		if v.Target.Driver != w.driver || v.Target.Model != w.model ||
 			v.Target.Role != v.Source.Selection.Role || w.mode != "" && v.Target.RequestedMode != w.mode {
 			return false
 		}
@@ -108,6 +115,7 @@ func hasSharedHandoffFields(raw []byte) bool {
 }
 
 func (c *serverConn) readSharedContext(ctx context.Context, id string, p ReadSharedContextParams) {
+	p.Continuity = c.continuity
 	p.MediaOutput = c.mediaOutput
 	p.AllowRecall = c.allowRecall
 	c.readHistory(ctx, id, p.TreeID, func(ctx context.Context) (any, error) {
@@ -133,7 +141,7 @@ func (c *serverConn) readHandoffPreview(id string, p PrepareHandoffParams) {
 			}
 			return nil, err
 		}
-		if v.BaseSeq < 1 || p.Context == nil && v.Plan != nil || p.Context != nil && !p.previewReply().matches(v) {
+		if v.BaseSeq < 1 || (v.Continuity != nil) != p.Continuity || p.Context == nil && v.Plan != nil || p.Context != nil && !p.previewReply().matches(v) {
 			return nil, CommandError("invalid_result")
 		}
 		if h.tree == nil && slices.Contains(c.server.capabilities, GroupCore) {

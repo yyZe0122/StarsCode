@@ -142,6 +142,7 @@ type treeState struct {
 	rootProfile        profileRecord
 	rootBackends       map[backendIdentity]rootBackend
 	codexTurns         map[codexTurn]bool
+	agyToolRun         string // a tool step precludes a text-only progress proof
 	handoffs           map[string]handoffAttempt
 	handoffHistory     handoffHistory
 	shared             sharedContextState
@@ -151,6 +152,7 @@ type treeState struct {
 	limits             treeLimits
 	nodes              map[string]taskNode        // permanent parent edges and first ceilings
 	calls              map[string]taskCall        // current run only
+	openTools          map[int64]openToolCall     // tool_start sequence, current run only
 	ruleStarts         map[string][]turnRuleStart // run ID, then committed start sequence
 	recordedRules      bool                       // rules appeared on a root start
 	schedulerVersion   int
@@ -382,6 +384,7 @@ func (c *Core) syncTreeChecked(ctx context.Context, t *turnTree, matchWorkspace 
 			draft.runEnds = maps.Clone(state.runEnds)
 			draft.nodes = maps.Clone(state.nodes)
 			draft.calls = maps.Clone(state.calls)
+			draft.openTools = maps.Clone(state.openTools)
 			draft.ruleStarts = maps.Clone(state.ruleStarts)
 			draft.rootBackends = maps.Clone(state.rootBackends)
 			draft.codexTurns = maps.Clone(state.codexTurns)
@@ -527,7 +530,7 @@ func (e *strictDriverEvent) UnmarshalJSON(raw []byte) error {
 	var usage *strictUsage
 	err := decodeRecordFields(raw, map[string]any{"type": &e.Type}, map[string]any{
 		"task_id": &e.TaskID, "purpose": &e.Purpose, "text": &e.Text,
-		"tool": &e.Tool, "usage": &usage, "state": &e.State,
+		"tool": &e.Tool, "tool_call_seq": (*driver.ToolCallSequence)(&e.ToolCallSeq), "usage": &usage, "state": &e.State,
 		"context_usage": &e.ContextUsage, "plan": &e.Plan, "commands": &e.Commands, "notification": &e.Notification,
 	})
 	if err == nil && usage != nil {
@@ -1307,8 +1310,11 @@ func (s *treeState) projectView(seq int64, record any, history v2DriverRules) (l
 		if err := rule.checkOutputUsage(e, s.backendUsage(id), s.calls[id].usageRecorded); err != nil {
 			return bad, err
 		}
-		if s.calls[id].selection.Driver == v2Antigravity && !validAntigravityOutput(e) {
-			return bad, errors.New("invalid Antigravity output")
+		if call := s.calls[id]; call.selection.Driver == v2Antigravity {
+			if !validAntigravityOutput(e) || call.mainCall == 0 || call.usageRecorded ||
+				s.rootBackends[identityOf(call.selection)].progressRun == row.RunID || e.Type == "usage" && len(s.view.PartialText) != 1 {
+				return bad, errors.New("invalid Antigravity output")
+			}
 		}
 		if e.Purpose == "image" {
 			if err := s.checkImageUsage(e); err != nil {
@@ -1419,6 +1425,10 @@ func (s *treeState) checkRunFinishDetails(row finishRecord, history v2DriverRule
 	}
 	if handoff && row.Error == string(driver.HandoffResumeUnverified) && attempt.record.Action != "resume" {
 		return errors.New("unverified resume without a recovery target")
+	}
+	if handoff && attempt.target.Driver == v2Antigravity && attempt.appliedSeq == 0 &&
+		s.calls[s.view.TreeID].mainCall != 0 && row.Error != string(driver.HandoffUnconfirmed) {
+		return errors.New("dispatched Antigravity handoff requires delivery verification")
 	}
 	if handoff && attempt.record.Action == "replace" && attempt.appliedSeq == 0 &&
 		(row.Error == string(driver.HandoffUnconfirmed)) != (attempt.product != nil && row.Error != string(driver.HandoffContextOverflow)) {
@@ -1648,6 +1658,7 @@ func (s *treeState) apply(view treeProjection, record any, history v2DriverRules
 			s.bindWorkflowMedia(s.workflow.Graph.StarID(), *s.seedMedia)
 		}
 	case outputRecord:
+		s.applyToolCall(row.Event)
 		s.addSharedEvidence(view.Seq, row)
 		if row.Media != nil {
 			s.bindWorkflowMedia(previous.InFlight, *row.Media)
@@ -1658,6 +1669,9 @@ func (s *treeState) apply(view treeProjection, record any, history v2DriverRules
 		}
 		call := s.calls[id]
 		rule := history[call.selection.Driver]
+		if call.selection.Driver == v2Antigravity && row.Event.Tool != "" {
+			s.agyToolRun = row.RunID
+		}
 		if row.Event.Purpose == "image" {
 			call.imageGenerated = true
 			s.calls[id] = call
@@ -1671,7 +1685,7 @@ func (s *treeState) apply(view treeProjection, record any, history v2DriverRules
 			s.rootBackends[key] = bound
 		} else if rule.official && row.Event.Purpose == "" && (row.Event.Type == "usage" || row.Event.Type == "task_end" && row.Event.Usage != nil) {
 			s.recordBackendUsage(id, row.Event.Usage)
-			if rule.usage == v2InterruptedUsage {
+			if rule.usage == v2InterruptedUsage || rule.usage == v2TurnUsage {
 				call.usageRecorded = true
 				s.calls[id] = call
 			}
@@ -1745,6 +1759,7 @@ func (s *treeState) apply(view treeProjection, record any, history v2DriverRules
 			s.recordBackendUsage(view.TreeID, row.Usage)
 		}
 		s.active = ""
+		s.openTools = nil
 		s.runs[row.RunID] = row.State
 		s.runEnds[row.RunID] = view.Seq
 		if s.schedulerVersion != 0 {

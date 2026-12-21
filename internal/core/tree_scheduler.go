@@ -115,21 +115,29 @@ func (s *treeState) projectTaskState(view localipc.TreeView, row taskStateRecord
 		if call.state != running || s.cancelledScope(row.TaskID) || len(row.Children) == 0 {
 			return bad, errors.New("a running call must yield to a nonempty batch")
 		}
-		if history[call.selection.Driver].official && len(row.Children) != 1 {
-			return bad, fmt.Errorf("a %s call must yield to exactly one child", history[call.selection.Driver].name)
+		rule := history[call.selection.Driver]
+		officialBatch := rule.official && len(row.Children) > 1
+		// Independence is checked at live dispatch. The log proves the
+		// registration and the identity, order and operation of each child.
+		if officialBatch && (!rule.hostTasks || s.workflow != nil || call.generateImage ||
+			call.selection.Permission&driver.Task == 0 || !s.taskTools(row.TaskID).TaskRegistered || !s.rulesReady(row.TaskID)) {
+			return bad, fmt.Errorf("a %s batch requires a registered ordinary task tool", rule.name)
 		}
 		children := make(map[int64]string)
 		for id, child := range s.calls {
-			if child.parentSeq == row.Seq && child.state == admitted && !s.cancelledScope(id) {
+			if child.parentSeq == row.Seq && s.nodes[id].parent == row.TaskID && child.state == admitted && !s.cancelledScope(id) {
 				children[child.seq] = id
 			}
 		}
 		view.TreeState = slices.Clone(view.TreeState)
 		queuedIDs := make(map[string]bool, len(row.Children))
-		for _, seq := range row.Children {
+		for i, seq := range row.Children {
 			id, ok := children[seq]
 			if !ok {
 				return bad, errors.New("waiting batch contains an invalid or repeated admission")
+			}
+			if officialBatch && (s.calls[id].resumed || s.nodes[id].source != hostTask || i > 0 && seq <= row.Children[i-1]) {
+				return bad, errors.New("an official batch requires ordered new task admissions")
 			}
 			delete(children, seq)
 			queuedIDs[id] = true

@@ -10,6 +10,7 @@ import (
 	"net"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/yyZe0122/starscode/v2/internal/session"
@@ -438,6 +439,8 @@ type serverConn struct {
 	imageChunked      bool
 	mediaOutput       bool
 	allowRecall       bool
+	continuity        bool // Reader-owned. Async handlers capture the grant at dispatch.
+	toolCalls         bool
 	profileCandidates bool
 
 	// The reader owns subscription receipts, except on dedicated logs connections.
@@ -686,7 +689,7 @@ func (c *serverConn) dispatch(ctx context.Context, req Request) error {
 			return err
 		}
 	}
-	if handoffQuery(req.Method) {
+	if handoffQuery(req.Method) || req.Method == ToolCallCapabilities {
 		raw := req.Params.(object)
 		params, err := decodeParams(req.Method, raw, nil)
 		if err != nil {
@@ -699,6 +702,12 @@ func (c *serverConn) dispatch(ctx context.Context, req Request) error {
 		return nil
 	}
 	switch req.Method {
+	case HandoffCapabilities:
+		c.continuity = c.enqueueControl(outbound{reply: fixedFrame(Result{RequestID: req.RequestID,
+			Value: HandoffCapabilitiesResult{Version: HandoffCapabilitiesVersion}})})
+	case ToolCallCapabilities:
+		c.toolCalls = c.enqueueControl(outbound{reply: fixedFrame(Result{RequestID: req.RequestID,
+			Value: ToolCallCapabilitiesResult{Version: ToolCallCapabilitiesVersion}})})
 	case methodPing:
 		if c.wire.logs == logsDedicated {
 			params, err := parseObject(req.Params.(json.RawMessage))
@@ -732,7 +741,8 @@ func (c *serverConn) dispatch(ctx context.Context, req Request) error {
 		if err != nil {
 			return err
 		}
-		c.readCommand(req.RequestID, func() (any, error) { return c.commandReceipt(ctx, p) })
+		continuity := c.continuity
+		c.readCommand(req.RequestID, func() (any, error) { return c.commandReceipt(ctx, p, continuity) })
 	case LatestRoot:
 		o, err := parseObject(req.Params.(json.RawMessage))
 		if err != nil {
@@ -793,6 +803,7 @@ func (c *serverConn) dispatch(ctx context.Context, req Request) error {
 		}
 		params.ModelFallbackNotice = slices.Contains(c.capabilities, GroupCore)
 		params.ProfileModelCandidates = c.profileCandidates
+		params.ToolCalls = c.toolCalls
 		params.Steering = allowsSteering(c.capabilities)
 		c.readHistory(ctx, req.RequestID, params.TreeID, func(ctx context.Context) (any, error) {
 			result, err := c.server.rootHistory.RootHistory(ctx, params)
@@ -842,6 +853,7 @@ func (c *serverConn) dispatch(ctx context.Context, req Request) error {
 		p.NoProfileCandidates = !c.profileCandidates
 		p.NoAntigravity = c.server.mode == ModeEphemeral
 		p.NoInputHistory = false
+		p.Continuity = c.continuity
 		p.AllowRecall = c.allowRecall
 		p.MediaOutput = c.mediaOutput
 		p.VideoInput = c.videoInput
@@ -863,6 +875,7 @@ func (c *serverConn) dispatch(ctx context.Context, req Request) error {
 		ProfileSave, ProfileArchive, ProfileDelete, WorkflowSave, WorkflowArchive, WorkflowDelete, WorkflowStart,
 		WorkflowDecide, WorkflowResolveRun, MediaUpload, MediaUploadBegin, MediaUploadChunk, MediaUploadCommit, MediaExport:
 		if p, ok := req.Params.(StartTurnParams); ok {
+			p.Continuity = c.continuity
 			p.VideoInput = c.videoInput
 			p.MediaOutput = c.mediaOutput
 			p.AllowRecall = c.allowRecall
@@ -1283,6 +1296,8 @@ func (c *serverConn) writeTreeFrame(job outbound) (bool, error) {
 type Client struct {
 	wire       frameConn
 	ack        HelloAck
+	continuity atomic.Bool
+	toolCalls  atomic.Bool
 	writeMu    sync.Mutex
 	itemBatch  EventsBatch
 	frameBytes int
@@ -1292,8 +1307,9 @@ type Client struct {
 
 // A protected continuation can only be acknowledged on its original tree.
 type turnReply struct {
-	treeID       string
-	mediaPrivacy bool
+	treeID           string
+	mediaPrivacy     bool
+	allowUnavailable bool
 }
 
 func NewClient(conn net.Conn, hello Hello) (_ *Client, err error) {
@@ -1382,6 +1398,7 @@ func (c *Client) Send(id, method string, params any) error {
 			taskHistory.Steering = true
 			taskHistory.ModelFallbackNotice = true
 			taskHistory.ProfileModelCandidates = c.ack.Supports(GroupProfiles)
+			taskHistory.ToolCalls = c.toolCalls.Load()
 			if p.AdmissionSeq != nil {
 				taskHistory.AdmissionSeq = new(*p.AdmissionSeq)
 			}
@@ -1414,6 +1431,7 @@ func (c *Client) Send(id, method string, params any) error {
 			history.Steering = true
 			history.ModelFallbackNotice = true
 			history.ProfileModelCandidates = c.ack.Supports(GroupProfiles)
+			history.ToolCalls = c.toolCalls.Load()
 			history.Workspace = ""
 			if p.BeforeSeq != nil {
 				history.BeforeSeq = new(*p.BeforeSeq)
@@ -1458,6 +1476,7 @@ func (c *Client) Send(id, method string, params any) error {
 	}
 	if method == PrepareHandoff {
 		if err := checkTypedRequestParams(params, func(p PrepareHandoffParams) error {
+			shared = sharedContextReply{method: method, basic: true, driver: p.Driver, model: p.Model}
 			if p.Context != nil {
 				shared = p.previewReply()
 			}
@@ -1492,8 +1511,9 @@ func (c *Client) Send(id, method string, params any) error {
 				return Error{RequestID: id, Code: "invalid_selection"}
 			}
 			private := p.NeedsMediaPrivacy(readMedia, readMedia) || p.Handoff != nil && p.Handoff.Context != nil
-			if private || p.Handoff != nil && p.ProfileRef == nil {
-				turn = &turnReply{mediaPrivacy: private}
+			eligible := c.continuity.Load() && p.SessionID != nil && !p.HasAttachments() && p.ProfileRef == nil && p.Handoff == nil
+			if private || p.Handoff != nil && p.ProfileRef == nil || eligible {
+				turn = &turnReply{mediaPrivacy: private, allowUnavailable: eligible}
 				if p.SessionID != nil {
 					turn.treeID = *p.SessionID
 				}
@@ -1525,7 +1545,11 @@ func (c *Client) Send(id, method string, params any) error {
 	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	if method == ConfigGet {
+	if method == HandoffCapabilities || method == ToolCallCapabilities {
+		c.privateRequests.Store(id, method)
+	} else if method == ConfigCatalog {
+		c.privateRequests.Store(id, catalogReply{continuity: c.continuity.Load()})
+	} else if method == ConfigGet {
 		c.privateRequests.Store(id, params.(interface{ configReply() configGetReply }).configReply())
 	} else if method == MCPProbe {
 		c.privateRequests.Store(id, params.(interface{ probeReply() MCPProbeParams }).probeReply())
@@ -1554,6 +1578,7 @@ func (c *Client) Send(id, method string, params any) error {
 	} else if method == TaskHistory {
 		c.privateRequests.Store(id, taskHistory)
 	} else if shared.method != "" {
+		shared.continuity = c.continuity.Load()
 		c.privateRequests.Store(id, shared)
 	} else if groupAnswer {
 		c.privateRequests.Store(id, methodQuestion)
@@ -1563,7 +1588,7 @@ func (c *Client) Send(id, method string, params any) error {
 		c.privateRequests.Store(id, *turn)
 	} else if method == ListSessions {
 		c.privateRequests.Store(id, sessions)
-	} else if method == PrepareHandoff || taskHistoryMethod(method) || sessionManageMethod(method) || method == WorkflowStart || workflowControlMethod(method) {
+	} else if taskHistoryMethod(method) || sessionManageMethod(method) || method == WorkflowStart || workflowControlMethod(method) {
 		c.privateRequests.Store(id, method)
 	} else if workflowViewMethod(method) {
 		c.privateRequests.Store(id, params.(interface{ viewReply() workflowViewReply }).viewReply())
@@ -1719,6 +1744,25 @@ func (c *Client) Read() (Frame, error) {
 		switch f := frame.(type) {
 		case Result:
 			method, _ := c.privateRequests.LoadAndDelete(f.RequestID)
+			if method == HandoffCapabilities || method == ToolCallCapabilities {
+				v, ok := f.Value.(HandoffCapabilitiesResult)
+				if !ok {
+					return Error{RequestID: f.RequestID, Code: CodeProtocolError}, nil
+				}
+				if method == ToolCallCapabilities {
+					f.Value = ToolCallCapabilitiesResult(v)
+					c.toolCalls.Store(true)
+				} else {
+					c.continuity.Store(true)
+				}
+				return f, nil
+			}
+			if want, ok := method.(catalogReply); ok {
+				if v, ok := f.Value.(ConfigCatalogResult); !ok || !v.matchesContinuity(want.continuity) {
+					return Error{RequestID: f.RequestID, Code: CodeProtocolError}, nil
+				}
+				return f, nil
+			}
 			if method == methodQuestion {
 				if _, ok := f.Value.(Empty); !ok || frameBytes > maxReceiptBytes {
 					return Error{RequestID: f.RequestID, Code: CodeRunUnresolved}, nil
@@ -1742,7 +1786,8 @@ func (c *Client) Read() (Frame, error) {
 				}
 				return f, nil
 			}
-			if v, preview := f.Value.(PrepareHandoffResult); preview != (method == PrepareHandoff) || v.Plan != nil {
+			switch f.Value.(type) {
+			case HandoffCapabilitiesResult, PrepareHandoffResult, ConfigCatalogResult:
 				return Error{RequestID: f.RequestID, Code: "protocol_error"}, nil
 			}
 			if v, ok := f.Value.(TurnHandoffResult); ok && v.Handoff != nil && (v.Handoff.Reason != "" || v.Handoff.Import != nil) {
@@ -1809,7 +1854,7 @@ func (c *Client) Read() (Frame, error) {
 					return f, nil
 				}
 			case RootHistoryResult:
-				if !dedicated && value.matchesOptions(false, false, c.ack.Supports(GroupCore), false, false) {
+				if !dedicated && value.matchesOptions(false, false, c.ack.Supports(GroupCore), false, false, false) {
 					return f, nil
 				}
 			case InteractionResult:
@@ -1849,13 +1894,22 @@ func (c *Client) Read() (Frame, error) {
 			}
 		case Error:
 			method, _ := c.privateRequests.LoadAndDelete(f.RequestID)
+			if name, ok := method.(string); ok && (name == HandoffCapabilities || name == ToolCallCapabilities) && (!slices.Contains(Methods[name].Errors, f.Code) ||
+				f != (Error{RequestID: f.RequestID, Code: f.Code})) {
+				return Error{RequestID: f.RequestID, Code: CodeProtocolError}, nil
+			}
+			if f.Code == CodeResumeUnavailable {
+				if want, ok := method.(turnReply); !ok || !want.allowUnavailable || f != (Error{RequestID: f.RequestID, Code: f.Code}) {
+					return Error{RequestID: f.RequestID, Code: CodeRunUnresolved}, nil
+				}
+			}
 			if method == methodQuestion {
 				if frameBytes > maxReceiptBytes || !slices.Contains(Methods[methodQuestion].Errors, f.Code) {
 					return Error{RequestID: f.RequestID, Code: CodeRunUnresolved}, nil
 				}
 				return Error{RequestID: f.RequestID, Code: f.Code}, nil
 			}
-			if want, ok := method.(sharedContextReply); ok {
+			if want, ok := method.(sharedContextReply); ok && !want.basic {
 				if want.method == UpdateSharedContext && frameBytes > maxReceiptBytes {
 					return Error{RequestID: f.RequestID, Code: "run_unresolved"}, nil
 				}
@@ -1968,7 +2022,8 @@ func (c *Client) Read() (Frame, error) {
 func (c *Client) validEvents(events []TreeEvent) bool {
 	allowed := c.ack.Supports(GroupProfiles) && c.ack.Supports(GroupCore)
 	for _, e := range events {
-		if !allowed && e.Candidate != nil || allowed && e.Type == CandidateSwitched && e.Candidate == nil {
+		if !allowed && e.Candidate != nil || allowed && e.Type == CandidateSwitched && e.Candidate == nil ||
+			!c.toolCalls.Load() && e.hasToolCall() {
 			return false
 		}
 	}

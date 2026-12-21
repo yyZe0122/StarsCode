@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -444,6 +445,17 @@ func TestRunTurnOutputAndResume(t *testing.T) {
 	if len(events) != len(wantEvents) {
 		t.Fatalf("JSON turn output has %d lines, want %d: %s", len(events), len(wantEvents), out.String())
 	}
+	var previous int64
+	for _, pair := range [][2]int{{5, 17}, {11, 12}} {
+		start, end := pair[0], pair[1]
+		text, _ := events[start]["tool_call_seq"].(string)
+		seq, err := strconv.ParseInt(text, 10, 64)
+		if err != nil || seq <= previous || strconv.FormatInt(seq, 10) != text {
+			t.Fatalf("invalid tool start sequence %q after %d", text, previous)
+		}
+		previous = seq
+		wantEvents[start]["tool_call_seq"], wantEvents[end]["tool_call_seq"] = text, text
+	}
 	for i, want := range wantEvents {
 		if !reflect.DeepEqual(events[i], want) {
 			t.Fatalf("JSON output line %d = %#v, want %#v", i+1, events[i], want)
@@ -464,8 +476,17 @@ func TestRunTurnOutputAndResume(t *testing.T) {
 		t.Fatalf("second turn = %+v, first turn = %+v", second, first)
 	}
 	_, diagnostics, _ := strings.Cut(errOut.String(), "\n")
-	if want := info + "\n[task]\n" + info + "\n[write]\n"; diagnostics != want {
-		t.Fatalf("text stderr = %q, want %q", errOut.String(), want)
+	var short, taskID string
+	var parentCall, execution, childCall int64
+	if _, err := fmt.Sscanf(diagnostics, info+"\nTool call #%d · [task] Delegate subtask\nSubtask %s · Execution #%d · task_id=%s", &parentCall, &short, &execution, &taskID); err != nil ||
+		!validTurnID(taskID) || taskID == id || short != taskID[:8]+"…" || parentCall <= previous || execution <= parentCall {
+		t.Fatalf("invalid subtask diagnostic: %q", diagnostics)
+	}
+	prefix := fmt.Sprintf("Subtask %s · Execution #%d · task_id=%s · ", short, execution, taskID)
+	want := info + fmt.Sprintf("\nTool call #%d · [task] Delegate subtask\n", parentCall) + prefix + info + "\n" + prefix + "Tool call #"
+	if _, err := fmt.Sscanf(diagnostics, want+"%d · [write]\n", &childCall); err != nil || childCall <= execution ||
+		diagnostics != want+fmt.Sprintf("%d · [write]\n", childCall) {
+		t.Fatalf("invalid tool call diagnostics: %q", errOut.String())
 	}
 	if count := calls.Load(); count != 8 {
 		t.Fatalf("two turns made %d requests, want 8", count)

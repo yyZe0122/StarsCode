@@ -12,9 +12,7 @@ import (
 	"path/filepath"
 
 	"github.com/yyZe0122/starscode/v2/internal/core"
-	"github.com/yyZe0122/starscode/v2/internal/coreclient"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
-	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/tui"
 )
 
@@ -67,9 +65,7 @@ func runTUICore(ctx context.Context, cfg tui.CoreConfig, errOut io.Writer, conne
 	if connection.dialAgain != nil {
 		cfg.Redial = connection.redial
 	}
-	client, err := coreclient.Open(ctx, connection.conn, coreclient.Handshake{
-		Capabilities: []string{localipc.GroupCore}, OptionalCapabilities: []string{localipc.GroupProfiles},
-	}, cfg.Redial)
+	client, err := openTurnIPC(ctx, connection, "tui")
 	if err != nil {
 		return err
 	}

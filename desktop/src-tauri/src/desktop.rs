@@ -64,6 +64,7 @@ impl Desktop {
             .ok_or_else(|| BridgeError {
                 code: "not_connected".into(),
                 request_id: None,
+                correlation_id: None,
                 detail: None,
                 supported_major: None,
                 diagnostic: None,
@@ -275,6 +276,7 @@ fn picker_error(code: &str) -> BridgeError {
     BridgeError {
         code: code.into(),
         request_id: None,
+        correlation_id: None,
         detail: None,
         supported_major: None,
         diagnostic: None,
@@ -539,6 +541,7 @@ fn invalid_write() -> BridgeError {
     BridgeError {
         code: "invalid_argument".into(),
         request_id: None,
+        correlation_id: None,
         detail: None,
         supported_major: None,
         diagnostic: None,
@@ -1017,27 +1020,26 @@ async fn media_export(
 async fn start_turn(
     desktop: State<'_, Desktop>,
     request: Request<'_>,
-) -> BridgeResult<WriteResponse<StartTurnResult>> {
+) -> Result<WriteResponse<StartTurnResult>, WriteFailure> {
     let bridge = desktop.bridge()?;
     // Only the exact { params } envelope can take the ordinary, unticketed path.
     if let InvokeBody::Json(serde_json::Value::Object(args)) = request.body()
         && args.len() == 1
         && args.contains_key("params")
     {
-        return bridge
-            .start_turn(read_params(request)?)
-            .await
-            .map(WriteResponse::Submitted);
+        return Ok(WriteResponse::Submitted(
+            bridge.start_turn(read_params(request)?).await?,
+        ));
     }
     match write_submission::<String>(request)? {
-        WriteRequest::Prepare(instance) => bridge
-            .reserve_turn_start(&instance)
-            .map(WriteResponse::Prepared),
+        WriteRequest::Prepare(instance) => Ok(WriteResponse::Prepared(
+            bridge.reserve_turn_start(&instance)?,
+        )),
         WriteRequest::Submit(write) => {
             let params = serde_json::from_str::<StartTurnParams>(&write.params)
                 .map_err(|_| invalid_write())?;
             bridge
-                .start_reserved_turn(write.ticket, params)
+                .submit_turn(write.ticket, params)
                 .await
                 .map(WriteResponse::Submitted)
         }
@@ -1143,6 +1145,7 @@ fn inspection_request<P: serde::de::DeserializeOwned>(
     let invalid = || BridgeError {
         code: "invalid_argument".into(),
         request_id: None,
+        correlation_id: None,
         detail: None,
         supported_major: None,
         diagnostic: None,

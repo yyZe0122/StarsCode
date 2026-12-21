@@ -30,6 +30,7 @@ func (c *Client) RootTurns(ctx context.Context, p localipc.RootTurnsParams) (loc
 // RootTurnItems follows a byte cursor within the authorized section of one turn.
 func (c *Client) RootTurnItems(ctx context.Context, p localipc.RootTurnItemsParams) (localipc.RootTurnItemsResult, error) {
 	h := c.Negotiated()
+	p.ToolCalls = c.ToolCallsNegotiated()
 	p.ModelFallbackNotice, p.ProfileModelCandidates, p.Steering = h.Supports(localipc.GroupCore), h.Supports(localipc.GroupProfiles), h.Supports(localipc.GroupCore)
 	result, _, err := query[localipc.RootTurnItemsResult](ctx, c, localipc.RootTurnItems, p)
 	if err == nil && !result.Matches(p) {

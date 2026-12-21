@@ -376,6 +376,9 @@ func (c *Core) admitChild(callCtx context.Context, parent ParentRef, req NodeSpe
 
 func (c *Core) admitLocked(t *turnTree, r *turn, parent ParentRef, work driver.TaskWork, callCtx context.Context) (childDispatch, error) {
 	var none childDispatch
+	if work.Withdraw != nil && work.Withdraw.Err() != nil {
+		return none, context.Canceled
+	}
 	if t.problem != nil {
 		return none, t.problem
 	}
@@ -561,6 +564,9 @@ func (c *Core) admitLocked(t *turnTree, r *turn, parent ParentRef, work driver.T
 		}
 		row.Media = planet.media
 	}
+	if work.Withdraw != nil && work.Withdraw.Err() != nil {
+		return none, context.Canceled
+	}
 	if err := c.commitWithConfirmation(owner.ctx, owner.cleanup, t, taskAdmitted, row); err != nil {
 		if errors.Is(err, errStorage) {
 			return none, err
@@ -584,6 +590,9 @@ func (c *Core) admitLocked(t *turnTree, r *turn, parent ParentRef, work driver.T
 	c.mu.Lock()
 	child := c.newCallLocked(r, node.ParentRef, owner, at, budget, adapter)
 	child.binding = choice.binding
+	if work.Withdraw != nil {
+		c.bindWithdrawalLocked(child, work.Withdraw)
+	}
 	c.mu.Unlock()
 	return childDispatch{call: child, node: node, create: op == "create", planet: planet, candidates: choice.candidates, profileRef: ref, initialPrompt: initialPrompt}, nil
 }

@@ -263,7 +263,7 @@ func TestClaudeCodexNoNewToolsOnOlderUUID(t *testing.T) {
 			rows := readTree(t, f.log, first.TreeID)
 			start := claudeRecord[startRecord](t, rows[0])
 			initial := start.Binding.HostTools
-			if initial != (driver.HostTools{TaskRegistered: true, ListModelsRegistered: true, RecallRegistered: true}) {
+			if initial != (driver.HostTools{TaskRegistered: true, ListModelsRegistered: true, TaskBatchRegistered: true, RecallRegistered: true}) {
 				t.Fatalf("unexpected original tool set: %+v", initial)
 			}
 			if err := hot.Close(); err != nil {
@@ -313,7 +313,7 @@ func TestClaudeCodexNoNewToolsOnOlderUUID(t *testing.T) {
 					t.Fatalf("new SDK tools on old session: %v", tools)
 				}
 			}
-			if strings.Contains(header, "list_models") || strings.Contains(header, "generate_image") || strings.Contains(header, "recall_context") || !strings.Contains(header, "task to delegate") {
+			if strings.Contains(header, "task_batch") || strings.Contains(header, "list_models") || strings.Contains(header, "generate_image") || strings.Contains(header, "recall_context") || !strings.Contains(header, "task to delegate") {
 				t.Fatal("prompt advertised a tool that the original UUID did not provide")
 			}
 			rows = readTree(t, log, first.TreeID)

@@ -56,7 +56,7 @@ func (c *Core) importResolver(call *scheduledCall, backend string) driver.Resolv
 		}
 		lang := call.run.promptLanguage
 		job := native.Import{
-			Language: lang, Blocks: m.blocks, Empty: sharedEmptyFor(lang), Reason: m.plan.Reason,
+			Language: lang, Blocks: m.blocks, Priority: m.priority, Empty: sharedEmptyFor(lang), Reason: m.plan.Reason,
 			MaxExtractBytes: driver.MaxHandoffBytes - len(m.prefix) - 2, Check: check,
 			Seal: func(summary string) (driver.Handoff, bool) {
 				h, err := driver.NewHandoffFor(lang, m.prefix+handoffQuote(summary))

@@ -171,7 +171,7 @@ func (p *ConversationProjection) apply(treeID string, seq int64, at string, reco
 			return
 		case "tool_start", "tool_progress", "tool_end":
 			t.open = ""
-			item.Tool = e.Tool
+			item.Tool, item.ToolCallSeq = e.Tool, e.ToolCallSeq
 			if e.Type != "tool_start" && e.Tool != "ask_user" {
 				item.Text, item.TextBytes = e.Text, int64(len(e.Text))
 				item.Issues = toolIssues(e.Text, e.Type == "tool_end")

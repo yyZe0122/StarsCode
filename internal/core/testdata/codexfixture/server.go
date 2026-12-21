@@ -675,6 +675,29 @@ func (f *fakeCodexServer) startTurn(msg fakeCodexRPC, input string) error {
 		if err := f.events(); err != nil {
 			return err
 		}
+	case "message-phases":
+		if err := fakeCodexAwaitFile(".allow-events"); err != nil {
+			return err
+		}
+		if err := f.announce("item/agentMessage/delta", map[string]any{"itemId": "note", "delta": "I'll dispatch once"}); err != nil {
+			return err
+		}
+		if err := f.announce("item/completed", map[string]any{"item": map[string]string{
+			"id": "note", "type": "agentMessage", "phase": "commentary", "text": "I'll dispatch once...",
+		}}); err != nil {
+			return err
+		}
+		if err := f.startItem("agentMessage", "answer", map[string]any{"phase": "final_answer"}); err != nil {
+			return err
+		}
+		if err := f.announce("item/agentMessage/delta", map[string]any{"itemId": "answer", "delta": "VIOLET-"}); err != nil {
+			return err
+		}
+		if err := f.announce("item/completed", map[string]any{"item": map[string]string{
+			"id": "answer", "type": "agentMessage", "text": "VIOLET-65",
+		}}); err != nil {
+			return err
+		}
 	case "retry":
 		if err := f.announce("error", map[string]any{"willRetry": true, "error": map[string]string{"message": RPCSentinel}}); err != nil {
 			return err

@@ -58,6 +58,7 @@ func (m *coreModel) follow() tea.Cmd {
 }
 
 func (m *coreModel) detach() {
+	m.output.preview = ""
 	m.stopImport()
 	m.stopShared()
 	m.stopHistoryQuery()
@@ -369,11 +370,12 @@ func (m *coreModel) projectEvent(event localipc.TreeEvent) (coreEventEffect, err
 		keepOutput := m.supportsRootHistory() && m.root.TreeID == event.TreeID
 		m.stopHistoryQuery()
 		m.installRoot(root, keepOutput)
+		m.output.calls = coreToolCalls{after: event.Seq}
 		if m.turnsCapable {
 			m.history.pendingHead, m.history.notice = event.Seq, ""
 		}
 		if keepOutput || event.Candidate != nil {
-			m.addBlock(event.Seq, coreOutputBlock{kind: event.Type, sealed: true, candidate: CandidateText(event.Candidate)})
+			m.addBlock(event.Seq, coreOutputBlock{kind: event.Type, sealed: true, candidate: rootCandidateText(event.Candidate, event.Seq)})
 		}
 		m.notice = ""
 		return coreEventOther, nil
@@ -398,7 +400,7 @@ func (m *coreModel) projectEvent(event localipc.TreeEvent) (coreEventEffect, err
 				m.history.pendingHead, m.history.notice = event.Seq, ""
 			}
 			if m.supportsRootHistory() || event.Candidate != nil {
-				m.addBlock(event.Seq, coreOutputBlock{kind: event.Type, text: row.State, sealed: true, candidate: CandidateText(event.Candidate)})
+				m.addBlock(event.Seq, coreOutputBlock{kind: event.Type, text: taskStateName(row.State), sealed: true, candidate: rootCandidateText(event.Candidate, event.Seq)})
 			}
 		}
 		return coreEventOther, nil
@@ -413,6 +415,17 @@ func (m *coreModel) projectEvent(event localipc.TreeEvent) (coreEventEffect, err
 	var checkTree bool
 	switch event.Type {
 	case "driver.event":
+		if e := row.Event; e.ToolCallSeq != 0 {
+			task, admission := e.TaskID, row.AdmissionSeq
+			if task == "" || task == m.root.TreeID {
+				task, admission = m.root.TreeID, m.root.StartSeq
+			} else if known := m.tasks.executions[task].admission; known != 0 && known != admission {
+				return coreEventOther, errors.New("工具调用与子任务执行不符")
+			}
+			if !m.output.calls.accept(e.ToolCallSeq, e.Type, e.Tool, task, admission) {
+				return coreEventOther, errors.New("工具调用编号与记录不符")
+			}
+		}
 		if event.Candidate != nil {
 			m.tasks.setCandidate(row.Event.TaskID, event.Candidate)
 		}
@@ -428,20 +441,31 @@ func (m *coreModel) projectEvent(event localipc.TreeEvent) (coreEventEffect, err
 		m.tasks.setCandidate(row.TaskID, event.Candidate)
 	case localipc.CandidateSwitched:
 		if row.TaskID != event.TreeID {
+			if n := event.Candidate; n != nil {
+				m.tasks.noteExecution(row.TaskID, n.AdmissionSeq, event.Seq)
+			} else if current := m.tasks.executions[row.TaskID]; current.start != 0 {
+				// A redacted switch has no admission to bind the new attempt to.
+				current.start = 0
+				m.tasks.executions[row.TaskID] = current
+			}
 			m.tasks.setCandidate(row.TaskID, event.Candidate)
 			break
 		}
+		m.output.preview = ""
 		if n := event.Candidate; n != nil {
 			if n.AdmissionSeq != m.root.StartSeq {
 				return coreEventOther, errors.New("tui: candidate switch belongs to a different root admission")
 			}
-			m.addBlock(event.Seq, coreOutputBlock{kind: event.Type, sealed: true, candidate: CandidateText(n)})
+			m.addBlock(event.Seq, coreOutputBlock{kind: event.Type, sealed: true, candidate: rootCandidateText(n, event.Seq)})
 		}
 		// Only root_view has the complete effective selection. Keep the
 		// original admission, the output and any outstanding interactions.
 		m.treeSync.selection = true
 		checkTree = true
 	case "task.state":
+		if row.TaskID != event.TreeID {
+			m.tasks.noteExecution(row.TaskID, row.AdmissionSeq, 0)
+		}
 		switch row.State {
 		case "waiting":
 			checkTree = m.waitForTasks(row.TaskID, row.Children)
@@ -453,6 +477,9 @@ func (m *coreModel) projectEvent(event localipc.TreeEvent) (coreEventEffect, err
 			return coreEventOther, fmt.Errorf("tui: invalid task.state %q", row.State)
 		}
 	case "task.cancel_requested":
+		if row.TaskID == event.TreeID {
+			m.output.preview = ""
+		}
 		m.cancelTask(row.TaskID)
 	case "interaction.requested", "interaction.answered":
 		if !coreID.MatchString(row.TaskID) || row.ID == "" || (row.Kind != localipc.ApprovalKind && row.Kind != localipc.QuestionKind) {
@@ -486,11 +513,13 @@ func (m *coreModel) projectDriverEvent(seq int64, row coreEventData) bool {
 	var checkTree bool
 	switch event.Type {
 	case "task_start":
+		m.tasks.noteExecution(event.TaskID, row.AdmissionSeq, seq)
 		checkTree = !m.setNodeState(event.TaskID, "running")
 	case "task_end":
 		if !event.State.Valid() {
 			return false
 		}
+		m.tasks.noteExecution(event.TaskID, row.AdmissionSeq, 0)
 		checkTree = m.finishTask(event.TaskID, string(event.State), row.AdmissionSeq)
 	default:
 		return false
@@ -511,6 +540,7 @@ func (m *coreModel) finishRun(runID, state, detail string) {
 	if runID != m.root.RunID {
 		return
 	}
+	m.output.preview = ""
 	if m.root.State == "running" {
 		m.root.State = state
 		m.replacePending(nil)

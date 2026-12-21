@@ -88,6 +88,9 @@ func (s *treeState) validModelCall(row modelCallRecord) bool {
 			return root && call.drawingCall == 0 && binding.Drawing.Active && binding.Drawing.Dedicated.Unavailable == "" && binding.Drawing.target(call.selection.Model) == row.ModelRef && s.handoffReady() && s.rulesReady(id)
 		}
 	}
+	if call.selection.Driver == v2Antigravity && (row.Inclusive || !s.rulesReady(id)) {
+		return false
+	}
 	return row.Purpose == s.modelPurpose(id) && row.ModelRef == call.selection.Model && (call.selection.Driver == driver.NativeID || call.mainCall == 0)
 }
 

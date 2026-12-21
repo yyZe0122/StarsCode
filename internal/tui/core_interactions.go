@@ -234,7 +234,7 @@ func (m *coreModel) toggleInteractions() {
 	case !m.supportsInteractions():
 		m.notice = coreInteractionsUnsupported
 	case len(q.cards) == 0:
-		m.notice = "暂无人工待项"
+		m.notice = "暂无待处理项"
 	default:
 		m.setPanel(coreInteractionPanel)
 		q.hidden = false
@@ -317,7 +317,7 @@ func (m *coreModel) applyInteractionReply(msg coreInteractionReply) {
 	case msg.err != nil:
 		card.notice = msg.err.Error()
 	case !m.matchesInteraction(card, msg.detail) || card.key.Kind == localipc.QuestionKind && !m.bindQuestions(card, msg.detail, msg.query.instance):
-		card.notice = "交互详情与当前待项的身份或谱系不符"
+		card.notice = "交互详情与当前待处理项的身份或任务路径不符"
 	default:
 		card.detail, card.lineage = &msg.detail, msg.detail.Lineage
 	}

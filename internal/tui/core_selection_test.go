@@ -209,7 +209,7 @@ func TestCoreTUIInitialCrossDriverModelRequiresHandoffConfirmation(t *testing.T)
 	if w.starts.Load() != 0 || m.handoff == nil || m.handoff.prepared == nil {
 		t.Fatal("initial model bypassed the handoff preview")
 	}
-	tuiViewContains(t, m, "→ codex · build-room/shared", "› 放弃")
+	tuiViewContains(t, m, "接手方 codex · build-room/shared", "› 取消")
 	if tuiPress(m, tea.KeyEnter) != nil || w.starts.Load() != 0 || m.input.Value() != "continue with handoff" {
 		t.Fatal("handoff started without confirmation")
 	}

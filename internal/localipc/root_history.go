@@ -108,7 +108,7 @@ func (r *RootHistoryRecord) UnmarshalJSON(raw []byte) error {
 		return err
 	}
 	required := map[string]any{"seq": (*wireSequence)(&r.Seq), "at": &r.At, "run_id": &r.RunID}
-	optional := historyDisplayFields(r.Type, &r.Text, &r.Tool)
+	optional := historyDisplayFields(r.Type, &r.Text, &r.Tool, &r.ToolCallSeq)
 	switch r.Type {
 	case "run.started":
 		optional = map[string]any{"input": &r.Input, "candidate": &r.Candidate, "steered": &r.Steered}
@@ -141,12 +141,12 @@ func (r *RootHistoryRecord) UnmarshalJSON(raw []byte) error {
 	return nil
 }
 
-func historyDisplayFields(kind string, text, tool *string) map[string]any {
+func historyDisplayFields(kind string, text, tool *string, start *int64) map[string]any {
 	switch kind {
 	case "delta", "thinking", "assistant_end", driver.ModelFallback:
 		return map[string]any{"text": (*unicodeText)(text)}
 	case "tool_start", "tool_progress", "tool_end":
-		return map[string]any{"text": (*unicodeText)(text), "tool": (*unicodeText)(tool)}
+		return map[string]any{"text": (*unicodeText)(text), "tool": (*unicodeText)(tool), "tool_call_seq": (*driver.ToolCallSequence)(start)}
 	}
 	return nil
 }
@@ -160,7 +160,7 @@ func (p RootHistoryParams) matches(value any) bool {
 func (v RootHistoryResult) Matches(p RootHistoryParams) bool {
 	page := v.RootHistory
 	if page.TreeID != p.TreeID || page.HeadSeq != p.HeadSeq || page.RunID != p.RunID ||
-		!v.matchesOptions(p.IncludeInput, p.IncludeMedia, p.ModelFallbackNotice, p.ProfileModelCandidates, p.Steering) {
+		!v.matchesOptions(p.IncludeInput, p.IncludeMedia, p.ModelFallbackNotice, p.ProfileModelCandidates, p.Steering, p.ToolCalls) {
 		return false
 	}
 	if !p.IncludeInput && !p.IncludeMedia && !p.ProfileModelCandidates || page.NextBeforeSeq == 0 {
@@ -171,10 +171,10 @@ func (v RootHistoryResult) Matches(p RootHistoryParams) bool {
 		(p.AfterSeq == nil || page.NextBeforeSeq > *p.AfterSeq)
 }
 
-func (v RootHistoryResult) matchesOptions(input, media, notices, candidates, steering bool) bool {
+func (v RootHistoryResult) matchesOptions(input, media, notices, candidates, steering, toolCalls bool) bool {
 	for _, r := range v.RootHistory.Records {
 		if (r.Input != nil) != (input && (r.Type == "run.started" || r.Type == SteerApplied)) || !steering && (r.Type == SteerApplied || r.Steered) || r.Media != nil && !media ||
-			r.Type == driver.ModelFallback && !notices || r.Candidate != nil && !candidates {
+			r.Type == driver.ModelFallback && !notices || r.Candidate != nil && !candidates || r.ToolCallSeq != 0 && !toolCalls {
 			return false
 		}
 	}
@@ -191,6 +191,7 @@ func (p RootHistoryPage) validate() error {
 	}
 	previous := p.NextBeforeSeq - 1
 	var chain candidateChain
+	tools := make(toolCallPage)
 	var start int64
 	for _, record := range p.Records {
 		if record.Seq <= previous || record.Seq > p.NextAfterSeq || !validTimestamp(record.At) ||
@@ -202,6 +203,9 @@ func (p RootHistoryPage) validate() error {
 		}
 		if record.Type == "run.started" {
 			start = record.Seq
+		}
+		if !tools.accept(record.RunID, record.Type, record.Tool, record.Seq, record.ToolCallSeq, start, p.NextBeforeSeq) {
+			return errToolCall
 		}
 		if record.Candidate != nil && start != 0 && record.Candidate.AdmissionSeq != start ||
 			!chain.accept(record.RunID, record.Seq, record.Candidate, p.NextBeforeSeq) {

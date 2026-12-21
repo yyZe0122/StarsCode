@@ -17,6 +17,29 @@ import (
 type sharedReceiptHost struct {
 	receiptHost
 	interfaceForUnusedSharedQueries
+	record *localipc.TurnHandoffRecord
+}
+
+func (h *sharedReceiptHost) GetTurnHandoff(p localipc.RunParams) (localipc.TurnHandoffResult, error) {
+	if p != target {
+		return localipc.TurnHandoffResult{}, localipc.CommandError("not_found")
+	}
+	return localipc.TurnHandoffResult{Handoff: h.record}, nil
+}
+
+func sharedReceiptRecord(action string) *localipc.TurnHandoffRecord {
+	source, dest := handoffTestSelection(), handoffTestSelection()
+	source.Driver, source.Provider, source.Model, source.Role, source.BackendRef = "native", "src", "src/original", "general", treeA
+	dest.Driver, dest.Provider, dest.Model, dest.Role, dest.BackendRef = "codex", "desk", "desk/model", "general", treeB
+	record := &localipc.TurnHandoffRecord{HandoffMetadata: localipc.HandoffMetadata{
+		Source: localipc.HandoffBinding{Seq: 1, Selection: source}, Target: dest, BaseSeq: 3,
+		Bytes: len("history"), SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte("history"))), ConfirmationSHA256: strings.Repeat("a", 64),
+	}, State: localipc.HandoffPending}
+	record.Effective = record.Source
+	if action == "replace" {
+		record.Import = &localipc.HandoffImport{Mode: "local"}
+	}
+	return record
 }
 
 type interfaceForUnusedSharedQueries interface {
@@ -83,7 +106,7 @@ func TestSharedWriteRecoveryFreezesSelectionAndGrant(t *testing.T) {
 		for _, lost := range []string{"", "capability", "instance"} {
 			t.Run(fmt.Sprintf("%s/lost=%s", action, lost), func(t *testing.T) {
 				ctx := testContext(t)
-				host := &sharedReceiptHost{}
+				host := &sharedReceiptHost{record: sharedReceiptRecord(action)}
 				server, err := localipc.NewServer(instance, localipc.ModePersistent, caps, host, ipcTestStore(t))
 				if err != nil {
 					t.Fatal(err)
@@ -127,8 +150,24 @@ func TestSharedWriteRecoveryFreezesSelectionAndGrant(t *testing.T) {
 					if next != nil || len(capture.requests) != 1 {
 						t.Fatal("sent after changed grant or instance")
 					}
-				} else if err != nil || next == nil || len(capture.requests) != 2 || !bytes.Equal(capture.requests[0], capture.requests[1]) {
-					t.Fatal("receipt retrieval changed request", err)
+				} else if action == "update" {
+					if err != nil || next == nil || len(capture.requests) != 2 || !bytes.Equal(capture.requests[0], capture.requests[1]) {
+						t.Fatal("receipt retrieval changed request", err)
+					}
+				} else {
+					if err != nil || next == nil || len(capture.requests) != 3 {
+						t.Fatalf("one start and two read-only checks required, got %d requests, %v", len(capture.requests), err)
+					}
+					start := readCapturedRequest(t, capture.requests[0])
+					check := readCapturedRequest(t, capture.requests[1])
+					detail := readCapturedRequest(t, capture.requests[2])
+					ctx := start.Params.(localipc.StartTurnParams).Handoff.Context
+					if start.Method != "start_turn" || ctx.Include[0] != "1:1:1" || ctx.Exclude[0] != "2:3:1" || ctx.Fresh ||
+						check.Method != localipc.GetCommandReceipt || check.RequestID == start.RequestID ||
+						check.Params != (localipc.GetCommandReceiptParams{OriginInstance: instance, RequestID: start.RequestID, Method: "start_turn"}) ||
+						detail.Method != localipc.GetTurnHandoff || detail.Params != target {
+						t.Fatal("lost the original selection or retried a handoff write")
+					}
 				}
 				if host.executions.Load() != 1 {
 					t.Fatal("expected one accepted write")
@@ -136,6 +175,15 @@ func TestSharedWriteRecoveryFreezesSelectionAndGrant(t *testing.T) {
 			})
 		}
 	}
+}
+
+func readCapturedRequest(t *testing.T, raw []byte) localipc.Request {
+	t.Helper()
+	frame, err := localipc.ReadFrame(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return frame.(localipc.Request)
 }
 
 func TestHandoffCancelledPreviewIgnoresLateResult(t *testing.T) {

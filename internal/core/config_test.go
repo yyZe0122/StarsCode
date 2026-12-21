@@ -426,6 +426,21 @@ func TestCatalogAdmissionAndPaging(t *testing.T) {
 		}
 	}
 	native := rows[3].Capabilities
+	extended, err := c.ConfigCatalog(localipc.ConfigCatalogParams{View: "saved", Continuity: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, row := range extended.Catalog.Items {
+		v := row.Capabilities.Continuity
+		if rows[i].Capabilities.Continuity != nil || v == nil || v.StructuredHistory.State != "blocked" ||
+			v.TextContext.State == "blocked" || v.DeliveryReceipt.State == "blocked" ||
+			(v.ProgressProof.State == "allowed") != (row.Driver == "native" || row.Driver == "codex" || row.Driver == v2Antigravity) ||
+			(v.Resume.State == "conditional") != (row.Driver == "acp") ||
+			(row.Capabilities.Handoff.State == "conditional") != (row.Driver == "acp") ||
+			(v.ContextRecall.State == "conditional") != (row.Driver != "acp" && row.Driver != v2Antigravity) {
+			t.Fatalf("bad continuity capabilities for %s: %+v", row.Driver, v)
+		}
+	}
 	if native.Plan.State != "allowed" || native.Explore.State != "allowed" || native.Worktree.State != "conditional" || !slices.Contains(native.Worktree.Conditions, "no_nested_worktree") {
 		t.Fatal("native capability mismatch")
 	}
@@ -444,31 +459,41 @@ func TestCatalogAdmissionAndPaging(t *testing.T) {
 	}
 	doc.WriteString("}}}}")
 	writeSelectionConfig(t, dir, doc.String())
-	p := localipc.ConfigCatalogParams{View: "running"}
-	total := 0
-	for {
-		result, err := c.ConfigCatalog(p)
-		if err != nil {
-			t.Fatal(err)
-		}
-		raw, err := localipc.EncodeFrame(localipc.Result{RequestID: strings.Repeat("z", 64), Value: result})
-		if err != nil || len(raw) > localipc.MaxPayloadBytes+4 {
-			t.Fatalf("page exceeds frame budget: %v", err)
-		}
-		for _, row := range result.Catalog.Items {
-			if row.Model != fmt.Sprintf("x/a%04d", total) {
-				t.Fatal("paging skipped or repeated a model")
+	page := func(continuity bool) localipc.ConfigCatalogParams {
+		t.Helper()
+		p := localipc.ConfigCatalogParams{View: "running", Continuity: continuity}
+		total := 0
+		for {
+			result, err := c.ConfigCatalog(p)
+			if err != nil {
+				t.Fatal(err)
 			}
-			total++
+			raw, err := localipc.EncodeFrame(localipc.Result{RequestID: strings.Repeat("z", 64), Value: result})
+			if err != nil || len(raw) > localipc.MaxPayloadBytes+4 {
+				t.Fatalf("page exceeds frame budget: %v", err)
+			}
+			for _, row := range result.Catalog.Items {
+				if row.Model != fmt.Sprintf("x/a%04d", total) || (row.Capabilities.Continuity != nil) != continuity {
+					t.Fatal("paging changed capabilities, skipped or repeated a model")
+				}
+				total++
+			}
+			if result.Catalog.NextCursor == "" {
+				break
+			}
+			p.Cursor = result.Catalog.NextCursor
 		}
-		if result.Catalog.NextCursor == "" {
-			break
+		if total != 2000 || p.Cursor == "" {
+			t.Fatal("expected multiple pages")
 		}
-		p.Cursor = result.Catalog.NextCursor
+		return p
 	}
-	if total != 2000 || p.Cursor == "" {
-		t.Fatal("expected multiple pages")
-	}
+	p := page(false)
+	q := page(true)
+	_, err = c.ConfigCatalog(localipc.ConfigCatalogParams{View: "running", Cursor: p.Cursor, Continuity: true})
+	requireCode(t, err, "config_conflict")
+	_, err = c.ConfigCatalog(localipc.ConfigCatalogParams{View: "running", Cursor: q.Cursor})
+	requireCode(t, err, "config_conflict")
 	_, err = c.ConfigCatalog(localipc.ConfigCatalogParams{View: "saved", Cursor: p.Cursor})
 	requireCode(t, err, "config_conflict")
 	if err := os.WriteFile(filepath.Join(dir, "env"), []byte("# edit"), 0600); err != nil {

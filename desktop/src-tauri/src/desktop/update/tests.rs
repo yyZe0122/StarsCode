@@ -454,6 +454,8 @@ fn same_instance_reconnect_and_ephemeral_invalidate_a_subscription() {
     use starscode_desktop_bridge::Negotiated;
     let connected = |mode| ConnectionState::Connected {
         negotiated: Negotiated {
+            handoff_continuity: false,
+            tool_call_sequences: false,
             mode,
             major: 2,
             minor: 0,
@@ -544,6 +546,8 @@ fn a_lease_controls_only_its_generation_and_never_overrides_backoff_or_handoff()
     );
     let connected = ConnectionState::Connected {
         negotiated: Negotiated {
+            handoff_continuity: false,
+            tool_call_sequences: false,
             mode: Mode::Persistent,
             major: 2,
             minor: 0,
@@ -668,6 +672,8 @@ fn fake_handoff_requires_live_page_generation_and_commit_before_exit() {
     );
     let state = ConnectionState::Connected {
         negotiated: Negotiated {
+            handoff_continuity: false,
+            tool_call_sequences: false,
             mode: Mode::Persistent,
             major: 2,
             minor: 0,

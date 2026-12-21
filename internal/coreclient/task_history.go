@@ -12,6 +12,7 @@ func (c *Client) TaskHistory(ctx context.Context, p localipc.TaskHistoryParams) 
 	p.Steering = c.Negotiated().Supports(localipc.GroupCore)
 	p.ModelFallbackNotice = c.Negotiated().Supports(localipc.GroupCore)
 	p.ProfileModelCandidates = c.Negotiated().Supports(localipc.GroupProfiles)
+	p.ToolCalls = c.ToolCallsNegotiated()
 	result, _, err := query[localipc.TaskHistoryResult](ctx, c, localipc.TaskHistory, p)
 	if err == nil && !result.Matches(p) {
 		return localipc.TaskHistoryResult{}, localipc.Error{Code: "protocol_error"}

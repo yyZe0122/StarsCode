@@ -56,7 +56,7 @@ func (r *TaskHistoryRecord) UnmarshalJSON(raw []byte) error {
 		"seq": (*wireSequence)(&r.Seq), "at": &r.At, "run_id": &r.RunID,
 		"admission_seq": (*wireSequence)(&r.AdmissionSeq),
 	}
-	optional := historyDisplayFields(r.Type, &r.Text, &r.Tool)
+	optional := historyDisplayFields(r.Type, &r.Text, &r.Tool, &r.ToolCallSeq)
 	switch r.Type {
 	case "run.started", "task.admitted":
 		required["input"] = &r.Input
@@ -95,6 +95,7 @@ func (p TaskHistoryPage) validate() error {
 	}
 	var previous TaskHistoryRecord
 	var chain candidateChain
+	tools := make(toolCallPage)
 	for _, r := range p.Records {
 		if r.Seq < p.NextBeforeSeq || r.Seq > p.NextAfterSeq || r.Seq <= previous.Seq ||
 			!validTimestamp(r.At) || !hexIDPattern.MatchString(r.RunID) ||
@@ -111,7 +112,8 @@ func (p TaskHistoryPage) validate() error {
 		if err := r.validateContent(p); err != nil {
 			return err
 		}
-		if !chain.accept(r.RunID, r.Seq, r.Candidate, p.NextBeforeSeq) {
+		if !tools.accept(r.RunID, r.Type, r.Tool, r.Seq, r.ToolCallSeq, r.AdmissionSeq, p.NextBeforeSeq) ||
+			!chain.accept(r.RunID, r.Seq, r.Candidate, p.NextBeforeSeq) {
 			return errTaskHistoryPage
 		}
 		previous = r
@@ -182,9 +184,10 @@ func (r TaskHistoryRecord) validateContent(p TaskHistoryPage) error {
 	return nil
 }
 
-func (v TaskHistoryResult) matchesNotices(notices, candidates, steering bool) bool {
+func (v TaskHistoryResult) matchesNotices(notices, candidates, steering, toolCalls bool) bool {
 	return !slices.ContainsFunc(v.TaskHistory.Records, func(r TaskHistoryRecord) bool {
-		return !steering && (r.Type == SteerApplied || r.Steered) || r.Type == driver.ModelFallback && !notices || r.Candidate != nil && !candidates
+		return !steering && (r.Type == SteerApplied || r.Steered) || r.Type == driver.ModelFallback && !notices ||
+			r.Candidate != nil && !candidates || r.ToolCallSeq != 0 && !toolCalls
 	})
 }
 
@@ -197,7 +200,7 @@ func (p TaskHistoryParams) matches(value any) bool {
 func (v TaskHistoryResult) Matches(p TaskHistoryParams) bool {
 	page := v.TaskHistory
 	if page.TreeID != p.TreeID || page.TaskID != p.TaskID || page.HeadSeq != p.HeadSeq ||
-		!v.matchesNotices(p.ModelFallbackNotice, p.ProfileModelCandidates, p.Steering) ||
+		!v.matchesNotices(p.ModelFallbackNotice, p.ProfileModelCandidates, p.Steering, p.ToolCalls) ||
 		p.BeforeSeq != nil && *p.BeforeSeq > p.HeadSeq ||
 		(page.AdmissionSeq == nil) != (p.AdmissionSeq == nil) ||
 		p.AdmissionSeq != nil && *page.AdmissionSeq != *p.AdmissionSeq {

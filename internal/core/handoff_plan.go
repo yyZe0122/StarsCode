@@ -28,7 +28,7 @@ type handoffPreparation struct {
 func (c *Core) buildHandoff(t *turnTree, snapshot *providerconfig.Snapshot, params localipc.StartTurnParams, request *localipc.HandoffContext, edited *string, noHistory bool, systemPrompt *string) (handoffPreparation, error) {
 	var p handoffPreparation
 	s := t.state
-	target, err := c.checkHandoffTarget(s, params)
+	target, err := c.checkHandoffTarget(s, params, request != nil)
 	if err != nil {
 		return p, err
 	}
@@ -47,6 +47,9 @@ func (c *Core) buildHandoff(t *turnTree, snapshot *providerconfig.Snapshot, para
 		}
 	}
 	if request != nil {
+		if params.Role != nil && *params.Role != s.selection.Role {
+			return p, selectionFailure(driver.InvalidHandoff)
+		}
 		p.record.RequestSHA256 = handoffQuestion(request.InputBytes, request.InputSHA256)
 	}
 	if err := s.checkHandoffAccess(target, p.record.RequestSHA256); err != nil {
@@ -105,6 +108,10 @@ func (c *Core) buildHandoff(t *turnTree, snapshot *providerconfig.Snapshot, para
 		p.record.Delivery.PolicySHA256 = handoffPolicy(p.choice, *request, params.AllowRecall, p.material)
 		p.record.Delivery.BudgetSHA256 = p.choice.budget.handoffHash()
 	}
+	caps := p.choice.adapter.caps
+	if !caps.AcceptsHandoff() || !caps.NativeResume && (!params.Continuity || request == nil) {
+		return p, selectionFailure(driver.HandoffUnsupported)
+	}
 	selected := p.choice.spec.Selection
 	if sharedKey(selected) != sharedKey(target) {
 		return p, selectionFailure(driver.BindingMismatch)
@@ -140,14 +147,16 @@ func (s *treeState) checkHandoffAccess(target driver.Selection, request string) 
 	return nil
 }
 
-func (s *treeState) replacementReason(old rootBinding, point driver.ResumePoint) string {
+func (s *treeState) replacementReason(old rootBinding, point driver.ResumePoint, resume, proof bool) string {
 	previous := driver.Selection(old.Selection)
 	if reason := s.reuseBlock(previous); reason != "" {
 		return string(reason)
 	}
 	switch {
-	case publishedV2DriverRules[previous.Driver].validProgress == nil:
-		return "resume_unsupported"
+	case !resume:
+		return localipc.CodeResumeUnavailable
+	case !proof:
+		return localipc.CodeResumeUnsupported
 	case point == (driver.ResumePoint{}):
 		return "resume_point_missing"
 	default:
@@ -159,24 +168,10 @@ func (s *treeState) replacementReason(old rootBinding, point driver.ResumePoint)
 // Keep the historical selection intact for confirmation and replay.
 func (s *treeState) handoffCandidate(previous driver.Selection, prior sessionBinding) rootCandidate {
 	previous.Role = s.selection.Role
-	return rootCandidate{selection: previous, prior: prior, limit: s.rootPermissionLimit(), limits: s.limits}
+	return rootCandidate{selection: previous, prior: prior, limit: s.rootPermissionLimit(), limits: s.limits, checkBindingOnly: true}
 }
 
-func (c *Core) sharedHandoffChoice(t *turnTree, snapshot *providerconfig.Snapshot, params localipc.StartTurnParams, target driver.Selection, request *localipc.HandoffContext, h *handoffRecord) (rootChoice, error) {
-	s := t.state
-	source := s.rootEvidence()
-	if source.HostTools.RecallRegistered && !params.AllowRecall || source.HostTools.GenerateImageRegistered && !params.MediaOutput {
-		return rootChoice{}, selectionFailure(driver.PermissionUnsupported)
-	}
-	old, point, resumeErr := s.resumeTarget(target)
-	if old.Seq == 0 {
-		if request.Fresh {
-			return rootChoice{}, errInvalidShared
-		}
-		h.Action = "open"
-		return c.chooseExistingRoot(snapshot, s, params, s.selection, s.limits, true)
-	}
-	previous := driver.Selection(old.Selection)
+func (c *Core) checkPreviousTarget(s *treeState, snapshot *providerconfig.Snapshot, params localipc.StartTurnParams, previous driver.Selection) (rootChoice, error) {
 	bound := s.rootBackends[identityOf(previous)]
 	if err := c.verifyConnection(snapshot, previous, bound.binding); err != nil {
 		return rootChoice{}, err
@@ -191,7 +186,8 @@ func (c *Core) sharedHandoffChoice(t *turnTree, snapshot *providerconfig.Snapsho
 		return rootChoice{}, selectionFailure(driver.PermissionUnsupported)
 	}
 	if choice.binding.scope != bound.scope || !bound.binding.same(choice.evidence) ||
-		choice.binding.profile != nil && *choice.binding.profile != bound.acpProfile {
+		choice.binding.profile != nil && *choice.binding.profile != bound.acpProfile ||
+		choice.binding.profile == nil && bound.acpProfile != (acpProfileRecord{}) {
 		return rootChoice{}, errConnectionChanged
 	}
 	if check := choice.adapter.checkRegistration; check != nil {
@@ -199,13 +195,50 @@ func (c *Core) sharedHandoffChoice(t *turnTree, snapshot *providerconfig.Snapsho
 			return rootChoice{}, selectionFailure(err)
 		}
 	}
-	if resumeErr == nil && !choice.adapter.caps.ProgressProof {
-		return rootChoice{}, selectionFailure(driver.HandoffResumeUnverified)
+	if !choice.adapter.caps.AcceptsHandoff() || !params.Continuity && !choice.adapter.caps.NativeResume {
+		return rootChoice{}, selectionFailure(driver.HandoffUnsupported)
+	}
+	return choice, nil
+}
+
+func (c *Core) sharedHandoffChoice(t *turnTree, snapshot *providerconfig.Snapshot, params localipc.StartTurnParams, target driver.Selection, request *localipc.HandoffContext, h *handoffRecord) (rootChoice, error) {
+	s := t.state
+	source := s.rootEvidence()
+	if source.HostTools.RecallRegistered && !params.AllowRecall || source.HostTools.GenerateImageRegistered && !params.MediaOutput {
+		return rootChoice{}, selectionFailure(driver.PermissionUnsupported)
+	}
+	old, point := s.resumeTarget(target, c.history[target.Driver])
+	if old.Seq == 0 {
+		if request.Fresh || !s.handoffSwitch(target) {
+			return rootChoice{}, errInvalidShared
+		}
+		h.Action = "open"
+		return c.chooseExistingRoot(snapshot, s, params, s.selection, s.limits, true)
+	}
+	previous := driver.Selection(old.Selection)
+	bound := s.rootBackends[identityOf(previous)]
+	choice, err := c.checkPreviousTarget(s, snapshot, params, previous)
+	if err != nil {
+		return rootChoice{}, err
 	}
 	h.Previous = &old
-	if resumeErr != nil {
-		h.Reason = s.replacementReason(old, point)
+	caps := choice.adapter.caps
+	resume := caps.NativeResume
+	if !s.handoffSwitch(target) {
+		if !params.Continuity || old != s.rootBinding() {
+			return rootChoice{}, selectionFailure(driver.BindingMismatch)
+		}
+		if resume {
+			if err := c.applyTurnPrompt(&choice, params.SystemPrompt); err != nil {
+				return rootChoice{}, err
+			}
+			if t.unverified == nil || *t.unverified != c.resumeRejection(s, choice, params, h.RequestSHA256) {
+				return rootChoice{}, selectionFailure(driver.BindingMismatch)
+			}
+			resume = false
+		}
 	}
+	h.Reason = s.replacementReason(old, point, resume, caps.ProgressProof)
 	if request.Fresh {
 		retry := t.unverified
 		if retry == nil || retry.BaseSeq != s.view.Seq {
@@ -233,10 +266,17 @@ func (c *Core) sharedHandoffChoice(t *turnTree, snapshot *providerconfig.Snapsho
 		}
 		h.Action = "replace"
 		open, err := c.chooseExistingRoot(snapshot, s, params, s.selection, s.limits, true)
-		if err == nil && choice.adapter.kind == officialDriver && open.spec.Selection.Permission != bound.permission {
+		if err != nil {
+			return rootChoice{}, err
+		}
+		if choice.adapter.kind != nativeDriver && open.spec.Selection.Permission != bound.permission {
 			return rootChoice{}, selectionFailure(driver.PermissionUnsupported)
 		}
-		return open, err
+		if h.Reason == localipc.CodeResumeUnavailable &&
+			!bound.permitsUnavailableReplacement(open.evidence, open.binding.profile, c.history[target.Driver], old == s.rootBinding()) {
+			return rootChoice{}, selectionFailure(driver.BindingMismatch)
+		}
+		return open, nil
 	}
 	h.Action, h.Point = "resume", &point
 	if slices.ContainsFunc(s.rootMedia(previous), providerapi.MediaRef.IsVideo) {

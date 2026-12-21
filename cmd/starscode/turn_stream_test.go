@@ -81,6 +81,64 @@ func fixtureTurnContext(t *testing.T) context.Context {
 	return ctx
 }
 
+func TestCLIStreamTaskBatch(t *testing.T) {
+	for _, tool := range []string{"task_batch", "mcp__starscode__task_batch"} {
+		var output, diagnostics, raw bytes.Buffer
+		s := turnStream{target: localipc.RunParams{TreeID: fixtureTree}, out: &output, diagnostics: newTurnOutput(t.Context(), &diagnostics)}
+		event := driver.Event{Type: "tool_start", TaskID: strings.Repeat("b", 32), Tool: tool, ToolCallSeq: 23, Text: "private arguments"}
+		if err := s.driverEvent(event, 18); err != nil {
+			t.Fatal(err)
+		}
+		want := "Subtask bbbbbbbb… · Execution #18 · task_id=" + event.TaskID + " · Tool call #23 · [task_batch] Delegate subtasks in a batch\n"
+		if output.Len() != 0 || diagnostics.String() != want {
+			t.Fatalf("stdout = %q, stderr = %q", output.String(), diagnostics.String())
+		}
+		s.json = json.NewEncoder(&raw)
+		if err := s.driverEvent(event, 18); err != nil {
+			t.Fatal(err)
+		}
+		var got driver.Event
+		if err := json.Unmarshal(raw.Bytes(), &got); err != nil || got != event {
+			t.Fatalf("structured stream changed the tool event: %+v, %v", got, err)
+		}
+	}
+}
+
+func TestCLIStreamCodexMessagePreview(t *testing.T) {
+	events := []driver.Event{
+		{Type: driver.EventMessagePreview, Text: "I'll dispatch once..."},
+		{Type: driver.EventMessagePreview},
+		{Type: "thinking", Text: "I'll dispatch once..."},
+		{Type: driver.EventMessagePreview, Text: "VIOLET-"},
+		{Type: driver.EventMessagePreview},
+		{Type: "delta", Text: "VIOLET-65"},
+	}
+	var output, diagnostics, stream bytes.Buffer
+	ordinary := turnStream{out: &output, diagnostics: newTurnOutput(t.Context(), &diagnostics)}
+	structured := turnStream{json: json.NewEncoder(&stream)}
+	for _, e := range events {
+		if err := ordinary.driverEvent(e, 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := structured.driverEvent(e, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if output.String() != "VIOLET-65" || diagnostics.String() != "[preview] \"I'll dispatch once...\"\n[preview] \"VIOLET-\"\n" {
+		t.Fatalf("stdout = %q, stderr = %q", output.String(), diagnostics.String())
+	}
+	dec := json.NewDecoder(&stream)
+	for _, want := range events {
+		var got driver.Event
+		if err := dec.Decode(&got); err != nil || got != want {
+			t.Fatalf("JSON stream = %+v, %v, want %+v", got, err, want)
+		}
+	}
+	if dec.More() {
+		t.Fatal("unexpected trailing preview or reply")
+	}
+}
+
 func TestCLIStreamFollowsOnlyTheReceivedTurn(t *testing.T) {
 	for _, jsonMode := range []bool{false, true} {
 		name := "text"
@@ -116,7 +174,7 @@ func TestCLIStreamFollowsOnlyTheReceivedTurn(t *testing.T) {
 				t.Fatalf("receipt = %+v", got)
 			}
 			if !jsonMode {
-				if out.String() != "root answer\n" || diagnostics.String() != "tree_id="+fixtureTree+" run_id="+fixtureRun+"\n[read]\ndiagnostic\n" {
+				if out.String() != "root answer\n" || diagnostics.String() != "tree_id="+fixtureTree+" run_id="+fixtureRun+"\nSubtask dddddddd… · task_id="+fixtureChild+" · Tool call · Association uncertain · [read]\ndiagnostic\n" {
 					t.Fatalf("stdout = %q, stderr = %q", out.String(), diagnostics.String())
 				}
 				return
@@ -149,7 +207,7 @@ func TestCLIModelFallback(t *testing.T) {
 			stream.json = json.NewEncoder(&out)
 		}
 		for _, event := range events {
-			if err := stream.driverEvent(event); err != nil {
+			if err := stream.driverEvent(event, 0); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -419,6 +477,10 @@ func TestCLIStatusPrefixPreservesOutputAndFailureAfterPeerClose(t *testing.T) {
 				t.Fatalf("first frame = %+v, want hello", frame)
 			}
 			send(localipc.HelloAck{Mode: localipc.ModePersistent, Major: hello.Major, Minor: hello.Minor, Capabilities: hello.Capabilities, InstanceID: fixtureInstance})
+			probe := request(localipc.HandoffCapabilities)
+			send(localipc.Error{RequestID: probe.RequestID, Code: localipc.CodeUnsupportedCommand})
+			probe = request(localipc.ToolCallCapabilities)
+			send(localipc.Error{RequestID: probe.RequestID, Code: localipc.CodeUnsupportedCommand})
 			rules := request(localipc.TurnRules)
 			send(localipc.Result{RequestID: rules.RequestID, Value: localipc.TurnRulesResult{
 				{TaskID: fixtureTree, StartSeq: 1, State: localipc.RulesUnrecorded},
@@ -598,9 +660,9 @@ func TestCLISnapshotChecksTheTargetAfterReceipt(t *testing.T) {
 					t.Fatalf("snapshot and live stream = %q, stderr = %q, error = %v, interactions = %d", out.String(), diagnostics.String(), err, interactions.Load())
 				}
 				stderr := diagnostics.String()
-				if !strings.Contains(stderr, "Truncated") || strings.Count(stderr, "Pending approval keep: write requested") != 1 ||
-					strings.Count(stderr, "Pending question 71: \n  1/2 Pick one (choice only)\n    1. A — note\n    2. B\n  2/2 Then explain") != 1 ||
-					!strings.Contains(stderr, "Pending question question: Which option?") || strings.Contains(stderr, "private to another turn") || strings.Contains(stderr, "gone") {
+				if !strings.Contains(stderr, "Truncated") || strings.Count(stderr, "Pending approval #keep · Main task · Turn start #1 · task_id="+fixtureTree+": write requested") != 1 ||
+					strings.Count(stderr, "Pending question #71 · Subtask dddddddd… · Execution #2 · task_id="+fixtureChild+": \n  1/2 Pick one (choice only)\n    1. A — note\n    2. B\n  2/2 Then explain") != 1 ||
+					!strings.Contains(stderr, "Pending question #question · Subtask dddddddd… · Execution #2 · task_id="+fixtureChild+": Which option?") || strings.Contains(stderr, "private to another turn") || strings.Contains(stderr, "gone") {
 					t.Fatalf("snapshot pending diagnostics = %q", stderr)
 				}
 			}

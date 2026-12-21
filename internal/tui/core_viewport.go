@@ -49,7 +49,7 @@ func (m *coreModel) refreshOutputFrame() {
 	v.invalidate()
 	v.header, v.footer = nil, nil
 	if m.root.RunID != "" && m.target.RunID == m.root.RunID {
-		v.header = coreWrappedLines("轮次 "+m.root.RunID, m.width)
+		v.header = coreWrappedLines("轮次 ID "+m.root.RunID, m.width)
 	}
 	if m.output.tailLost && !m.history.newer {
 		v.footer = append(v.footer, coreWrappedLines("… 实时输出较早部分已截断 …", m.width)...)
@@ -63,7 +63,7 @@ func (m *coreModel) refreshOutputFrame() {
 	}
 	for _, candidate := range m.tasks.candidates {
 		if candidate.exhausted {
-			notices = append(notices, "子任务的角色候选模型已用尽 (profile_candidates_exhausted) · F5 查看详情")
+			notices = append(notices, "子任务角色候选已耗尽 (profile_candidates_exhausted) · F5 查看详情")
 			break
 		}
 	}
@@ -195,12 +195,11 @@ func (m *coreModel) anchorPosition(a coreOutputAnchor) (int, bool) {
 		if seen {
 			start++
 		}
-		for i := range s.visibleBlocks() {
-			b := &s.blocks[i]
+		for offset, b := range s.positionedBlocks {
 			if b.rows() == 0 || b.id.RunParams != a.id.RunParams {
 				continue
 			}
-			at := start + b.end - b.rows() - 1
+			at := start + offset
 			if a.inSource && b.visibleBody() {
 				row, found := b.rowForSource(a.id.seq, a.sourceByte)
 				if found {

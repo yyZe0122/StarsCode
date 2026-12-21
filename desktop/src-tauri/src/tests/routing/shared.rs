@@ -199,6 +199,273 @@ async fn changed_profile_grant_forbids_replaying_a_text_start_in_either_directio
 }
 
 #[tokio::test]
+async fn tool_call_and_handoff_probes_are_independent_on_each_physical_pipe() {
+    let fixture = Fixture::new();
+    let bridge = fixture.bridge();
+    let mut server = fixture.server(true);
+    for (handoff, tools) in [(false, true), (true, false), (true, true), (false, false)] {
+        let peer = async {
+            hello_ack(&mut server, FIRST, CAPS).await;
+            capabilities(&mut server, FIRST, handoff, tools).await;
+        };
+        let (opened, ()) = tokio::join!(within(bridge.connect()), peer);
+        let ack = serde_json::to_value(opened.unwrap()).unwrap();
+        assert_eq!(
+            ack.get("handoff_continuity").and_then(Value::as_bool),
+            handoff.then_some(true)
+        );
+        assert_eq!(
+            ack.get("tool_call_sequences").and_then(Value::as_bool),
+            tools.then_some(true)
+        );
+        let mut state = bridge.connection_state();
+        server.disconnect().unwrap();
+        within(state.wait_for(|s| matches!(s, ConnectionState::Disconnected { .. })))
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn handoff_negotiation_rejects_invalid_or_unmatched_acknowledgements() {
+    for (method, case) in ["handoff_capabilities", "tool_call_capabilities"]
+        .into_iter()
+        .flat_map(|method| {
+            ["missing", "extra", "version", "wrong_id", "error"].map(|case| (method, case))
+        })
+    {
+        let fixture = Fixture::new();
+        let bridge = fixture.bridge();
+        let mut server = fixture.server(true);
+        let peer = async {
+            hello_ack(&mut server, FIRST, CAPS).await;
+            if method == "tool_call_capabilities" {
+                probe_capability(&mut server, FIRST, "handoff_capabilities", true).await;
+            }
+            let request = read_json(&mut server).await;
+            assert_eq!(request["method"], method);
+            let id = &request["request_id"];
+            let response = match case {
+                "missing" => result(id, json!({})),
+                "extra" => result(id, json!({"version":1,"extra":true})),
+                "version" => result(id, json!({"version":2})),
+                "wrong_id" => result(&json!("other"), json!({"version":1})),
+                _ => json!({"kind":"error","request_id":id,"code":"invalid_result"}),
+            };
+            send(&mut server, response).await;
+            expect_eof(&mut server).await;
+        };
+        let (opened, ()) = tokio::join!(within(bridge.connect()), peer);
+        assert_eq!(
+            opened.unwrap_err().code,
+            "protocol_error",
+            "{method}: {case}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn handoff_resume_unavailable_requires_a_negotiated_bare_start_refusal() {
+    for (enabled, detail, expected) in [
+        (false, false, "run_unresolved"),
+        (true, true, "run_unresolved"),
+        (true, false, "resume_unavailable"),
+    ] {
+        let fixture = Fixture::new();
+        let bridge = fixture.bridge();
+        let mut server = fixture.server(true);
+        let peer = async {
+            hello_ack(&mut server, FIRST, CAPS).await;
+            capabilities(&mut server, FIRST, enabled, false).await;
+        };
+        let (opened, ()) = tokio::join!(within(bridge.connect()), peer);
+        let ticket = bridge
+            .reserve_turn_start(&opened.unwrap().instance_id)
+            .unwrap();
+        let mut start = fixture.start();
+        start.session_id = Some(TREE.parse().unwrap());
+        let peer = async {
+            let request = read_json(&mut server).await;
+            assert_eq!(request["method"], "start_turn");
+            let mut err = json!({"kind":"error","request_id":request["request_id"],"code":"resume_unavailable"});
+            if detail {
+                err["detail"] = json!("unexpected");
+            }
+            send(&mut server, err).await;
+        };
+        let (reply, ()) = tokio::join!(
+            within(bridge.start_reserved_turn(ticket.clone(), start)),
+            peer
+        );
+        let error = reply.unwrap_err();
+        assert_eq!(error.code, expected);
+        assert_eq!(error.request_id.as_ref(), Some(&ticket));
+    }
+}
+
+#[tokio::test]
+async fn handoff_start_lost_on_the_wire_is_written_once_then_only_original_receipts_are_read() {
+    use sha2::{Digest, Sha256};
+    for case in [
+        "applied",
+        "legacy",
+        "pending",
+        "unknown",
+        "refused",
+        "conflict",
+        "wrong_tree",
+        "wrong_id",
+        "wrong_method",
+        "wrong_action",
+        "missing",
+        "unconfirmed",
+        "mismatch",
+        "at_start",
+        "changed_grant",
+        "changed_version",
+        "changed_instance",
+    ] {
+        let fixture = Fixture::new();
+        let bridge = fixture.bridge();
+        let mut first = fixture.server(true);
+        let enabled = case != "legacy";
+        let peer = async {
+            hello_ack(&mut first, FIRST, CAPS).await;
+            capabilities(&mut first, FIRST, enabled, false).await;
+        };
+        let (opened, ()) = tokio::join!(within(bridge.connect()), peer);
+        let ack = opened.unwrap();
+        assert_eq!(ack.handoff_continuity, enabled);
+        assert_eq!(
+            serde_json::to_value(&ack)
+                .unwrap()
+                .get("handoff_continuity")
+                .is_some(),
+            enabled
+        );
+        let mut next = fixture.server(false);
+        let ticket = bridge.reserve_turn_start(&ack.instance_id).unwrap();
+        let start: StartTurnParams = serde_json::from_value(json!({
+            "workspace":fixture.workspace(),"input":"q","session_id":TREE,"driver":"codex","model":"test/vendor/model",
+            "handoff":{"confirmed":true,"base_seq":"9","body":"summary","confirmation_sha256":"b".repeat(64),
+                "action":"open","context":{"input_bytes":1,"input_sha256":wire::types::lower_hex(&Sha256::digest(b"q"))}}
+        })).unwrap();
+        let peer = async {
+            let request = read_json(&mut first).await;
+            assert_eq!(request["method"], "start_turn");
+            assert_eq!(request["request_id"], ticket.as_str());
+            drop(first);
+            let instance = if case == "changed_instance" {
+                SECOND
+            } else {
+                FIRST
+            };
+            let caps = if case == "changed_grant" {
+                &["profiles"][..]
+            } else {
+                CAPS
+            };
+            hello_ack(&mut next, instance, caps).await;
+            capabilities(
+                &mut next,
+                instance,
+                enabled && case != "changed_version",
+                false,
+            )
+            .await;
+            if case.starts_with("changed_") {
+                return;
+            }
+            let lookup = read_json(&mut next).await;
+            assert_eq!(lookup["method"], "get_command_receipt", "{case}");
+            assert_eq!(
+                lookup["params"],
+                json!({"origin_instance":FIRST,"request_id":ticket.as_str(),"method":"start_turn"})
+            );
+            let id = &request["request_id"];
+            let inner = match case {
+                "wrong_id" => result(&json!("other"), json!({"tree_id":TREE,"run_id":RUN})),
+                "wrong_tree" => result(id, json!({"tree_id":SECOND,"run_id":RUN})),
+                "wrong_method" => result(id, json!({})),
+                "wrong_action" => {
+                    json!({"kind":"error","request_id":id,"code":"handoff_resume_unverified"})
+                }
+                "conflict" => json!({"kind":"error","request_id":id,"code":"request_id_conflict"}),
+                "refused" => json!({"kind":"error","request_id":id,"code":"head_conflict"}),
+                _ => result(id, json!({"tree_id":TREE,"run_id":RUN})),
+            };
+            let receipt = match case {
+                "pending" | "unknown" => json!({"state":case}),
+                _ => json!({"state":"done","reply":inner.to_string()}),
+            };
+            send(
+                &mut next,
+                result(&lookup["request_id"], json!({"command_receipt":receipt})),
+            )
+            .await;
+            if !matches!(
+                case,
+                "applied" | "legacy" | "missing" | "unconfirmed" | "mismatch" | "at_start"
+            ) {
+                return;
+            }
+            let delivery = read_json(&mut next).await;
+            assert_eq!(delivery["method"], "get_turn_handoff");
+            assert_eq!(delivery["params"], json!({"tree_id":TREE,"run_id":RUN}));
+            let source = root_view_value(9)["root_view"]["selection"].clone();
+            let mut target = source.clone();
+            target["driver"] = json!("codex");
+            target["model"] = json!("test/vendor/model");
+            target["backend_ref"] = json!("new");
+            let mut record = json!({"state":"applied","source":{"seq":"1","selection":source},"target":target,
+                "base_seq":"9","bytes":7,"sha256":wire::types::lower_hex(&Sha256::digest(b"summary")),
+                "confirmation_sha256":"b".repeat(64),"effective_binding":{"seq":"11","selection":target}});
+            match case {
+                "missing" => record = Value::Null,
+                "mismatch" => record["confirmation_sha256"] = json!("e".repeat(64)),
+                "at_start" => record["effective_binding"]["seq"] = json!("10"),
+                "unconfirmed" => {
+                    record["state"] = json!("unconfirmed");
+                    record["reason"] = json!("handoff_delivery_unconfirmed");
+                    record["effective_binding"] = record["source"].clone();
+                }
+                _ => {}
+            }
+            send(
+                &mut next,
+                result(&delivery["request_id"], json!({"handoff":record})),
+            )
+            .await;
+        };
+        let (reply, ()) = tokio::join!(within(bridge.submit_turn(ticket.clone(), start)), peer);
+        if matches!(case, "applied" | "legacy") {
+            assert_eq!(reply.unwrap().run_id.as_str(), RUN);
+        } else {
+            let failure = reply.unwrap_err();
+            let err = &failure.error;
+            assert_eq!(
+                err.code,
+                if case == "refused" {
+                    "head_conflict"
+                } else {
+                    "run_unresolved"
+                },
+                "{case}"
+            );
+            assert_eq!(err.request_id.as_ref(), Some(&ticket));
+            let mut expected = json!({"code":err.code,"request_id":ticket.as_str()});
+            if matches!(case, "missing" | "unconfirmed" | "mismatch" | "at_start") {
+                expected["accepted_run_id"] = json!(RUN);
+            }
+            assert_eq!(serde_json::to_value(failure).unwrap(), expected, "{case}");
+        }
+        if case.starts_with("changed_") {
+            view(&bridge, &fixture, &mut next, 1).await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn shared_start_correctly_routes_a_pre_admission_refusal() {
     use sha2::{Digest, Sha256};
     let fixture = Fixture::new();

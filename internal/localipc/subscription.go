@@ -201,6 +201,9 @@ func (e TreeEvent) takeFailure(payload object) error {
 		if err != nil || event["failure"] != nil {
 			return errors.New("localipc: invalid driver event")
 		}
+		if event["tool_call_seq"] != nil {
+			return e.checkToolCall(payload, event)
+		}
 		var kind string
 		_ = json.Unmarshal(event["type"], &kind)
 		if kind == driver.EventContextUsage {
@@ -397,11 +400,11 @@ func encodeEvent(event TreeEvent) (routedFrame, error) {
 // Keep one slot per sequence, and charge both encodings only when distinct.
 // A connection queues just the immutable frame selected by its own handshake.
 type treeFrames struct {
-	base, candidates routedFrame
+	base, candidates, toolCalls routedFrame
 }
 
 func (f treeFrames) capacity() int64 {
-	return int64(cap(f.base.tail)) + int64(cap(f.candidates.tail))
+	return int64(cap(f.base.tail)) + int64(cap(f.candidates.tail)) + int64(cap(f.toolCalls.tail))
 }
 
 func (f treeFrames) size() int {
@@ -409,10 +412,16 @@ func (f treeFrames) size() int {
 	if f.candidates.tail != nil {
 		size += f.candidates.size(largestSubscriptionID)
 	}
+	if f.toolCalls.tail != nil {
+		size += f.toolCalls.size(largestSubscriptionID)
+	}
 	return size
 }
 
-func (f treeFrames) forConn(c *serverConn) routedFrame {
+func (f treeFrames) forConn(c *serverConn, toolCalls bool) routedFrame {
+	if f.toolCalls.tail != nil && toolCalls {
+		return f.toolCalls
+	}
 	if f.candidates.tail != nil && c.profileCandidates && slices.Contains(c.capabilities, GroupCore) {
 		return f.candidates
 	}
@@ -550,7 +559,16 @@ func (s *Server) Publish(treeID string, event TreeEvent, view TreeView) error {
 		return err
 	}
 	frames := treeFrames{base: frame}
-	if event.Candidate != nil {
+	if event.hasToolCall() {
+		frames.toolCalls = frame
+		frames.base, err = event.withoutToolCall()
+		if err != nil {
+			return err
+		}
+		if frames.base.size(largestSubscriptionID)-frameHeaderSize > MaxPayloadBytes {
+			return ErrFrameSize
+		}
+	} else if event.Candidate != nil {
 		frames.candidates = frame
 		event.Candidate = nil
 		// Both encodings use the same validated public payload.
@@ -582,7 +600,7 @@ func (s *Server) Publish(treeID string, event TreeEvent, view TreeView) error {
 		t.floor++
 	}
 	for sub := range t.subscribers {
-		if !sub.conn.enqueueLive(t, sub.id, frames.forConn(sub.conn)) {
+		if !sub.conn.enqueueLive(t, sub.id, frames) {
 			delete(t.subscribers, sub)
 		}
 	}
@@ -593,6 +611,7 @@ func (s *Server) Publish(treeID string, event TreeEvent, view TreeView) error {
 // charged until confirmed. inflight records the final sequence of each event batch.
 // The outbox only stores a ready marker, never a copy of an unsent prefix.
 type rootStream struct {
+	toolCalls                    bool // Frozen at subscription admission, including subsequent live events.
 	tree                         *tree
 	release                      func()
 	id, treeID                   string
@@ -645,14 +664,14 @@ func (c *serverConn) retireRootLocked(id string) {
 
 // Called under the tree lock. Only this stream's publication route is lost.
 // One terminal per admitted ID bypasses both the data and RPC windows.
-func (c *serverConn) enqueueLive(t *tree, id string, frame routedFrame) bool {
+func (c *serverConn) enqueueLive(t *tree, id string, frames treeFrames) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	s := c.subscriptions[id]
 	if c.endErr != nil || c.rejecting || s == nil || s.tree != t {
 		return false
 	}
-	if !s.add(frame) {
+	if !s.add(frames.forConn(c, s.toolCalls)) {
 		c.retireRootLocked(id)
 		c.pushLocked(outbound{streamEnd: true, reply: errorReply(id, "slow_consumer")})
 		return false
@@ -743,7 +762,7 @@ func (c *serverConn) subscribe(ctx context.Context, id string, params SubscribeP
 	if params.AfterSeq > t.head {
 		return c.reply(errorReply(id, "cursor_ahead")), nil
 	}
-	s := &rootStream{tree: t, id: id, treeID: params.TreeID, applied: params.AfterSeq, delivered: params.AfterSeq, received: params.AfterSeq}
+	s := &rootStream{tree: t, id: id, treeID: params.TreeID, applied: params.AfterSeq, delivered: params.AfterSeq, received: params.AfterSeq, toolCalls: c.toolCalls}
 	mode := "replay"
 	if params.AfterSeq < t.floor {
 		mode = "snapshot"
@@ -751,7 +770,7 @@ func (c *serverConn) subscribe(ctx context.Context, id string, params SubscribeP
 	} else {
 		// Retained history is itself bounded to 64 frames / 4 MiB.
 		for _, pair := range t.history[params.AfterSeq-t.floor:] {
-			if !s.add(pair.forConn(c)) {
+			if !s.add(pair.forConn(c, s.toolCalls)) {
 				return c.reply(errorReply(id, "slow_consumer")), nil
 			}
 		}

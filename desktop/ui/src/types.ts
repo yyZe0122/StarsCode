@@ -11,8 +11,10 @@ export interface Negotiated {
   mode: Mode;
   capabilities: Capability[];
   instance_id: CoreId;
+  readonly handoff_continuity?: true;
+  readonly tool_call_sequences?: true;
 }
-export const ipcErrors = ["approval_unavailable","auth_required","binding_mismatch","cancelled","checkpoint_unavailable","command_failed","config_conflict","config_error","config_exists","config_in_use","config_invalid","config_io_error","config_unsafe","context_withdrawn","core_closing","credential_in_use","credential_invalid","credential_unavailable","cursor_ahead","cursor_expired","deadline_exceeded","delete_incomplete","diagnostics_connection_required","diagnostics_unavailable","diff_stale","engine_error","executable_missing","executable_unknown","executable_unsafe","export_conflict","forbidden","git_failed","git_unavailable","handoff_context_overflow","handoff_delivery_unconfirmed","handoff_history_unverified","handoff_resume_unverified","handoff_unsupported","head_conflict","idempotency_full","inspection_busy","instance_changed","interaction_not_pending","invalid_answer","invalid_cursor","invalid_decision","invalid_handoff","invalid_input","invalid_media","invalid_offset","invalid_path","invalid_result","invalid_selection","invalid_shared_context","invalid_timeout","invalid_title","invalid_workspace","media_not_found","media_quota_exceeded","modality_unsupported","model_route_failed","model_unavailable","not_archived","not_found","not_git_root","official_permission_unavailable","permission_denied","permission_escalation","permission_unsupported","profile_candidates_exhausted","profile_conflict","profile_invalid","profile_io_error","profile_unsafe","protocol_error","rate_limited","receipt_too_large","redirect_blocked","remote_unavailable","request_id_conflict","response_invalid","response_too_large","resume_unsupported","rewind_conflict","rules_error","run_busy","run_unresolved","runtime_directory_error","session_archived","session_binding_missing","session_connection_changed","slow_consumer","steer_full","steer_not_withdrawable","steer_stale","step_limit_unsupported","storage_error","strict_plan_unsupported","subscription_closed","task_budget_exceeded","task_parent_mismatch","tree_depth_limit","tree_node_limit","tree_not_found","unknown_driver","unknown_model","unknown_provider","unknown_role","unknown_session","unsafe_repository","unsupported","unsupported_command","unsupported_driver","unsupported_profile","unsupported_session","version_mismatch","workflow_conflict","workflow_decision_conflict","workflow_invalid","workflow_io_error","workflow_unsafe","workspace_mismatch","worktree_base_changed","worktree_binding_mismatch","worktree_busy","worktree_changed","worktree_checkout_failed","worktree_cleaned","worktree_dirty","worktree_invalid_base","worktree_invalid_repository","worktree_invalid_root","worktree_nested_forbidden","worktree_no_branches","worktree_requires_persistent_host","worktree_unavailable","worktree_unresolved"] as const;
+export const ipcErrors = ["approval_unavailable","auth_required","binding_mismatch","cancelled","checkpoint_unavailable","command_failed","config_conflict","config_error","config_exists","config_in_use","config_invalid","config_io_error","config_unsafe","context_withdrawn","core_closing","credential_in_use","credential_invalid","credential_unavailable","cursor_ahead","cursor_expired","deadline_exceeded","delete_incomplete","diagnostics_connection_required","diagnostics_unavailable","diff_stale","engine_error","executable_missing","executable_unknown","executable_unsafe","export_conflict","forbidden","git_failed","git_unavailable","handoff_context_overflow","handoff_delivery_unconfirmed","handoff_history_unverified","handoff_resume_unverified","handoff_unsupported","head_conflict","idempotency_full","inspection_busy","instance_changed","interaction_not_pending","invalid_answer","invalid_cursor","invalid_decision","invalid_handoff","invalid_input","invalid_media","invalid_offset","invalid_path","invalid_result","invalid_selection","invalid_shared_context","invalid_timeout","invalid_title","invalid_workspace","media_not_found","media_quota_exceeded","modality_unsupported","model_route_failed","model_unavailable","not_archived","not_found","not_git_root","official_permission_unavailable","permission_denied","permission_escalation","permission_unsupported","profile_candidates_exhausted","profile_conflict","profile_invalid","profile_io_error","profile_unsafe","protocol_error","rate_limited","receipt_too_large","redirect_blocked","remote_unavailable","request_id_conflict","response_invalid","response_too_large","resume_unavailable","resume_unsupported","rewind_conflict","rules_error","run_busy","run_unresolved","runtime_directory_error","session_archived","session_binding_missing","session_connection_changed","slow_consumer","steer_full","steer_not_withdrawable","steer_stale","step_limit_unsupported","storage_error","strict_plan_unsupported","subscription_closed","task_budget_exceeded","task_parent_mismatch","tree_depth_limit","tree_node_limit","tree_not_found","unknown_driver","unknown_model","unknown_provider","unknown_role","unknown_session","unsafe_repository","unsupported","unsupported_command","unsupported_driver","unsupported_profile","unsupported_session","version_mismatch","workflow_conflict","workflow_decision_conflict","workflow_invalid","workflow_io_error","workflow_unsafe","workspace_mismatch","worktree_base_changed","worktree_binding_mismatch","worktree_busy","worktree_changed","worktree_checkout_failed","worktree_cleaned","worktree_dirty","worktree_invalid_base","worktree_invalid_repository","worktree_invalid_root","worktree_nested_forbidden","worktree_no_branches","worktree_requires_persistent_host","worktree_unavailable","worktree_unresolved"] as const;
 export type IPCErrorCode = typeof ipcErrors[number];
 export const handoffPreview = 32505856;
 export const handoffStart = 38797312;
@@ -135,6 +137,7 @@ export interface CatalogCapabilities {
   web: CatalogCapability;
   resume: CatalogCapability;
   handoff: CatalogCapability;
+  continuity?: HandoffContinuity;
 }
 
 export interface ConfigView extends ConfigWriteReceipt {
@@ -221,6 +224,31 @@ export interface WorkflowSessionsPage {
   workflow_sessions: WorkflowSessionSummary[];
   partial: boolean;
   next_after_id?: CoreId;
+}
+
+export interface HandoffCapabilitiesParams {
+  version: 1;
+}
+
+export interface ToolCallCapabilitiesParams {
+  version: 1;
+}
+
+export interface HandoffCapabilitiesResult {
+  version: 1;
+}
+
+export interface ToolCallCapabilitiesResult {
+  version: 1;
+}
+
+export interface HandoffContinuity {
+  resume: CatalogCapability;
+  progress_proof: CatalogCapability;
+  structured_history: CatalogCapability;
+  text_context: CatalogCapability;
+  context_recall: CatalogCapability;
+  delivery_receipt: CatalogCapability;
 }
 
 export interface PrepareHandoffParams extends RootViewParams, PromptParams {
@@ -646,6 +674,7 @@ export interface LogEntry {
     reclaim_scope?: "tree" | "root_only" | "unconfirmed";
   };
   component: LogComponent;
+  correlation_id?: CoreId;
   duration_ms?: number;
   failure?: Failure;
   instance_id?: CoreId;
@@ -1002,6 +1031,7 @@ export type RootHistoryRecord = {
   run_id: CoreId;
   text?: string;
   tool?: string;
+  tool_call_seq?: Sequence;
   state?: RunState;
 } & (
   | { type: "run.started"; steered?: true; candidate?: CandidateNotice; input?: HistoryInput & { kind: "user" }; media?: never }
@@ -1033,6 +1063,7 @@ export interface TurnItem {
   offset: Sequence;
   text_bytes: Sequence;
   text?: string;
+  tool_call_seq?: Sequence;
   tool?: string;
   issues?: TurnProcessIssue["kind"][];
   candidate?: CandidateNotice;
@@ -1392,7 +1423,7 @@ export type TaskHistoryRecord = {
   | { type: "run.finished" | "task_end"; state: Exclude<RunState, "running">; candidate?: CandidateNotice; failure?: Failure }
   | { type: "delta" | "thinking" | "assistant_end"; text?: string }
   | ModelFallback
-  | { type: "tool_start" | "tool_progress" | "tool_end"; tool?: string; text?: string }
+  | { type: "tool_start" | "tool_progress" | "tool_end"; tool?: string; tool_call_seq?: Sequence; text?: string }
 );
 
 export type WorkflowDecideParams = WorkflowControlTarget & WorkflowDecision & PromptParams;
@@ -1700,6 +1731,7 @@ export interface Failure {
 
 export interface BridgeError {
   code: string;
+  correlation_id?: CoreId;
   detail?: string;
   diagnostic?: WorkflowDiagnostic;
   failure?: Failure;
@@ -1835,7 +1867,7 @@ export type ApprovalDecision = "allow" | "deny";
 
 export type HandoffAction = "open" | "resume" | "replace";
 
-export type ReplaceReason = "context_withdrawn" | "resume_unsupported" | "resume_point_missing" | "handoff_history_unverified" | "handoff_resume_unverified";
+export type ReplaceReason = "context_withdrawn" | "resume_unavailable" | "resume_unsupported" | "resume_point_missing" | "handoff_history_unverified" | "handoff_resume_unverified";
 
 export type DeliveryReason = "handoff_history_unverified" | "handoff_resume_unverified" | "handoff_context_overflow" | "handoff_delivery_unconfirmed";
 
@@ -1845,6 +1877,7 @@ export type HandoffState = "pending" | "applied" | "unconfirmed";
 
 export interface PreparedHandoff extends HandoffMetadata {
   body: string;
+  continuity?: HandoffContinuity;
   plan?: HandoffPlan;
 }
 
@@ -2463,6 +2496,8 @@ export interface MethodParams {
   get_interaction: InteractionParams;
   get_turn_handoff: RunParams;
   get_turn_steers: GetTurnSteersParams;
+  handoff_capabilities: HandoffCapabilitiesParams;
+  tool_call_capabilities: ToolCallCapabilitiesParams;
   history_input_read: HistoryInputReadParams;
   latest_root: LatestRootParams;
   get_command_receipt: GetCommandReceiptParams;
@@ -2565,6 +2600,8 @@ export interface MethodReplies {
   get_interaction: InteractionDetail;
   get_turn_handoff: TurnHandoff | null;
   get_turn_steers: TurnSteersResult;
+  handoff_capabilities: HandoffCapabilitiesResult;
+  tool_call_capabilities: ToolCallCapabilitiesResult;
   history_input_read: HistoryInputReadResult;
   latest_root: LatestRootResult;
   get_command_receipt: GetCommandReceiptResult;
@@ -2668,6 +2705,8 @@ export const methods = {
   get_interaction: { group: "core", access: "read", connection: "main", ephemeral: true, conditions: {}, errors: ["cancelled","command_failed","core_closing","instance_changed","interaction_not_pending","invalid_answer","invalid_decision","invalid_result","invalid_workspace","not_found","protocol_error","receipt_too_large","run_unresolved","storage_error","unsupported_command"] },
   get_turn_handoff: { group: "core", access: "read", connection: "main", ephemeral: true, conditions: {}, errors: ["approval_unavailable","auth_required","binding_mismatch","cancelled","command_failed","config_error","config_invalid","config_io_error","config_unsafe","context_withdrawn","core_closing","credential_unavailable","deadline_exceeded","engine_error","handoff_context_overflow","handoff_delivery_unconfirmed","handoff_resume_unverified","handoff_unsupported","head_conflict","idempotency_full","instance_changed","invalid_cursor","invalid_handoff","invalid_input","invalid_path","invalid_result","invalid_selection","invalid_shared_context","invalid_timeout","invalid_workspace","media_not_found","modality_unsupported","model_route_failed","model_unavailable","not_found","official_permission_unavailable","permission_denied","permission_escalation","permission_unsupported","profile_candidates_exhausted","profile_conflict","profile_invalid","profile_io_error","profile_unsafe","protocol_error","receipt_too_large","request_id_conflict","resume_unsupported","rules_error","run_busy","run_unresolved","runtime_directory_error","session_archived","session_binding_missing","session_connection_changed","steer_full","steer_not_withdrawable","steer_stale","step_limit_unsupported","storage_error","strict_plan_unsupported","task_budget_exceeded","task_parent_mismatch","tree_depth_limit","tree_node_limit","unknown_driver","unknown_model","unknown_provider","unknown_role","unknown_session","unsupported_command","unsupported_session","workspace_mismatch","worktree_binding_mismatch","worktree_checkout_failed","worktree_cleaned","worktree_invalid_base","worktree_invalid_repository","worktree_invalid_root","worktree_nested_forbidden","worktree_requires_persistent_host","worktree_unavailable","worktree_unresolved"] },
   get_turn_steers: { group: "core", access: "read", connection: "main", ephemeral: true, conditions: {}, errors: ["approval_unavailable","auth_required","binding_mismatch","cancelled","command_failed","config_error","config_invalid","config_io_error","config_unsafe","context_withdrawn","core_closing","credential_unavailable","deadline_exceeded","engine_error","handoff_context_overflow","handoff_delivery_unconfirmed","handoff_resume_unverified","handoff_unsupported","head_conflict","idempotency_full","instance_changed","invalid_cursor","invalid_handoff","invalid_input","invalid_path","invalid_result","invalid_selection","invalid_shared_context","invalid_timeout","invalid_workspace","media_not_found","modality_unsupported","model_route_failed","model_unavailable","not_found","official_permission_unavailable","permission_denied","permission_escalation","permission_unsupported","profile_candidates_exhausted","profile_conflict","profile_invalid","profile_io_error","profile_unsafe","protocol_error","receipt_too_large","request_id_conflict","resume_unsupported","rules_error","run_busy","run_unresolved","runtime_directory_error","session_archived","session_binding_missing","session_connection_changed","steer_full","steer_not_withdrawable","steer_stale","step_limit_unsupported","storage_error","strict_plan_unsupported","task_budget_exceeded","task_parent_mismatch","tree_depth_limit","tree_node_limit","unknown_driver","unknown_model","unknown_provider","unknown_role","unknown_session","unsupported_command","unsupported_session","workspace_mismatch","worktree_binding_mismatch","worktree_checkout_failed","worktree_cleaned","worktree_invalid_base","worktree_invalid_repository","worktree_invalid_root","worktree_nested_forbidden","worktree_requires_persistent_host","worktree_unavailable","worktree_unresolved"] },
+  handoff_capabilities: { group: "core", access: "read", connection: "main", ephemeral: true, conditions: {}, errors: ["instance_changed","invalid_result","protocol_error","unsupported_command"] },
+  tool_call_capabilities: { group: "core", access: "read", connection: "main", ephemeral: true, conditions: {}, errors: ["instance_changed","invalid_result","protocol_error","unsupported_command"] },
   history_input_read: { group: "core", access: "read", connection: "main", ephemeral: true, conditions: {}, errors: ["cancelled","command_failed","core_closing","instance_changed","invalid_cursor","invalid_result","invalid_workspace","not_found","protocol_error","receipt_too_large","run_unresolved","storage_error","unsupported_command","unsupported_session"] },
   latest_root: { group: "core", access: "read", connection: "main", ephemeral: true, conditions: {}, errors: ["cancelled","command_failed","core_closing","instance_changed","invalid_cursor","invalid_result","invalid_workspace","not_found","protocol_error","receipt_too_large","run_unresolved","storage_error","unsupported_command","unsupported_session"] },
   get_command_receipt: { group: "core", access: "read", connection: "main", ephemeral: true, conditions: {}, errors: ["cancelled","command_failed","core_closing","instance_changed","invalid_result","not_found","protocol_error","storage_error","unsupported_command"] },
@@ -2726,7 +2765,7 @@ export const methods = {
   root_worktree_diff: { group: "core", access: "read", connection: "main", ephemeral: false, conditions: {}, errors: ["cancelled","command_failed","core_closing","instance_changed","invalid_cursor","invalid_result","invalid_workspace","not_found","protocol_error","receipt_too_large","run_unresolved","storage_error","unsupported_command","unsupported_session","worktree_base_changed","worktree_busy","worktree_changed","worktree_checkout_failed","worktree_cleaned","worktree_dirty","worktree_invalid_base","worktree_invalid_repository","worktree_invalid_root","worktree_no_branches","worktree_unavailable"] },
   set_root_archived: { group: "core", access: "write", connection: "main", ephemeral: true, conditions: {}, errors: ["cancelled","command_failed","core_closing","delete_incomplete","head_conflict","idempotency_full","instance_changed","invalid_result","invalid_title","invalid_workspace","not_archived","not_found","protocol_error","receipt_too_large","request_id_conflict","run_busy","run_unresolved","session_archived","storage_error","unsupported_command"] },
   set_root_pinned: { group: "core", access: "write", connection: "main", ephemeral: true, conditions: {}, errors: ["cancelled","command_failed","core_closing","delete_incomplete","head_conflict","idempotency_full","instance_changed","invalid_result","invalid_title","invalid_workspace","not_archived","not_found","protocol_error","receipt_too_large","request_id_conflict","run_busy","run_unresolved","session_archived","storage_error","unsupported_command"] },
-  start_turn: { group: "core", access: "write", connection: "main", ephemeral: true, conditions: {"attachments":"media","profile_ref":"profiles"}, errors: ["approval_unavailable","auth_required","binding_mismatch","cancelled","command_failed","config_error","config_invalid","config_io_error","config_unsafe","context_withdrawn","core_closing","credential_unavailable","deadline_exceeded","engine_error","handoff_context_overflow","handoff_delivery_unconfirmed","handoff_history_unverified","handoff_resume_unverified","handoff_unsupported","head_conflict","idempotency_full","instance_changed","invalid_handoff","invalid_input","invalid_media","invalid_result","invalid_selection","invalid_shared_context","invalid_timeout","invalid_workspace","media_not_found","modality_unsupported","model_route_failed","model_unavailable","not_found","official_permission_unavailable","permission_escalation","permission_unsupported","profile_candidates_exhausted","profile_conflict","profile_invalid","profile_io_error","profile_unsafe","protocol_error","receipt_too_large","request_id_conflict","resume_unsupported","rules_error","run_busy","run_unresolved","runtime_directory_error","session_archived","session_binding_missing","session_connection_changed","step_limit_unsupported","storage_error","strict_plan_unsupported","task_budget_exceeded","task_parent_mismatch","tree_depth_limit","tree_node_limit","unknown_driver","unknown_model","unknown_provider","unknown_role","unknown_session","unsupported_command","unsupported_session","workspace_mismatch","worktree_binding_mismatch","worktree_checkout_failed","worktree_cleaned","worktree_invalid_base","worktree_invalid_repository","worktree_invalid_root","worktree_nested_forbidden","worktree_requires_persistent_host","worktree_unavailable","worktree_unresolved"] },
+  start_turn: { group: "core", access: "write", connection: "main", ephemeral: true, conditions: {"attachments":"media","profile_ref":"profiles"}, errors: ["approval_unavailable","auth_required","binding_mismatch","cancelled","command_failed","config_error","config_invalid","config_io_error","config_unsafe","context_withdrawn","core_closing","credential_unavailable","deadline_exceeded","engine_error","handoff_context_overflow","handoff_delivery_unconfirmed","handoff_history_unverified","handoff_resume_unverified","handoff_unsupported","head_conflict","idempotency_full","instance_changed","invalid_handoff","invalid_input","invalid_media","invalid_result","invalid_selection","invalid_shared_context","invalid_timeout","invalid_workspace","media_not_found","modality_unsupported","model_route_failed","model_unavailable","not_found","official_permission_unavailable","permission_escalation","permission_unsupported","profile_candidates_exhausted","profile_conflict","profile_invalid","profile_io_error","profile_unsafe","protocol_error","receipt_too_large","request_id_conflict","resume_unavailable","resume_unsupported","rules_error","run_busy","run_unresolved","runtime_directory_error","session_archived","session_binding_missing","session_connection_changed","step_limit_unsupported","storage_error","strict_plan_unsupported","task_budget_exceeded","task_parent_mismatch","tree_depth_limit","tree_node_limit","unknown_driver","unknown_model","unknown_provider","unknown_role","unknown_session","unsupported_command","unsupported_session","workspace_mismatch","worktree_binding_mismatch","worktree_checkout_failed","worktree_cleaned","worktree_invalid_base","worktree_invalid_repository","worktree_invalid_root","worktree_nested_forbidden","worktree_requires_persistent_host","worktree_unavailable","worktree_unresolved"] },
   status: { group: "core", access: "read", connection: "main", ephemeral: true, conditions: {}, errors: ["cancelled","command_failed","core_closing","instance_changed","invalid_cursor","invalid_result","invalid_workspace","not_found","protocol_error","receipt_too_large","run_unresolved","storage_error","unsupported_command","unsupported_session"] },
   steer_turn: { group: "core", access: "write", connection: "main", ephemeral: true, conditions: {}, errors: ["approval_unavailable","auth_required","binding_mismatch","cancelled","command_failed","config_error","config_invalid","config_io_error","config_unsafe","context_withdrawn","core_closing","credential_unavailable","deadline_exceeded","engine_error","handoff_context_overflow","handoff_delivery_unconfirmed","handoff_resume_unverified","handoff_unsupported","head_conflict","idempotency_full","instance_changed","invalid_cursor","invalid_handoff","invalid_input","invalid_path","invalid_result","invalid_selection","invalid_shared_context","invalid_timeout","invalid_workspace","media_not_found","modality_unsupported","model_route_failed","model_unavailable","not_found","official_permission_unavailable","permission_denied","permission_escalation","permission_unsupported","profile_candidates_exhausted","profile_conflict","profile_invalid","profile_io_error","profile_unsafe","protocol_error","receipt_too_large","request_id_conflict","resume_unsupported","rules_error","run_busy","run_unresolved","runtime_directory_error","session_archived","session_binding_missing","session_connection_changed","steer_full","steer_not_withdrawable","steer_stale","step_limit_unsupported","storage_error","strict_plan_unsupported","task_budget_exceeded","task_parent_mismatch","tree_depth_limit","tree_node_limit","unknown_driver","unknown_model","unknown_provider","unknown_role","unknown_session","unsupported_command","unsupported_session","workspace_mismatch","worktree_binding_mismatch","worktree_checkout_failed","worktree_cleaned","worktree_invalid_base","worktree_invalid_repository","worktree_invalid_root","worktree_nested_forbidden","worktree_requires_persistent_host","worktree_unavailable","worktree_unresolved"] },
   subscribe: { group: "core", access: "read", connection: "main", ephemeral: true, conditions: {}, errors: ["cancelled","command_failed","core_closing","cursor_ahead","cursor_expired","idempotency_full","instance_changed","invalid_result","invalid_workspace","not_found","protocol_error","receipt_too_large","request_id_conflict","slow_consumer","storage_error","tree_not_found","unsupported_command"] },

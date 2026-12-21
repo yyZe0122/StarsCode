@@ -344,12 +344,17 @@ impl HandoffPlan {
         let source = &v.source.selection;
         let reason = self.reason.as_deref();
         let unverified = reason == Some("handoff_history_unverified");
+        let unavailable = reason == Some("resume_unavailable");
+        if unavailable && v.continuity.is_none() {
+            return false;
+        }
         if unverified && v.target.driver != "codex" {
             return false;
         }
         if source.driver == v.target.driver
             && (source.model == v.target.model
                 && reason != Some("context_withdrawn")
+                && !unavailable
                 && !unverified
                 || source.driver == "native" && reason == Some("resume_unsupported"))
         {
@@ -363,6 +368,7 @@ impl HandoffPlan {
                     "handoff_resume_unverified"
                         | "handoff_history_unverified"
                         | "context_withdrawn"
+                        | "resume_unavailable"
                         | "resume_unsupported"
                         | "resume_point_missing"
                 )
@@ -430,6 +436,43 @@ impl HandoffConfirmation {
 }
 
 impl TurnHandoff {
+    pub(crate) fn matches_start(
+        &self,
+        params: &super::StartTurnParams,
+        h: &HandoffConfirmation,
+    ) -> bool {
+        self.base_seq == h.base_seq
+            && self.confirmation_sha256 == h.confirmation_sha256
+            && self.bytes == h.body.len()
+            && self.sha256 == lower_hex(&Sha256::digest(h.body.as_bytes()))
+            && Some(&self.target.driver) == params.driver.as_ref()
+            && Some(&self.target.model) == params.model.as_ref()
+            && (self.target.driver != self.source.selection.driver
+                || self.target.model != self.source.selection.model
+                || self.target.backend_ref != self.source.selection.backend_ref)
+            && params
+                .mode
+                .as_ref()
+                .is_none_or(|mode| mode == &self.target.requested_mode)
+            && self.target.permission_tier
+                <= params
+                    .permission_tier
+                    .unwrap_or(super::PermissionTier::Full)
+            && self.import.is_some() == (h.action == Some(HandoffAction::Replace))
+            && (self.reason.as_deref() != Some("handoff_history_unverified")
+                || h.action == Some(HandoffAction::Resume))
+            && (self.state == HandoffState::Applied
+                || self.state == HandoffState::Unconfirmed
+                    && (self.reason.as_deref() == Some("handoff_context_overflow")
+                        || h.action == Some(HandoffAction::Resume)
+                            && self.reason.as_deref() == Some("handoff_resume_unverified")
+                        || self
+                            .import
+                            .as_ref()
+                            .is_some_and(|route| route.result.is_none())
+                            && self.reason.is_none()))
+    }
+
     pub(crate) fn valid(&self) -> bool {
         self.source.seq > Sequence::ZERO
             && self.source.seq <= self.base_seq
@@ -458,7 +501,9 @@ impl TurnHandoff {
                     )
             })
             && if self.state == HandoffState::Applied {
-                self.effective_binding.seq > self.base_seq
+                self.base_seq
+                    .next()
+                    .is_some_and(|start| self.effective_binding.seq > start)
                     && self.effective_binding.selection == self.target
                     && self.target.backend_ref.is_some()
             } else {

@@ -1,7 +1,9 @@
 use super::*;
 
 mod reports;
+mod diagnostics;
 mod shared;
+mod tool_calls;
 mod turn_rules;
 mod turn_usage;
 use serde_json::{Value, json};
@@ -207,6 +209,8 @@ fn question_write_has_one_shape_and_ordered_group_keys() {
 #[test]
 fn permission_tiers_and_sparse_rules_are_strict() {
     let mut ack = Negotiated {
+        handoff_continuity: false,
+        tool_call_sequences: false,
         major: MAJOR,
         minor: MINOR,
         mode: Mode::Persistent,
@@ -245,6 +249,8 @@ fn permission_tiers_and_sparse_rules_are_strict() {
 #[test]
 fn mcp_management_and_probe_require_grants_and_match_the_saved_target() {
     let mut ack = Negotiated {
+        handoff_continuity: false,
+        tool_call_sequences: false,
         major: MAJOR,
         minor: MINOR,
         mode: Mode::Persistent,
@@ -355,6 +361,8 @@ fn prompt_language_is_a_strict_optional_request_field() {
 #[test]
 fn turn_effort_requires_a_grant_and_exact_supported_levels() {
     let mut ack = Negotiated {
+        handoff_continuity: false,
+        tool_call_sequences: false,
         major: MAJOR,
         minor: MINOR,
         mode: Mode::Persistent,
@@ -604,6 +612,26 @@ fn model_fallback_history_accepts_only_the_two_scopes_and_no_tool_or_body() {
 }
 
 #[test]
+fn message_preview_is_only_a_bounded_root_fragment_or_clear() {
+    let mut frame = event(json!({"run_id":INSTANCE,"event":{"type":"message_preview"}}));
+    frame["event"]["type"] = json!("driver.event");
+    assert!(parse(&frame).is_ok());
+    frame["event"]["payload"]["event"]["text"] = json!("🙂".repeat(8192));
+    assert!(parse(&frame).is_ok());
+    for (field, value) in [
+        ("text", json!("x".repeat(32769))),
+        ("text", json!(false)),
+        ("task_id", json!(TREE)),
+        ("tool", json!("ask_user")),
+        ("questions", json!(["private"])),
+    ] {
+        let mut bad = frame.clone();
+        bad["event"]["payload"]["event"][field] = value;
+        assert!(parse(&bad).is_err(), "{field}");
+    }
+}
+
+#[test]
 fn context_usage_preserves_zero_and_separates_clear_from_measurements() {
     let mut frame = event(json!({
         "run_id":INSTANCE, "binding_seq":"1", "event":{"type":"context_usage"}
@@ -707,6 +735,8 @@ fn session_writes_require_grants_and_explicit_resolution() {
     assert!(!task_cancel_receipt_error("not_archived"));
     assert!(session_receipt_error("not_archived"));
     let mut ack = Negotiated {
+        handoff_continuity: false,
+        tool_call_sequences: false,
         major: MAJOR,
         minor: MINOR,
         mode: Mode::Persistent,
@@ -757,6 +787,8 @@ fn session_writes_require_grants_and_explicit_resolution() {
 #[test]
 fn session_list_checks_archive_filter_and_timestamp_grants() {
     let mut ack = Negotiated {
+        handoff_continuity: false,
+        tool_call_sequences: false,
         major: MAJOR,
         minor: MINOR,
         mode: Mode::Persistent,
@@ -799,6 +831,8 @@ fn session_list_checks_archive_filter_and_timestamp_grants() {
 #[test]
 fn workflow_sessions_require_both_groups_and_match_the_requested_page() {
     let mut ack = Negotiated {
+        handoff_continuity: false,
+        tool_call_sequences: false,
         major: MAJOR,
         minor: MINOR,
         mode: Mode::Persistent,
@@ -924,6 +958,8 @@ fn unsubscribe_uses_the_negotiated_stream_group() {
         (Capability::Profiles, false),
     ] {
         let ack = Negotiated {
+            handoff_continuity: false,
+            tool_call_sequences: false,
             major: MAJOR,
             minor: MINOR,
             mode: Mode::Persistent,
@@ -938,6 +974,8 @@ fn unsubscribe_uses_the_negotiated_stream_group() {
 fn root_worktree_requires_capability_and_exact_receipts() {
     let dir = if cfg!(windows) { r"C:\work" } else { "/work" };
     let mut ack = Negotiated {
+        handoff_continuity: false,
+        tool_call_sequences: false,
         major: MAJOR,
         minor: MINOR,
         mode: Mode::Persistent,
@@ -1123,6 +1161,8 @@ fn turn_fields_require_their_own_group_in_addition_to_core() {
     ] {
         let turn = Command::StartTurn(serde_json::from_value(params).unwrap());
         let mut ack = Negotiated {
+            handoff_continuity: false,
+            tool_call_sequences: false,
             major: MAJOR,
             minor: MINOR,
             mode: Mode::Persistent,

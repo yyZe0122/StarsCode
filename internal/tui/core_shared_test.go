@@ -51,7 +51,7 @@ func TestCoreTUISharedPreviewModeAndPaging(t *testing.T) {
 			q.Cursor = "next"
 			page.SharedContext.Items, page.SharedContext.NextCursor = next, ""
 			m.Update(w.handoffReply(t, tuiPress(m, tea.KeyRight), localipc.ReadSharedContext, q, localipc.Result{Value: page}))
-			tuiViewContains(t, m, "dir/a.go")
+			tuiViewContains(t, m, "dir/a.go", "工具证据", "主任务 · 轮次起始 #1", "任务 ID "+tuiTreeA)
 		})
 	}
 }
@@ -80,7 +80,7 @@ func TestCoreTUISharedSelectionAndReplace(t *testing.T) {
 		Import: &localipc.HandoffImportPlan{Refs: []string{"1:1:1"}, Mode: "model", Model: "other/compact"}}
 	first := w.handoffReply(t, tuiPress(m, tea.KeyEnter), localipc.PrepareHandoff, req, localipc.Result{Value: v})
 	m.Update(first)
-	tuiViewContains(t, m, "交接暂停", "压缩并新开会话", "导入范围 1 片", "导入编号 1:1:1", "省略 1 片", "F8", "other/compact", "可能另行计费", "确认材料")
+	tuiViewContains(t, m, "交接暂停", "切回时，接手方无法核实原线程末轮", "继续切换并发送", "导入范围 1 片", "导入编号 1:1:1", "省略 1 片", "F8", "other/compact", "可能另行计费", "确认材料")
 	tuiPress(m, tea.KeyRight)
 	q := localipc.ReadSharedContextParams{TreeID: tuiTreeA, Workspace: m.cfg.Workspace, HeadSeq: 3,
 		Target: &localipc.SharedContextTarget{Driver: req.Driver, Model: req.Model, Action: "replace", Mode: "agent"}}
@@ -88,7 +88,7 @@ func TestCoreTUISharedSelectionAndReplace(t *testing.T) {
 	marker := &page.SharedContext.Items[1]
 	marker.State, marker.Excerpt, marker.Path = "excluded", "", ""
 	m.Update(w.handoffReply(t, tuiPress(m, tea.KeyF8), localipc.ReadSharedContext, q, localipc.Result{Value: page}))
-	tuiViewContains(t, m, "拟压缩导入", "initial", "签收后对此目标持续排除")
+	tuiViewContains(t, m, "用户要求", "拟压缩导入", "initial", "签收后对此目标持续排除")
 	tuiPress(m, 'x')
 	tuiPress(m, tea.KeyDown)
 	tuiPress(m, 'i')
@@ -103,7 +103,7 @@ func TestCoreTUISharedSelectionAndReplace(t *testing.T) {
 		t.Fatal("stale preparation restored authorization")
 	}
 	m.Update(next)
-	tuiViewContains(t, m, "› 放弃", "排除编号 1:1:1")
+	tuiViewContains(t, m, "› 取消", "排除编号 1:1:1")
 	tuiPress(m, 'e')
 	tuiSelectionCtrl(m, 'u')
 	m.Update(tea.PasteMsg{Content: "rewrite"})
@@ -242,7 +242,7 @@ func TestCoreTUISharedDeliveryReasonAndFreshPreview(t *testing.T) {
 			v.Plan.Action, v.Plan.Reason = "replace", reason
 			v.Plan.Import, v.Plan.Sent = &localipc.HandoffImportPlan{Refs: v.Plan.Sent, Mode: "local"}, []string{}
 			m.Update(w.handoffReply(t, next, localipc.PrepareHandoff, req, localipc.Result{Value: v}))
-			tuiViewContains(t, m, "交接暂停", "压缩并新开会话", "› 放弃")
+			tuiViewContains(t, m, "交接暂停", "继续切换并发送", "› 取消")
 			tuiPress(m, tea.KeyEnter)
 			if w.starts.Load() != 1 || m.input.Value() != "next" {
 				t.Fatal("retry bypassed new thread confirmation")
@@ -265,7 +265,7 @@ func TestCoreTUIWithdrawnCurrentBinding(t *testing.T) {
 	v.Plan = &localipc.HandoffPlan{Action: "replace", Reason: "context_withdrawn", Sent: []string{}, Skipped: []string{},
 		Import: &localipc.HandoffImportPlan{Refs: []string{}, Mode: "local", Reason: "empty"}}
 	m.Update(w.handoffReply(t, next, localipc.PrepareHandoff, req, localipc.Result{Value: v}))
-	tuiViewContains(t, m, "外部副本", "压缩并新开会话", "本地压缩", "没有可压缩资料")
+	tuiViewContains(t, m, "外部副本", "继续切换并发送", "本地精简", "没有可压缩资料")
 	tuiPress(m, tea.KeyEscape)
 	if w.starts.Load() != 1 || m.input.Value() != "keep" {
 		t.Fatal("auto-started replacement or lost input")
@@ -286,7 +286,7 @@ func TestCoreTUIUnverifiedHistoryRequiresConfirmation(t *testing.T) {
 	v.Plan = &localipc.HandoffPlan{Action: "replace", Reason: reason, Sent: []string{}, Skipped: []string{},
 		Import: &localipc.HandoffImportPlan{Refs: []string{}, Mode: "local", Reason: "empty"}}
 	m.Update(w.handoffReply(t, next, localipc.PrepareHandoff, req, localipc.Result{Value: v}))
-	tuiViewContains(t, m, "已送达 Codex", "请勿重发原问题", "压缩并新开会话", "› 放弃")
+	tuiViewContains(t, m, "Codex 已签收交接", "请勿重发原问题", "继续切换并发送", "› 取消")
 	tuiPress(m, tea.KeyEnter)
 	if w.starts.Load() != 1 || m.input.Value() != "new question" {
 		t.Fatal("a delivered handoff was retried or the next question was lost")
@@ -309,7 +309,7 @@ func TestCoreTUIUnverifiedResumeRepreparesWithoutResending(t *testing.T) {
 	v.Plan.Action, v.Plan.Reason = "replace", "handoff_resume_unverified"
 	v.Plan.Import, v.Plan.Sent = &localipc.HandoffImportPlan{Refs: v.Plan.Sent, Mode: "local"}, []string{}
 	m.Update(w.handoffReply(t, next, localipc.PrepareHandoff, req, localipc.Result{Value: v}))
-	tuiViewContains(t, m, "无法核实原线程", "压缩并新开会话", "› 放弃")
+	tuiViewContains(t, m, "无法核实原线程", "继续切换并发送", "› 取消")
 	tuiPress(m, tea.KeyEnter)
 	if w.starts.Load() != 1 || m.input.Value() != " still here " {
 		t.Fatal("unverified resume retried the write or lost the original question")

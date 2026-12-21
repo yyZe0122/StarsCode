@@ -18,7 +18,10 @@ import (
 func tuiHistoryClient(t *testing.T, ctx context.Context, history bool, other ...string) (*coreclient.Client, net.Conn) {
 	t.Helper()
 	conn, peer := tuiPipe(t, ctx)
-	handshake := coreclient.Handshake{Capabilities: []string{localipc.GroupCore}}
+	handshake := coreclient.Handshake{
+		Capabilities:       []string{localipc.GroupCore},
+		NegotiateToolCalls: slices.Contains(other, localipc.ToolCallCapabilities),
+	}
 	if slices.Contains(other, localipc.GroupProfiles) {
 		handshake.OptionalCapabilities = []string{localipc.GroupProfiles}
 	}
@@ -36,6 +39,9 @@ func tuiHistoryClient(t *testing.T, ctx context.Context, history bool, other ...
 	}
 	caps := slices.Clone(hello.Capabilities)
 	tuiSend(t, peer, localipc.HelloAck{Mode: localipc.ModePersistent, Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: caps, InstanceID: tuiInstance})
+	if handshake.NegotiateToolCalls {
+		tuiReplyToolCalls(t, peer)
+	}
 	c := <-opened
 	if c == nil {
 		t.Fatal("history fixture could not open a client")
@@ -307,18 +313,18 @@ func TestCoreTUIRootHistoryToolsAcrossEmptyPages(t *testing.T) {
 		w.event(tuiDriverEvent(t, tuiTreeA, tuiRun1, int64(261+i), event))
 	}
 	view := tuiAllOutput(m)
-	if strings.Count(view, "结果 · grep") != 3 || strings.Count(view, "调用 · grep") != 1 ||
+	if strings.Count(view, "结果 · grep") != 3 || strings.Count(view, "开始 · grep") != 1 ||
 		strings.Count(view, "ask_user") != 4 || !strings.Contains(view, "工具（名称未记录）") {
 		t.Fatalf("tool names did not stay on their own rows: %q", view)
 	}
 	tuiOutputKey(m)
-	for i, want := range []string{"", "root live result", "root live start", "", "", "orphan result", "root first result", "root second result"} {
+	for i, want := range []string{"", "root live result", "开始 · grep · 事件 #261", "", "", "orphan result", "root first result", "root second result"} {
 		if i != 0 {
 			tuiPress(m, tea.KeyUp)
 		}
 		tuiPress(m, tea.KeyEnter)
 		all := tuiAllOutput(m)
-		if !strings.Contains(all, want) || strings.Contains(all, "private reply") || strings.Contains(all, "grandchild") {
+		if !strings.Contains(all, want) || strings.Contains(all, "private reply") || strings.Contains(all, "root live start") || strings.Contains(all, "grandchild") {
 			t.Fatalf("unexpected body for focused tool %d: %q", m.output.focus.seq, all)
 		}
 	}
@@ -340,7 +346,7 @@ func TestCoreTUIRootHistoryToolsAcrossEmptyPages(t *testing.T) {
 		}
 		m.Update(tuiSendHistory(t, w.peer, req, done, tuiHistoryPage(p, lo, hi, lo > 1, starts...)))
 	}
-	if view = tuiAllOutput(m); strings.Count(view, "调用 · grep") != 2 || strings.Contains(view, "grandchild") ||
+	if view = tuiAllOutput(m); strings.Count(view, "开始 · grep") != 2 || strings.Contains(view, "grandchild") ||
 		m.historyRequestID != 5 || tuiPress(m, tea.KeyPgUp) != nil {
 		t.Fatalf("five explicit reads did not reach the starts through empty pages: %q", view)
 	}

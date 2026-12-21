@@ -172,7 +172,7 @@ func (n *CandidateNotice) valid(kind string, seq int64, state string, child bool
 
 // Walk one already well-formed value. Only the top-level object needs raw
 // fields for the notice checks. Nested objects retain just their key sets.
-func readEventValue(d *json.Decoder, raw []byte) (object, error) {
+func readEventValue(d *json.Decoder, raw []byte, driverPayload, driverEvent bool) (object, error) {
 	token, err := d.Token()
 	if err != nil {
 		return nil, err
@@ -187,6 +187,9 @@ func readEventValue(d *json.Decoder, raw []byte) (object, error) {
 				return nil, err
 			}
 			key := name.(string)
+			if strings.EqualFold(key, "tool_call_seq") && (!driverEvent || key != "tool_call_seq") {
+				return nil, errToolCall
+			}
 			switch key {
 			case "media", "media_id", "attachments", "shared", "shared_context", "shared_delivery", "resume_handoff", "resume_point",
 				"input_sha256", "tools_sha256", "native_sha256", "sent", "skipped", "import":
@@ -198,7 +201,7 @@ func readEventValue(d *json.Decoder, raw []byte) (object, error) {
 				return nil, errCandidate
 			}
 			start := d.InputOffset()
-			if _, err := readEventValue(d, nil); err != nil {
+			if _, err := readEventValue(d, nil, false, driverPayload && key == "event"); err != nil {
 				return nil, err
 			}
 			var value json.RawMessage
@@ -210,7 +213,7 @@ func readEventValue(d *json.Decoder, raw []byte) (object, error) {
 		}
 	case json.Delim('['):
 		for d.More() {
-			if _, err := readEventValue(d, nil); err != nil {
+			if _, err := readEventValue(d, nil, false, false); err != nil {
 				return nil, err
 			}
 		}
@@ -230,7 +233,7 @@ func (e TreeEvent) validateCandidate() error {
 		d := json.NewDecoder(bytes.NewReader(raw))
 		d.UseNumber()
 		var err error
-		p, err = readEventValue(d, raw)
+		p, err = readEventValue(d, raw, e.Type == "driver.event", false)
 		if err != nil {
 			return err
 		}

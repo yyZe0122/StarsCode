@@ -239,13 +239,14 @@ func (s *turnStream) event(ctx context.Context, c *coreclient.Client, event loca
 		return nil, nil
 	}
 	var payload struct {
-		RunID  string       `json:"run_id"`
-		Event  driver.Event `json:"event"`
-		State  string       `json:"state"`
-		Error  string       `json:"error"`
-		TaskID string       `json:"task_id"`
-		Kind   string       `json:"kind"`
-		ID     string       `json:"id"`
+		RunID        string       `json:"run_id"`
+		Event        driver.Event `json:"event"`
+		State        string       `json:"state"`
+		Error        string       `json:"error"`
+		TaskID       string       `json:"task_id"`
+		AdmissionSeq int64        `json:"admission_seq"`
+		Kind         string       `json:"kind"`
+		ID           string       `json:"id"`
 	}
 	if err := json.Unmarshal(event.Payload, &payload); err != nil {
 		return nil, err
@@ -261,7 +262,11 @@ func (s *turnStream) event(ctx context.Context, c *coreclient.Client, event loca
 		if task == "" {
 			task = s.target.TreeID
 		}
-		if _, err := fmt.Fprintf(s.diagnostics, "task_id=%s · %s\n", task, tui.CandidateText(event.Candidate)); err != nil {
+		label := s.taskLabel(task, event.Candidate.AdmissionSeq)
+		if event.Type == localipc.CandidateSwitched {
+			label += fmt.Sprintf(" · Attempt start #%d", event.Seq)
+		}
+		if _, err := fmt.Fprintf(s.diagnostics, "%s · %s\n", label, tui.CandidateText(event.Candidate)); err != nil {
 			return nil, err
 		}
 	}
@@ -282,7 +287,7 @@ func (s *turnStream) event(ctx context.Context, c *coreclient.Client, event loca
 				Candidate *localipc.CandidateNotice `json:"candidate"`
 			}{payload.Event, event.Candidate})
 		}
-		return nil, s.driverEvent(payload.Event)
+		return nil, s.driverEvent(payload.Event, payload.AdmissionSeq)
 	case "interaction.requested":
 		// Pending interactions are stale once the target has ended.
 		if !observePending {
@@ -294,30 +299,62 @@ func (s *turnStream) event(ctx context.Context, c *coreclient.Client, event loca
 	}
 }
 
-func (s *turnStream) driverEvent(event driver.Event) error {
+func (s *turnStream) taskLabel(task string, admission int64) string {
+	label, number := "Main task", "Turn start"
+	if task != s.target.TreeID {
+		label, number = fmt.Sprintf("Subtask %.8s…", task), "Execution"
+	}
+	if admission > 0 {
+		label += fmt.Sprintf(" · %s #%d", number, admission)
+	}
+	return label + " · task_id=" + task
+}
+
+func (s *turnStream) driverEvent(event driver.Event, admission int64) error {
 	if event.Type == driver.ModelFallback && !event.IsModelFallback() {
 		return nil
 	}
 	if s.json != nil {
 		return s.json.Encode(event)
 	}
+	prefix := ""
+	if event.TaskID != "" && event.TaskID != s.target.TreeID && (event.Type == "tool_start" || event.Type == "info" || event.Type == driver.ModelFallback) {
+		prefix = s.taskLabel(event.TaskID, admission) + " · "
+	}
 	switch event.Type {
+	case driver.EventMessagePreview:
+		if event.TaskID == "" && event.Text != "" {
+			_, err := fmt.Fprintf(s.diagnostics, "[preview] %q\n", event.Text)
+			return err
+		}
 	case "delta":
 		if event.TaskID == "" || event.TaskID == s.target.TreeID {
 			return s.text(event.Text)
 		}
 	case "tool_start":
-		_, err := fmt.Fprintf(s.diagnostics, "[%s]\n", event.Tool)
+		if event.ToolCallSeq > 0 {
+			prefix += fmt.Sprintf("Tool call #%d · ", event.ToolCallSeq)
+		} else {
+			prefix += "Tool call · Association uncertain · "
+		}
+		label := "[" + event.Tool + "]"
+		switch event.Tool {
+		case "task", "mcp__starscode__task":
+			label = "[task] Delegate subtask"
+		case "task_batch", "mcp__starscode__task_batch":
+			label = "[task_batch] Delegate subtasks in a batch"
+		}
+		_, err := fmt.Fprintln(s.diagnostics, prefix+label)
 		return err
 	case driver.ModelFallback:
 		scope := "the session"
 		if event.Text == "local" {
 			scope = "a local response"
 		}
-		_, err := fmt.Fprintf(s.diagnostics, "Claude Code reported a model fallback for %s. StarsCode kept the original model selection.\n", scope)
+		_, err := fmt.Fprintf(s.diagnostics, "%sClaude Code reported a model fallback for %s. StarsCode kept the original model selection.\n", prefix, scope)
 		return err
 	case "info":
-		_, err := fmt.Fprintln(s.diagnostics, event.Text)
+		_, err := fmt.Fprintln(s.diagnostics, prefix+event.Text)
 		return err
 	}
 	return nil
@@ -372,7 +409,12 @@ func (s *turnStream) observe(ctx context.Context, c *coreclient.Client, pending 
 		}
 		message = prompt.String()
 	}
-	if _, err := fmt.Fprintf(s.diagnostics, "Pending %s %s: %s\n", detail.Kind, detail.ID, message); err != nil {
+	label := "Pending " + detail.Kind + " " + detail.ID
+	if s.json == nil {
+		entry := detail.Lineage[len(detail.Lineage)-1]
+		label = "Pending " + detail.Kind + " #" + detail.ID + " · " + s.taskLabel(entry.TaskID, entry.AdmissionSeq)
+	}
+	if _, err := fmt.Fprintf(s.diagnostics, "%s: %s\n", label, message); err != nil {
 		return err
 	}
 	if s.observed == nil {

@@ -29,10 +29,10 @@ func (m *coreModel) sharedRows(p *coreSharedPanel) []string {
 	}
 	q := p.params
 	if q.Target != nil {
-		lines = append(lines, fmt.Sprintf("%s · %s · %s · 已选 %d / 排除 %d", q.Target.Driver, q.Target.Model, q.Target.Action, len(p.choices.Include), len(p.choices.Exclude)))
+		lines = append(lines, fmt.Sprintf("接手方 %s · %s · %s · 已选 %d / 排除 %d", q.Target.Driver, q.Target.Model, q.Target.Action, len(p.choices.Include), len(p.choices.Exclude)))
 	}
 	if q.RunID != "" || q.Path != "" || q.Keyword != "" {
-		lines = append(lines, fmt.Sprintf("轮次 %s · 路径 %s · 关键词 %s", q.RunID, answerLine.Replace(q.Path), answerLine.Replace(q.Keyword)))
+		lines = append(lines, fmt.Sprintf("轮次 ID %s · 路径 %s · 关键词 %s", q.RunID, answerLine.Replace(q.Path), answerLine.Replace(q.Keyword)))
 	}
 	switch {
 	case p.stop != nil:
@@ -41,6 +41,9 @@ func (m *coreModel) sharedRows(p *coreSharedPanel) []string {
 		lines = append(lines, "无可显示的资料")
 	default:
 		item := p.page.Items[p.index]
+		kind := map[string]string{
+			"input": "用户要求", "steer": "引导", "reply": "历史发言", "tool": "工具证据", "child": "子任务结果",
+		}[item.Kind]
 		state := map[string]string{"known": "目标已知", "excluded": "已排除", "eligible": "可选"}[item.State]
 		if q.Target != nil {
 			plan := m.handoff.prepared.Plan
@@ -65,8 +68,9 @@ func (m *coreModel) sharedRows(p *coreSharedPanel) []string {
 		if item.State != "excluded" && item.Confirmed {
 			state += " · 已确认"
 		}
-		lines = append(lines, fmt.Sprintf("%d/%d · %s · %s · %s", p.index+1, len(p.page.Items), item.Ref, item.Kind, state),
-			"轮次 "+item.RunID, fmt.Sprintf("任务 %s · 准入 %d", item.TaskID, item.AdmissionSeq))
+		lines = append(lines, fmt.Sprintf("%d/%d · %s · %s · %s", p.index+1, len(p.page.Items), item.Ref, kind, state),
+			"轮次 ID "+item.RunID, taskName(q.TreeID, item.TaskID)+executionSuffix(q.TreeID, item.TaskID, item.AdmissionSeq),
+			"任务 ID "+item.TaskID)
 		if item.State == "excluded" {
 			lines = append(lines, "内容已隐藏 · s 恢复全树资格，预览中 i 仅选回目标排除项")
 		} else {

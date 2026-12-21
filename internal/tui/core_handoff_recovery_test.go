@@ -80,16 +80,34 @@ func tuiHandoffClient(t *testing.T, ctx context.Context, conn net.Conn, handshak
 }
 
 func TestCoreTUIHandoffLostReceiptRecoversOnlyOnce(t *testing.T) {
-	for _, name := range []string{"same instance", "same instance with pinned source", "same instance after tree switch", "changed instance", "redial failed", "second receipt lost"} {
+	for _, name := range []string{"same instance", "same instance with pinned source", "same instance after tree switch", "changed instance", "redial failed", "second receipt lost", "conflicting binding"} {
 		t.Run(name, func(t *testing.T) {
 			ctx := tuiTestContext(t)
 			a := tuiHandoffRoot()
 			pinned := name == "same instance with pinned source"
 			b := tuiRoot(tuiTreeB, tuiRun1, "running", "tree B", 1, 5)
 			const body = "/exact summary\n汉字"
+			want := tuiHandoffResult(a, "codex", "desk/one", body)
+			selected := want.Target
+			selected.BackendRef = "fixture-thread"
 			allowStart := make(chan struct{})
 			host := &tuiHandoffHost{
 				tuiHost: &tuiHost{root: a}, other: b, body: body,
+				info: func(p localipc.RunParams) (localipc.TurnHandoffResult, error) {
+					if p != (localipc.RunParams{TreeID: tuiTreeA, RunID: tuiChild}) {
+						return localipc.TurnHandoffResult{}, localipc.CommandError("not_found")
+					}
+					r := localipc.TurnHandoffRecord{HandoffMetadata: want.HandoffMetadata, State: localipc.HandoffPending, Effective: want.Source}
+					r.Target = selected
+					if name == "conflicting binding" {
+						r.Source.Selection.BackendRef = "another-source"
+						r.Effective = r.Source
+					}
+					if pinned {
+						r.State, r.Effective = localipc.HandoffApplied, localipc.HandoffBinding{Seq: a.HeadSeq + 2, Selection: selected}
+					}
+					return localipc.TurnHandoffResult{Handoff: &r}, nil
+				},
 				start: func(localipc.StartTurnParams) (localipc.StartTurnResult, error) {
 					select {
 					case <-allowStart:
@@ -111,7 +129,7 @@ func TestCoreTUIHandoffLostReceiptRecoversOnlyOnce(t *testing.T) {
 			if name != "redial failed" {
 				drop := ""
 				if name == "second receipt lost" {
-					drop = "start_turn"
+					drop = localipc.GetCommandReceipt
 				}
 				nextConn = tuiServePipe(t, ctx, nextServer, nextReqs, drop)
 			}
@@ -151,15 +169,12 @@ func TestCoreTUIHandoffLostReceiptRecoversOnlyOnce(t *testing.T) {
 
 			write := tuiConfirmHandoff(m)
 			initial := tuiRecorded(t, ctx, oldReqs, "start_turn")
-			want := tuiHandoffResult(a, "codex", "desk/one", body)
 			params := initial.Params.(localipc.StartTurnParams)
 			if params.Input != "user input" || !reflect.DeepEqual(params.Handoff, &localipc.HandoffConfirmation{
 				Confirmed: true, BaseSeq: want.BaseSeq, Body: body, ConfirmationSHA256: want.ConfirmationSHA256,
 			}) {
 				t.Fatalf("initial request = %+v, confirmation = %+v", params, params.Handoff)
 			}
-			selected := want.Target
-			selected.BackendRef = "fixture-thread"
 			started := tuiEvent(t, a.TreeID, a.HeadSeq+1, "run.started", map[string]any{
 				"run_id": tuiChild, "selection": selected, "handoff": want.HandoffMetadata,
 			})
@@ -210,9 +225,15 @@ func TestCoreTUIHandoffLostReceiptRecoversOnlyOnce(t *testing.T) {
 				t.Fatalf("host executed %d starts, dialed %d times", host.starts.Load(), dials.Load())
 			}
 			recovered := strings.HasPrefix(name, "same instance")
-			if recovered || name == "second receipt lost" {
-				if retry := tuiRecorded(t, ctx, nextReqs, "start_turn"); !reflect.DeepEqual(retry, initial) {
-					t.Fatalf("replay changed request ID or params: %+v, want %+v", retry, initial)
+			if recovered || name == "second receipt lost" || name == "conflicting binding" {
+				if check := tuiRecorded(t, ctx, nextReqs, localipc.GetCommandReceipt); check.RequestID == initial.RequestID ||
+					check.Params != (localipc.GetCommandReceiptParams{OriginInstance: tuiInstance, RequestID: initial.RequestID, Method: "start_turn"}) {
+					t.Fatalf("recovery did not query only the original receipt: %+v", check)
+				}
+			}
+			if recovered || name == "conflicting binding" {
+				if detail := tuiRecorded(t, ctx, nextReqs, localipc.GetTurnHandoff); detail.Params != (localipc.RunParams{TreeID: tuiTreeA, RunID: tuiChild}) {
+					t.Fatalf("handoff check used the wrong turn: %+v", detail)
 				}
 			}
 			if !recovered {
@@ -245,12 +266,12 @@ func TestCoreTUIHandoffLostReceiptRecoversOnlyOnce(t *testing.T) {
 				}
 				if pinned {
 					tuiPress(m, tea.KeyF5)
-					tuiViewContains(t, m, "轮次 "+tuiChild, "任务树", a.TreeID[:8]+" · queued", "new turn reply", "交接已生效")
+					tuiViewContains(t, m, "轮次 ID "+tuiChild, "任务树", "主任务 · 轮次起始 #4 · 排队中", a.TreeID, "new turn reply", "交接已生效")
 					if strings.Contains(m.panelText(), "暂无任务") {
 						t.Fatal("the recovered turn has no root task")
 					}
 				} else {
-					tuiViewContains(t, m, "当前 · native · fixture/two · agent", "交接待投递")
+					tuiViewContains(t, m, "当前 · native · fixture/two · agent", "等待交接回执")
 				}
 				return
 			}
@@ -278,7 +299,7 @@ func TestCoreTUIHandoffResumeKeepsAppliedBinding(t *testing.T) {
 	w.applyEvent(t, tuiEvent(t, turn.TreeID, startSeq, "run.started", map[string]any{
 		"run_id": turn.RunID, "selection": prepared.Target, "handoff": prepared.HandoffMetadata,
 	}))
-	tuiViewContains(t, m, "当前 · native · fixture/two · agent · 职责「general」 · 交接待投递")
+	tuiViewContains(t, m, "当前 · native · fixture/two · agent · 职责「general」 · 等待交接回执")
 	stale := tuiRoot(turn.TreeID, turn.RunID, "running", "", startSeq, startSeq)
 	stale.Selection, stale.HandoffState = source.Selection, localipc.HandoffPending
 	load := tuiSelectionSlash(m, "/resume "+turn.TreeID+" "+turn.RunID)
@@ -326,7 +347,7 @@ func TestCoreTUIHandoffPinnedDetailsKeepOutcomeAfterNextRun(t *testing.T) {
 			m.Update(w.handoffReply(t, tuiPress(m, tea.KeyF7), localipc.GetTurnHandoff, turn,
 				localipc.Result{Value: localipc.TurnHandoffResult{Handoff: &record}}))
 			panel := m.handoffInfo
-			tuiViewContains(t, m, "pending · 交接待投递", "effective_binding · seq 1 · native")
+			tuiViewContains(t, m, "等待交接回执", "生效绑定 · 序号 #1 · native")
 
 			seq := startSeq + 1
 			wantState, wantEffective := localipc.HandoffUnconfirmed, prepared.Source
@@ -335,12 +356,12 @@ func TestCoreTUIHandoffPinnedDetailsKeepOutcomeAfterNextRun(t *testing.T) {
 					"run_id": turn.RunID, "task_id": turn.TreeID, "start_seq": startSeq, "backend_ref": prepared.Target.BackendRef, "sha256": prepared.SHA256,
 				}))
 				wantState, wantEffective = localipc.HandoffApplied, localipc.HandoffBinding{Seq: seq, Selection: prepared.Target}
-				tuiViewContains(t, m, "applied · 交接已生效", "effective_binding · seq 5 · codex")
+				tuiViewContains(t, m, "交接已生效", "生效绑定 · 序号 #5 · codex")
 				seq++
 			}
 			w.applyEvent(t, tuiEvent(t, turn.TreeID, seq, "run.finished", map[string]string{"run_id": turn.RunID, "state": "cancelled"}))
-			wantLabel := wantState + " · " + coreHandoffLabel(wantState)
-			tuiViewContains(t, m, wantLabel, "backend_ref "+wantEffective.Selection.BackendRef)
+			wantLabel := coreHandoffLabel(wantState)
+			tuiViewContains(t, m, wantLabel, "生效后端引用 "+wantEffective.Selection.BackendRef)
 			w.applyEvent(t, tuiEvent(t, turn.TreeID, seq+1, "run.started", map[string]any{
 				"run_id": tuiChild, "selection": wantEffective.Selection,
 			}))
@@ -348,7 +369,7 @@ func TestCoreTUIHandoffPinnedDetailsKeepOutcomeAfterNextRun(t *testing.T) {
 				panel.record.State != wantState || panel.record.Effective != wantEffective {
 				t.Fatalf("the next run changed the pinned handoff record: %+v, want %s %+v", panel.record, wantState, wantEffective)
 			}
-			tuiViewContains(t, m, wantLabel, "backend_ref "+wantEffective.Selection.BackendRef)
+			tuiViewContains(t, m, wantLabel, "生效后端引用 "+wantEffective.Selection.BackendRef)
 		})
 	}
 }
@@ -376,7 +397,7 @@ func TestCoreTUIHandoffEvictionRefreshesOpenDetails(t *testing.T) {
 			pending := localipc.TurnHandoffRecord{HandoffMetadata: prepared.HandoffMetadata, State: localipc.HandoffPending, Effective: prepared.Source}
 			m.Update(w.handoffReply(t, tuiPress(m, tea.KeyF7), localipc.GetTurnHandoff, turn,
 				localipc.Result{Value: localipc.TurnHandoffResult{Handoff: &pending}}))
-			tuiViewContains(t, m, "pending · 交接待投递", "effective_binding · seq 1 · native")
+			tuiViewContains(t, m, "等待交接回执", "生效绑定 · 序号 #1 · native")
 
 			tuiSend(t, w.peer, localipc.Snapshot{SubscriptionID: sub.RequestID, View: localipc.TreeView{TreeID: turn.TreeID, Seq: 80}})
 			load := tuiStep(t, m, stream)
@@ -404,7 +425,7 @@ func TestCoreTUIHandoffEvictionRefreshesOpenDetails(t *testing.T) {
 				}
 			}
 			_, nextCmd := m.Update(<-done)
-			if strings.Contains(m.View().Content, "effective_binding · seq 0") {
+			if strings.Contains(m.View().Content, "生效绑定 · 序号 #0") {
 				t.Fatalf("eviction rendered bogus seq 0 before detail refresh:\n%s", m.View().Content)
 			}
 			// Execute all leaf commands (refreshHandoffInfo + subscribe) and serve both wire requests.
@@ -460,9 +481,9 @@ func TestCoreTUIHandoffEvictionRefreshesOpenDetails(t *testing.T) {
 				}
 			}
 			if newerRun {
-				tuiViewContains(t, m, "unconfirmed · 交接未确认", "effective_binding · seq 1 · native")
+				tuiViewContains(t, m, "交接投递未确认", "生效绑定 · 序号 #1 · native")
 			} else {
-				tuiViewContains(t, m, "applied · 交接已生效", "effective_binding · seq 5 · codex", "backend_ref new-thread")
+				tuiViewContains(t, m, "交接已生效", "生效绑定 · 序号 #5 · codex", "生效后端引用 new-thread")
 			}
 		})
 	}
@@ -619,7 +640,7 @@ func TestCoreTUIHandoffCommittedDeliveryAndColdDetails(t *testing.T) {
 			write := tuiConfirmHandoff(m)
 			stream = tuiStep(t, m, stream)
 			tuiStep(t, m, write)
-			tuiViewContains(t, m, "当前 · native · fixture/two · agent", "交接待投递")
+			tuiViewContains(t, m, "当前 · native · fixture/two · agent", "等待交接回执")
 			pending := tuiPress(m, tea.KeyF7)()
 			if delivered {
 				close(fake.deliver)
@@ -639,10 +660,10 @@ func TestCoreTUIHandoffCommittedDeliveryAndColdDetails(t *testing.T) {
 				}
 				tuiPress(m, tea.KeyF7)
 				tuiStep(t, m, tuiPress(m, tea.KeyF7))
-				tuiViewContains(t, m, "applied", "effective_binding · seq 5 · codex", "当前 · codex · desk/one · agent")
+				tuiViewContains(t, m, "交接已生效", "生效绑定 · 序号 #5 · codex", "当前 · codex · desk/one · agent")
 			} else {
 				m.Update(pending)
-				tuiViewContains(t, m, "pending", "effective_binding · seq 1 · native")
+				tuiViewContains(t, m, "等待交接回执", "生效绑定 · 序号 #1 · native")
 			}
 			tuiPress(m, tea.KeyEscape)
 			tuiPress(m, tea.KeyEscape)
@@ -654,12 +675,12 @@ func TestCoreTUIHandoffCommittedDeliveryAndColdDetails(t *testing.T) {
 				binding, state = "codex · desk/one", localipc.HandoffApplied
 			}
 			want := "当前 · " + binding + " · agent · 职责「general」 · " + coreHandoffLabel(state)
-			tuiViewContains(t, m, "cancelled", want)
+			tuiViewContains(t, m, "已取消", want)
 			cold := open()
 			tuiStep(t, cold, cold.Init())
-			tuiViewContains(t, cold, "cancelled", want)
+			tuiViewContains(t, cold, "已取消", want)
 			tuiStep(t, cold, tuiPress(cold, tea.KeyF7))
-			tuiViewContains(t, cold, state, p.SHA256, p.ConfirmationSHA256, "effective_binding")
+			tuiViewContains(t, cold, coreHandoffLabel(state), p.SHA256, p.ConfirmationSHA256, "生效绑定 · 序号 #")
 			if strings.Contains(cold.View().Content, summary) || cold.root.HandoffState != state || h.starts.Load() != 1 || h.cancels.Load() != 1 {
 				t.Fatal("cold history exposed the summary or disagreed with the live outcome")
 			}

@@ -144,6 +144,8 @@ func startTurn(ctx context.Context, client *coreclient.Client, workspace string,
 				err = fmt.Errorf("%w: session paused because the original connection was removed or its endpoint, model or authentication scope changed. Restore it or confirm a text handoff to another connection in the TUI. No automatic retry", err)
 			case "resume_unsupported":
 				err = fmt.Errorf("%w: the program cannot resume this session. Existing history is preserved. Start a new session without --session or --continue. No automatic retry", err)
+			case localipc.CodeResumeUnavailable:
+				err = fmt.Errorf("%w: the program cannot resume the original session. The question was not sent. Open starscode --session %s in the TUI to preview a text handoff and confirm a new backend thread. Existing history is preserved", err, options.sessionID)
 			case "runtime_directory_error":
 				err = fmt.Errorf("%w: cannot use the local Codex runtime directories. Check their location and permissions", err)
 			case "official_permission_unavailable":

@@ -19,6 +19,58 @@ import (
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
+func TestOfficialTaskBatchRequiresOrdinaryDirectCreates(t *testing.T) {
+	parent := &scheduledCall{run: &turn{}, adapter: driverAdapter{kind: officialDriver}}
+	first := driver.TaskWork{Prompt: "first", Independent: true}
+	for _, other := range []driver.TaskWork{
+		{Prompt: "serial"}, {Prompt: "resume", Independent: true, Spec: driver.NodeSpec{TaskID: "old"}},
+		{Independent: true, Workflow: &driver.WorkflowAction{Action: "state"}}, {Independent: true, Prompt: " "},
+	} {
+		results, err := new(Core).dispatchBatch(t.Context(), parent, []driver.TaskWork{first, other})
+		if err != nil || len(results) != 2 || results[0].Err != driver.InvalidSelection || results[1].Err != driver.InvalidSelection {
+			t.Fatal("invalid live batch admitted part of its prefix")
+		}
+	}
+	for _, mode := range []string{"valid", "repeated", "different parent", "stale parent", "resume", "cancelled", "settled", "unregistered", "no permission", "image"} {
+		t.Run(mode, func(t *testing.T) {
+			s := emptyTree("root")
+			s.active, s.schedulerVersion = "run", schedulerVersion
+			s.ruleStarts["run"] = []turnRuleStart{{seq: 2, taskID: "parent", rules: &rulesRecord{}}}
+			node := taskNode{parent: "root", source: hostTask}
+			node.binding.HostTools.TaskRegistered = mode != "unregistered"
+			s.nodes["parent"] = node
+			s.nodes["a"] = taskNode{parent: "parent", source: hostTask}
+			b := s.nodes["a"]
+			call := taskCall{seq: 2, started: true, state: running, selection: driver.Selection{Driver: v2ACPDriver, Permission: driver.Task}}
+			child := taskCall{seq: 4, parentSeq: 2, state: admitted}
+			row := taskStateRecord{RunID: "run", TaskID: "parent", Seq: 2, State: waiting, Children: []int64{3, 4}}
+			switch mode {
+			case "repeated":
+				row.Children[1] = 3
+			case "different parent":
+				b.parent = "root"
+			case "stale parent":
+				child.parentSeq = 1
+			case "resume":
+				child.resumed = true
+			case "cancelled":
+				child.cancelReason = cancelSubtree
+			case "settled":
+				child.state = completed
+			case "no permission":
+				call.selection.Permission = 0
+			case "image":
+				call.generateImage = true
+			}
+			s.nodes["b"] = b
+			s.calls = map[string]taskCall{"parent": call, "a": {seq: 3, parentSeq: 2, state: admitted}, "b": child}
+			if _, err := s.projectTaskState(s.view, row, publishedV2DriverRules); (err == nil) != (mode == "valid") {
+				t.Fatalf("incorrect batch replay: %v", err)
+			}
+		})
+	}
+}
+
 func TestCodexHostInterleavedThreadUsageUsesItsOwnHistory(t *testing.T) {
 	f := newCodexTaskFixture(t, map[string]codexfixture.HostTurn{
 		"one":     {Tokens: 11, UsageGate: ".usage-one", NextTokens: 15, Text: "first thread"},
@@ -221,7 +273,7 @@ func assertRejectedCodexPrefixes(t *testing.T, f codexTaskFixture, start localip
 	t.Helper()
 	for _, test := range []struct{ name, detail string }{
 		{"admission before rules receipt", "Codex task admission requires confirmed per-turn rules"},
-		{"waiting with two children", "a Codex call must yield to exactly one child"},
+		{"waiting with reversed admissions", "an official batch requires ordered new task admissions"},
 		{"successful child with failure text", "invalid committed Codex child finish details"},
 		{"failed child with completed text", "invalid committed Codex child finish details"},
 	} {
@@ -261,18 +313,18 @@ func assertRejectedCodexPrefixes(t *testing.T, f codexTaskFixture, start localip
 					case "admission before rules receipt":
 						rec.Input.Ref.AdmissionSeq = seq + 1
 						violation = true
-					case "waiting with two children":
+					case "waiting with reversed admissions":
 						rec.TaskID = session.NewID()
 						rec.Selection.BackendRef = rec.TaskID
 						rec.Input.Ref.TaskID, rec.Input.Ref.AdmissionSeq = rec.TaskID, seq+2
 						extra = &rec
 					}
 				case taskStateRecord:
-					if test.name == "waiting with two children" && rec.TaskID == parent && rec.State == waiting {
+					if test.name == "waiting with reversed admissions" && rec.TaskID == parent && rec.State == waiting {
 						if extraChild == 0 || len(rec.Children) != 1 {
 							t.Fatalf("expected two distinct, valid admissions before mutating waiting: %+v", rec)
 						}
-						rec.Children = append(rec.Children, extraChild)
+						rec.Children = []int64{extraChild, rec.Children[0]}
 						record, violation = rec, true
 					}
 				case outputRecord:

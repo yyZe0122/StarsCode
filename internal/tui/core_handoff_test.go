@@ -137,7 +137,7 @@ func TestCoreTUIHandoffPreparationBoundary(t *testing.T) {
 			if tc.handoff {
 				result := tuiHandoffResult(root, tc.to, tc.model, "draft")
 				m.Update(w.prepare(t, result, nil, nil))
-				tuiViewContains(t, m, "来源 "+tc.from+" · "+tc.bound, "→ "+tc.to+" · "+tc.model, "请求 agent", "生效 agent", "base_seq 3", "5 / 5242880", "› 放弃")
+				tuiViewContains(t, m, "原绑定 · 序号 #1 · "+tc.from+" · "+tc.bound, "接手方 "+tc.to+" · "+tc.model, "请求 agent", "生效 agent", "树头 #3 · 确认材料", "5 / 5242880", "› 取消")
 				if _, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter, IsRepeat: true}); cmd != nil || m.handoff == nil {
 					t.Fatal("repeated Enter consumed the preview")
 				}
@@ -293,7 +293,7 @@ func TestCoreTUIHandoffEditsExactBytesAndDiscards(t *testing.T) {
 	}
 	tuiPress(m, tea.KeyEscape)
 	m.Update(w.prepare(t, before, new("agent"), nil))
-	if w.starts.Load() != 1 || !strings.Contains(ansi.Strip(m.View().Content), "› 放弃") {
+	if w.starts.Load() != 1 || !strings.Contains(ansi.Strip(m.View().Content), "› 取消") {
 		t.Fatal("a fresh prepare carried the old authorization")
 	}
 }
@@ -430,7 +430,7 @@ func TestCoreTUIHandoffEvictionReloadsEffectiveBinding(t *testing.T) {
 	stream := tuiReplyRoot(t, m, w.peer, m.Init(), root)
 	sub := tuiRequest(t, w.peer, "subscribe")
 	tuiSend(t, w.peer, localipc.Result{RequestID: sub.RequestID, Value: localipc.SubscribeResult{Mode: "snapshot", HeadSeq: 80}})
-	tuiViewContains(t, m, "当前 · native · fixture/two · agent · 职责「general」 · 交接待投递")
+	tuiViewContains(t, m, "当前 · native · fixture/two · agent · 职责「general」 · 等待交接回执")
 	tuiSend(t, w.peer, localipc.Snapshot{SubscriptionID: sub.RequestID, View: localipc.TreeView{TreeID: tuiTreeA, Seq: 80}})
 	load := tuiStep(t, m, stream)
 	if m.root.HeadSeq != 4 || m.binding.handoffState != localipc.HandoffPending {
@@ -440,5 +440,5 @@ func TestCoreTUIHandoffEvictionReloadsEffectiveBinding(t *testing.T) {
 	root.HandoffState = localipc.HandoffApplied
 	tuiReplyRoot(t, m, w.peer, load, root)
 	tuiSubscribe(t, w.peer, tuiTreeA, 80, 80)
-	tuiViewContains(t, m, "事件历史已截断", "当前 · codex · desk/one · agent · 职责「general」 · 交接已生效", "cancelled")
+	tuiViewContains(t, m, "事件历史已截断", "当前 · codex · desk/one · agent · 职责「general」 · 交接已生效", "已取消")
 }

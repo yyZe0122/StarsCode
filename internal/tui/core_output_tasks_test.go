@@ -91,6 +91,154 @@ func tuiOutputKey(m *coreModel) tea.Cmd {
 	return cmd
 }
 
+func TestCoreTUICodexMessagePreview(t *testing.T) {
+	root := tuiRoot(tuiTreeA, tuiRun1, "running", "", 1, 1)
+	root.Selection.Driver = "codex"
+	w := tuiOpenFeatureView(t, root, 96, 28)
+	m := w.m
+	send := func(seq int64, kind, text string) {
+		t.Helper()
+		w.event(tuiDriverEvent(t, root.TreeID, root.RunID, seq, driver.Event{Type: kind, Text: text}))
+	}
+	send(2, driver.EventMessagePreview, "I'll dispatch")
+	send(3, driver.EventMessagePreview, " once...")
+	tuiViewContains(t, m, "临时预览", "I'll dispatch once...")
+	if m.root.RootReply.Text != "" || len(m.output.blocks) != 0 {
+		t.Fatal("preview was committed to transcript")
+	}
+	send(4, driver.EventMessagePreview, "")
+	send(5, "thinking", "I'll dispatch once...")
+	send(6, driver.EventMessagePreview, strings.Repeat("🙂", 260)+"VIOLET-")
+	tuiViewContains(t, m, "临时预览", "VIOLET-")
+	if utf8.RuneCountInString(m.output.preview) != 256 {
+		t.Fatal("unbounded preview")
+	}
+	send(7, driver.EventMessagePreview, "")
+	send(8, "delta", "VIOLET-65")
+	if m.root.RootReply.Text != "VIOLET-65" || m.output.preview != "" || len(m.output.blocks) != 2 {
+		t.Fatalf("reply=%q, preview=%q, blocks=%d", m.root.RootReply.Text, m.output.preview, len(m.output.blocks))
+	}
+	send(9, driver.EventMessagePreview, "pending")
+	m.finishRun(tuiRun1, "cancelled", "")
+	m.projectRootOutput(10, driver.Event{Type: driver.EventMessagePreview, Text: "late"})
+	if m.output.preview != "" || strings.Contains(m.View().Content, "临时预览") {
+		t.Fatal("terminal run retained a preview")
+	}
+}
+
+func TestCoreTUIToolCallsAcrossHistoryAndLiveEvents(t *testing.T) {
+	m := &coreModel{root: tuiRoot(tuiTreeA, tuiRun1, "running", "", 1, 5), width: 120, historyCapable: true}
+	const tool = "读取文件📖"
+	m.history.pages = []localipc.RootHistoryPage{
+		{TreeID: tuiTreeA, Records: []localipc.RootHistoryRecord{
+			{RunID: tuiRun1, Seq: 4, Type: "tool_start", Tool: tool, ToolCallSeq: 4, Text: "private query"},
+		}},
+		{TreeID: tuiTreeA, Records: []localipc.RootHistoryRecord{
+			{RunID: tuiRun1, Seq: 5, Type: "tool_start", Tool: tool, ToolCallSeq: 5},
+		}},
+	}
+	m.projectHistory()
+	m.projectRootOutput(6, driver.Event{Type: "tool_progress", Tool: tool, ToolCallSeq: 4, Text: "读取中"})
+	m.output.focus = m.output.blocks[0].id
+	m.outputKey("enter")
+	m.projectRootOutput(7, driver.Event{Type: "tool_end", Tool: tool, ToolCallSeq: 5, Text: "completed"})
+	m.projectRootOutput(8, driver.Event{Type: "tool_end", Tool: tool, ToolCallSeq: 4, Text: "failed"})
+	m.projectRootOutput(9, driver.Event{Type: "tool_start", Tool: tool, ToolCallSeq: 9, Text: "private input"})
+	m.projectHistory()
+	for i, b := range append(m.history.output.blocks, m.output.blocks...) {
+		want := []int64{4, 5, 4, 5, 4, 9}[i]
+		row := b.row(0, m.width, false)
+		if b.id.seq != int64(i+4) || b.toolCallSeq != want || b.expanded != (want == 4) ||
+			!strings.Contains(row, fmt.Sprintf("工具调用 #%d", want)) || !strings.Contains(row, fmt.Sprintf("事件 #%d", i+4)) ||
+			!utf8.ValidString(row) || ansi.StringWidth(row) > m.width || strings.Contains(b.text, "private") {
+			t.Fatalf("event %d: %q, expanded %v", i+4, row, b.expanded)
+		}
+	}
+	if result := m.output.blocks[2].row(1, m.width, false); result != "failed" {
+		t.Fatalf("expanded failure = %q", result)
+	}
+	m.output.focus = m.history.output.blocks[0].id
+	m.outputKey("enter")
+	if m.output.blocks[2].expanded || m.output.blocks[0].expanded || m.output.focus.seq != 4 {
+		t.Fatal("collapsing the history start did not preserve the focus and close both live pieces")
+	}
+}
+
+func processText(items []localipc.TurnItem, complete bool) string {
+	m := &coreModel{width: 120}
+	var calls coreToolCalls
+	for _, item := range items {
+		calls.accept(item.ToolCallSeq, item.Type, item.Tool, tuiTreeA, 1)
+	}
+	m.history.output.blocks = processBlocks(localipc.RunParams{TreeID: tuiTreeA, RunID: tuiRun1}, items, complete, calls.seen)
+	for i := range m.history.output.blocks {
+		m.history.output.blocks[i].expanded = true
+	}
+	m.reflowOutput()
+	return tuiAllOutput(m)
+}
+
+func TestCoreTUIRecallContentHidden(t *testing.T) {
+	for _, name := range []string{"recall_context", "mcp__starscode__recall_context"} {
+		m := &coreModel{root: tuiRoot(tuiTreeA, tuiRun1, "running", "", 1, 317), width: 120}
+		var items []localipc.TurnItem
+		for i, kind := range []string{"tool_start", "tool_progress", "tool_end"} {
+			seq := int64(318 + i)
+			m.projectRootOutput(seq, driver.Event{Type: kind, Tool: name, ToolCallSeq: 318, Text: "private query or answer"})
+			items = append(items, localipc.TurnItem{Type: kind, FirstSeq: seq, Tool: name, ToolCallSeq: 318, Text: "private query or answer"})
+		}
+		m.output.focus = m.output.tail().id
+		m.outputKey("enter")
+		for _, b := range m.output.blocks {
+			if !b.expanded || b.text != "" || b.rows() != 1 {
+				t.Fatalf("hidden %s %s retained output", name, b.kind)
+			}
+		}
+		for _, view := range []string{m.output.tail().row(0, m.width, false), processText(items, true)} {
+			if !strings.Contains(view, "工具调用 #318 · 结果 · 内容已隐藏") || !strings.Contains(view, "事件 #320") ||
+				strings.Contains(view, "private") || strings.Contains(view, "结果未知") || strings.Contains(view, "已完成") {
+				t.Fatalf("recall outcome = %q", view)
+			}
+		}
+	}
+}
+
+func TestCoreTUIToolCallSeamsAndCancelledProcess(t *testing.T) {
+	page := func(seq, call int64, kind string) localipc.RootHistoryPage {
+		return localipc.RootHistoryPage{NextBeforeSeq: seq, Records: []localipc.RootHistoryRecord{
+			{RunID: tuiRun1, Seq: seq, Type: kind, Tool: "read", ToolCallSeq: call},
+		}}
+	}
+	start, end := page(4, 4, "tool_start"), page(9, 4, "tool_end")
+	h := coreHistory{pages: []localipc.RootHistoryPage{end}}
+	if !h.acceptsTools(start, coreHistoryOlder) || h.acceptsTools(page(10, 4, "tool_end"), coreHistoryNewer) ||
+		h.acceptsTools(page(10, 4, "tool_progress"), coreHistoryNewer) {
+		t.Fatal("incorrect validation across tool history pages")
+	}
+	start.Records[0].RunID = tuiRun2
+	if h.acceptsTools(start, coreHistoryOlder) {
+		t.Fatal("paired across two runs")
+	}
+	calls := coreToolCalls{after: 8}
+	if !calls.accept(5, "tool_progress", "read", tuiTreeA, 2) ||
+		calls.accept(5, "tool_end", "read", tuiTreeA, 3) || calls.accept(5, "tool_end", "read", tuiTreeB, 2) ||
+		!calls.accept(5, "tool_end", "read", tuiTreeA, 2) || calls.accept(5, "tool_end", "read", tuiTreeA, 2) {
+		t.Fatal("a replayed call crossed tasks or executions or ended twice")
+	}
+	items := []localipc.TurnItem{
+		{Type: "tool_start", FirstSeq: 4, Tool: "read", ToolCallSeq: 4},
+		{Type: "tool_start", FirstSeq: 5, Tool: "read", ToolCallSeq: 5},
+		{Type: "tool_end", FirstSeq: 6, Tool: "read", ToolCallSeq: 5, Issues: []string{"failed"}},
+		{Type: "tool_end", FirstSeq: 7, Tool: "read"},
+	}
+	text := processText(items, true)
+	if strings.Count(text, "未见结果") != 1 || !strings.Contains(text, "事件 #4 · 未见结果") ||
+		!strings.Contains(text, "事件 #6 · 失败") || !strings.Contains(text, "关联不确定") ||
+		strings.Contains(processText(items, false), "未见结果") {
+		t.Fatalf("cancelled or partial process = %q", text)
+	}
+}
+
 func TestCoreTUIRichRootOutput(t *testing.T) {
 	root := tuiRoot(tuiTreeA, tuiRun1, "running", "", 1, 1)
 	root.TreeState = append(root.TreeState,
@@ -141,29 +289,32 @@ func TestCoreTUIRichRootOutput(t *testing.T) {
 		}
 		seqs = append(seqs, block.id.seq)
 	}
-	if want := []int64{2, 4, 8, 9, 10, 13, 14, 15, 17, 19}; !reflect.DeepEqual(seqs, want) {
+	if want := []int64{2, 4, 8, 9, 10, 11, 13, 14, 15, 17, 19}; !reflect.DeepEqual(seqs, want) {
 		t.Fatalf("block order = %v, want %v", seqs, want)
 	}
-	tuiViewContains(t, m, "first thought", "firstReply()", "调用 · same", "进度 · same · new progress", "结果 · same", "secondReply", "third reply", "running")
+	tuiViewContains(t, m, "first thought", "firstReply()", "工具调用 · 关联不确定 · 开始 · same", "进度 · same · 事件 #10 · old progress", "进度 · same · 事件 #11 · new progress", "结果 · same", "secondReply", "third reply", "运行中")
 	view := ansi.Strip(m.View().Content)
-	for _, hidden := range []string{"arguments", "grandchild", "second result", "first result", "thought detail", "old progress", "```", "failed"} {
+	for _, hidden := range []string{"arguments", "grandchild", "second result", "first result", "thought detail", "```", "failed"} {
 		if strings.Contains(view, hidden) {
 			t.Fatalf("unexpected %q in folded live output:\n%s", hidden, view)
 		}
 	}
-	if strings.Count(view, "调用 · same") != 2 || strings.Count(view, "结果 · same") != 3 || strings.Count(view, "进度 · same") != 1 {
-		t.Fatalf("tool phases were paired or the progress row was duplicated:\n%s", view)
+	if strings.Count(view, "开始 · same") != 2 || strings.Count(view, "结果 · same") != 3 || strings.Count(view, "进度 · same") != 2 {
+		t.Fatalf("unlinked tool events lost their individual positions:\n%s", view)
 	}
 	m.input.SetValue("next draft")
 	if tuiOutputKey(m) != nil || m.output.focus.seq != 15 {
 		t.Fatal("Ctrl+O did not focus the newest foldable output")
 	}
-	for i, text := range []string{"result without a start", "first result", "second result", "arguments two", "arguments one", "thought detail"} {
+	for i, text := range []string{"result without a start", "first result", "second result", "开始 · same · 事件 #9", "开始 · same · 事件 #8", "thought detail"} {
 		if i != 0 {
 			tuiPress(m, tea.KeyUp)
 		}
 		tuiPress(m, tea.KeyEnter)
 		tuiViewContains(t, m, text)
+		if strings.Contains(m.View().Content, "arguments") {
+			t.Fatal("opening a tool start revealed raw arguments")
+		}
 	}
 	if raw := m.View().Content; strings.ContainsAny(raw, "\u0085\x07") || strings.Contains(raw, "\x1b]52;") {
 		t.Fatalf("output contains terminal control characters: %q", raw)
@@ -186,10 +337,56 @@ func TestCoreTUIRichRootOutput(t *testing.T) {
 		t.Fatal("output browse Escape altered the draft or requested cancellation")
 	}
 	w.event(tuiTaskEvent(t, 20, "run.finished", coreEventData{State: "failed", Error: "root failure detail"}))
-	if m.root.State != "failed" || !m.output.blocks[9].sealed {
+	if m.root.State != "failed" || !m.output.blocks[10].sealed {
 		t.Fatalf("root finish failed to seal the final segment: %+v", m.root)
 	}
-	tuiViewContains(t, m, "failed", "root failure detail", "third reply")
+	tuiViewContains(t, m, "失败", "root failure detail", "third reply")
+}
+
+func TestCoreTUITaskToolLabels(t *testing.T) {
+	for name, label := range map[string]string{
+		"task": "分派子任务 (task)", "task_batch": "批量分派子任务 (task_batch)",
+		"mcp__starscode__task_batch": "批量分派子任务 (task_batch)", "mcp__other__task_batch": "mcp__other__task_batch",
+	} {
+		if got := toolEventLabel("tool_end", name, 23, 29); got != "工具调用 #23 · 结果 · "+label+" · 事件 #29" {
+			t.Errorf("tool %s result = %q", name, got)
+		}
+	}
+	for _, name := range []string{"task", "task_batch", "mcp__starscode__task", "mcp__starscode__task_batch", "mcp__other__task_batch"} {
+		b := coreOutputBlock{kind: "tool_end", tool: name, toolCallSeq: 23}
+		want := name != "task" && name != "mcp__other__task_batch"
+		if strings.Contains(b.label(), "未附分派明细") != want {
+			t.Errorf("unexpected empty result label for %q: %s", name, b.label())
+		}
+		b.text = "outcome_unknown"
+		if strings.Contains(b.label(), "未附分派明细") {
+			t.Errorf("explicit outcome replaced for %q", name)
+		}
+	}
+}
+
+func TestCoreTUITaskProgressAfterTurnEnds(t *testing.T) {
+	root := tuiRoot(tuiTreeA, tuiRun1, "running", "", 1, 12)
+	root.TreeState = append(root.TreeState,
+		localipc.TreeNode{TaskID: tuiChild, ParentTaskID: tuiTreeA, State: "completed"},
+		localipc.TreeNode{TaskID: tuiGrandA, ParentTaskID: tuiChild, State: "failed"},
+		localipc.TreeNode{TaskID: tuiGrandB, ParentTaskID: tuiChild, State: "cancelled"},
+		localipc.TreeNode{TaskID: tuiHuman, ParentTaskID: tuiTreeA, State: "waiting"})
+	w := tuiOpenFeatureView(t, root, 120, 40)
+	m := w.m
+	tuiPress(m, tea.KeyF5)
+	tuiViewContains(t, m, "本轮 4 个子任务 · 已完成 1 · 活动 1 · 失败 1 · 已取消 1 · 等待中 1")
+	if strings.Contains(m.taskProgress(), "等待子任务") || strings.Contains(m.taskProgress(), "排队") {
+		t.Fatal("a snapshot alone does not identify what a task is waiting for")
+	}
+	m.finishRun(tuiRun1, "cancelled", "")
+	if got := m.taskProgress(); got != "本轮 4 个子任务 · 已完成 1 · 活动 0 · 失败 1 · 已取消 1 · 未知 1" {
+		t.Fatalf("ended run with child records still in flight = %q", got)
+	}
+	m.finishTask(tuiHuman, "cancelled", 11)
+	if got := m.taskProgress(); got != "本轮 4 个子任务 · 已完成 1 · 活动 0 · 失败 1 · 已取消 2" {
+		t.Fatalf("ended run after the last child record = %q", got)
+	}
 }
 
 func TestCoreTUITaskBatchesAndHumanBadge(t *testing.T) {
@@ -210,26 +407,27 @@ func TestCoreTUITaskBatchesAndHumanBadge(t *testing.T) {
 		tuiPress(m, tea.KeyF5)
 		tuiPress(m, tea.KeyRight)
 		tuiPress(m, tea.KeyRight)
-		tuiViewContains(t, m, "cccccccc · waiting", "dddddddd · queued", "eeeeeeee · queued", "ffffffff · waiting · 人工待项", tuiChild)
-		if view := ansi.Strip(m.View().Content); strings.Count(view, "人工待项") != 1 {
+		tuiViewContains(t, m, "本轮 4 个子任务 · 已完成 0 · 活动 4", "排队中 2", "子任务 cccccccc… · 等待子任务",
+			"子任务 dddddddd… · 执行 #9 · 排队中", "子任务 eeeeeeee… · 执行 #10 · 排队中", "子任务 ffffffff… · 待回答", tuiChild)
+		if view := ansi.Strip(m.View().Content); strings.Count(view, "待回答") != 2 || strings.Contains(view, "待审批") {
 			t.Fatalf("a scheduler wait gained a human badge:\n%s", view)
 		}
 		apply(13, "driver.event", coreEventData{AdmissionSeq: 9, Event: driver.Event{Type: "task_start", TaskID: tuiGrandA}})
-		tuiViewContains(t, m, "dddddddd · running")
+		tuiViewContains(t, m, "子任务 dddddddd… · 执行 #9 · 运行中")
 		apply(14, "driver.event", coreEventData{AdmissionSeq: 9, Event: driver.Event{Type: "task_end", TaskID: tuiGrandA, State: driver.TaskCompleted}})
-		tuiViewContains(t, m, "cccccccc · waiting", "dddddddd · completed")
+		tuiViewContains(t, m, "子任务 cccccccc… · 等待子任务", "子任务 dddddddd… · 执行 #9 · 已完成")
 		apply(15, "task.state", coreEventData{TaskID: tuiGrandB, State: "failed", AdmissionSeq: 10})
-		tuiViewContains(t, m, "cccccccc · queued", "eeeeeeee · failed")
+		tuiViewContains(t, m, "本轮 4 个子任务 · 已完成 1 · 活动 2 · 失败 1", "子任务 cccccccc… · 排队中", "子任务 eeeeeeee… · 执行 #10 · 失败")
 		apply(16, "task.state", coreEventData{TaskID: tuiChild, State: "running"})
 		tuiPress(m, tea.KeyRight)
 		apply(17, "task.admitted", coreEventData{TaskID: tuiGrandA, ParentTaskID: tuiChild})
 		if m.tasks.focus != tuiGrandA || len(m.root.TreeState) != 5 || m.root.TreeState[3].TaskID != tuiGrandA {
 			t.Fatalf("readmission shifted the node or focus: %+v, %s", m.root.TreeState, m.tasks.focus)
 		}
-		tuiViewContains(t, m, "dddddddd · admitted", tuiGrandA)
+		tuiViewContains(t, m, "本轮 4 个子任务 · 已完成 0 · 活动 3 · 失败 1", "子任务 dddddddd… · 执行 #17 · 已准入", tuiGrandA)
 		apply(18, "interaction.answered", coreEventData{TaskID: tuiHuman, Kind: localipc.QuestionKind, ID: "12"})
-		tuiViewContains(t, m, "ffffffff · queued")
-		if m.treeSync.query != nil || len(m.root.Pending) != 0 || strings.Contains(ansi.Strip(m.View().Content), "人工待项") {
+		tuiViewContains(t, m, "子任务 ffffffff… · 排队中")
+		if m.treeSync.query != nil || len(m.root.Pending) != 0 || strings.Contains(ansi.Strip(m.View().Content), "待回答") || strings.Contains(ansi.Strip(m.View().Content), "待审批") {
 			t.Fatal("known task transitions required calibration or left a pending badge")
 		}
 		apply(19, "task.state", coreEventData{TaskID: tuiChild, State: "waiting", Children: []int64{17}})
@@ -237,8 +435,8 @@ func TestCoreTUITaskBatchesAndHumanBadge(t *testing.T) {
 		apply(21, "interaction.requested", coreEventData{TaskID: tuiHuman, Kind: localipc.ApprovalKind, ID: "21"})
 		apply(22, "task.cancel_requested", coreEventData{TaskID: tuiTreeA, AdmissionSeq: 1})
 		apply(23, "task.state", coreEventData{TaskID: tuiGrandA, State: "cancelled", AdmissionSeq: 17})
-		tuiViewContains(t, m, "cccccccc · waiting", "dddddddd · cancelled", "ffffffff · waiting")
-		if m.treeSync.query != nil || len(m.root.Pending) != 0 || strings.Contains(ansi.Strip(m.View().Content), "人工待项") {
+		tuiViewContains(t, m, "子任务 cccccccc… · 等待中", "子任务 dddddddd… · 执行 #17 · 已取消", "子任务 ffffffff… · 等待中")
+		if m.treeSync.query != nil || len(m.root.Pending) != 0 || strings.Contains(ansi.Strip(m.View().Content), "待回答") || strings.Contains(ansi.Strip(m.View().Content), "待审批") {
 			t.Fatal("cancellation left a descendant pending or woke the waiting parent")
 		}
 	})
@@ -249,16 +447,16 @@ func TestCoreTUITaskBatchesAndHumanBadge(t *testing.T) {
 		w := tuiOpenFeatureView(t, root, 80, 26)
 		tuiPress(w.m, tea.KeyF5)
 		w.event(tuiTaskEvent(t, 11, "task.state", coreEventData{TaskID: tuiTreeA, State: "waiting", Children: []int64{10}}))
-		tuiViewContains(t, w.m, "aaaaaaaa · waiting", "cccccccc · admitted")
+		tuiViewContains(t, w.m, "主任务 · 轮次起始 #1 · 等待子任务", "子任务 cccccccc… · 已准入")
 		req, done := tuiStartTreeCheck(t, w.peer, w.splitCheck())
 		root.HeadSeq = 11
 		root.TreeState[0].State, root.TreeState[1].State = "waiting", "queued"
 		if _, cmd := w.m.Update(tuiFinishTreeCheck(t, w.peer, req, done, root)); cmd != nil {
 			t.Fatal("same-head calibration requested another query")
 		}
-		tuiViewContains(t, w.m, "aaaaaaaa · waiting", "cccccccc · queued")
+		tuiViewContains(t, w.m, "主任务 · 轮次起始 #1 · 等待子任务", "子任务 cccccccc… · 排队中")
 		w.event(tuiTaskEvent(t, 12, "task.state", coreEventData{TaskID: tuiChild, State: "cancelled", AdmissionSeq: 10}))
-		tuiViewContains(t, w.m, "aaaaaaaa · queued", "cccccccc · cancelled")
+		tuiViewContains(t, w.m, "主任务 · 轮次起始 #1 · 排队中", "子任务 cccccccc… · 执行 #10 · 已取消")
 		if w.m.treeSync.query != nil {
 			t.Fatal("the known batch membership was lost during calibration")
 		}
@@ -286,7 +484,7 @@ func TestCoreTUITaskBatchesAndHumanBadge(t *testing.T) {
 		root.HeadSeq = 21
 		root.TreeState[1].State = "completed"
 		_, retry := m.Update(tuiFinishTreeCheck(t, w.peer, req, done, root))
-		tuiViewContains(t, m, "eeeeeeee · completed", "aaaaaaaa · waiting")
+		tuiViewContains(t, m, "子任务 eeeeeeee… · 执行 #15 · 已完成", "主任务 · 轮次起始 #1 · 等待中")
 		if m.root.HeadSeq != 22 {
 			t.Fatal("an old head moved the stream cursor")
 		}
@@ -296,11 +494,11 @@ func TestCoreTUITaskBatchesAndHumanBadge(t *testing.T) {
 		if _, cmd := m.Update(tuiFinishTreeCheck(t, w.peer, req, done, root)); cmd != nil || m.root.HeadSeq != 22 {
 			t.Fatal("an ahead calibration interrupted the subscription")
 		}
-		tuiViewContains(t, m, "aaaaaaaa · waiting")
+		tuiViewContains(t, m, "主任务 · 轮次起始 #1 · 等待中")
 		w.event(tuiDriverEvent(t, tuiTreeA, tuiRun1, 23, driver.Event{Type: "delta", Text: "live"}))
-		tuiViewContains(t, m, "aaaaaaaa · waiting", "live")
+		tuiViewContains(t, m, "主任务 · 轮次起始 #1 · 等待中", "live")
 		w.event(tuiDriverEvent(t, tuiTreeA, tuiRun1, 24, driver.Event{Type: "delta", Text: " suffix"}))
-		tuiViewContains(t, m, "aaaaaaaa · queued", "cold excerpt", "live suffix")
+		tuiViewContains(t, m, "主任务 · 轮次起始 #1 · 排队中", "cold excerpt", "live suffix")
 		if !reflect.DeepEqual(m.root.TreeState, root.TreeState) || m.treeSync.query != nil || m.treeSync.ahead != nil ||
 			strings.Contains(ansi.Strip(m.View().Content), root.RootReply.Text) {
 			t.Fatalf("same-head tree merge changed the reply or left stale state: %+v", m.root)
@@ -347,7 +545,7 @@ func TestCoreTUITaskTreeFullIDsAndDeltaTraffic(t *testing.T) {
 	if m.tasks.focus != chosen || m.tasks.position[chosen] != pos+1 || len(m.root.TreeState) != 256 {
 		t.Fatalf("inserting a visible row before the focus changed selection: %s at %d", m.tasks.focus, m.tasks.position[chosen])
 	}
-	tuiViewContains(t, m, chosen, "eeeeeeee · admitted")
+	tuiViewContains(t, m, chosen, "子任务 cafebabe…", "子任务 eeeeeeee… · 执行 #256 · 已准入")
 	tuiPress(m, tea.KeyRight) // expand the second branch
 	if len(m.tasks.visible) != 256 {
 		t.Fatalf("visible tasks = %d, want all 256", len(m.tasks.visible))
@@ -445,7 +643,7 @@ func TestCoreTUIExcerptEvictionAndLateTreeReplies(t *testing.T) {
 	if tuiPress(m, tea.KeyF5) != nil || m.sessions != nil || m.panelMode != coreTasksPanel {
 		t.Fatal("F5 did not replace the session panel")
 	}
-	tuiViewContains(t, m, "ffffffff · waiting · 人工待项")
+	tuiViewContains(t, m, "子任务 ffffffff… · 待审批")
 	if tuiPress(m, tea.KeyEscape) != nil || tuiOutputKey(m) != nil || tuiPress(m, tea.KeyEscape) != nil ||
 		m.hasPanel() || m.confirm.gen != 0 || m.work != nil || m.input.Value() != "chat draft" {
 		t.Fatal("dismissing the panels touched the draft or armed cancellation")
@@ -515,7 +713,7 @@ func TestCoreTUIExcerptEvictionAndLateTreeReplies(t *testing.T) {
 	if m.root.RunID != tuiRun1 || len(m.root.Pending) != 0 || len(m.output.blocks) != 0 || len(m.root.TreeState) != 0 {
 		t.Fatalf("the explicit old run adopted newer-run state: %+v", m.root)
 	}
-	tuiViewContains(t, m, tuiRun1, "completed")
+	tuiViewContains(t, m, tuiRun1, "已完成")
 }
 
 func TestCoreTUIResumeKeepsOlderRunOutputReceivedDuringLookup(t *testing.T) {
@@ -611,7 +809,7 @@ func TestCoreTUITreeCalibrationRetriesAfterSameInstanceReconnect(t *testing.T) {
 	w := &tuiFeatureWire{t, m, peer, next, tuiSubscribe(t, peer, tuiTreeA, 10, 10)}
 	tuiPress(m, tea.KeyF5)
 	w.event(tuiTaskEvent(t, 11, "task.state", coreEventData{TaskID: tuiTreeA, State: "waiting", Children: []int64{10}}))
-	tuiViewContains(t, m, "cccccccc · admitted")
+	tuiViewContains(t, m, "子任务 cccccccc… · 已准入")
 	_, failed := tuiStartTreeCheck(t, peer, w.splitCheck())
 	if err := peer.Close(); err != nil {
 		t.Fatal(err)
@@ -637,7 +835,7 @@ func TestCoreTUITreeCalibrationRetriesAfterSameInstanceReconnect(t *testing.T) {
 	if _, cmd := m.Update(tuiFinishTreeCheck(t, nextPeer, req, done, root)); cmd != nil || m.treeSync.query != nil || m.treeSync.needed {
 		t.Fatal("reconnect required more than one calibration")
 	}
-	tuiViewContains(t, m, "cccccccc · queued")
+	tuiViewContains(t, m, "子任务 cccccccc… · 排队中")
 	w.event(tuiDriverEvent(t, tuiTreeA, tuiRun1, 12, driver.Event{Type: "delta", Text: "reconnected"}))
 }
 

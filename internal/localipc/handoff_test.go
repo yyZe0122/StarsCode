@@ -3,9 +3,41 @@ package localipc
 import (
 	"crypto/sha256"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 )
+
+func TestHandoffReceiptEffectiveSequence(t *testing.T) {
+	v := sharedTestPreview()
+	v.Target.BackendRef = "target"
+	for _, tc := range []struct {
+		state     string
+		base, seq int64
+		valid     bool
+	}{
+		{HandoffApplied, 5, 5, false},
+		{HandoffApplied, 5, 6, false},
+		{HandoffApplied, 5, 7, true},
+		{HandoffApplied, math.MaxInt64, 1, false},
+		{HandoffApplied, math.MaxInt64 - 1, math.MaxInt64, false},
+		{HandoffApplied, math.MaxInt64 - 2, math.MaxInt64, true},
+		{HandoffPending, 5, 1, true},
+		{HandoffUnconfirmed, 5, 1, true},
+		{HandoffPending, 5, 7, false},
+		{HandoffUnconfirmed, 5, 7, false},
+	} {
+		r := TurnHandoffRecord{HandoffMetadata: v.HandoffMetadata, State: tc.state, Effective: v.Source}
+		r.BaseSeq, r.Effective.Seq = tc.base, tc.seq
+		if tc.state == HandoffApplied {
+			r.Effective.Selection = r.Target
+		}
+		_, err := EncodeFrame(Result{RequestID: "detail", Value: TurnHandoffResult{Handoff: &r}})
+		if (err == nil) != tc.valid {
+			t.Errorf("%s base=%d effective=%d: valid=%t, err=%v", tc.state, tc.base, tc.seq, tc.valid, err)
+		}
+	}
+}
 
 type handoffTestHost struct{ fakeHost }
 

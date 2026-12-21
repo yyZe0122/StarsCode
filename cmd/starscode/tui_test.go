@@ -72,6 +72,10 @@ func tuiPeerAck(t *testing.T, peer net.Conn, ack localipc.HelloAck) {
 	if err := localipc.WriteFrame(peer, ack); err != nil {
 		t.Fatal(err)
 	}
+	if ack.Allows(localipc.HandoffCapabilities) {
+		tuiPeerResult(t, peer, localipc.HandoffCapabilities, localipc.HandoffCapabilitiesParams{Version: 1}, localipc.HandoffCapabilitiesResult{Version: 1})
+		tuiPeerResult(t, peer, localipc.ToolCallCapabilities, localipc.ToolCallCapabilitiesParams{Version: 1}, localipc.ToolCallCapabilitiesResult{Version: 1})
+	}
 }
 
 func tuiPeerResult(t *testing.T, peer net.Conn, method string, params, result any) {
@@ -193,7 +197,7 @@ func TestTUIHandshakeRequiresCore(t *testing.T) {
 				if tc.code != "" {
 					return tui.CoreExit{}, errors.New("renderer started after failed negotiation")
 				}
-				if got := cfg.Client.Negotiated().Capabilities; !slices.Equal(got, caps) {
+				if got := cfg.Client.Negotiated().Capabilities; !slices.Equal(got, caps) || !cfg.Client.HandoffNegotiated() {
 					t.Errorf("negotiated capabilities = %v, want %v", got, caps)
 				}
 				if tc.missing == localipc.GroupProfiles {

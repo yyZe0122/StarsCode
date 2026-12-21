@@ -16,6 +16,89 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/session"
 )
 
+func TestHostedTaskWithdrawalOnlyClosesItsAdmission(t *testing.T) {
+	for _, stage := range []string{"before admission", "during commit", "queued", "approval", "answered"} {
+		t.Run(stage, func(t *testing.T) {
+			config, dir := t.TempDir(), t.TempDir()
+			writeTaskTreeConfig(t, config, "http://127.0.0.1", schedulerChat(1, 3, 16, 32))
+			synctest.Test(t, func(t *testing.T) {
+				log := memorySQLite(t)
+				withdraw, revoke := context.WithCancel(t.Context())
+				defer revoke()
+				hook := logHook{SQLiteStore: log, append: func(ctx context.Context, id string, seq int64, typ string, payload json.RawMessage) (session.TreeEvent, error) {
+					row, err := appendFixtureEvent(log, ctx, id, seq, typ, payload)
+					if typ == taskAdmitted && stage == "during commit" {
+						revoke()
+					}
+					return row, err
+				}}
+				c, _, d := startInteractionFixture(t, config, hook)
+				start, root := openInteractionRoot(t, c, d, localipc.StartTurnParams{Workspace: dir})
+				if stage == "before admission" {
+					revoke()
+				}
+				approval := stage == "approval" || stage == "answered"
+				entered := make(chan ParentRef, 1)
+				hold := make(chan struct{})
+				healthy := driver.TaskWork{Spec: taskSpec("ledger", driver.Agent), Run: func(ctx context.Context, _ AdmittedNode, _ driver.TurnOptions) (string, error) {
+					<-hold
+					return "sibling", ctx.Err()
+				}}
+				target := driver.TaskWork{Spec: taskSpec("ledger", driver.Agent), Withdraw: withdraw, Run: func(ctx context.Context, node AdmittedNode, opts driver.TurnOptions) (string, error) {
+					entered <- node.ParentRef
+					answer := makeInteraction(ctx, opts, localipc.ApprovalKind)
+					return answer.value, answer.err
+				}}
+				work := []driver.TaskWork{target, healthy}
+				if stage == "queued" {
+					slices.Reverse(work)
+				}
+				done := make(chan []driver.TaskResult, 1)
+				go func() {
+					results, err := root.opts.Tasks.DispatchTasks(root.ctx, work)
+					if err != nil {
+						t.Errorf("parent handoff failed: %v", err)
+					}
+					done <- results
+				}()
+				synctest.Wait()
+				var pending localipc.InteractionParams
+				if approval {
+					pending = wantPending(t, c, <-entered, localipc.ApprovalKind)
+					if stage == "answered" {
+						if err := answerFixture(c, pending, "allow"); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				revoke()
+				synctest.Wait()
+				if view := taskTreeView(t, c, start.TreeID); len(view.Pending) != 0 || view.TreeState[0].State != waiting ||
+					len(entered) != 0 || len(done) != 0 || root.ctx.Err() != nil {
+					t.Fatalf("withdrawal started work or affected the wrong scope: %+v", view)
+				}
+				if approval {
+					requireCode(t, answerFixture(c, pending, "allow"), errInteractionNotPending)
+				}
+				close(hold)
+				results := <-done
+				if stage == "queued" {
+					slices.Reverse(results)
+				}
+				if len(results) != 2 || !errors.Is(results[0].Err, context.Canceled) || results[0].Executed != approval ||
+					(results[0].Node.TaskID == "") != (stage == "before admission") ||
+					results[1].Err != nil || results[1].Text != "sibling" {
+					t.Fatalf("withdrawal crossed requests: %+v", results)
+				}
+				root.finish <- struct{}{}
+				synctest.Wait()
+				cold, _, _ := startInteractionFixture(t, config, log)
+				requireStatus(t, cold, localipc.RunParams(start), completed)
+			})
+		})
+	}
+}
+
 func TestInteractionCancellationClosesScopeAtEveryStage(t *testing.T) {
 	for _, kind := range []string{localipc.ApprovalKind, localipc.QuestionKind} {
 		for _, stage := range []string{"committing", "pending", "queued"} {

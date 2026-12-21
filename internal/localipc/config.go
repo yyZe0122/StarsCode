@@ -221,8 +221,12 @@ func (c *serverConn) dispatchConfig(ctx context.Context, req Request) error {
 			return r, err
 		})
 	case ConfigCatalogParams:
+		p.Continuity = c.continuity
 		c.readCommand(req.RequestID, func() (any, error) {
 			r, err := c.server.catalog.ConfigCatalog(p)
+			if err == nil && !r.matchesContinuity(p.Continuity) {
+				return nil, CommandError(CodeInvalidResult)
+			}
 			return r, err
 		})
 	case ConfigGetParams:
@@ -523,7 +527,7 @@ func strictConfigResult(raw []byte, value any) error {
 			row, _ := item.(providerconfig.Fields)
 			for name, levels := range row {
 				switch strings.ToLower(name) {
-				case "display_name", "enabled", "usage_access":
+				case "display_name", "enabled", "usage_access", "capabilities":
 					if levels == nil || name != strings.ToLower(name) {
 						return errConfigParams
 					}

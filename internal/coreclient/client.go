@@ -9,6 +9,7 @@ import (
 	"net"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 )
@@ -17,6 +18,10 @@ import (
 type Handshake struct {
 	Capabilities         []string
 	OptionalCapabilities []string
+	// NegotiateHandoff requests the optional v1 extension on each core connection.
+	NegotiateHandoff bool
+	// NegotiateToolCalls requests tool start sequences on each core connection.
+	NegotiateToolCalls bool
 }
 
 // Redial opens an authenticated transport to the existing endpoint without launching Core.
@@ -32,6 +37,8 @@ type Client struct {
 	ctx       context.Context
 	wire      *localipc.Client
 	handshake Handshake
+	handoff   bool
+	toolCalls bool
 	redial    Redial
 	done      chan struct{}
 	sendGate  chan struct{}
@@ -133,7 +140,31 @@ func open(ctx, handshakeCtx context.Context, conn net.Conn, handshake Handshake,
 	}
 	stop := context.AfterFunc(ctx, func() { _ = c.shutdown(ctx.Err(), true) })
 	go c.readLoop(stop)
+	// Neither extension inherits a grant from a previous connection or from
+	// the other probe. Finish both before exposing the transport to callers.
+	if handshake.NegotiateHandoff && ack.Allows(localipc.HandoffCapabilities) {
+		c.handoff, err = negotiate[localipc.HandoffCapabilitiesResult](handshakeCtx, c, localipc.HandoffCapabilities,
+			localipc.HandoffCapabilitiesParams{Version: localipc.HandoffCapabilitiesVersion})
+	}
+	if err == nil && handshake.NegotiateToolCalls && ack.Allows(localipc.ToolCallCapabilities) {
+		c.toolCalls, err = negotiate[localipc.ToolCallCapabilitiesResult](handshakeCtx, c, localipc.ToolCallCapabilities,
+			localipc.ToolCallCapabilitiesParams{Version: localipc.ToolCallCapabilitiesVersion})
+	}
+	if err != nil {
+		_ = c.Close()
+		return nil, err
+	}
 	return c, nil
+}
+
+func negotiate[T any](ctx context.Context, c *Client, method string, params any) (bool, error) {
+	probe, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	_, _, err := query[T](probe, c, method, params) // The wire decoder checks the exact version.
+	if e, ok := err.(localipc.Error); ok && e.Code == localipc.CodeUnsupportedCommand {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 func requireHandshake(ack localipc.HelloAck, handshake Handshake) error {
@@ -147,6 +178,12 @@ func requireHandshake(ack localipc.HelloAck, handshake Handshake) error {
 
 // Negotiated returns the acknowledged protocol and Core instance identity.
 func (c *Client) Negotiated() localipc.HelloAck { return c.wire.Negotiated() }
+
+// HandoffNegotiated applies only to this physical connection.
+func (c *Client) HandoffNegotiated() bool { return c.handoff }
+
+// ToolCallsNegotiated applies only to this physical connection.
+func (c *Client) ToolCallsNegotiated() bool { return c.toolCalls }
 
 // Close releases the connection and its subscriptions. It is safe to repeat.
 func (c *Client) Close() error { return c.shutdown(net.ErrClosed, true) }

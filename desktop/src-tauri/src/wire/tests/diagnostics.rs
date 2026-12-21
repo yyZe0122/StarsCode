@@ -1,0 +1,134 @@
+use super::*;
+
+const ID: &str = "5d09eff3b7755385d1093ca5c83561d7";
+
+#[test]
+fn diagnostics_inspection_vector_and_scope() {
+    let instance = INSTANCE.parse().unwrap();
+    let ticket = "ticket-1.A:B".parse().unwrap();
+    let id = |method| inspection_correlation_id(&instance, method, &ticket);
+    assert_eq!(id("official_quota_read").unwrap().as_str(), ID);
+    for op in [
+        "provider_probe",
+        "provider_models_discover",
+        "preset_models_discover",
+        "official_cli_check",
+        "official_models_discover",
+        "official_setup_check",
+        "acp_inspect",
+    ] {
+        assert_ne!(id(op).unwrap().as_str(), ID);
+    }
+    for op in [
+        "model_metadata_refresh",
+        "official_account_read",
+        "official_cli_update_preview",
+        "official_cli_update_apply",
+        "config_apply",
+    ] {
+        assert!(id(op).is_none());
+    }
+    assert!(
+        parse(
+            &json!({"kind":"error","code":"inspection_busy","request_id":ticket,
+                          "correlation_id":ID})
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn diagnostics_quota_history_and_live_are_strict() {
+    let old = json!({"seq":"1","at":"2026-01-02T03:04:05Z","level":"info",
+        "component":"inspection","operation":"provider_probe","result":"ok"});
+    let row = json!({"seq":"2","at":"2026-01-02T03:04:06Z","level":"warn",
+        "component":"inspection","operation":"official_quota_read","result":"inspection_busy",
+        "instance_id":INSTANCE,"duration_ms":0,"correlation_id":ID});
+    let history = |entry: &Value| {
+        json!({"head_seq":"2","floor_seq":"0","entries":[old,entry],"has_more":false,
+               "ingress_dropped":0})
+        .to_string()
+    };
+    let page: LogsPage = serde_json::from_str(&history(&row)).unwrap();
+    assert!(page.matches(&LogsFilter::default(), &LogsQueryParams::default()));
+    assert_eq!(json!(page.entries), json!([old, row]));
+    let subscription_id = "sub".parse().unwrap();
+    let push = LogsPush::LogEntry {
+        subscription_id,
+        entry: serde_json::from_str(&row.to_string()).unwrap(),
+    };
+    assert!(push.follows(
+        &INSTANCE.parse().unwrap(),
+        &"sub".parse().unwrap(),
+        &LogsFilter::default(),
+        1.try_into().unwrap()
+    ));
+    assert_eq!(json!(push)["entry"], row);
+    for result in [
+        "ok",
+        "failed",
+        "cancelled",
+        "deadline_exceeded",
+        "unknown_provider",
+        "core_closing",
+        "inspection_busy",
+        "config_conflict",
+        "config_invalid",
+        "config_unsafe",
+        "config_io_error",
+        "unsupported",
+        "response_invalid",
+        "response_too_large",
+        "auth_required",
+        "forbidden",
+        "remote_unavailable",
+    ] {
+        let mut entry = row.clone();
+        entry["result"] = json!(result);
+        assert!(
+            serde_json::from_str::<LogEntry>(&entry.to_string()).is_ok(),
+            "{result}"
+        );
+    }
+    let reject = |entry: Value| {
+        assert!(serde_json::from_str::<LogEntry>(&entry.to_string()).is_err());
+        assert!(serde_json::from_str::<LogsPage>(&history(&entry)).is_err());
+    };
+    for value in [
+        Value::Null,
+        json!(""),
+        json!("private"),
+        json!(ID.to_uppercase()),
+        json!(&ID[1..]),
+        json!(format!("{ID}a")),
+        json!(123),
+    ] {
+        let mut entry = row.clone();
+        entry["correlation_id"] = value;
+        reject(entry);
+    }
+    for (field, value) in [
+        ("operation", json!("official_account_read")),
+        ("result", json!("cache_write_failed")),
+        ("result", json!("command_failed")),
+        ("request_id", json!("private")),
+        ("duration_ms", json!(-1)),
+    ] {
+        let mut entry = row.clone();
+        entry[field] = value;
+        reject(entry);
+    }
+    let mut unrelated = row.clone();
+    unrelated["component"] = json!("config");
+    unrelated["operation"] = json!("config_apply");
+    unrelated["result"] = json!("ok");
+    reject(unrelated);
+    let duplicate = row
+        .to_string()
+        .replacen('{', &format!("{{\"correlation_id\":\"{ID}\","), 1);
+    assert!(serde_json::from_str::<LogEntry>(&duplicate).is_err());
+    let exact = row.to_string();
+    let padded = |n| exact.replacen('{', &format!("{{{}", " ".repeat(n - exact.len())), 1);
+    assert!(serde_json::from_str::<LogEntry>(&padded(4095)).is_ok());
+    assert!(serde_json::from_str::<LogEntry>(&padded(4096)).is_err());
+}

@@ -216,12 +216,30 @@ pub(crate) fn inspection_peer_code(code: &str) -> bool {
         )
 }
 
+// Same NUL-separated UTF-8 input and 16-byte prefix as localipc.inspectionContext.
+// ACP uses the provider_probe log operation but has its own request method.
+pub(crate) fn inspection_correlation_id(
+    instance: &super::CoreId,
+    method: &str,
+    ticket: &super::RequestId,
+) -> Option<super::CoreId> {
+    use sha2::{Digest, Sha256};
+    if method != "acp_inspect" && !super::logs::logged_inspection(method) {
+        return None;
+    }
+    let hash = Sha256::digest(format!(
+        "starscode/diagnostics/inspection/v1\0{instance}\0{method}\0{ticket}"
+    ));
+    Some(super::CoreId(super::lower_hex(&hash[..16])))
+}
+
 // Discard any peer-supplied ID. The caller can attach its own ticket with with_id.
 pub(crate) fn inspection_error(mut error: BridgeError) -> BridgeError {
     error.detail = None;
     error.diagnostic = None;
     error.supported_major = None;
     error.request_id = None;
+    error.correlation_id = None;
     if !inspection_peer_code(&error.code)
         && !matches!(
             error.code.as_str(),

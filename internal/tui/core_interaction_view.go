@@ -9,13 +9,18 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 )
 
+func interactionName(p localipc.Pending) string {
+	if p.Kind == localipc.ApprovalKind {
+		return "审批 #" + p.ID
+	}
+	return "提问 #" + p.ID
+}
+
 func (m *coreModel) interactionHeader(card *coreInteractionCard) []string {
-	kind := "提问"
-	if card.key.Kind == localipc.ApprovalKind {
-		kind = "审批"
-	} else if card.detail != nil {
+	kind := interactionName(card.key.Pending)
+	if card.key.Kind == localipc.QuestionKind && card.detail != nil {
 		if card.group != nil {
-			kind += fmt.Sprintf(" %d/%d", card.group.index+1, len(card.group.drafts))
+			kind += fmt.Sprintf(" · 第 %d/%d 题", card.group.index+1, len(card.group.drafts))
 		}
 		switch q := card.question(); {
 		case q.ChoiceOnly:
@@ -31,10 +36,14 @@ func (m *coreModel) interactionHeader(card *coreInteractionCard) []string {
 		path = []string{card.key.TaskID}
 	}
 	for i, id := range path {
-		path[i] = id[:8]
+		path[i] = taskName(card.key.turn.TreeID, id)
 	}
 	q := &m.interactions
-	header := fmt.Sprintf("%d/%d · %s · %s", q.focus+1, len(q.cards), kind, strings.Join(path, " → "))
+	header := fmt.Sprintf("%d/%d · %s\n%s", q.focus+1, len(q.cards), kind, strings.Join(path, " → "))
+	if card.detail != nil {
+		entry := card.detail.Lineage[len(card.detail.Lineage)-1]
+		header += executionSuffix(card.key.turn.TreeID, entry.TaskID, entry.AdmissionSeq)
+	}
 	return m.interactionLines(header)
 }
 
@@ -54,7 +63,7 @@ func (m *coreModel) interactionStatus(card *coreInteractionCard) string {
 	case m.phase == coreBlocked:
 		return "会话暂不可用"
 	case m.phase != coreReady:
-		return "正在核实待项"
+		return "正在核实待处理项"
 	case card.notice != "":
 		return card.notice
 	case card.detail == nil:
@@ -74,6 +83,7 @@ func (m *coreModel) interactionRows(card *coreInteractionCard) (rows []string, f
 		return
 	}
 	add := func(s string) { rows = append(rows, m.interactionLines(s)...) }
+	add("任务 ID " + card.key.TaskID)
 	choice := func(i int, label string) {
 		prefix := "  "
 		if i == card.choice {
@@ -140,7 +150,7 @@ func coreEffects(effects driver.Permission) string {
 		label string
 	}{
 		{driver.FileWrite, "写入文件"}, {driver.Shell, "执行命令"},
-		{driver.MCP, "调用 MCP"}, {driver.Task, "启动子任务"},
+		{driver.MCP, "调用 MCP"}, {driver.Task, "分派子任务"},
 	} {
 		if effects&effect.bit != 0 {
 			names = append(names, effect.label)

@@ -680,6 +680,77 @@ func TestCodexStreamIPCAndColdReplay(t *testing.T) {
 	}
 }
 
+func TestCodexMessagePhasesReachOnlyTheirOwnHistory(t *testing.T) {
+	f := newCodexInstall(t).scenario(t, "message-phases", "")
+	c, listener := f.core(t, f.log, allowFixturePolicy)
+	run := f.start(t, c, f.params())
+	live := captureCodexRun(t, listener, run, func() { f.write(t, ".allow-events", "go") })
+	f.finish(t, run, completed)
+	var got []driver.Event
+	for _, row := range live {
+		got = append(got, row.Event)
+	}
+	want := []driver.Event{
+		{Type: driver.EventMessagePreview, Text: "I'll dispatch once"},
+		{Type: driver.EventMessagePreview},
+		{Type: "thinking", Text: "I'll dispatch once..."},
+		{Type: "delta", Text: "VIOLET-"},
+		{Type: "delta", Text: "65"},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("live message attribution = %+v", got)
+	}
+	check := func(c *Core) {
+		t.Helper()
+		view, err := c.RootView(localipc.RootViewParams{Workspace: f.work, TreeID: run.TreeID})
+		if err != nil || view.RootView.RootReply.Text != "VIOLET-65" {
+			t.Fatalf("root reply = %+v, %v", view, err)
+		}
+		head := view.RootView.HeadSeq
+		history, err := c.RootHistory(t.Context(), localipc.RootHistoryParams{Workspace: f.work, TreeID: run.TreeID, HeadSeq: head})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var reply, process strings.Builder
+		for _, r := range history.RootHistory.Records {
+			switch r.Type {
+			case "delta":
+				reply.WriteString(r.Text)
+			case "thinking":
+				process.WriteString(r.Text)
+			case driver.EventMessagePreview:
+				t.Fatal("preview leaked into paged history")
+			}
+		}
+		if reply.String() != "VIOLET-65" || process.String() != "I'll dispatch once..." {
+			t.Fatalf("history reply = %q, process = %q", reply.String(), process.String())
+		}
+		page, err := c.RootTurns(t.Context(), localipc.RootTurnsParams{Workspace: f.work, TreeID: run.TreeID, HeadSeq: head})
+		turns := page.RootTurns.Turns
+		if err != nil || len(turns) != 1 || len(turns[0].Reply) != 1 || turns[0].Reply[0].Text != "VIOLET-65" || turns[0].Process.ThinkingBlocks != 1 {
+			t.Fatalf("turn transcript = %+v, %v", page, err)
+		}
+		shared := readSharedTestPage(t, c, localipc.ReadSharedContextParams{Workspace: f.work, TreeID: run.TreeID, HeadSeq: head})
+		if len(shared.Items) != 2 || shared.Items[1].Kind != "reply" || shared.Items[1].Excerpt != "VIOLET-65" {
+			t.Fatalf("shared reply = %+v", shared.Items)
+		}
+	}
+	check(c)
+	before := len(f.methods(t))
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	log, err := diskSQLite(t, f.config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cold, _ := f.core(t, log, allowFixturePolicy)
+	check(cold)
+	if len(f.methods(t)) != before {
+		t.Fatal("cold read restarted the backend")
+	}
+}
+
 func TestCodexResumeUsageSnapshotAdvancesBaseline(t *testing.T) {
 	install := newCodexInstall(t)
 	for _, stage := range []string{"before-response", "after-response"} {
@@ -740,6 +811,7 @@ func captureCodexRun(t *testing.T, listener *testListener, run localipc.StartTur
 	t.Helper()
 	wire := connectCodexTest(t, listener)
 	defer wire.Close()
+	negotiateToolCalls(t, wire)
 	switch r := subscribeWire(t, wire, "codex", run.TreeID, 0); r.Mode {
 	case "snapshot":
 		_ = readWire(t, wire).(localipc.Snapshot)
@@ -767,6 +839,9 @@ func captureCodexRun(t *testing.T, listener *testListener, run localipc.StartTur
 			}
 			if output.Shared != nil {
 				t.Fatal("private source evidence reached the subscriber")
+			}
+			if output.Event.Type == "tool_start" && output.Event.ToolCallSeq != frame.Event.Seq {
+				t.Fatalf("tool call number does not match start event %d", frame.Event.Seq)
 			}
 			out = append(out, output)
 		case runFinished:

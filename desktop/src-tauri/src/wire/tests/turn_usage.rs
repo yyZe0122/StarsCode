@@ -23,6 +23,8 @@ fn result() -> Value {
 #[test]
 fn turn_usage_checks_capabilities_identity_cursor_and_method() {
     let mut ack = Negotiated {
+        handoff_continuity: false,
+        tool_call_sequences: false,
         major: MAJOR,
         minor: MINOR,
         mode: Mode::Ephemeral,

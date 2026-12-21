@@ -213,6 +213,16 @@ impl Bridge {
         // a receipt already delivered to it wins even if cancellation followed.
         match short.exchange(&request).await {
             Ok(reply) => Ok(reply),
+            // Only Received has passed the router's exact ticket and peer-code checks.
+            Err(ExchangeError::Received(err)) => {
+                let mut err = failure(err);
+                err.correlation_id = inspection_correlation_id(
+                    &main.negotiated.instance_id,
+                    request.command.method(),
+                    &request.id,
+                );
+                Err(err)
+            }
             Err(ExchangeError::Lost(_))
                 if matches!(
                     request.command.as_ref(),

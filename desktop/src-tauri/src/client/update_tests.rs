@@ -22,6 +22,8 @@ fn test_client(
     let (writes, input) = mpsc::channel(1);
     let client = Client {
         negotiated: Negotiated {
+            handoff_continuity: false,
+            tool_call_sequences: false,
             mode: Mode::Persistent,
             major: wire::MAJOR,
             minor: wire::MINOR,

@@ -35,22 +35,25 @@ func (s *treeState) checkProgress(row progressRecord, rule v2DriverRule) error {
 		return errors.New("backend progress does not match the active root")
 	}
 	key := identityOf(s.selection)
+	if s.selection.Driver == v2Antigravity && (s.calls[row.TaskID].mainCall == 0 || len(s.view.PartialText) != 1 || s.agyToolRun == row.RunID) {
+		return errors.New("Antigravity progress requires a dispatched call and a text-only reply")
+	}
 	return rule.checkProgress(row.Point, s.rootBackends[key], s.codexTurns[codexTurn{key, row.Point.TurnID}])
 }
 
-func (s *treeState) resumeTarget(target driver.Selection) (rootBinding, driver.ResumePoint, error) {
+func (s *treeState) resumeTarget(target driver.Selection, rule v2DriverRule) (rootBinding, driver.ResumePoint) {
 	previous, ok := s.sharedTarget(target)
 	if !ok {
-		return rootBinding{}, driver.ResumePoint{}, nil
+		return rootBinding{}, driver.ResumePoint{}
 	}
 	bound := s.rootBackends[identityOf(previous)]
 	old := rootBinding{Seq: bound.effectiveSeq, Selection: selectionRecord(previous)}
-	valid := publishedV2DriverRules[previous.Driver].validProgress
+	valid := rule.validProgress
 	if bound.progressRun != bound.effectiveRun || s.runs[bound.effectiveRun] != completed ||
 		valid == nil || !valid(bound.point) || s.reuseBlock(previous) != "" {
-		return old, driver.ResumePoint{}, driver.HandoffResumeUnverified
+		return old, driver.ResumePoint{}
 	}
-	return old, bound.point, nil
+	return old, bound.point
 }
 
 func (s *treeState) retireRewoundProgress(seq int64) {

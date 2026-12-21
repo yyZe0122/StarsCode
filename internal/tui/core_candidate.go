@@ -8,6 +8,17 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 )
 
+func rootCandidateText(n *localipc.CandidateNotice, seq int64) string {
+	if n == nil {
+		return ""
+	}
+	label := fmt.Sprintf("主任务 · 轮次起始 #%d", n.AdmissionSeq)
+	if seq != n.AdmissionSeq && n.Steps[len(n.Steps)-1].Reason == "selected" {
+		label += fmt.Sprintf(" · 尝试起始 #%d", seq)
+	}
+	return label + " · " + CandidateText(n)
+}
+
 // CandidateText renders one committed decision, not the entire earlier
 // history carried in its prefix. Both terminals use the same plain text.
 func CandidateText(n *localipc.CandidateNotice) string {
@@ -19,17 +30,28 @@ func CandidateText(n *localipc.CandidateNotice) string {
 		first--
 	}
 	var text strings.Builder
-	fmt.Fprintf(&text, "角色候选 · 准入 %d", n.AdmissionSeq)
+	switch {
+	case n.Steps[len(n.Steps)-1].Reason != "selected":
+		text.WriteString("角色候选已耗尽 (profile_candidates_exhausted)")
+	case n.Steps[first].Rejected():
+		text.WriteString("角色候选切换")
+	default:
+		text.WriteString("角色初选")
+	}
 	for i := first; i < len(n.Steps); i++ {
 		s := n.Steps[i]
 		effort := s.Effort
 		if effort == "" {
 			effort = "不传"
 		}
-		fmt.Fprintf(&text, "\n#%d %s %s · 档位 %s · ", i+1, s.Driver, s.Model, effort)
+		fmt.Fprintf(&text, "\n候选 #%d %s %s · 强度 %s · ", i+1, s.Driver, s.Model, effort)
 		switch s.Reason {
 		case "selected":
-			text.WriteString("选用")
+			if n.Steps[first].Rejected() {
+				text.WriteString("改用")
+			} else {
+				text.WriteString("选用")
+			}
 		case "rate_limited":
 			text.WriteString("限流 (rate_limited)")
 		case "insufficient_quota":
@@ -43,11 +65,8 @@ func CandidateText(n *localipc.CandidateNotice) string {
 		case "executable_missing":
 			text.WriteString("跳过，程序缺失 (executable_missing)")
 		case "duplicate":
-			fmt.Fprintf(&text, "跳过，与 #%d 重复 (duplicate)", s.DuplicateOf)
+			fmt.Fprintf(&text, "跳过，与候选 #%d 重复 (duplicate)", s.DuplicateOf)
 		}
-	}
-	if n.Steps[len(n.Steps)-1].Reason != "selected" {
-		text.WriteString("\n角色候选模型已用尽 (profile_candidates_exhausted)")
 	}
 	return text.String()
 }

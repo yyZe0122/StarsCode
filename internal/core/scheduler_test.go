@@ -401,6 +401,235 @@ func TestSchedulerSubtreeCleanupTimeoutPreservesSiblingAndReplay(t *testing.T) {
 	})
 }
 
+func TestSchedulerExpiryDuringBatchAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		reason cancelReason
+		cause  error
+		state  string
+	}{
+		{cancelDeadline, context.DeadlineExceeded, cancelled},
+		{cancelFailure, driver.TaskBudgetExceeded, failed},
+		{cancelSubtree, context.Canceled, cancelled},
+	} {
+		t.Run(string(tc.reason), func(t *testing.T) {
+			config, dir := t.TempDir(), t.TempDir()
+			writeTaskTreeConfig(t, config, "http://127.0.0.1", schedulerChat(1, 3, 16, 32))
+			synctest.Test(t, func(t *testing.T) {
+				log := memorySQLite(t)
+				admissions := 0
+				hook := logHook{SQLiteStore: log, append: func(ctx context.Context, id string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
+					if typ == taskAdmitted {
+						admissions++
+						if admissions == 2 {
+							// The second admission holds the tree lock past the first item's cutoff.
+							time.Sleep(6 * time.Second)
+						}
+					}
+					return appendFixtureEvent(log, ctx, id, seq, typ, raw)
+				}}
+				c, _, calls := startTaskTreeCore(t, config, hook, session.NewMemory())
+				start, run, finish := startTaskTreeRun(t, c, calls, localipc.StartTurnParams{Workspace: dir})
+				defer finish()
+				at := time.Now().Add(time.Second)
+				var settled [2]int
+				work := []driver.TaskWork{
+					{Spec: taskSpec("host", driver.Plan), Independent: true, Run: func(context.Context, AdmittedNode, driver.TurnOptions) (string, error) {
+						t.Error("expired admission was started")
+						return "", nil
+					}, Settled: func(driver.TaskResult) { settled[0]++ }},
+					{Spec: taskSpec("host", driver.Plan), Independent: true, Run: func(ctx context.Context, _ AdmittedNode, _ driver.TurnOptions) (string, error) {
+						return "healthy", ctx.Err()
+					}, Settled: func(driver.TaskResult) { settled[1]++ }},
+				}
+				switch tc.reason {
+				case cancelDeadline:
+					work[0].Deadline = at
+				case cancelFailure:
+					work[0].Spec.Budget.Duration = new(time.Second)
+				case cancelSubtree:
+					withdraw, revoke := context.WithCancel(t.Context())
+					defer revoke()
+					work[0].Withdraw = withdraw
+					time.AfterFunc(time.Second, revoke)
+				}
+				var out []driver.TaskResult
+				var err error
+				done := make(chan struct{})
+				go func() {
+					out, err = run.tasks.DispatchTasks(run.ctx, work)
+					close(done)
+				}()
+				// Poll while the second admission still holds the tree lock.
+				// A normal status read waits for the committed tree.
+				time.Sleep(5 * time.Second)
+				status, statusErr := c.Status(localipc.RunParams(start))
+				if statusErr != nil || status.State != running || !time.Now().Equal(at.Add(5*time.Second)) {
+					t.Errorf("status during admission = %+v, %v at %v", status, statusErr, time.Now())
+				}
+				<-done
+				if err != nil || run.ctx.Err() != nil || settled != [2]int{1, 1} {
+					t.Fatalf("dispatch = %v, parent = %v, settlements = %v, events = %v", err, context.Cause(run.ctx), settled, eventKinds(readTree(t, log, start.TreeID)))
+				}
+				var signal driver.Cancellation
+				if out[0].Executed || !errors.As(out[0].Err, &signal) || !signal.At.Equal(at) || !errors.Is(signal, tc.cause) ||
+					(tc.state == failed && out[0].StartReason != string(driver.TaskBudgetExceeded)) ||
+					!out[1].Executed || out[1].Err != nil || out[1].Text != "healthy" {
+					t.Fatalf("batch results = %+v", out)
+				}
+				requireTaskCancelMarker(t, log, taskCancelParams(dir, out[0].Node.ParentRef), tc.reason)
+				var waits [][]int64
+				for _, event := range readTree(t, log, start.TreeID) {
+					if event.Type == taskState {
+						record, err := decodeTreeRecord(event)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if row := record.(taskStateRecord); row.State == waiting {
+							waits = append(waits, row.Children)
+						}
+					}
+				}
+				if len(waits) != 1 || !slices.Equal(waits[0], []int64{out[0].Node.Seq, out[1].Node.Seq}) ||
+					taskTreeView(t, c, start.TreeID).TreeState[0].State != running {
+					t.Fatalf("parent did not resume from one ordered batch: %v", waits)
+				}
+				finish()
+				synctest.Wait()
+				view := taskTreeView(t, c, start.TreeID)
+				if c.slots != 0 || len(c.ready) != 0 || len(c.turns) != 0 || len(view.TreeState) != 3 ||
+					view.TreeState[1].State != tc.state || view.TreeState[2].State != completed {
+					t.Fatalf("terminal tree = %+v, slots = %d, ready = %d, turns = %d", view, c.slots, len(c.ready), len(c.turns))
+				}
+				cold, _, _ := startTaskTreeCore(t, config, log, session.NewMemory())
+				requireStatus(t, cold, localipc.RunParams(start), completed)
+				if got := taskTreeView(t, cold, start.TreeID); !reflect.DeepEqual(got, view) {
+					t.Fatalf("cold replay = %+v, want %+v", got, view)
+				}
+			})
+		})
+	}
+}
+
+func TestSchedulerExpiredAdmissionCleanupGuards(t *testing.T) {
+	for _, scenario := range []string{"parent cancelled", "unknown commit", "write failure"} {
+		t.Run(scenario, func(t *testing.T) {
+			config, dir := t.TempDir(), t.TempDir()
+			writeTaskTreeConfig(t, config, "http://127.0.0.1", schedulerChat(1, 3, 16, 32))
+			synctest.Test(t, func(t *testing.T) {
+				log := memorySQLite(t)
+				broken := errors.New("terminal write failed")
+				writes, confirms := 0, 0
+				hook := logHook{SQLiteStore: log}
+				hook.append = func(ctx context.Context, id string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
+					var row taskStateRecord
+					if typ == taskState {
+						if err := json.Unmarshal(raw, &row); err != nil {
+							return session.TreeEvent{}, err
+						}
+					}
+					if row.State == cancelled {
+						writes++
+						if scenario == "write failure" {
+							return session.TreeEvent{}, broken
+						}
+					}
+					event, err := appendFixtureEvent(log, ctx, id, seq, typ, raw)
+					if row.State == waiting {
+						// Let the child's cutoff pass before releasing the tree lock.
+						// A cancelled parent would still have half a second of grace.
+						time.Sleep(closeGrace + 1500*time.Millisecond)
+					}
+					if row.State == cancelled && scenario == "unknown commit" && err == nil {
+						return event, session.ErrTreeCommitUnknown
+					}
+					return event, err
+				}
+				hook.confirm = func(context.Context, string, session.TreeEvent) (session.TreeEvent, error) {
+					confirms++
+					return session.TreeEvent{}, context.DeadlineExceeded
+				}
+				c, _, calls := startTaskTreeCore(t, config, hook, session.NewMemory())
+				p := localipc.StartTurnParams{Workspace: dir}
+				if scenario == "parent cancelled" {
+					p.TimeoutMS = new(2000)
+				}
+				start, run, finish := startTaskTreeRun(t, c, calls, p)
+				defer finish()
+				_, err := run.tasks.DispatchTask(run.ctx, driver.TaskWork{
+					Spec: taskSpec("host", driver.Plan), Prompt: "never start", Deadline: time.Now().Add(time.Second),
+				})
+				switch scenario {
+				case "parent cancelled":
+					if !errors.Is(err, context.DeadlineExceeded) || writes != 0 || confirms != 0 {
+						t.Fatalf("child borrowed a cancelled parent's cutoff: %v, %d writes, %d confirmations", err, writes, confirms)
+					}
+					time.Sleep(time.Second)
+				case "unknown commit":
+					if !errors.Is(err, errStorage) || !errors.Is(err, session.ErrTreeCommitUnknown) || writes != 1 || confirms != 1 {
+						t.Fatalf("unknown terminal = %v, %d writes, %d confirmations", err, writes, confirms)
+					}
+				case "write failure":
+					if !errors.Is(err, errStorage) || !errors.Is(err, broken) || writes != 1 || confirms != 0 {
+						t.Fatalf("failed terminal = %v, %d writes, %d confirmations", err, writes, confirms)
+					}
+				}
+				finish()
+				synctest.Wait()
+				cold, _, _ := startTaskTreeCore(t, config, log, session.NewMemory())
+				_, err = cold.Status(localipc.RunParams(start))
+				requireCode(t, err, errRunUnresolved)
+			})
+		})
+	}
+}
+
+func TestSchedulerQueuedCancellationWriterKeepsCutoff(t *testing.T) {
+	config, dir := t.TempDir(), t.TempDir()
+	writeTaskTreeConfig(t, config, "http://127.0.0.1", schedulerChat(1, 3, 16, 32))
+	synctest.Test(t, func(t *testing.T) {
+		log := memorySQLite(t)
+		confirming := make(chan struct{})
+		hook := logHook{SQLiteStore: log}
+		hook.append = func(ctx context.Context, id string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
+			event, err := appendFixtureEvent(log, ctx, id, seq, typ, raw)
+			if typ == taskCancel && err == nil {
+				return event, session.ErrTreeCommitUnknown
+			}
+			return event, err
+		}
+		hook.confirm = func(ctx context.Context, id string, event session.TreeEvent) (session.TreeEvent, error) {
+			close(confirming)
+			<-ctx.Done()
+			time.Sleep(time.Second)
+			return session.TreeEvent{}, ctx.Err()
+		}
+		c, _, calls := startTaskTreeCore(t, config, hook, session.NewMemory())
+		start, run, finish := startTaskTreeRun(t, c, calls, localipc.StartTurnParams{Workspace: dir})
+		defer finish()
+		at := time.Now().Add(time.Second)
+		done := make(chan error, 1)
+		go func() {
+			_, err := run.tasks.DispatchTasks(run.ctx, []driver.TaskWork{
+				{Spec: taskSpec("host", driver.Plan), Run: func(ctx context.Context, _ AdmittedNode, _ driver.TurnOptions) (string, error) {
+					<-ctx.Done()
+					return "", context.Cause(ctx)
+				}},
+				{Spec: taskSpec("host", driver.Plan), Prompt: "queued", Deadline: at},
+			})
+			done <- err
+		}()
+		<-confirming
+		time.Sleep(closeGrace)
+		_, err := c.Status(localipc.RunParams(start))
+		if !errors.Is(err, errTeardownDeadline) || !time.Now().Equal(at.Add(closeGrace)) {
+			t.Errorf("pending marker confirmation was hidden at cutoff: %v at %v", err, time.Now())
+		}
+		if err := <-done; !errors.Is(err, session.ErrTreeCommitUnknown) {
+			t.Fatalf("unconfirmed cancellation = %v", err)
+		}
+	})
+}
+
 func TestSchedulerParentWaitsForDetachedChildBeforeFinishing(t *testing.T) {
 	for _, terminal := range []string{cancelled, failed} {
 		t.Run(terminal, func(t *testing.T) {

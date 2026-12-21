@@ -45,6 +45,7 @@ func (c *serverConn) dispatchTaskHistory(ctx context.Context, req Request) error
 	if p, ok := params.(TaskHistoryParams); ok {
 		p.ModelFallbackNotice = slices.Contains(c.capabilities, GroupCore)
 		p.ProfileModelCandidates = c.profileCandidates
+		p.ToolCalls = c.toolCalls
 		p.Steering = allowsSteering(c.capabilities)
 		c.readHistory(ctx, req.RequestID, p.TreeID, func(ctx context.Context) (any, error) {
 			result, err := c.server.taskHistory.TaskHistory(ctx, p)

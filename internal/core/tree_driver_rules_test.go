@@ -166,15 +166,57 @@ func TestDriverRuleWorkflowStartRejection(t *testing.T) {
 }
 
 func TestV2RegistrationEvidence(t *testing.T) {
-	for mask := 0; mask < 16; mask++ {
-		host := driver.HostTools{TaskRegistered: mask&1 != 0, ListModelsRegistered: mask&2 != 0, GenerateImageRegistered: mask&4 != 0, RecallRegistered: mask&8 != 0}
-		if host.ListModelsRegistered && !host.TaskRegistered {
+	for mask := 0; mask < 32; mask++ {
+		host := driver.HostTools{TaskRegistered: mask&1 != 0, ListModelsRegistered: mask&2 != 0, GenerateImageRegistered: mask&4 != 0, RecallRegistered: mask&8 != 0, TaskBatchRegistered: mask&16 != 0}
+		if host.ListModelsRegistered && !host.TaskRegistered || host.TaskBatchRegistered && !host.ListModelsRegistered {
+			if v2CodexRegistration(host, promptlang.EN) != "" {
+				t.Errorf("unexpected registration for %+v", host)
+			}
 			continue
 		}
 		for _, lang := range []promptlang.Language{"", promptlang.EN, promptlang.ZH} {
 			digest := codex.ToolsSHA256(host, lang)
 			if v2CodexRegistration(host, lang) != digest {
 				t.Errorf("registration drift for %+v, %q: %s", host, lang, digest)
+			}
+		}
+	}
+}
+
+func TestTaskBatchRegistrationProof(t *testing.T) {
+	rule := publishedV2DriverRules[codex.ID]
+	sel := driver.Selection{Driver: codex.ID, Permission: driver.AllEffects}
+	legacy := sessionBinding{Identity: strings.Repeat("a", 64), HostTools: driver.HostTools{TaskRegistered: true, ListModelsRegistered: true}}
+	current := legacy
+	current.HostTools.TaskBatchRegistered = true
+	h := handoffRecord{ConfirmationSHA256: strings.Repeat("b", 64)}
+	if legacy.same(current) || legacy.registeredTools(sel).TaskBatchRegistered ||
+		h.forBinding("", legacy).ConfirmationSHA256 == h.forBinding("", current).ConfirmationSHA256 {
+		t.Fatal("lost the distinction between old and new session tools")
+	}
+	for _, lang := range []promptlang.Language{promptlang.EN, promptlang.ZH} {
+		for _, b := range []sessionBinding{legacy, current} {
+			row := startRecord{Selection: selectionRecord(sel), InputVersion: inputVersion, Binding: b, PromptLanguage: lang}
+			if b.HostTools.TaskBatchRegistered && rule.checkRegistration(row, rootBackend{}, false) == nil {
+				t.Fatal("accepted new batch registration without initial proof")
+			}
+			for _, proof := range []sessionBinding{legacy, current} {
+				digest := codex.ToolsSHA256(proof.HostTools, lang)
+				row.CodexToolsSHA256 = digest
+				want := b.same(proof)
+				if (rule.checkRegistration(row, rootBackend{}, false) == nil) != want {
+					t.Fatalf("initial %q registration did not match tools", lang)
+				}
+				row.CodexToolsSHA256 = ""
+				row.PromptLanguage = promptlang.ZH
+				if lang == promptlang.ZH {
+					row.PromptLanguage = promptlang.EN
+				}
+				saved := rootBackend{toolsSHA256: digest, registrationLanguage: lang}
+				if (rule.checkRegistration(row, saved, true) == nil) != want {
+					t.Fatalf("resumed %q registration did not use original language and tools", lang)
+				}
+				row.PromptLanguage = lang
 			}
 		}
 	}

@@ -157,6 +157,7 @@ type rootViewHandoffDriver struct{ *interactionDriver }
 
 func (d rootViewHandoffDriver) Describe() driver.Capabilities {
 	caps := d.interactionDriver.Describe()
+	caps.TextContext, caps.DeliveryReceipt = true, true
 	caps.SupportsHandoff = true
 	return caps
 }

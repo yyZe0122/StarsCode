@@ -47,8 +47,17 @@ func (f *fakeCodexServer) setHostRegistration(raw json.RawMessage) error {
 			Required             []string
 			AdditionalProperties *bool
 			Properties           map[string]struct {
-				Type      string
-				MinLength int
+				Type               string
+				MinLength          int
+				MinItems, MaxItems int
+				Items              struct {
+					Required             []string
+					AdditionalProperties *bool
+					Properties           map[string]struct {
+						Type string
+						Enum []json.RawMessage
+					}
+				}
 			}
 		}
 	}
@@ -75,6 +84,19 @@ func (f *fakeCodexServer) setHostRegistration(raw json.RawMessage) error {
 		case "list_models":
 			required = nil
 			properties = map[string]string{"profile_ref": "object", "kind": "string", "worktree": "boolean", "offset": "integer"}
+		case "task_batch":
+			required = []string{"tasks"}
+			properties = map[string]string{"tasks": "array"}
+			tasks := schema.Properties["tasks"]
+			item := tasks.Items
+			independent := item.Properties["independent"]
+			if i != 2 || !f.registered["task"] || !f.registered["list_models"] ||
+				tasks.MinItems != 2 || tasks.MaxItems != 8 || item.AdditionalProperties == nil || *item.AdditionalProperties ||
+				!slices.Equal(item.Required, []string{"prompt", "independent"}) || len(item.Properties) != 7 ||
+				item.Properties["prompt"].Type != "string" || item.Properties["task_id"].Type != "" ||
+				independent.Type != "boolean" || len(independent.Enum) != 1 || string(independent.Enum[0]) != "true" {
+				return errors.New("invalid task batch registration")
+			}
 		case "generate_image":
 			properties = map[string]string{"prompt": "string", "use_attachment": "boolean"}
 		case "recall_context":
@@ -162,12 +184,29 @@ func (f *fakeCodexServer) receiveHostResponse(req fixtureRequest, call HostCall,
 	if json.Unmarshal(reply.Result, &response) != nil || len(response) != 2 ||
 		string(response["success"]) != fmt.Sprint(call.Expect != "failure") ||
 		json.Unmarshal(response["contentItems"], &content) != nil || len(content) != 1 || len(content[0]) != 2 ||
-		string(content[0]["type"]) != `"inputText"` || json.Unmarshal(content[0]["text"], &text) != nil || len(text) > 64<<10 {
+		string(content[0]["type"]) != `"inputText"` || json.Unmarshal(content[0]["text"], &text) != nil ||
+		len(text) > 64<<10 && call.tool() != "task_batch" {
 		return errors.New("invalid task response shape")
 	}
 	if supervisor != nil {
 		if err := supervisor.Advance(text); err != nil {
 			return err
+		}
+	} else if call.tool() == "task_batch" && call.Expect != "failure" {
+		var page struct {
+			Results []struct {
+				Index  int
+				Status string
+			}
+		}
+		var args struct{ Tasks []json.RawMessage }
+		if json.Unmarshal([]byte(text), &page) != nil || json.Unmarshal(call.Arguments, &args) != nil || len(page.Results) != len(args.Tasks) {
+			return errors.New("invalid task batch response")
+		}
+		for i, item := range page.Results {
+			if item.Index != i || item.Status == "" {
+				return errors.New("invalid task batch receipt")
+			}
 		}
 	} else if call.tool() == "list_models" && call.Expect != "failure" {
 		var page struct{ Models []json.RawMessage }

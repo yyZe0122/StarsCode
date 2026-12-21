@@ -105,7 +105,7 @@ func (m *coreModel) applyShared(msg coreSharedReply) {
 	p.stop()
 	p.stop = nil
 	if msg.err != nil {
-		p.notice = coreTurnError(msg.err)
+		p.notice = coreTurnError(msg.err, p.params.Target != nil)
 	} else if msg.page.HeadSeq == p.params.HeadSeq {
 		p.page = msg.page
 	}

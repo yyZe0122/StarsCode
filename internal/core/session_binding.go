@@ -74,7 +74,7 @@ func newHostTools(adapter driverAdapter, selected driver.Selection, workflow boo
 	if adapter.kind != officialDriver || !adapter.caps.HostTasks || selected.Permission&driver.Task == 0 {
 		return driver.HostTools{}
 	}
-	return driver.HostTools{TaskRegistered: true, ListModelsRegistered: !workflow}
+	return driver.HostTools{TaskRegistered: true, ListModelsRegistered: !workflow, TaskBatchRegistered: !workflow}
 }
 
 func (b *sessionBinding) UnmarshalJSON(raw []byte) error {
@@ -222,7 +222,7 @@ func (s *treeState) rootEvidence() sessionBinding {
 
 func (c *Core) acquireBoundSnapshot(s *treeState, params localipc.StartTurnParams, wf *workflowTurn, handoff bool) (*providerconfig.Snapshot, error) {
 	adapter, known := c.drivers.lookup(s.selection.Driver)
-	if !known {
+	if !known && !(handoff && wf == nil && params.Continuity && s.allowsShared()) {
 		return nil, selectionFailure(driver.UnknownDriver)
 	}
 	snapshot, err := c.acquireSnapshot(func(snapshot *providerconfig.Snapshot) error {

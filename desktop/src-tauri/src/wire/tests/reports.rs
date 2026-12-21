@@ -242,6 +242,8 @@ fn turn_items_reject_crossed_cursors_and_private_payloads() {
     assert!(command.accepts(&reply(&page).unwrap()));
     let frame = parse(&json!({"kind":"result","request_id":"r","value":page})).unwrap();
     let mut ack = Negotiated {
+        handoff_continuity: false,
+        tool_call_sequences: false,
         major: MAJOR, minor: MINOR, mode: Mode::Persistent,
         instance_id: INSTANCE.parse().unwrap(), capabilities: vec![Capability::Core],
     };

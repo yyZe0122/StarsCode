@@ -183,6 +183,12 @@ wire_object!(
             deserialize_with = "present",
             skip_serializing_if = "Option::is_none"
         )]
+        tool_call_seq: Option<Sequence>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
         steer_id: Option<RequestId>,
         #[serde(
             default,
@@ -251,6 +257,7 @@ impl TaskHistoryPage {
         };
         let mut previous: Option<&TaskHistoryRecord> = None;
         let mut chain = CandidateChain::default();
+        let mut tools = super::ToolCallPage::default();
         for record in &self.records {
             if record.seq < first
                 || record.seq > last
@@ -264,6 +271,26 @@ impl TaskHistoryPage {
                 || !record.valid_for(self)
             {
                 return Err(BridgeError::protocol("invalid task history record"));
+            }
+            if let Some(call) = record.tool_call_seq {
+                use TaskHistoryRecordType::*;
+                let kind = match record.record_type {
+                    ToolStart => super::HistoryRecordType::ToolStart,
+                    ToolProgress => super::HistoryRecordType::ToolProgress,
+                    ToolEnd => super::HistoryRecordType::ToolEnd,
+                    _ => return Err(BridgeError::protocol("unexpected tool call sequence")),
+                };
+                if !tools.accept(
+                    &record.run_id,
+                    record.tool.as_deref(),
+                    kind,
+                    record.seq,
+                    call,
+                    record.admission_seq,
+                    first,
+                ) {
+                    return Err(BridgeError::protocol("invalid task tool call"));
+                }
             }
             if let Some(notice) = &record.candidate {
                 use TaskHistoryRecordType::*;
@@ -398,7 +425,7 @@ fn validate_driver_snapshot(kind: &str, mut event: Fields) -> BridgeResult<()> {
 }
 
 impl TreeEvent {
-    pub(crate) fn validate_task_state(&self, tree: &CoreId) -> BridgeResult<()> {
+    pub(crate) fn validate_task_state(&self, tree: &CoreId, numbered: bool) -> BridgeResult<()> {
         if !matches!(self.event_type.as_str(), "task.state" | "run.finished" | "driver.event" | "model.called" | "model.measured")
             && !self.payload.get().trim_start().starts_with('{')
         {
@@ -412,11 +439,50 @@ impl TreeEvent {
         if self.event_type == "driver.event" {
             let mut event: Fields = payload.take("event")?;
             let kind = event.take::<String>("type")?;
+            if numbered {
+                payload.take::<CoreId>("run_id")?;
+                let admission = payload.optional::<u64>("admission_seq")?;
+                payload.finish()?;
+                let call = event.take::<Sequence>("tool_call_seq")?;
+                let child = event
+                    .optional::<CoreId>("task_id")?
+                    .is_some_and(|task| task != *tree);
+                let tool = event.take::<String>("tool")?;
+                let text = event.optional::<String>("text")?;
+                event.finish()?;
+                if failure
+                    || self.candidate.is_some()
+                    || child != admission.is_some()
+                    || admission == Some(0)
+                    || call.get() <= admission.unwrap_or_default()
+                    || tool.is_empty()
+                    || tool == "ask_user" && !text.unwrap_or_default().is_empty()
+                    || !match kind.as_str() {
+                        "tool_start" => call == self.seq,
+                        "tool_progress" | "tool_end" => call < self.seq,
+                        _ => false,
+                    }
+                {
+                    return Err(BridgeError::protocol("invalid tool call event"));
+                }
+                return Ok(());
+            }
             if event.0.contains_key("failure")
                 || failure && (kind != "task_end"
                     || event.take::<String>("state")? != "failed")
             {
                 return Err(BridgeError::protocol("invalid driver event failure"));
+            }
+            if kind == "message_preview" {
+                payload.take::<CoreId>("run_id")?;
+                payload.finish()?;
+                if event
+                    .optional::<String>("text")?
+                    .is_some_and(|s| s.len() > 32 << 10)
+                {
+                    return Err(BridgeError::protocol("invalid Codex message preview"));
+                }
+                return event.finish();
             }
             if kind == "context_usage" {
                 payload.take::<CoreId>("run_id")?;

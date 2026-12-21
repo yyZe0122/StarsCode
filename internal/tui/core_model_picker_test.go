@@ -40,6 +40,7 @@ func tuiOpenSelectionWire(t *testing.T, target CoreTarget, dir string, persisten
 		return true
 	}}
 	handshake := coreclient.Handshake{Capabilities: []string{localipc.GroupCore}}
+	handshake.NegotiateHandoff = slices.Contains(caps, localipc.HandoffCapabilities)
 	if slices.Contains(caps, localipc.GroupProfiles) {
 		handshake.Capabilities = append(handshake.Capabilities, localipc.GroupProfiles)
 	}
@@ -56,6 +57,10 @@ func tuiOpenSelectionWire(t *testing.T, target CoreTarget, dir string, persisten
 		t.Fatal("expected a handshake hello")
 	}
 	tuiSend(t, peer, localipc.HelloAck{Mode: localipc.ModePersistent, Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: handshake.Capabilities, InstanceID: tuiInstance})
+	if handshake.NegotiateHandoff {
+		probe := tuiRequest(t, peer, localipc.HandoffCapabilities)
+		tuiSend(t, peer, localipc.Result{RequestID: probe.RequestID, Value: localipc.HandoffCapabilitiesResult{Version: 1}})
+	}
 	result := <-ready
 	if result.err != nil {
 		t.Fatal(result.err)

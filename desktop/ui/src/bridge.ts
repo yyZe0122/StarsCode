@@ -15,7 +15,7 @@ import {
   validNodeModel, validWorkflowModel, validWorkflowPreflightNode, workflowDiagnosticFields, workflowDiagnosticReasons, workflowErrorCodes,
 } from "./workflow-types";
 import { workflowViewErrorCodes } from "./workflow-view-types";
-import { questionDigest, supportsShared, validHandoffStart, validPage, validPermissionTier, validPrepare, validPreview, validRead, validReceipt, validUpdate } from "./shared-wire";
+import { questionDigest, supportsContinuity, supportsShared, validHandoffStart, validPage, validPermissionTier, validPrepare, validPreview, validRead, validReceipt, validUpdate } from "./shared-wire";
 import type * as Wire from "./types";
 import { methods } from "./types";
 import { rulePage, validRuleCursor } from "./turn-rule-wire";
@@ -525,6 +525,7 @@ export interface WriteGuard {
   ack: Wire.Negotiated;
   current: () => boolean;
   remember?: (params: Wire.GetCommandReceiptParams) => void;
+  rememberHandoffRun?: (run: Wire.CoreId) => void;
 }
 
 type WriteParams<T> = Params<T> & WriteGuard;
@@ -620,6 +621,25 @@ export async function checkRunReceipt(params: RunReceipt) {
   }
 }
 
+// A handoff start receipt identifies the run. Its own handoff record must
+// still match the material and binding the user confirmed.
+export async function checkHandoffStart(params: Wire.GetCommandReceiptParams, tree: string, ack: Wire.Negotiated):
+  Promise<Wire.StartTurnResult | { code: string } | undefined> {
+  if (params.method !== "start_turn" || params.origin_instance !== ack.instance_id || !mediaId(params.request_id)
+    || !supportsMethod(ack, "get_command_receipt") || !supportsMethod(ack, "start_turn")) return;
+  const { command_receipt } = await get_command_receipt({ params });
+  const { state, reply } = command_receipt;
+  if (state !== "done" || typeof reply !== "string" || Object.keys(command_receipt).length !== 2
+    || new TextEncoder().encode(reply).length + 4 > 1024) return;
+  const frame = JSON.parse(reply);
+  if (frame.request_id !== params.request_id || Object.keys(frame).length !== 3) return;
+  if (frame.kind === "result" && startReceipt(frame.value) && frame.value.tree_id === tree) return frame.value;
+  if (frame.kind === "error" && editRefusal(params.method, frame.code)
+    && !["deadline_exceeded", "not_found", "handoff_delivery_unconfirmed", "instance_changed", "resume_unavailable"].includes(frame.code)) {
+    return { code: frame.code as string };
+  }
+}
+
 function mainModelAllowed(ack: Wire.Negotiated, params: Wire.WorkflowPreflightParams) {
   return !("main_model" in params)
     || ack.capabilities.includes("workflows") && validWorkflowModel(params.main_model);
@@ -698,6 +718,7 @@ function templateReceipt(method: keyof ReservedWrites, params: ReservedParams, v
 function invokeWriteOnce<T>(
   method: keyof ReservedWrites,
   payload: { prepare: Wire.CoreId } | { ticket: Wire.RequestId; params: ReservedParams } | Params<Wire.StartTurnParams>,
+  rememberHandoffRun?: WriteGuard["rememberHandoffRun"],
 ) {
   const request_id = "ticket" in payload ? payload.ticket : undefined;
   const unresolved: Wire.BridgeError = request_id ? { code: "run_unresolved", request_id } : { code: "run_unresolved" };
@@ -742,6 +763,14 @@ function invokeWriteOnce<T>(
     // Only a structured error from the original command can settle a write.
     if (!fallback && typeof error === "object" && error !== null && "code" in error && typeof error.code === "string") {
       if (!("ticket" in payload)) throw error;
+      // Rust verified the start receipt, but could not verify the delivery.
+      // Pin only this ticket's run and keep the write unresolved.
+      if (method === "start_turn" && "handoff" in payload.params && error.code === "run_unresolved"
+          && "request_id" in error && error.request_id === request_id && Object.keys(error).length === 3
+          && "accepted_run_id" in error && mediaId(error.accepted_run_id)) {
+        rememberHandoffRun?.(error.accepted_run_id);
+        throw unresolved;
+      }
       // Rust validates the closed Failure object. It cannot identify or settle a write.
       if ("failure" in error && (!("request_id" in error) || error.request_id !== request_id)
           || strict && Object.keys(error).some(key => !["code", "request_id", "failure"].includes(key))
@@ -818,7 +847,7 @@ async function dispatchWrite<M extends keyof ReservedWrites>(
   // before dispatch so even an interrupted submission can be looked up.
   if (steering) rememberTicket?.(ticket);
   write.remember?.({ origin_instance: instance, request_id: ticket, method });
-  const result = invokeWriteOnce<Receipt>(method, { ticket, params: snapshot });
+  const result = invokeWriteOnce<Receipt>(method, { ticket, params: snapshot }, write.rememberHandoffRun);
   if (!guarded || edit) return result;
   return result.then((receipt) => {
     if (rule && !ruleReceipt(snapshot, receipt)
@@ -838,7 +867,8 @@ async function dispatchWrite<M extends keyof ReservedWrites>(
       : method === "media_upload_chunk" || method === "media_upload_commit" ? mediaChunkOrCommitErrors
       : method === "media_upload" || method === "media_upload_begin" ? mediaUploadErrors : method === "media_export" ? mediaExportErrors
       : method === "start_turn" ? profileStartErrors : profileWriteErrors;
-    if (failure?.request_id === ticket && codes.has(failure.code)) {
+    if (failure?.request_id === ticket && codes.has(failure.code)
+      && (failure.code !== "resume_unavailable" || method === "start_turn" && supportsContinuity(ack) && Object.keys(failure).length === 2)) {
       if (workflow) workflowFailure(failure);
       throw { code: failure.code, request_id: ticket, ...failureField(failure) } satisfies Wire.BridgeError;
     }
@@ -964,6 +994,11 @@ export type InspectionCall<P> = Params<P> & {
 
 const inspectionErrors = new Set<string>(inspectionErrorCodes);
 const management = new Set<InspectionMethod>(["official_account_read", "official_quota_read", "official_cli_update_preview", "official_cli_update_apply"]);
+// Mirror the read-only methods in localipc.inspectionContext and the desktop bridge.
+const loggedInspections = new Set<InspectionMethod>([
+  "provider_probe", "provider_models_discover", "preset_models_discover", "official_cli_check",
+  "official_setup_check", "official_models_discover", "official_quota_read", "acp_inspect",
+]);
 
 function officialModelsParams(params: Wire.OfficialModelsDiscoverParams): Wire.OfficialModelsDiscoverParams {
   const { product, provider_id, expected_revision, installation_id, timeout_ms } = params;
@@ -1076,7 +1111,10 @@ async function invokeInspectionOnce<T>(
     if (!fallback && failure && inspectionErrors.has(failure.code) && (failure.code !== "run_unresolved" || method === "official_cli_update_apply" && ticket) &&
         (failure.request_id === undefined || failure.request_id === ticket)) {
       const code = failure.code;
-      throw ticket ? { code, request_id: ticket, ...failureField(failure) } : { code };
+      const { correlation_id } = failure;
+      const correlated = loggedInspections.has(method)
+        && failure.request_id === ticket && typeof correlation_id === "string" && /^[0-9a-f]{32}$/.test(correlation_id);
+      throw ticket ? { code, request_id: ticket, ...failureField(failure), ...(correlated && { correlation_id }) } : { code };
     }
   }
   if (ticket && (method === "model_metadata_refresh" || method === "official_cli_update_apply")) {
@@ -1884,7 +1922,7 @@ export async function prepare_handoff({ params, ack, current }: WriteParams<Wire
   const instance = ack.instance_id;
   const record = await handoffRead<Wire.PreparedHandoff>("prepare_handoff", withPromptLanguage(params), ack);
   const permission_tier = params.permission_tier ?? (params.mode === "plan" ? "plan" : "full");
-  if (!valid() || !validPreview(record, { ...params, permission_tier })
+  if (!valid() || !validPreview(record, { ...params, permission_tier }, ack)
     || (await questionDigest(record.body, maxHandoffBytes)).input_sha256 !== record.sha256
     || !current() || ack.instance_id !== instance) throw { code: "invalid_result" };
   return record;

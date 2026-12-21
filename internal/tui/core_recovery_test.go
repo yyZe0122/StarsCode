@@ -432,7 +432,7 @@ func TestCoreTUIRetriesCancelAfterConfirmedFailure(t *testing.T) {
 			if tuiStep(t, m, write) != nil || !m.cancelSent || tuiPress(m, tea.KeyEscape) != nil || m.confirm.gen != 0 {
 				t.Fatal("successful retry allowed another cancellation")
 			}
-			tuiViewContains(t, m, "已请求取消", "running")
+			tuiViewContains(t, m, "已请求取消", "运行中")
 		})
 	}
 }
@@ -562,7 +562,7 @@ func TestCoreTUIRecoversLostWriteReceipts(t *testing.T) {
 				tuiRecorded(t, ctx, newReqs, localipc.RootView)
 				cmd = tuiStep(t, m, cmd)
 			} else {
-				tuiViewContains(t, m, "已请求取消", "running")
+				tuiViewContains(t, m, "已请求取消", "运行中")
 				if tuiPress(m, tea.KeyEscape) != nil || m.confirm.gen != 0 {
 					t.Fatal("cancel receipt enabled another cancellation")
 				}

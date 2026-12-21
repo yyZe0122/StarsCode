@@ -80,7 +80,7 @@ type driverOpen struct {
 }
 
 func (a driverAdapter) bind(b driverBinding, in driverOpen) (driver.Driver, error) {
-	if in.point != nil && (in.saved == nil || !a.caps.ProgressProof) {
+	if in.point != nil && (in.saved == nil || !a.caps.ProgressProof || !in.point.ValidFor(a.id)) {
 		return nil, driver.HandoffResumeUnverified
 	}
 	in.effortPermit = b.effortPermit
@@ -315,6 +315,14 @@ func prepareAntigravity(c *Core, snapshot *providerconfig.Snapshot, selected dri
 		b := antigravity.Binding{ModelID: binding.modelID, Scope: string(binding.scope)}
 		if in.saved != nil {
 			b.ConversationID = in.saved.agyConversationID
+			b.PriorStep = in.saved.point.AgyStep
+		}
+		if in.point != nil {
+			if *in.point != in.saved.point || in.saved.progressRun != in.saved.effectiveRun ||
+				in.saved.scope != binding.scope || !v2OfficialRef.MatchString(b.ConversationID) {
+				return nil, driver.HandoffResumeUnverified
+			}
+			b.ResumeHandoff = *in.point
 		}
 		return antigravity.NewDriver(instance, c.configDir, !c.log.Persistent(), b, c.shouldWithholdInput), nil
 	}

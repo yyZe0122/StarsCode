@@ -49,7 +49,8 @@ func (i *TurnItem) UnmarshalJSON(raw []byte) error {
 		"offset": (*wireSequence)(&item.Offset), "text_bytes": (*wireSequence)(&item.TextBytes),
 	}, map[string]any{
 		"text": (*unicodeText)(&item.Text), "tool": (*unicodeText)(&item.Tool), "issues": &item.Issues,
-		"candidate": &item.Candidate, "steer_id": &item.SteerID, "input": &item.Input,
+		"tool_call_seq": (*driver.ToolCallSequence)(&item.ToolCallSeq),
+		"candidate":     &item.Candidate, "steer_id": &item.SteerID, "input": &item.Input,
 	}) != nil || o["text"] != nil && item.Text == "" || o["tool"] != nil && item.Tool == "" ||
 		o["issues"] != nil && len(item.Issues) == 0 || o["steer_id"] != nil && item.SteerID == "" {
 		return errTurnItems
@@ -76,7 +77,7 @@ func (i TurnItem) valid(section string, start, last int64) bool {
 		return false
 	}
 	if section == "body" {
-		if i.Tool != "" || len(i.Issues) != 0 {
+		if i.Tool != "" || i.ToolCallSeq != 0 || len(i.Issues) != 0 {
 			return false
 		}
 		switch i.Type {
@@ -137,9 +138,15 @@ func (p RootTurnItemsPage) validate() error {
 	}
 	var next TurnItemCursor
 	var chain candidateChain
+	tools := make(toolCallPage)
 	var prev int64
 	for j, item := range p.Items {
+		first := p.Items[0].FirstSeq
+		if p.Items[0].ItemIndex == 0 {
+			first = p.StartSeq
+		}
 		if item.FirstSeq <= prev || !item.valid(p.Section, p.StartSeq, p.HeadSeq) ||
+			!tools.accept(p.RunID, item.Type, item.Tool, item.FirstSeq, item.ToolCallSeq, p.StartSeq, first) ||
 			j > 0 && (next.Offset != 0 || item.ItemIndex != next.ItemIndex || item.Offset != 0) ||
 			!chain.accept(p.RunID, item.FirstSeq, item.Candidate, p.Items[0].FirstSeq) ||
 			item.exhausted() && (j != len(p.Items)-1 || !p.EOF) {
@@ -171,6 +178,7 @@ func (p RootTurnItemsParams) matches(value any) bool {
 func (v RootTurnItemsResult) Matches(p RootTurnItemsParams) bool {
 	page := v.RootTurnItems
 	if page.TreeID != p.TreeID || page.HeadSeq != p.HeadSeq || page.RunID != p.RunID || page.Section != p.Section ||
+		!p.ToolCalls && slices.ContainsFunc(page.Items, func(i TurnItem) bool { return i.ToolCallSeq != 0 }) ||
 		!authorizedTurnItems(page.Items, p.IncludeInput, p.ModelFallbackNotice, p.ProfileModelCandidates, p.Steering) {
 		return false
 	}

@@ -152,7 +152,7 @@ func (m *coreModel) applyHistory(reply coreHistoryReply) {
 	h.cancel()
 	h.cancel, h.waiting, h.requestAnchor = nil, coreHistoryToken{}, coreOutputAnchor{}
 	page := reply.page
-	if reply.err == nil && !token.matches(page) {
+	if reply.err == nil && (!token.matches(page) || !m.turnsCapable && !h.acceptsTools(page, token.dir)) {
 		reply.err = errors.New("Core 返回了不匹配的根历史页")
 	}
 	anchor := m.outputAnchor()
@@ -301,6 +301,9 @@ func (h *coreHistory) syncExpanded(b *coreOutputBlock, state coreExpandState) {
 		h.expanded = make(map[coreBlockID]coreExpandState)
 	}
 	id := b.id
+	if b.toolCallSeq != 0 {
+		id.seq = b.toolCallSeq
+	}
 	h.expanded[id] = state
 	for _, source := range b.sources {
 		id.seq = source.seq
@@ -347,10 +350,10 @@ func (m *coreModel) projectHistory() {
 			}
 			text := record.Text
 			switch {
-			case record.Tool == "ask_user":
+			case hideToolText(record.Type, record.Tool):
 				text = ""
 			case record.Type == "run.finished":
-				text = record.State
+				text = taskStateName(record.State)
 				if m.turnsCapable && record.Reason != "" {
 					text += " · " + record.Reason
 				} else if m.turnsCapable && record.Failure != nil {
@@ -358,10 +361,13 @@ func (m *coreModel) projectHistory() {
 				}
 			}
 			st := h.expanded[id]
+			if record.ToolCallSeq != 0 {
+				st = h.expanded[coreBlockID{id.RunParams, record.ToolCallSeq}]
+			}
 			b := span{
 				coreOutputBlock: coreOutputBlock{
-					id: id, lastSeq: record.Seq, kind: record.Type, tool: record.Tool, text: text,
-					sealed: !body, expanded: st.expanded, candidate: CandidateText(record.Candidate),
+					id: id, lastSeq: record.Seq, kind: record.Type, tool: record.Tool, toolCallSeq: record.ToolCallSeq, text: text,
+					sealed: !body, expanded: st.expanded, candidate: rootCandidateText(record.Candidate, record.Seq),
 				},
 				expandState: st,
 			}
@@ -397,7 +403,7 @@ func (m *coreModel) projectHistory() {
 	blocks := make([]coreOutputBlock, 0, len(spans))
 	for _, s := range spans {
 		b := s.coreOutputBlock
-		if old, ok := prior[b.id]; ok && old.lastSeq == b.lastSeq && old.sealed == b.sealed && old.process == b.process {
+		if old, ok := prior[b.id]; ok && old.lastSeq == b.lastSeq && old.sealed == b.sealed && old.process == b.process && old.toolCallSeq == b.toolCallSeq {
 			old.expanded = b.expanded
 			b = old
 		} else {

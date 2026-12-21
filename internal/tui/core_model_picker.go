@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"slices"
 	"strings"
 	"unicode"
@@ -8,7 +9,9 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/yyZe0122/starscode/v2/internal/coreclient"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 )
 
@@ -22,6 +25,7 @@ type coreModelRow struct {
 }
 
 type coreModelPicker struct {
+	stop      context.CancelFunc
 	rows      []coreModelRow
 	declared  []providerconfig.ProviderInstance
 	available bool
@@ -43,7 +47,7 @@ func (m *coreModel) loadModelSnapshot() *providerconfig.Snapshot {
 	return snapshot
 }
 
-func (m *coreModel) openModelPicker() {
+func (m *coreModel) openModelPicker() tea.Cmd {
 	picker := &coreModelPicker{}
 	if snapshot := m.loadModelSnapshot(); snapshot != nil {
 		picker.available = true
@@ -67,14 +71,69 @@ func (m *coreModel) openModelPicker() {
 	picker.rows = append(picker.rows, coreModelRow{clear: true})
 	m.setPanel(coreNoPanel)
 	m.modelPicker = picker
+	m.continuity = nil
+	c := m.client
+	if !c.HandoffNegotiated() || !c.Negotiated().Allows(localipc.ConfigCatalog) {
+		m.refresh(false)
+		return nil
+	}
+	ctx, cancel := context.WithCancel(m.ctx)
+	picker.stop = cancel
 	m.refresh(false)
+	return func() tea.Msg {
+		defer cancel()
+		reply := coreCatalogReply{picker: picker, client: c}
+		items := make(map[coreModelRow]*localipc.HandoffContinuity)
+		p := localipc.ConfigCatalogParams{View: "running"}
+		var basis string
+		for {
+			v, err := c.ConfigCatalog(ctx, p)
+			if err != nil || v.Catalog.View != p.View || v.Catalog.Basis != "running" && v.Catalog.Basis != "prospective" ||
+				basis != "" && basis != v.Catalog.Basis {
+				return reply
+			}
+			basis = v.Catalog.Basis
+			for _, item := range v.Catalog.Items {
+				key := coreModelRow{driverID: item.Driver, ref: item.Model}
+				if item.Model == "" {
+					key.instanceID = item.ProviderID
+				} else if provider, _, ok := driver.SplitModelRef(item.Model); !ok || provider != item.ProviderID {
+					return reply
+				}
+				if _, duplicate := items[key]; duplicate {
+					return reply
+				}
+				items[key] = item.Capabilities.Continuity
+			}
+			if v.Catalog.NextCursor == "" {
+				reply.items = items
+				return reply
+			}
+			if p.Cursor == v.Catalog.NextCursor || len(v.Catalog.Items) == 0 {
+				return reply
+			}
+			p.Cursor = v.Catalog.NextCursor
+		}
+	}
 }
 
-func (m *coreModel) modelCommand(tail string) {
+type coreCatalogReply struct {
+	picker *coreModelPicker
+	client *coreclient.Client
+	items  map[coreModelRow]*localipc.HandoffContinuity
+}
+
+func (m *coreModel) stopCatalog() {
+	if p := m.modelPicker; p != nil && p.stop != nil {
+		p.stop()
+		p.stop = nil
+	}
+}
+
+func (m *coreModel) modelCommand(tail string) tea.Cmd {
 	if strings.TrimSpace(tail) == "" {
 		m.input.Reset()
-		m.openModelPicker()
-		return
+		return m.openModelPicker()
 	}
 	// Consume just the argument delimiter so model references keep their exact bytes.
 	_, n := utf8.DecodeRuneInString(tail)
@@ -86,10 +145,11 @@ func (m *coreModel) modelCommand(tail string) {
 	notice, err := m.stageModelFromConfig(ref, driverID)
 	if err != nil {
 		m.selectionNotice(err.Error())
-		return
+		return nil
 	}
 	m.input.Reset()
 	m.selectionNotice(notice)
+	return nil
 }
 
 func (m *coreModel) stageModelFromConfig(ref, driverID string) (string, error) {
@@ -131,6 +191,7 @@ func (m *coreModel) modelPickerKey(msg tea.KeyPressMsg) {
 	case "enter":
 		if row.clear {
 			m.setModelSelection(nil)
+			m.stopCatalog()
 			m.modelPicker = nil
 			m.selectionNotice("")
 			return
@@ -159,6 +220,7 @@ func (m *coreModel) pickModel(ref, driverID string) {
 		m.refresh(false)
 		return
 	}
+	m.stopCatalog()
 	m.modelPicker = nil
 	m.selectionNotice(notice)
 }
@@ -170,6 +232,19 @@ func (m *coreModel) modelPickerText() string {
 		lines = append(lines, "本地候选不可用")
 	} else {
 		lines = append(lines, "本地候选仅供参考，发送时由 Core 核验")
+	}
+	row := p.rows[p.focus]
+	if !row.clear {
+		switch {
+		case !m.client.HandoffNegotiated():
+			lines = append(lines, continuityText(nil))
+		case p.stop != nil:
+			lines = append(lines, "正在读取模型目录")
+		case m.continuity[row] != nil:
+			lines = append(lines, m.handoffLines("目录上限 · "+continuityText(m.continuity[row]))...)
+		default:
+			lines = append(lines, "未取得该目标的目录能力，交接时由 Core 核实")
+		}
 	}
 	if p.notice != "" {
 		lines = append(lines, p.notice)

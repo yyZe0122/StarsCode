@@ -187,7 +187,7 @@ fn target() -> RunParams {
     }
 }
 
-async fn handshake(server: &mut NamedPipeServer, instance_id: &str, optional: &[&str]) -> Value {
+async fn hello_ack(server: &mut NamedPipeServer, instance_id: &str, optional: &[&str]) {
     within(server.connect()).await.unwrap();
     let hello = read_json(server).await;
     assert_eq!(hello["kind"], "hello");
@@ -197,7 +197,35 @@ async fn handshake(server: &mut NamedPipeServer, instance_id: &str, optional: &[
     let mut caps = vec!["core"];
     caps.extend(optional);
     send(server, json!({"kind":"hello_ack","major":2,"minor":0,"mode":"persistent","capabilities":caps,"instance_id":instance_id})).await;
-    hello
+}
+
+async fn probe_capability(
+    server: &mut NamedPipeServer,
+    instance: &str,
+    method: &str,
+    enabled: bool,
+) {
+    let request = read_json(server).await;
+    assert_eq!(request["method"], method);
+    assert_eq!(request["instance_id"], instance);
+    assert_eq!(request["params"], json!({"version":1}));
+    let id = &request["request_id"];
+    let reply = if enabled {
+        result(id, json!({"version":1}))
+    } else {
+        json!({"kind":"error","request_id":id,"code":"unsupported_command"})
+    };
+    send(server, reply).await;
+}
+
+async fn capabilities(server: &mut NamedPipeServer, instance: &str, handoff: bool, tools: bool) {
+    probe_capability(server, instance, "handoff_capabilities", handoff).await;
+    probe_capability(server, instance, "tool_call_capabilities", tools).await;
+}
+
+async fn handshake(server: &mut NamedPipeServer, instance_id: &str, optional: &[&str]) {
+    hello_ack(server, instance_id, optional).await;
+    capabilities(server, instance_id, false, false).await;
 }
 
 fn result(id: &Value, value: Value) -> Value {

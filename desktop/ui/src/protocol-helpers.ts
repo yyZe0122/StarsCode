@@ -3,6 +3,8 @@ import { capabilityGroups, methods, protocolMajor, protocolMinor, sessionAgents,
 
 export function validMainConnection(ack: Negotiated) {
   return ack?.major === protocolMajor && ack.minor === protocolMinor
+    && (!("handoff_continuity" in ack) || ack.handoff_continuity === true)
+    && (!("tool_call_sequences" in ack) || ack.tool_call_sequences === true)
     && (ack.mode === "persistent" || ack.mode === "ephemeral")
     && Array.isArray(ack.capabilities) && ack.capabilities.includes("core")
     && ack.capabilities.every(group => group !== "diagnostics" && capabilityGroups.includes(group))

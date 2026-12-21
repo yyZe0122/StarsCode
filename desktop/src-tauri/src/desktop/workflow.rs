@@ -36,6 +36,7 @@ fn error(code: &str) -> BridgeError {
     BridgeError {
         code: code.into(),
         request_id: None,
+        correlation_id: None,
         detail: None,
         supported_major: None,
         diagnostic: None,

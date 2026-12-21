@@ -581,7 +581,7 @@ func (c contract) tsBinding() []byte {
 	major, minor, _ := strings.Cut(c.Version, ".")
 	p("%s\nexport const protocolMajor = %s;\nexport const protocolMinor = %s;\n", header, major, minor)
 	p("export const capabilityGroups = %s as const;\nexport type Capability = typeof capabilityGroups[number];\n", list(c.Groups))
-	p("export type Mode = \"persistent\" | \"ephemeral\";\nexport interface Negotiated {\n  major: number;\n  minor: number;\n  mode: Mode;\n  capabilities: Capability[];\n  instance_id: CoreId;\n}\n")
+	p("export type Mode = \"persistent\" | \"ephemeral\";\nexport interface Negotiated {\n  major: number;\n  minor: number;\n  mode: Mode;\n  capabilities: Capability[];\n  instance_id: CoreId;\n  readonly handoff_continuity?: true;\n  readonly tool_call_sequences?: true;\n}\n")
 	p("export const ipcErrors = %s as const;\nexport type IPCErrorCode = typeof ipcErrors[number];\n", list(c.Errors))
 	for _, k := range slices.Sorted(maps.Keys(c.Limits)) {
 		p("export const %s = %d;\n", k, c.Limits[k])

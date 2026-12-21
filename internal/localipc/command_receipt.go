@@ -49,13 +49,20 @@ func (r CommandReceipt) ValidateFor(requestID string) error {
 		case "result":
 			if frame, err := decodeResult(o, size); err == nil {
 				reply := frame.(Result)
-				if _, nested := reply.Value.(GetCommandReceiptResult); !nested {
+				switch reply.Value.(type) {
+				case GetCommandReceiptResult, HandoffCapabilitiesResult, ToolCallCapabilitiesResult, PrepareHandoffResult, ConfigCatalogResult,
+					RootHistoryResult, TaskHistoryResult, RootTurnItemsResult:
+					// A read-only reply cannot settle a write.
+				default:
 					id = reply.RequestID
 				}
 			}
 		case "error":
 			if frame, err := decodeError(o, size); err == nil && frame.(Error).Detail == "" {
-				id = frame.(Error).RequestID
+				failure := frame.(Error)
+				if failure.Code != CodeResumeUnavailable || failure == (Error{RequestID: failure.RequestID, Code: CodeResumeUnavailable}) {
+					id = failure.RequestID
+				}
 			}
 		}
 		if id != "" && (requestID == "" || id == requestID) {
@@ -67,9 +74,9 @@ func (r CommandReceipt) ValidateFor(requestID string) error {
 
 // The order is the persistent grant bit assignment. Store only authorizations
 // used by the original operation, separately from the typed parameter hash.
-func commandGrants(video, media, recall, antigravity, profiles bool, config configGrants) int64 {
+func commandGrants(video, media, recall, antigravity, profiles bool, config configGrants, continuity bool) int64 {
 	var grants int64
-	for bit, on := range []bool{video, media, recall, antigravity, profiles, config.local, config.official, config.efforts} {
+	for bit, on := range []bool{video, media, recall, antigravity, profiles, config.local, config.official, config.efforts, continuity} {
 		if on {
 			grants |= 1 << bit
 		}
@@ -77,7 +84,7 @@ func commandGrants(video, media, recall, antigravity, profiles bool, config conf
 	return grants
 }
 
-func (c *serverConn) commandReceipt(ctx context.Context, p GetCommandReceiptParams) (GetCommandReceiptResult, error) {
+func (c *serverConn) commandReceipt(ctx context.Context, p GetCommandReceiptParams, continuity bool) (GetCommandReceiptResult, error) {
 	var v GetCommandReceiptResult
 	if !c.ack.Allows(p.Method) {
 		return v, CommandError("unsupported_command")
@@ -90,7 +97,7 @@ func (c *serverConn) commandReceipt(ctx context.Context, p GetCommandReceiptPara
 		return v, CommandError("storage_error")
 	}
 	config := availableConfigGrants(c.capabilities, p.Method)
-	available := commandGrants(c.videoInput, c.mediaOutput, c.allowRecall, c.ack.SupportsAntigravity(), c.profileCandidates, config)
+	available := commandGrants(c.videoInput, c.mediaOutput, c.allowRecall, c.ack.SupportsAntigravity(), c.profileCandidates, config, continuity)
 	if r.Grants&^available != 0 {
 		return v, CommandError("unsupported_command")
 	}

@@ -45,7 +45,7 @@
     {"name": "snapshot", "type": "Snapshot"},
     {"name": "workflow_delta", "type": "WorkflowDeltaFrame"}
   ],
-  "errors": ["approval_unavailable", "auth_required", "binding_mismatch", "cancelled", "checkpoint_unavailable", "command_failed", "config_conflict", "config_error", "config_exists", "config_in_use", "config_invalid", "config_io_error", "config_unsafe", "context_withdrawn", "core_closing", "credential_in_use", "credential_invalid", "credential_unavailable", "cursor_ahead", "cursor_expired", "deadline_exceeded", "delete_incomplete", "diagnostics_connection_required", "diagnostics_unavailable", "diff_stale", "engine_error", "executable_missing", "executable_unknown", "executable_unsafe", "export_conflict", "forbidden", "git_failed", "git_unavailable", "handoff_context_overflow", "handoff_delivery_unconfirmed", "handoff_history_unverified", "handoff_resume_unverified", "handoff_unsupported", "head_conflict", "idempotency_full", "inspection_busy", "instance_changed", "interaction_not_pending", "invalid_answer", "invalid_cursor", "invalid_decision", "invalid_handoff", "invalid_input", "invalid_media", "invalid_offset", "invalid_path", "invalid_result", "invalid_selection", "invalid_shared_context", "invalid_timeout", "invalid_title", "invalid_workspace", "media_not_found", "media_quota_exceeded", "modality_unsupported", "model_route_failed", "model_unavailable", "not_archived", "not_found", "not_git_root", "official_permission_unavailable", "permission_denied", "permission_escalation", "permission_unsupported", "profile_candidates_exhausted", "profile_conflict", "profile_invalid", "profile_io_error", "profile_unsafe", "protocol_error", "rate_limited", "receipt_too_large", "redirect_blocked", "remote_unavailable", "request_id_conflict", "response_invalid", "response_too_large", "resume_unsupported", "rewind_conflict", "rules_error", "run_busy", "run_unresolved", "runtime_directory_error", "session_archived", "session_binding_missing", "session_connection_changed", "slow_consumer", "steer_full", "steer_not_withdrawable", "steer_stale", "step_limit_unsupported", "storage_error", "strict_plan_unsupported", "subscription_closed", "task_budget_exceeded", "task_parent_mismatch", "tree_depth_limit", "tree_node_limit", "tree_not_found", "unknown_driver", "unknown_model", "unknown_provider", "unknown_role", "unknown_session", "unsafe_repository", "unsupported", "unsupported_command", "unsupported_driver", "unsupported_profile", "unsupported_session", "version_mismatch", "workflow_conflict", "workflow_decision_conflict", "workflow_invalid", "workflow_io_error", "workflow_unsafe", "workspace_mismatch", "worktree_base_changed", "worktree_binding_mismatch", "worktree_busy", "worktree_changed", "worktree_checkout_failed", "worktree_cleaned", "worktree_dirty", "worktree_invalid_base", "worktree_invalid_repository", "worktree_invalid_root", "worktree_nested_forbidden", "worktree_no_branches", "worktree_requires_persistent_host", "worktree_unavailable", "worktree_unresolved"],
+  "errors": ["approval_unavailable", "auth_required", "binding_mismatch", "cancelled", "checkpoint_unavailable", "command_failed", "config_conflict", "config_error", "config_exists", "config_in_use", "config_invalid", "config_io_error", "config_unsafe", "context_withdrawn", "core_closing", "credential_in_use", "credential_invalid", "credential_unavailable", "cursor_ahead", "cursor_expired", "deadline_exceeded", "delete_incomplete", "diagnostics_connection_required", "diagnostics_unavailable", "diff_stale", "engine_error", "executable_missing", "executable_unknown", "executable_unsafe", "export_conflict", "forbidden", "git_failed", "git_unavailable", "handoff_context_overflow", "handoff_delivery_unconfirmed", "handoff_history_unverified", "handoff_resume_unverified", "handoff_unsupported", "head_conflict", "idempotency_full", "inspection_busy", "instance_changed", "interaction_not_pending", "invalid_answer", "invalid_cursor", "invalid_decision", "invalid_handoff", "invalid_input", "invalid_media", "invalid_offset", "invalid_path", "invalid_result", "invalid_selection", "invalid_shared_context", "invalid_timeout", "invalid_title", "invalid_workspace", "media_not_found", "media_quota_exceeded", "modality_unsupported", "model_route_failed", "model_unavailable", "not_archived", "not_found", "not_git_root", "official_permission_unavailable", "permission_denied", "permission_escalation", "permission_unsupported", "profile_candidates_exhausted", "profile_conflict", "profile_invalid", "profile_io_error", "profile_unsafe", "protocol_error", "rate_limited", "receipt_too_large", "redirect_blocked", "remote_unavailable", "request_id_conflict", "response_invalid", "response_too_large", "resume_unavailable", "resume_unsupported", "rewind_conflict", "rules_error", "run_busy", "run_unresolved", "runtime_directory_error", "session_archived", "session_binding_missing", "session_connection_changed", "slow_consumer", "steer_full", "steer_not_withdrawable", "steer_stale", "step_limit_unsupported", "storage_error", "strict_plan_unsupported", "subscription_closed", "task_budget_exceeded", "task_parent_mismatch", "tree_depth_limit", "tree_node_limit", "tree_not_found", "unknown_driver", "unknown_model", "unknown_provider", "unknown_role", "unknown_session", "unsafe_repository", "unsupported", "unsupported_command", "unsupported_driver", "unsupported_profile", "unsupported_session", "version_mismatch", "workflow_conflict", "workflow_decision_conflict", "workflow_invalid", "workflow_io_error", "workflow_unsafe", "workspace_mismatch", "worktree_base_changed", "worktree_binding_mismatch", "worktree_busy", "worktree_changed", "worktree_checkout_failed", "worktree_cleaned", "worktree_dirty", "worktree_invalid_base", "worktree_invalid_repository", "worktree_invalid_root", "worktree_nested_forbidden", "worktree_no_branches", "worktree_requires_persistent_host", "worktree_unavailable", "worktree_unresolved"],
   "methods": [
     {
       "name": "acp_inspect",
@@ -266,6 +266,34 @@
       "errors": ["approval_unavailable", "auth_required", "binding_mismatch", "cancelled", "command_failed", "config_error", "config_invalid", "config_io_error", "config_unsafe", "context_withdrawn", "core_closing", "credential_unavailable", "deadline_exceeded", "engine_error", "handoff_context_overflow", "handoff_delivery_unconfirmed", "handoff_resume_unverified", "handoff_unsupported", "head_conflict", "idempotency_full", "instance_changed", "invalid_cursor", "invalid_handoff", "invalid_input", "invalid_path", "invalid_result", "invalid_selection", "invalid_shared_context", "invalid_timeout", "invalid_workspace", "media_not_found", "modality_unsupported", "model_route_failed", "model_unavailable", "not_found", "official_permission_unavailable", "permission_denied", "permission_escalation", "permission_unsupported", "profile_candidates_exhausted", "profile_conflict", "profile_invalid", "profile_io_error", "profile_unsafe", "protocol_error", "receipt_too_large", "request_id_conflict", "resume_unsupported", "rules_error", "run_busy", "run_unresolved", "runtime_directory_error", "session_archived", "session_binding_missing", "session_connection_changed", "steer_full", "steer_not_withdrawable", "steer_stale", "step_limit_unsupported", "storage_error", "strict_plan_unsupported", "task_budget_exceeded", "task_parent_mismatch", "tree_depth_limit", "tree_node_limit", "unknown_driver", "unknown_model", "unknown_provider", "unknown_role", "unknown_session", "unsupported_command", "unsupported_session", "workspace_mismatch", "worktree_binding_mismatch", "worktree_checkout_failed", "worktree_cleaned", "worktree_invalid_base", "worktree_invalid_repository", "worktree_invalid_root", "worktree_nested_forbidden", "worktree_requires_persistent_host", "worktree_unavailable", "worktree_unresolved"],
       "rust": "GetTurnSteers",
       "rustRequest": "GetTurnSteersParams"
+    },
+    {
+      "name": "handoff_capabilities",
+      "go": "HandoffCapabilities",
+      "request": "HandoffCapabilitiesParams",
+      "reply": "HandoffCapabilitiesResult",
+      "access": "read",
+      "group": "core",
+      "conditions": {},
+      "connection": "main",
+      "ephemeral": true,
+      "errors": ["instance_changed", "invalid_result", "protocol_error", "unsupported_command"],
+      "rust": "HandoffCapabilities",
+      "rustRequest": "HandoffCapabilitiesParams"
+    },
+    {
+      "name": "tool_call_capabilities",
+      "go": "ToolCallCapabilities",
+      "request": "ToolCallCapabilitiesParams",
+      "reply": "ToolCallCapabilitiesResult",
+      "access": "read",
+      "group": "core",
+      "conditions": {},
+      "connection": "main",
+      "ephemeral": true,
+      "errors": ["instance_changed", "invalid_result", "protocol_error", "unsupported_command"],
+      "rust": "ToolCallCapabilities",
+      "rustRequest": "ToolCallCapabilitiesParams"
     },
     {
       "name": "history_input_read",
@@ -1121,7 +1149,7 @@
       },
       "connection": "main",
       "ephemeral": true,
-      "errors": ["approval_unavailable", "auth_required", "binding_mismatch", "cancelled", "command_failed", "config_error", "config_invalid", "config_io_error", "config_unsafe", "context_withdrawn", "core_closing", "credential_unavailable", "deadline_exceeded", "engine_error", "handoff_context_overflow", "handoff_delivery_unconfirmed", "handoff_history_unverified", "handoff_resume_unverified", "handoff_unsupported", "head_conflict", "idempotency_full", "instance_changed", "invalid_handoff", "invalid_input", "invalid_media", "invalid_result", "invalid_selection", "invalid_shared_context", "invalid_timeout", "invalid_workspace", "media_not_found", "modality_unsupported", "model_route_failed", "model_unavailable", "not_found", "official_permission_unavailable", "permission_escalation", "permission_unsupported", "profile_candidates_exhausted", "profile_conflict", "profile_invalid", "profile_io_error", "profile_unsafe", "protocol_error", "receipt_too_large", "request_id_conflict", "resume_unsupported", "rules_error", "run_busy", "run_unresolved", "runtime_directory_error", "session_archived", "session_binding_missing", "session_connection_changed", "step_limit_unsupported", "storage_error", "strict_plan_unsupported", "task_budget_exceeded", "task_parent_mismatch", "tree_depth_limit", "tree_node_limit", "unknown_driver", "unknown_model", "unknown_provider", "unknown_role", "unknown_session", "unsupported_command", "unsupported_session", "workspace_mismatch", "worktree_binding_mismatch", "worktree_checkout_failed", "worktree_cleaned", "worktree_invalid_base", "worktree_invalid_repository", "worktree_invalid_root", "worktree_nested_forbidden", "worktree_requires_persistent_host", "worktree_unavailable", "worktree_unresolved"],
+      "errors": ["approval_unavailable", "auth_required", "binding_mismatch", "cancelled", "command_failed", "config_error", "config_invalid", "config_io_error", "config_unsafe", "context_withdrawn", "core_closing", "credential_unavailable", "deadline_exceeded", "engine_error", "handoff_context_overflow", "handoff_delivery_unconfirmed", "handoff_history_unverified", "handoff_resume_unverified", "handoff_unsupported", "head_conflict", "idempotency_full", "instance_changed", "invalid_handoff", "invalid_input", "invalid_media", "invalid_result", "invalid_selection", "invalid_shared_context", "invalid_timeout", "invalid_workspace", "media_not_found", "modality_unsupported", "model_route_failed", "model_unavailable", "not_found", "official_permission_unavailable", "permission_escalation", "permission_unsupported", "profile_candidates_exhausted", "profile_conflict", "profile_invalid", "profile_io_error", "profile_unsafe", "protocol_error", "receipt_too_large", "request_id_conflict", "resume_unavailable", "resume_unsupported", "rules_error", "run_busy", "run_unresolved", "runtime_directory_error", "session_archived", "session_binding_missing", "session_connection_changed", "step_limit_unsupported", "storage_error", "strict_plan_unsupported", "task_budget_exceeded", "task_parent_mismatch", "tree_depth_limit", "tree_node_limit", "unknown_driver", "unknown_model", "unknown_provider", "unknown_role", "unknown_session", "unsupported_command", "unsupported_session", "workspace_mismatch", "worktree_binding_mismatch", "worktree_checkout_failed", "worktree_cleaned", "worktree_invalid_base", "worktree_invalid_repository", "worktree_invalid_root", "worktree_nested_forbidden", "worktree_requires_persistent_host", "worktree_unavailable", "worktree_unresolved"],
       "rust": "StartTurn",
       "rustRequest": "StartTurnParams"
     },
@@ -2141,6 +2169,7 @@
     {
       "name": "ConfigCatalogParams",
       "fields": [
+        {"name": "Continuity", "type": "bool", "json": "-"},
         {"name": "View", "type": "string", "json": "view", "ts": "CatalogView"},
         {"name": "Cursor", "type": "string", "json": "cursor,omitempty", "ts": "string"}
       ],
@@ -2272,7 +2301,8 @@
         {"name": "Worktree", "type": "Capability", "json": "worktree", "ts": "CatalogCapability"},
         {"name": "Web", "type": "Capability", "json": "web", "ts": "CatalogCapability"},
         {"name": "Resume", "type": "Capability", "json": "resume", "ts": "CatalogCapability"},
-        {"name": "Handoff", "type": "Capability", "json": "handoff", "ts": "CatalogCapability"}
+        {"name": "Handoff", "type": "Capability", "json": "handoff", "ts": "CatalogCapability"},
+        {"name": "Continuity", "type": "*HandoffContinuity", "json": "continuity,omitempty", "ts": "HandoffContinuity"}
       ],
       "view": {
         "wire": true
@@ -2483,8 +2513,49 @@
       "view": {"wire": true}
     },
     {
+      "name": "HandoffCapabilitiesParams",
+      "fields": [
+        {"name": "Version", "type": "int", "json": "version", "ts": "1"}
+      ],
+      "view": {"wire": true}
+    },
+    {
+      "name": "ToolCallCapabilitiesParams",
+      "fields": [
+        {"name": "Version", "type": "int", "json": "version", "ts": "1"}
+      ],
+      "view": {"wire": true}
+    },
+    {
+      "name": "HandoffCapabilitiesResult",
+      "fields": [
+        {"name": "Version", "type": "int", "json": "version", "ts": "1"}
+      ],
+      "view": {"wire": true}
+    },
+    {
+      "name": "ToolCallCapabilitiesResult",
+      "fields": [
+        {"name": "Version", "type": "int", "json": "version", "ts": "1"}
+      ],
+      "view": {"wire": true}
+    },
+    {
+      "name": "HandoffContinuity",
+      "fields": [
+        {"name": "Resume", "type": "Capability", "json": "resume", "ts": "CatalogCapability"},
+        {"name": "ProgressProof", "type": "Capability", "json": "progress_proof", "ts": "CatalogCapability"},
+        {"name": "StructuredHistory", "type": "Capability", "json": "structured_history", "ts": "CatalogCapability"},
+        {"name": "TextContext", "type": "Capability", "json": "text_context", "ts": "CatalogCapability"},
+        {"name": "ContextRecall", "type": "Capability", "json": "context_recall", "ts": "CatalogCapability"},
+        {"name": "DeliveryReceipt", "type": "Capability", "json": "delivery_receipt", "ts": "CatalogCapability"}
+      ],
+      "view": {"wire": true}
+    },
+    {
       "name": "PrepareHandoffParams",
       "fields": [
+        {"name": "Continuity", "type": "bool", "json": "-"},
         {"name": "PromptLanguage", "type": "promptlang.Language", "json": "prompt_language,omitempty"},
         {"name": "SystemPrompt", "type": "*string", "json": "system_prompt,omitempty"},
         {"name": "SubagentModel", "type": "*string", "json": "subagent_model,omitempty"},
@@ -2591,6 +2662,7 @@
           "type": "HandoffMetadata"
         },
         {"name": "Plan", "type": "*HandoffPlan", "json": "plan,omitempty"},
+        {"name": "Continuity", "type": "*HandoffContinuity", "json": "continuity,omitempty"},
         {"name": "Body", "type": "string", "json": "body"}
       ]
     },
@@ -3486,6 +3558,7 @@
           "task_id?": "CoreId",
           "provider_id?": "CoreId",
           "instance_id?": "CoreId",
+          "correlation_id?": "CoreId",
           "attrs?": "{\n    count?: number;\n    http_status?: number;\n    driver?: \"native\" | OfficialDriver;\n    reclaim_scope?: \"tree\" | \"root_only\" | \"unconfirmed\";\n  }"
         }
       }
@@ -4272,7 +4345,7 @@
     },
     {
       "name": "Result",
-      "doc": "For encoding, Result.Value accepts Empty, StatusResult, StartTurnResult, SubscribeResult, TurnRulesResult, TurnUsageResult, InteractionResult, PrepareHandoffResult, TurnHandoffResult, SteerTurnResult, TurnSteersResult, LatestRootResult, RootViewResult, ListRootsResult, ListWorkspacesResult, ListSessionsResult, UsagePage, WorkflowRunsPage, WorkflowSessionsPage, WorkspaceDiffResult, WorkspaceGitSummaryResult, RootHistoryResult, RootTurnsResult, RootTurnItemsResult, TaskHistoryResult, HistoryInputReadResult, ConfigCatalogResult, ConfigGetResult, ConfigWriteResult, ProfilesListResult, ProfileGetResult, ProfileWriteResult, ProfilePreflightResult, WorkflowsListResult, WorkflowGetResult, WorkflowWriteResult, WorkflowPreflightResult, WorkflowViewResult, WorkflowSubscribeResult, MediaUploadResult, MediaUploadBeginResult, MediaUploadChunkResult, MediaUploadCommitResult, MediaStatResult, MediaReadResult, MediaExportResult, ProviderProbeResult, ProviderModelsDiscoverResult, PresetModelsDiscoverResult, ModelMetadataRefreshResult, OfficialCLICheckResult, OfficialSetupCheckResult, OfficialModelsDiscoverResult, ACPInspectResult, OfficialAccountReadResult, OfficialCLIUpdatePreviewResult, OfficialCLIUpdateApplyResult, LogsQueryResult, LogsSubscribeResult or non-nil pointers to these types.",
+      "doc": "For encoding, Result.Value accepts Empty, StatusResult, StartTurnResult, SubscribeResult, TurnRulesResult, TurnUsageResult, InteractionResult, HandoffCapabilitiesResult, ToolCallCapabilitiesResult, PrepareHandoffResult, TurnHandoffResult, SteerTurnResult, TurnSteersResult, LatestRootResult, RootViewResult, ListRootsResult, ListWorkspacesResult, ListSessionsResult, UsagePage, WorkflowRunsPage, WorkflowSessionsPage, WorkspaceDiffResult, WorkspaceGitSummaryResult, RootHistoryResult, RootTurnsResult, RootTurnItemsResult, TaskHistoryResult, HistoryInputReadResult, ConfigCatalogResult, ConfigGetResult, ConfigWriteResult, ProfilesListResult, ProfileGetResult, ProfileWriteResult, ProfilePreflightResult, WorkflowsListResult, WorkflowGetResult, WorkflowWriteResult, WorkflowPreflightResult, WorkflowViewResult, WorkflowSubscribeResult, MediaUploadResult, MediaUploadBeginResult, MediaUploadChunkResult, MediaUploadCommitResult, MediaStatResult, MediaReadResult, MediaExportResult, ProviderProbeResult, ProviderModelsDiscoverResult, PresetModelsDiscoverResult, ModelMetadataRefreshResult, OfficialCLICheckResult, OfficialSetupCheckResult, OfficialModelsDiscoverResult, ACPInspectResult, OfficialAccountReadResult, OfficialCLIUpdatePreviewResult, OfficialCLIUpdateApplyResult, LogsQueryResult, LogsSubscribeResult or non-nil pointers to these types.",
       "fields": [
         {"name": "RequestID", "type": "string", "json": "request_id"},
         {"name": "Value", "type": "any", "json": "value"}
@@ -4330,6 +4403,7 @@
     {
       "name": "StartTurnParams",
       "fields": [
+        {"name": "Continuity", "type": "bool", "json": "-"},
         {"name": "PromptLanguage", "type": "promptlang.Language", "json": "prompt_language,omitempty"},
         {"name": "SystemPrompt", "type": "*string", "json": "system_prompt,omitempty"},
         {"name": "SubagentModel", "type": "*string", "json": "subagent_model,omitempty"},
@@ -4473,6 +4547,7 @@
         {"name": "IncludeMedia", "type": "bool", "json": "include_media,omitempty"},
         {"name": "ModelFallbackNotice", "type": "bool", "json": "-"},
         {"name": "ProfileModelCandidates", "type": "bool", "json": "-"},
+        {"name": "ToolCalls", "type": "bool", "json": "-"},
         {"name": "Steering", "type": "bool", "json": "-"}
       ],
       "view": {
@@ -4512,6 +4587,7 @@
         {"name": "Type", "type": "string", "json": "type"},
         {"name": "Candidate", "type": "*CandidateNotice", "json": "candidate,omitempty"},
         {"name": "Text", "type": "string", "json": "text,omitempty"},
+        {"name": "ToolCallSeq", "type": "int64", "json": "tool_call_seq,string,omitempty"},
         {"name": "Tool", "type": "string", "json": "tool,omitempty"},
         {"name": "State", "type": "string", "json": "state,omitempty"},
         {"name": "Reason", "type": "string", "json": "reason,omitempty"},
@@ -4519,7 +4595,7 @@
         {"name": "Media", "type": "*providerapi.MediaRef", "json": "media,omitempty"}
       ],
       "view": {
-        "type": "{\n  seq: Sequence;\n  at: string;\n  run_id: CoreId;\n  text?: string;\n  tool?: string;\n  state?: RunState;\n} & (\n  | { type: \"run.started\"; steered?: true; candidate?: CandidateNotice; input?: HistoryInput & { kind: \"user\" }; media?: never }\n  | { type: \"steer.applied\"; steer_id: RequestId; candidate?: never; input?: HistoryInput & { kind: \"user\" }; media?: never }\n  | { type: \"run.finished\"; candidate?: CandidateNotice; input?: never; media?: MediaRef; reason?: \"official_permission_unavailable\"; failure?: Failure }\n  | { type: \"candidate.switched\"; candidate: CandidateNotice; input?: never; media?: never }\n  | (ModelFallback & { candidate?: never; input?: never; media?: never })\n  | { type: Exclude<HistoryRecordType, \"run.started\" | \"steer.applied\" | \"run.finished\" | \"candidate.switched\" | \"model_fallback\">;\n      candidate?: never; input?: never; media?: never }\n)"
+        "type": "{\n  seq: Sequence;\n  at: string;\n  run_id: CoreId;\n  text?: string;\n  tool?: string;\n  tool_call_seq?: Sequence;\n  state?: RunState;\n} & (\n  | { type: \"run.started\"; steered?: true; candidate?: CandidateNotice; input?: HistoryInput & { kind: \"user\" }; media?: never }\n  | { type: \"steer.applied\"; steer_id: RequestId; candidate?: never; input?: HistoryInput & { kind: \"user\" }; media?: never }\n  | { type: \"run.finished\"; candidate?: CandidateNotice; input?: never; media?: MediaRef; reason?: \"official_permission_unavailable\"; failure?: Failure }\n  | { type: \"candidate.switched\"; candidate: CandidateNotice; input?: never; media?: never }\n  | (ModelFallback & { candidate?: never; input?: never; media?: never })\n  | { type: Exclude<HistoryRecordType, \"run.started\" | \"steer.applied\" | \"run.finished\" | \"candidate.switched\" | \"model_fallback\">;\n      candidate?: never; input?: never; media?: never }\n)"
       }
     },
     {
@@ -4567,6 +4643,7 @@
         {"name": "Offset", "type": "int64", "json": "offset,string", "ts": "Sequence"},
         {"name": "TextBytes", "type": "int64", "json": "text_bytes,string", "ts": "Sequence"},
         {"name": "Text", "type": "string", "json": "text,omitempty", "ts": "string"},
+        {"name": "ToolCallSeq", "type": "int64", "json": "tool_call_seq,string,omitempty", "ts": "Sequence"},
         {"name": "Tool", "type": "string", "json": "tool,omitempty", "ts": "string"},
         {"name": "Issues", "type": "[]string", "json": "issues,omitempty", "ts": "TurnProcessIssue[\"kind\"][]"},
         {"name": "Candidate", "type": "*CandidateNotice", "json": "candidate,omitempty", "ts": "CandidateNotice"},
@@ -4609,6 +4686,7 @@
         {"name": "IncludeInput", "type": "bool", "json": "include_input,omitempty"},
         {"name": "ModelFallbackNotice", "type": "bool", "json": "-"},
         {"name": "ProfileModelCandidates", "type": "bool", "json": "-"},
+        {"name": "ToolCalls", "type": "bool", "json": "-"},
         {"name": "Steering", "type": "bool", "json": "-"}
       ],
       "view": {
@@ -5008,6 +5086,7 @@
     {
       "name": "ReadSharedContextParams",
       "fields": [
+        {"name": "Continuity", "type": "bool", "json": "-"},
         {"name": "PromptLanguage", "type": "promptlang.Language", "json": "prompt_language,omitempty"},
         {"name": "SystemPrompt", "type": "*string", "json": "system_prompt,omitempty"},
         {"name": "SubagentModel", "type": "*string", "json": "subagent_model,omitempty"},
@@ -5367,6 +5446,7 @@
         {"name": "AfterSeq", "type": "*int64", "json": "after_seq,string,omitempty"},
         {"name": "ModelFallbackNotice", "type": "bool", "json": "-"},
         {"name": "ProfileModelCandidates", "type": "bool", "json": "-"},
+        {"name": "ToolCalls", "type": "bool", "json": "-"},
         {"name": "Steering", "type": "bool", "json": "-"}
       ],
       "view": {
@@ -5413,10 +5493,11 @@
         {"name": "State", "type": "string", "json": "state,omitempty"},
         {"name": "Reason", "type": "string", "json": "reason,omitempty"},
         {"name": "Text", "type": "string", "json": "text,omitempty"},
+        {"name": "ToolCallSeq", "type": "int64", "json": "tool_call_seq,string,omitempty"},
         {"name": "Tool", "type": "string", "json": "tool,omitempty"}
       ],
       "view": {
-        "type": "{\n  seq: Sequence;\n  at: string;\n  run_id: CoreId;\n  // Always the invocation of the page's task. A child link has its own admission.\n  admission_seq: Sequence;\n} & (\n  | { type: \"run.started\"; steered?: true; input: HistoryInput & { kind: \"user\" }; candidate?: CandidateNotice }\n  | { type: \"steer.applied\"; steer_id: RequestId; input: HistoryInput & { kind: \"user\" } }\n  | { type: \"task.admitted\"; input: HistoryInput & { kind: \"delegation\" }; candidate?: CandidateNotice }\n  | { type: \"candidate.switched\"; candidate: CandidateNotice }\n  | { type: \"child.admitted\"; child: LineageEntry }\n  | { type: \"task_start\" }\n  | { type: \"task.state\"; state: \"running\" | \"waiting\" | \"cancelled\" }\n  | {\n      type: \"task.state\";\n      state: \"failed\";\n      failure?: Failure;\n      reason?: \"runtime_directory_error\" | \"official_permission_unavailable\" | \"config_error\"\n        | \"rules_error\" | \"deadline_exceeded\" | \"task_budget_exceeded\" | \"binding_mismatch\" | \"task_start_failed\"\n        | \"worktree_unresolved\" | \"worktree_checkout_failed\" | \"worktree_unavailable\" | \"worktree_invalid_root\";\n    }\n  | {\n      type: \"task.cancel_requested\";\n      reason: \"cancel_run\" | \"core_closing\" | \"cancel_subtree\" | \"deadline\" | \"failed\" | \"backend_interrupted\";\n    }\n  | { type: \"run.finished\" | \"task_end\"; state: Exclude<RunState, \"running\">; candidate?: CandidateNotice; failure?: Failure }\n  | { type: \"delta\" | \"thinking\" | \"assistant_end\"; text?: string }\n  | ModelFallback\n  | { type: \"tool_start\" | \"tool_progress\" | \"tool_end\"; tool?: string; text?: string }\n)"
+        "type": "{\n  seq: Sequence;\n  at: string;\n  run_id: CoreId;\n  // Always the invocation of the page's task. A child link has its own admission.\n  admission_seq: Sequence;\n} & (\n  | { type: \"run.started\"; steered?: true; input: HistoryInput & { kind: \"user\" }; candidate?: CandidateNotice }\n  | { type: \"steer.applied\"; steer_id: RequestId; input: HistoryInput & { kind: \"user\" } }\n  | { type: \"task.admitted\"; input: HistoryInput & { kind: \"delegation\" }; candidate?: CandidateNotice }\n  | { type: \"candidate.switched\"; candidate: CandidateNotice }\n  | { type: \"child.admitted\"; child: LineageEntry }\n  | { type: \"task_start\" }\n  | { type: \"task.state\"; state: \"running\" | \"waiting\" | \"cancelled\" }\n  | {\n      type: \"task.state\";\n      state: \"failed\";\n      failure?: Failure;\n      reason?: \"runtime_directory_error\" | \"official_permission_unavailable\" | \"config_error\"\n        | \"rules_error\" | \"deadline_exceeded\" | \"task_budget_exceeded\" | \"binding_mismatch\" | \"task_start_failed\"\n        | \"worktree_unresolved\" | \"worktree_checkout_failed\" | \"worktree_unavailable\" | \"worktree_invalid_root\";\n    }\n  | {\n      type: \"task.cancel_requested\";\n      reason: \"cancel_run\" | \"core_closing\" | \"cancel_subtree\" | \"deadline\" | \"failed\" | \"backend_interrupted\";\n    }\n  | { type: \"run.finished\" | \"task_end\"; state: Exclude<RunState, \"running\">; candidate?: CandidateNotice; failure?: Failure }\n  | { type: \"delta\" | \"thinking\" | \"assistant_end\"; text?: string }\n  | ModelFallback\n  | { type: \"tool_start\" | \"tool_progress\" | \"tool_end\"; tool?: string; tool_call_seq?: Sequence; text?: string }\n)"
       }
     },
     {
@@ -6216,6 +6297,7 @@
           "code": "string",
           "failure?": "Failure",
           "request_id?": "RequestId",
+          "correlation_id?": "CoreId",
           "detail?": "string",
           "supported_major?": "number",
           "diagnostic?": "WorkflowDiagnostic"
@@ -6446,7 +6528,7 @@
     {
       "name": "ReplaceReason",
       "view": {
-        "type": "\"context_withdrawn\" | \"resume_unsupported\" | \"resume_point_missing\" | \"handoff_history_unverified\" | \"handoff_resume_unverified\""
+        "type": "\"context_withdrawn\" | \"resume_unavailable\" | \"resume_unsupported\" | \"resume_point_missing\" | \"handoff_history_unverified\" | \"handoff_resume_unverified\""
       }
     },
     {
@@ -6475,6 +6557,7 @@
         ],
         "fields": {
           "plan?": "HandoffPlan",
+          "continuity?": "HandoffContinuity",
           "body": "string"
         }
       }

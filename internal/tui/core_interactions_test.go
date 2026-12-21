@@ -150,13 +150,13 @@ func TestCoreTUIInteractionQueuePreservesFocusAndDraft(t *testing.T) {
 	if m.hasPanel() || !slices.Equal(m.root.Pending, []localipc.Pending{first, second, third}) {
 		t.Fatalf("a draft was covered or queue reordered: %+v", m.root.Pending)
 	}
-	tuiViewContains(t, m, "待项 3")
+	tuiViewContains(t, m, "待处理 3")
 	late := tuiInteractionReply(t, peer, tuiPress(m, tea.KeyF6), tuiInteractionDetail(first).InteractionParams, tuiInteractionDetail(first))
 	secondDetail := tuiInteractionDetail(second)
 	secondDetail.Question = "Second question"
 	m.Update(tuiInteractionReply(t, peer, tuiPress(m, tea.KeyRight), secondDetail.InteractionParams, secondDetail))
 	m.Update(late)
-	tuiViewContains(t, m, "2/3 · 提问", "aaaaaaaa → eeeeeeee", "Second question")
+	tuiViewContains(t, m, "2/3 · 提问 #10", "主任务 → 子任务 eeeeeeee… · 执行 #4", tuiGrandB, "Second question")
 	m.Update(tea.PasteMsg{Content: "  second manual answer  "})
 	thirdDetail := tuiInteractionDetail(third)
 	thirdDetail.Question, thirdDetail.Multiple, thirdDetail.Options = "Third question", new(true), []string{"first option", "second option"}
@@ -193,7 +193,7 @@ func TestCoreTUIInteractionQueuePreservesFocusAndDraft(t *testing.T) {
 	if tuiStep(t, m, write) != nil || m.currentInteraction() != card || !slices.Equal(m.root.Pending, []localipc.Pending{third}) {
 		t.Fatal("answer receipt or an earlier removal displaced the focused third card")
 	}
-	tuiViewContains(t, m, "1/1 · 提问", "Third question")
+	tuiViewContains(t, m, "1/1 · 提问 #11", "Third question")
 	if tuiPress(m, tea.KeyF5) != nil || m.panelMode != coreTasksPanel || tuiToggleSessions(m) == nil || m.sessions == nil ||
 		tuiPress(m, tea.KeyF6) != nil || m.sessions != nil || m.panelMode != coreInteractionPanel {
 		t.Fatal("F6, F5 and Ctrl+S did not share one panel")
@@ -285,7 +285,7 @@ func TestCoreTUIInteractionRequiresCapabilityAndIdleFocus(t *testing.T) {
 		if m.hasPanel() || strings.Contains(ansi.Strip(m.View().Content), detail.Summary) {
 			t.Fatal("a later pending item reopened an Esc-hidden panel")
 		}
-		tuiViewContains(t, m, "待项 2")
+		tuiViewContains(t, m, "待处理 2")
 	})
 }
 
@@ -329,9 +329,9 @@ func TestCoreTUIInteractionDecisionsAndExactAnswers(t *testing.T) {
 				detail.ChoiceOnly, detail.AnswerSeparator = tc.choiceOnly, tc.separator
 			}
 			m.Update(tuiInteractionReply(t, peer, ask, detail.InteractionParams, detail))
-			tuiViewContains(t, m, "1/1 ·", "aaaaaaaa → cccccccc → dddddddd")
+			tuiViewContains(t, m, "1/1 ·", "主任务 → 子任务 cccccccc… → 子任务 dddddddd… · 执行 #3", tuiGrandA)
 			if tc.kind == localipc.ApprovalKind {
-				tuiViewContains(t, m, detail.Summary, "写入文件", "执行命令")
+				tuiViewContains(t, m, "审批 #9", detail.Summary, "写入文件", "执行命令")
 				if tuiPress(m, tea.KeyEnter) != nil || m.work != nil {
 					t.Fatal("Enter without a decision started an approval write")
 				}

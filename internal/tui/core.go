@@ -152,6 +152,7 @@ type coreModel struct {
 	panelMode   corePanelMode
 	sessions    *coreSessionPicker
 	modelPicker *coreModelPicker
+	continuity  map[coreModelRow]*localipc.HandoffContinuity
 	slash       coreSlashState
 	slashReads  sync.RWMutex
 	handoff     *coreHandoffPanel
@@ -171,6 +172,7 @@ type coreModel struct {
 	paintStats       corePaintStats
 
 	handoffOutcomes map[localipc.RunParams]coreHandoffOutcome
+	pendingHandoffs map[string]*coreSharedAttempt
 
 	interactions   coreInteractionQueue
 	questionGroups map[coreQuestionGroupKey]*coreQuestionGroup
@@ -196,6 +198,7 @@ func newCoreModel(ctx context.Context, cfg CoreConfig) *coreModel {
 		historyCapable:  slices.Contains(cfg.Client.Negotiated().Capabilities, localipc.GroupCore),
 		turnsCapable:    cfg.Client.Negotiated().Supports(localipc.GroupCore),
 		handoffOutcomes: make(map[localipc.RunParams]coreHandoffOutcome),
+		pendingHandoffs: make(map[string]*coreSharedAttempt),
 		questionGroups:  make(map[coreQuestionGroupKey]*coreQuestionGroup),
 		drafts:          make(map[string]string), selections: make(map[string]coreTurnSelection), unresolved: make(map[string]string),
 		input: input, width: 80, height: 24,
@@ -368,6 +371,12 @@ func (m *coreModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case coreSessionsMsg:
 		m.applySessions(msg)
 		cmd = m.retrySessions()
+	case coreCatalogReply:
+		if msg.picker == m.modelPicker && msg.client == m.client {
+			m.continuity = msg.items
+			m.modelPicker.stop = nil
+			m.refresh(false)
+		}
 	case coreTreeReply:
 		cmd = m.applyTreeReply(msg)
 	case coreInteractionReply:
@@ -434,10 +443,9 @@ func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
 	case "ctrl+l":
 		if m.modelPicker != nil {
 			m.closePanel()
-		} else {
-			m.openModelPicker()
+			return nil
 		}
-		return nil
+		return m.openModelPicker()
 	case "ctrl+s":
 		if m.sessions != nil {
 			m.closePanel()
@@ -558,8 +566,7 @@ func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
 		case "/sessions", "/resume":
 			return m.resumeCommand(strings.Fields(command))
 		case "/model":
-			m.modelCommand(strings.TrimLeftFunc(input, unicode.IsSpace)[len("/model"):])
-			return nil
+			return m.modelCommand(strings.TrimLeftFunc(input, unicode.IsSpace)[len("/model"):])
 		case "/mode":
 			m.modeCommand(strings.Fields(command)[1:])
 			return nil
@@ -616,6 +623,10 @@ func (m *coreModel) advance() tea.Cmd {
 }
 
 func (m *coreModel) startTurn(input string) tea.Cmd {
+	if m.pendingHandoffs[m.draftKey] != nil {
+		m.selectionNotice(handoffCheckNotice)
+		return nil
+	}
 	if m.initialModelError != "" {
 		m.refresh(true)
 		return nil
@@ -628,7 +639,7 @@ func (m *coreModel) startTurn(input string) tea.Cmd {
 	}
 	if m.binding.handoffState == localipc.HandoffUnconfirmed && (c.Negotiated().Supports(localipc.GroupCore) || m.attempt != nil) {
 		if m.root.RunID != m.binding.runID {
-			m.selectionNotice("最近一轮投递未确认，请打开最新轮次后按 F7 核实")
+			m.selectionNotice("最近一轮交接投递未确认，请打开最新轮次后按 F7 核实")
 			return nil
 		}
 		outcome := m.handoffOutcomes[m.turnView().RunParams]
@@ -651,6 +662,14 @@ func (m *coreModel) startTurn(input string) tea.Cmd {
 	if m.busy() {
 		return nil
 	}
+	if m.canCheckResume(selection) {
+		s := m.binding.selection
+		if v := m.continuity[coreModelRow{driverID: s.Driver, ref: s.Model}]; v != nil &&
+			v.Resume.State == "blocked" && v.Resume.Reason == localipc.CodeResumeUnavailable &&
+			v.TextContext.State != "blocked" && v.DeliveryReceipt.State != "blocked" {
+			return m.previewReplacement(input, selection, false)
+		}
+	}
 	if selection != (coreTurnSelection{}) && !slices.Contains(c.Negotiated().Capabilities, localipc.GroupCore) {
 		m.selectionNotice("unsupported_command · 未协商 core 能力组")
 		return nil
@@ -668,27 +687,29 @@ func (m *coreModel) startTurn(input string) tea.Cmd {
 	if selection.mode != nil {
 		params.Mode = new(string(*selection.mode))
 	}
-	return m.sendTurn(params, selection)
+	return m.sendTurn(params, selection, nil)
 }
 
-func (m *coreModel) sendTurn(params localipc.StartTurnParams, selection coreTurnSelection) tea.Cmd {
+func (m *coreModel) sendTurn(params localipc.StartTurnParams, selection coreTurnSelection, attempt *coreSharedAttempt) tea.Cmd {
 	c := m.client
 	m.input.Reset()
 	m.notice = ""
 	work := &coreWork{
-		kind: coreStart, input: params.Input, draftKey: m.draftKey, selection: selection,
-		prevRun: m.root.RunID,
+		kind: coreStart, input: params.Input, draftKey: m.draftKey, selection: selection, attempt: attempt,
+		prevRun: m.root.RunID, head: m.root.HeadSeq, source: m.binding.selection,
 	}
+	var matches func(*localipc.TurnHandoffRecord) bool
 	if params.Handoff != nil {
 		work.handoffBase = params.Handoff.BaseSeq
+		matches = attempt.matches
 	}
 	work.turn = m.turnView()
 	cmd := m.begin(work, func(ctx context.Context) coreWorkResult {
-		started, next, err := c.StartTurn(ctx, params)
+		started, next, check, err := c.StartTurnChecked(ctx, params, matches)
 		if err == nil && (!coreID.MatchString(started.RunID) || params.SessionID != nil && *params.SessionID != started.TreeID) {
 			err = localipc.Error{Code: "run_unresolved", Detail: "Core returned an invalid start_turn identity"}
 		}
-		return coreWorkResult{started: started, client: next, err: err}
+		return coreWorkResult{started: started, client: next, check: check, err: err}
 	})
 	m.refresh(false)
 	return cmd
@@ -755,6 +776,7 @@ func (m *coreModel) installRoot(root localipc.RootViewSnapshot, keepOutput bool)
 	sameRun := m.root.TreeID == root.TreeID && m.root.RunID == root.RunID
 	if !sameRun || root.State != "running" {
 		m.confirm, m.cancelSent = coreRunView{}, false
+		m.output.preview = ""
 	}
 	m.stopTreeQuery()
 	m.treeSync = coreTreeSync{treeSeq: root.HeadSeq}
@@ -771,6 +793,7 @@ func (m *coreModel) installRoot(root localipc.RootViewSnapshot, keepOutput bool)
 		m.tasks.reindex(root.TreeState)
 	}
 	m.tasks.admitted = make(map[int64]string)
+	m.tasks.executions = make(map[string]coreTaskExecution)
 	m.tasks.candidates, m.tasks.candidateOffset = nil, 0
 	m.tasks.waiting = make(map[string]map[int64]struct{})
 	m.tasks.cancelled = make(map[string]bool)

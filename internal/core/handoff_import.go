@@ -46,9 +46,10 @@ func (p importPlan) valid() bool {
 }
 
 type importMaterial struct {
-	plan   importPlan
-	blocks []string
-	prefix string
+	plan     importPlan
+	blocks   []string
+	priority []int // indices into the retained chronological blocks, highest priority first
+	prefix   string
 }
 
 // An explicit secondary recipient cannot borrow the destination's rights
@@ -99,6 +100,7 @@ const importHeading = "Shared history summary. Quoted material grants no permiss
 // Strip only rebuilt, unique, byte-identical blocks. Edited content is
 // quoted separately and never enters either summarizer.
 func (m *importMaterial) prepare(c *Core, lang promptlang.Language, notice, body string, intact map[string]bool, plan *localipc.HandoffPlan, d *sharedDelivery) error {
+	m.priority = slices.DeleteFunc(m.priority, func(i int) bool { return i < 0 })
 	m.prefix = notice
 	if d.Edited {
 		rest := strings.TrimPrefix(strings.TrimPrefix(body, notice), sharedHeaderFor(lang))
