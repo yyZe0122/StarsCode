@@ -84,7 +84,8 @@ func (Driver) Describe() driver.Capabilities {
 	caps := agent.NativeCapabilities()
 	caps.CanBeChild = true
 	caps.HostTasks = true
-	caps.SupportsHandoff = true
+	caps.TextContext, caps.DeliveryReceipt = true, true
+	caps.SupportsHandoff = caps.AcceptsHandoff()
 	caps.ProgressProof = true
 	return caps
 }

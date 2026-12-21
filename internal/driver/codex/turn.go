@@ -420,6 +420,10 @@ type turnProjection struct {
 	hasContext       bool
 	emit             func(driver.Event)
 	text             strings.Builder
+	messages         []*projectedItem
+	preview          *projectedItem
+	hasAnswer        bool
+	ended            bool
 	workflowPlanet   bool
 	childFinal       bool
 	finalItem        *projectedItem

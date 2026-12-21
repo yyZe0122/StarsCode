@@ -41,6 +41,10 @@ func TestACPToolStatusByProfile(t *testing.T) {
 				}
 			}
 			var statuses, proofs []string
+			if len(p.staged) != 5 || p.staged[0].ToolCall == nil || p.staged[1].ToolCall == nil || p.staged[0].ToolCall == p.staged[1].ToolCall ||
+				p.staged[3].ToolCall != p.staged[1].ToolCall || p.staged[4].ToolCall != p.staged[0].ToolCall {
+				t.Fatal("interleaved settlements did not retain their toolCall identity")
+			}
 			for _, e := range p.staged {
 				if e.Type == "tool_end" {
 					statuses = append(statuses, e.Tool+"/"+e.Text)
@@ -77,6 +81,9 @@ func TestKimiCancelledTurnOnlyPublishesOwnedSettlements(t *testing.T) {
 	requireTreeClose(t, h)
 	var statuses []string
 	for _, e := range log.snapshot() {
+		if (e.Type == "tool_start" || e.Type == "tool_end") && (e.ToolCall != nil) != (e.Tool != "execute") {
+			t.Fatalf("wrong marker ownership for %s/%s", e.Tool, e.Type)
+		}
 		if e.Type == "tool_end" {
 			statuses = append(statuses, e.Tool+"/"+e.Text)
 		}

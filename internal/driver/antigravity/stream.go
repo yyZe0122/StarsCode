@@ -24,6 +24,8 @@ var errStream = providerapi.WithFailure(errors.New("invalid or incomplete Antigr
 type reply struct {
 	id, text string
 	sent     int
+	usage    *providerapi.Usage
+	point    driver.ResumePoint
 	err      error
 }
 

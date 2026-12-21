@@ -108,7 +108,10 @@ type Capabilities struct {
 	HostTasks           bool
 	ContextRecall       bool
 	NativeResume        bool
-	SupportsHandoff     bool
+	TextContext         bool // Accepts a confirmed text handoff alongside the new input.
+	DeliveryReceipt     bool // Can acknowledge that exact handoff on the selected thread.
+	StructuredHistory   bool
+	SupportsHandoff     bool // Summary for callers displaying text handoff support.
 	ProgressProof       bool // Can verify the last completed turn before a handoff resume.
 	// ImageInput requires positive count and per-image ceilings. The
 	// optional request ceiling covers the entire encoded payload.
@@ -122,6 +125,10 @@ type Capabilities struct {
 	Notifications        bool
 	ImageOutput          bool
 	VideoInput           bool
+}
+
+func (c Capabilities) AcceptsHandoff() bool {
+	return c.TextContext && c.DeliveryReceipt
 }
 
 // Selection is the non-sensitive binding recorded for a committed turn.

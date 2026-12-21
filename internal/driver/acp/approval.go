@@ -15,7 +15,7 @@ import (
 type promptTurn struct {
 	turnProjection
 	hooks        driver.TaskHooks
-	activeTask   *mcpCall
+	tasks        mcpBatch
 	canAsk       bool
 	applyHandoff func() error
 	pending      []*permissionRequest

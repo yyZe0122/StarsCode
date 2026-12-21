@@ -76,7 +76,7 @@ func (Driver) Describe() driver.Capabilities {
 	return driver.Capabilities{
 		Modes: []driver.Mode{driver.Agent}, Effects: driver.AllEffects, CanBeChild: true, HostTasks: true,
 		NativeResume: true, NeedsApprovalBridge: true,
-		SupportsHandoff: true, ProgressProof: true, ContextRecall: true, ContextUsage: true,
+		TextContext: true, DeliveryReceipt: true, SupportsHandoff: true, ProgressProof: true, ContextRecall: true, ContextUsage: true,
 		ImageInput: true, MaxImagesPerTurn: maxImagesPerTurn, MaxImageBytes: providerapi.MaxInputImageBytes,
 	}
 }
@@ -168,6 +168,7 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (_ d
 	h := &Handle{use: launch.Use, rpc: rpc, ref: ref, workspace: launch.Dir, permission: spec.Selection.Permission, rules: spec.Rules,
 		promptLanguage: spec.PromptLanguage, delegation: spec.InvocationPrompt(""), toolsSHA256: digest,
 		resuming: ref != "", taskRegistered: spec.TaskRegistered, listModelsRegistered: spec.ListModelsRegistered,
+		taskBatchRegistered: spec.TaskBatchRegistered, approveBatch: !launch.CodexFullAccess,
 		generateImageRegistered: spec.GenerateImageRegistered, recallRegistered: spec.RecallRegistered, workflowStar: spec.WorkflowStar, effort: effort}
 	if h.resuming {
 		h.usageBase = tokenCounts{
@@ -740,6 +741,8 @@ type Handle struct {
 	resumeTurn              string
 	toolsSHA256             string
 	taskRegistered          bool
+	taskBatchRegistered     bool
+	approveBatch            bool
 	listModelsRegistered    bool
 	generateImageRegistered bool
 	recallRegistered        bool

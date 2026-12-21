@@ -24,6 +24,8 @@ type ACPCapabilityLimits struct {
 	NativeResume        bool
 	StrictPlan          bool
 	NeedsApprovalBridge bool
+	TextContext         bool
+	DeliveryReceipt     bool
 	SupportsHandoff     bool
 	HostTasks           bool
 	SystemPromptAppend  bool
@@ -39,7 +41,7 @@ type ACPProfile struct {
 // DescribeACPProfile returns the host's static limits. Runtime support is
 // negotiated with the selected program when opening the session.
 func DescribeACPProfile(name string) (ACPProfile, bool) {
-	limits := ACPCapabilityLimits{NativeResume: true, NeedsApprovalBridge: true, SupportsHandoff: true}
+	limits := ACPCapabilityLimits{NativeResume: true, NeedsApprovalBridge: true, TextContext: true, DeliveryReceipt: true, SupportsHandoff: true}
 	switch name {
 	case providerconfig.KimiCodeACPProfile:
 		return ACPProfile{Name: name, Version: kimiCodeVersion, LoginGuide: kimiCodeLoginGuide, Capabilities: limits}, true

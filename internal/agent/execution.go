@@ -136,18 +136,20 @@ func (e *Engine) stream(ctx context.Context, b binding, request providerapi.Comp
 func (e *Engine) executeTools(ctx context.Context, id, token string, registry *tools.Registry, env tools.Env, calls []providerapi.ToolCall, options RunOptions) ([]tools.Result, error) {
 	results := make([]tools.Result, len(calls))
 	dispatched := make([]bool, len(calls))
-	emitTool := func(kind, name, text string) {
+	markers := make([]driver.ToolCallMarker, len(calls))
+	emitTool := func(index int, kind, text string, proof *driver.ToolEvidence) {
+		name := calls[index].Name
 		if privateRecall(name) || options.Tasks.WorkflowStar && name == "task" || name == "generate_image" && kind == "tool_start" {
 			text = ""
 		}
-		options.emit(Event{Type: kind, Tool: name, Text: text})
+		options.emit(Event{Type: kind, Tool: name, Text: text, ToolCall: &markers[index], ToolEvidence: proof})
 	}
 	run := func(index int, plan *hostedTaskPlan) {
 		call := calls[index]
 		if runExpired(ctx) {
 			return
 		}
-		emitTool("tool_start", call.Name, call.Arguments)
+		emitTool(index, "tool_start", call.Arguments, nil)
 		if runExpired(ctx) {
 			return
 		}
@@ -158,7 +160,7 @@ func (e *Engine) executeTools(ctx context.Context, id, token string, registry *t
 		} else if !env.Child && !options.Tasks.WorkflowStar && !options.WorkflowPlanet && strings.TrimSpace(call.ID) != "" {
 			callEnv.Evidence = new(driver.ToolEvidence)
 		}
-		callEnv.Progress = func(text string) { emitTool("tool_progress", call.Name, text) }
+		callEnv.Progress = func(text string) { emitTool(index, "tool_progress", text, nil) }
 		toolCtx := ctx
 		if plan != nil {
 			toolCtx = context.WithValue(ctx, hostedTaskKey{}, plan)
@@ -199,9 +201,9 @@ func (e *Engine) executeTools(ctx context.Context, id, token string, registry *t
 					proof.Reason = "cancelled"
 				}
 			}
-			options.emit(Event{Type: "tool_end", Tool: call.Name, Text: result.Text, ToolEvidence: proof})
+			emitTool(index, "tool_end", result.Text, proof)
 		} else {
-			emitTool("tool_end", call.Name, result.Text)
+			emitTool(index, "tool_end", result.Text, nil)
 		}
 	}
 	var saveErr error
@@ -329,7 +331,7 @@ func (e *Engine) executeTools(ctx context.Context, id, token string, registry *t
 				mu.Unlock()
 				for _, index := range positions {
 					if dispatched[index] {
-						emitTool("tool_end", calls[index].Name, results[index].Text)
+						emitTool(index, "tool_end", results[index].Text, nil)
 					}
 				}
 				if dispatchErr != nil {

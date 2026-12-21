@@ -26,8 +26,18 @@ type interactionAnswer struct {
 	err   error
 }
 
-func startInteractionWorker(ctx context.Context, opts driver.TurnOptions) (chan<- serverInteraction, <-chan interactionAnswer, <-chan struct{}) {
-	jobs := make(chan serverInteraction, 1)
+type interactionJob struct {
+	serverInteraction
+	batch []driver.TaskWork
+}
+
+type taskDispatchError struct{ cause error }
+
+func (taskDispatchError) Error() string   { return "Codex task dispatch failed" }
+func (e taskDispatchError) Unwrap() error { return e.cause }
+
+func startInteractionWorker(ctx context.Context, opts driver.TurnOptions) (chan<- interactionJob, <-chan interactionAnswer, <-chan struct{}) {
+	jobs := make(chan interactionJob, 1)
 	answers := make(chan interactionAnswer, 1)
 	done := make(chan struct{})
 	go func() {
@@ -40,7 +50,16 @@ func startInteractionWorker(ctx context.Context, opts driver.TurnOptions) (chan<
 				if workError(ctx) != nil {
 					return
 				}
-				value, err := job.answer(ctx, opts)
+				var value any
+				var err error
+				if len(job.batch) != 0 {
+					value, err = opts.Tasks.DispatchTasks(ctx, job.batch)
+				} else {
+					value, err = job.answer(ctx, opts)
+				}
+				if err != nil && job.message.Method == taskCall {
+					err = taskDispatchError{err}
+				}
 				answers <- interactionAnswer{value, err}
 			}
 		}
@@ -57,6 +76,7 @@ type turnInteractions struct {
 	callbacks     map[requestIdentity]bool
 	active        *serverInteraction
 	answer        *interactionAnswer
+	remaining     []driver.TaskResult // Already dispatched, still at the front of pending.
 	write         *pipeWrite
 	events        []driver.Event
 	eventBytes    int
@@ -92,7 +112,44 @@ func (s *turnInteractions) finishWrite(err error) error {
 	if err != nil {
 		return fmt.Errorf("Codex server response write failed: %w", err)
 	}
+	if len(s.remaining) != 0 {
+		s.activateHead()
+		s.answer = &interactionAnswer{value: s.remaining[0]}
+		s.remaining = s.remaining[1:]
+	}
 	return nil
+}
+
+func (s *turnInteractions) activateHead() {
+	head := s.pending[0]
+	s.pending[0], s.pending = serverInteraction{}, s.pending[1:]
+	s.active = &head
+}
+
+// Keep followers in pending until their own writes. The read loop still
+// checks their identities, withdrawals and early completion individually.
+func (s *turnInteractions) nextJob() (interactionJob, *serverInteraction) {
+	head := s.pending[0]
+	job := interactionJob{serverInteraction: head}
+	if head.verify != nil && !head.verify() {
+		return job, &head
+	}
+	if head.task != nil && head.task.IndependentNew() {
+		for _, next := range s.pending[1:] {
+			if next.task == nil || !next.task.IndependentNew() {
+				break
+			}
+			if !next.verify() {
+				return job, &next
+			}
+			if job.batch == nil {
+				job.batch = []driver.TaskWork{*head.task}
+			}
+			job.batch = append(job.batch, *next.task)
+		}
+	}
+	s.activateHead()
+	return job, nil
 }
 
 func (h *Handle) requireWrittenReply(ctx context.Context, state *turnInteractions, reason error) error {
@@ -137,7 +194,8 @@ func (h *Handle) requireWrittenReply(ctx context.Context, state *turnInteraction
 	return failure
 }
 
-func (h *Handle) receiveTurn(ctx context.Context, turn *turnProjection, early []rpcMessage, jobs chan<- serverInteraction, answers <-chan interactionAnswer, tasks driver.TaskHooks) (err error) {
+func (h *Handle) receiveTurn(ctx context.Context, turn *turnProjection, early []rpcMessage, jobs chan<- interactionJob, answers <-chan interactionAnswer, tasks driver.TaskHooks) (err error) {
+	defer turn.finishMessages(false) // The transport may stop before turn/completed.
 	state := turnInteractions{seen: make(map[rpcID]json.RawMessage), callbacks: make(map[requestIdentity]bool), tasks: tasks}
 	defer func() {
 		if settleErr := state.steer.end(); settleErr != nil {
@@ -230,16 +288,13 @@ func (h *Handle) receiveTurn(ctx context.Context, turn *turnProjection, early []
 		}
 		switch {
 		case state.active == nil && len(state.pending) != 0 && !state.deniedCancel:
-			job := state.pending[0]
-			if job.verify != nil && !job.verify() {
-				return h.rpc.rejectRequest(ctx, job.message, errors.New("Codex server request target could not be verified"))
+			job, invalid := state.nextJob()
+			if invalid != nil {
+				return h.rpc.rejectRequest(ctx, invalid.message, errors.New("Codex server request target could not be verified"))
 			}
-			state.pending[0], state.pending = serverInteraction{}, state.pending[1:]
-			state.active = &job
 			jobs <- job
 		case state.answer != nil && state.steer.write == nil:
 			job, answer := state.active, *state.answer
-			state.answer = nil
 			if answer.err != nil {
 				return answer.err
 			}
@@ -249,8 +304,16 @@ func (h *Handle) receiveTurn(ctx context.Context, turn *turnProjection, early []
 			if err := workError(ctx); err != nil {
 				return err
 			}
-			if err := flushEvents(); err != nil {
-				return err
+			if len(state.events) != 0 {
+				if err := flushEvents(); err != nil {
+					return err
+				}
+				// The peer may have withdrawn a request while Emit was blocked.
+				continue
+			}
+			state.answer = nil
+			if results, ok := answer.value.([]driver.TaskResult); ok {
+				answer.value, state.remaining = results[0], results[1:]
 			}
 			if result, ok := answer.value.(driver.TaskResult); ok {
 				reply := job.taskResponse(result, h.promptLanguage)

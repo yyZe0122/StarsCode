@@ -66,26 +66,33 @@ type ResumePoint struct {
 	NativeSHA256  string `json:"native_sha256,omitempty"`
 	TurnID        string `json:"turn_id,omitempty"`
 	ToolsSHA256   string `json:"tools_sha256,omitempty"`
+	AgyStep       int64  `json:"agy_step,omitempty"`
+	AgySHA256     string `json:"agy_sha256,omitempty"`
 }
 
 var resumeDigest = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // The persisted union is closed. Validate the shape before interpreting
-// either pair, even when a caller constructed the value without JSON.
+// any pair, even when a caller constructed the value without JSON.
 func (p ResumePoint) NativeEvidence() bool {
-	return p.LastMessageID > 0 && resumeDigest.MatchString(p.NativeSHA256) && p.TurnID == "" && p.ToolsSHA256 == ""
+	return p.LastMessageID > 0 && resumeDigest.MatchString(p.NativeSHA256) &&
+		p == (ResumePoint{LastMessageID: p.LastMessageID, NativeSHA256: p.NativeSHA256})
 }
 
 func (p ResumePoint) CodexEvidence() bool {
-	return p.LastMessageID == 0 && p.NativeSHA256 == "" && len(p.TurnID) <= 128 && SelectionValue(p.TurnID) && resumeDigest.MatchString(p.ToolsSHA256)
+	return len(p.TurnID) <= 128 && SelectionValue(p.TurnID) && resumeDigest.MatchString(p.ToolsSHA256) &&
+		p == (ResumePoint{TurnID: p.TurnID, ToolsSHA256: p.ToolsSHA256})
+}
+
+func (p ResumePoint) AntigravityEvidence() bool {
+	return p.AgyStep > 0 && resumeDigest.MatchString(p.AgySHA256) &&
+		p == (ResumePoint{AgyStep: p.AgyStep, AgySHA256: p.AgySHA256})
 }
 
 // ValidFor compares a typed evidence shape with its recorded owner.
 func (p ResumePoint) ValidFor(id string) bool {
-	if p.NativeEvidence() {
-		return id == NativeID
-	}
-	return p.CodexEvidence() && id == "codex"
+	return id == NativeID && p.NativeEvidence() || id == "codex" && p.CodexEvidence() ||
+		id == "antigravity" && p.AntigravityEvidence()
 }
 
 func (p *ResumePoint) UnmarshalJSON(raw []byte) error {
@@ -93,8 +100,11 @@ func (p *ResumePoint) UnmarshalJSON(raw []byte) error {
 	fields := map[string]any{
 		"last_message_id": &next.LastMessageID, "native_sha256": &next.NativeSHA256,
 		"turn_id": &next.TurnID, "tools_sha256": &next.ToolsSHA256,
+		"agy_step": &next.AgyStep, "agy_sha256": &next.AgySHA256,
 	}
-	if decodeTaskFields(raw, fields) != nil || len(fields) != 2 || !next.NativeEvidence() && !next.CodexEvidence() {
+	expected := len(fields) - 2
+	if decodeTaskFields(raw, fields) != nil || len(fields) != expected ||
+		!next.NativeEvidence() && !next.CodexEvidence() && !next.AntigravityEvidence() {
 		return HandoffResumeUnverified
 	}
 	*p = next

@@ -29,11 +29,12 @@ const (
 )
 
 type rpcMessage struct {
-	ID     json.RawMessage `json:"id,omitempty"`
-	Method string          `json:"method,omitempty"`
-	Params json.RawMessage `json:"params,omitempty"`
-	Result json.RawMessage `json:"result,omitempty"`
-	Error  json.RawMessage `json:"error,omitempty"`
+	receivedAt time.Time
+	ID         json.RawMessage `json:"id,omitempty"`
+	Method     string          `json:"method,omitempty"`
+	Params     json.RawMessage `json:"params,omitempty"`
+	Result     json.RawMessage `json:"result,omitempty"`
+	Error      json.RawMessage `json:"error,omitempty"`
 }
 
 type rpcRequest struct {
@@ -169,6 +170,7 @@ func (t *transport) readStdout() {
 		default:
 		}
 		line, err := r.ReadSlice('\n')
+		receivedAt := time.Now()
 		start := t.handoff.Load()
 		if err == bufio.ErrBufferFull && start != nil {
 			line, err = driver.ReadHandoffLine(r, line)
@@ -201,6 +203,8 @@ func (t *transport) readStdout() {
 		}
 		if read.err != nil {
 			read.message = rpcMessage{}
+		} else if read.message.serverRequest() {
+			read.message.receivedAt = receivedAt
 		}
 		select {
 		case t.incoming <- read:

@@ -141,8 +141,13 @@ func TestHostedTaskPersistsReadyResultBeforeCancelledBatchReturns(t *testing.T) 
 	defer cancel()
 	saved := make(chan struct{})
 	finished := make(chan error, 1)
+	var tools []Event
 	go func() {
-		_, err := engine.Run(ctx, item.ID, "start", RunOptions{Tasks: driver.TaskHooks{
+		_, err := engine.Run(ctx, item.ID, "start", RunOptions{Emit: func(e Event) {
+			if e.Tool == "task" {
+				tools = append(tools, e)
+			}
+		}, Tasks: driver.TaskHooks{
 			Dispatch: func(ctx context.Context, work []driver.TaskWork) ([]driver.TaskResult, error) {
 				id := session.NewID()
 				selection := selectHostedNativeFixture(t, engine, item, work[0])
@@ -175,6 +180,10 @@ func TestHostedTaskPersistsReadyResultBeforeCancelledBatchReturns(t *testing.T) 
 	cancel()
 	if err := <-finished; !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
+	}
+	if len(tools) != 3 || tools[0].ToolCall == nil || tools[1].ToolCall == nil || tools[0].ToolCall == tools[1].ToolCall ||
+		tools[0].Type != "tool_start" || tools[1].Type != "tool_start" || tools[2].Type != "tool_end" || tools[2].ToolCall != tools[0].ToolCall {
+		t.Fatal("cancelled batch did not retain only the completed task's own terminal")
 	}
 	records = sessionRecords(t, engine, item.ID)
 	if len(records) != 4 || records[3].Message.ToolCallID != "queued" ||
@@ -290,7 +299,12 @@ func TestTaskDispatchFailureSavesUndispatchedTools(t *testing.T) {
 			if mode == "cancelled" {
 				dispatchErr = context.Canceled
 			}
-			_, err := engine.Run(ctx, item.ID, "start", RunOptions{Tasks: driver.TaskHooks{
+			var emitted []Event
+			_, err := engine.Run(ctx, item.ID, "start", RunOptions{Emit: func(e Event) {
+				if e.Tool != "" {
+					emitted = append(emitted, e)
+				}
+			}, Tasks: driver.TaskHooks{
 				Dispatch: func(ctx context.Context, work []driver.TaskWork) ([]driver.TaskResult, error) {
 					id := session.NewID()
 					selection := selectHostedNativeFixture(t, engine, item, work[0])
@@ -310,6 +324,10 @@ func TestTaskDispatchFailureSavesUndispatchedTools(t *testing.T) {
 			}})
 			if !errors.Is(err, dispatchErr) {
 				t.Fatalf("run did not propagate dispatch error %v: %v", dispatchErr, err)
+			}
+			if len(emitted) != 2 || emitted[0].Tool != "task" || emitted[0].ToolCall == nil ||
+				emitted[1].Type != "tool_end" || emitted[1].ToolCall != emitted[0].ToolCall {
+				t.Fatal("dispatch failure lost the task marker or invented a skipped tool")
 			}
 			records := sessionRecords(t, engine, item.ID)
 			if len(records) != 4 || records[2].Message.ToolCallID != "child" ||

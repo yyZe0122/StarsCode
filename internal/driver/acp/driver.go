@@ -34,6 +34,10 @@ const (
 // ErrInterrupted identifies an independently cancelled ACP prompt.
 var ErrInterrupted = fmt.Errorf("ACP Agent interrupted the turn: %w", context.Canceled)
 
+// ErrResumeUnavailable is only emitted after a valid local-command
+// initialize response, before creating, loading or prompting a session.
+var ErrResumeUnavailable = fmt.Errorf("ACP initialize advertised neither resume nor load: %w", driver.ResumeUnsupported)
+
 // Profile is resolved from the pinned product, never an agent's self-report.
 type Profile struct {
 	Name, Version string
@@ -62,9 +66,22 @@ func Restrict(caps *driver.Capabilities, snapshot *providerconfig.Snapshot, mode
 	if err != nil {
 		return err
 	}
-	caps.HostTasks = caps.HostTasks && p.Capabilities.HostTasks
-	caps.CanBeChild = caps.CanBeChild && p.Name == providerconfig.LocalCommandACPProfile
+	RestrictProfile(caps, p)
 	return nil
+}
+
+// RestrictProfile applies the same static ceiling at catalog and admission.
+func RestrictProfile(caps *driver.Capabilities, p agentenv.ACPProfile) {
+	limits := p.Capabilities
+	caps.StrictPlan = caps.StrictPlan && limits.StrictPlan
+	caps.HostTasks = caps.HostTasks && limits.HostTasks
+	caps.CanBeChild = caps.CanBeChild && p.Name == providerconfig.LocalCommandACPProfile
+	caps.NeedsApprovalBridge = caps.NeedsApprovalBridge || limits.NeedsApprovalBridge
+	caps.NativeResume = caps.NativeResume && limits.NativeResume
+	caps.TextContext = caps.TextContext && limits.TextContext
+	caps.DeliveryReceipt = caps.DeliveryReceipt && limits.DeliveryReceipt
+	caps.SupportsHandoff = caps.AcceptsHandoff()
+	caps.StructuredHistory, caps.ContextRecall, caps.ProgressProof = false, false, false
 }
 
 // HostHooks exposes only the registered MCP operations, never a second
@@ -136,7 +153,7 @@ func (Driver) Describe() driver.Capabilities {
 		ImageInput: true, MaxImagesPerTurn: providerapi.MaxImagesPerTurn, MaxImageBytes: providerapi.MaxInputImageBytes,
 		MaxImageRequestBytes: maxImageRequestBytes,
 		ContextUsage:         true, PlanUpdates: true, CommandUpdates: true, Notifications: true,
-		NeedsApprovalBridge: true, NativeResume: true, SupportsHandoff: true,
+		NeedsApprovalBridge: true, NativeResume: true, TextContext: true, DeliveryReceipt: true, SupportsHandoff: true,
 	}
 }
 
@@ -291,13 +308,19 @@ func (d Driver) bindSession(startup context.Context, t *transport, launch agente
 	method := "initialize"
 	defer func() {
 		if err != nil {
+			cleanup := t.reclaimAfter(startup, err)
+			if err == ErrResumeUnavailable && cleanup == nil && startup.Err() == nil {
+				// Only this exact, fully reclaimed failure proves no prompt
+				// was sent. Mixed failures follow ordinary error handling.
+				return
+			}
 			failure := fmt.Errorf("ACP instance %q %s: %w", d.instance.ID(), method, err)
 			if errors.Is(err, ErrAuthRequired) {
 				if diagnostic, ok := agentenv.ACPLoginDiagnostic(d.instance); ok {
 					failure = fmt.Errorf("%w: %w", err, diagnostic)
 				}
 			}
-			err = errors.Join(failure, t.reclaimAfter(startup, err))
+			err = errors.Join(failure, cleanup)
 		}
 	}()
 
@@ -307,6 +330,9 @@ func (d Driver) bindSession(startup context.Context, t *transport, launch agente
 		return nil, err
 	}
 	if caps.resumeMethod == "" && (ref != "" || !local) {
+		if local {
+			return nil, ErrResumeUnavailable
+		}
 		return nil, driver.ResumeUnsupported
 	}
 

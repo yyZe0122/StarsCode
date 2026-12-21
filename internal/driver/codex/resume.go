@@ -77,7 +77,7 @@ func RetainedTaskRegistration(host driver.HostTools, lang promptlang.Language, d
 
 // CheckRegistration is also used by the host's side-effect-free handoff preview.
 func CheckRegistration(host driver.HostTools, lang promptlang.Language, prior string) error {
-	if (prior != "" || host.RecallRegistered) && prior != ToolsSHA256(host, lang) && !RetainedTaskRegistration(host, lang, prior) {
+	if (prior != "" || host.RecallRegistered || host.TaskBatchRegistered) && prior != ToolsSHA256(host, lang) && !RetainedTaskRegistration(host, lang, prior) {
 		return driver.BindingMismatch
 	}
 	return nil
@@ -95,7 +95,7 @@ func (b Binding) registrationDigest(ref string, spec driver.TurnSpec, tools []js
 		}
 		return p.ToolsSHA256, nil
 	}
-	if ref != "" && spec.RecallRegistered && b.PriorToolsSHA256 == "" {
+	if ref != "" && (spec.RecallRegistered || spec.TaskBatchRegistered && !spec.Child && !spec.Rules.HasProfile()) && b.PriorToolsSHA256 == "" {
 		return "", driver.BindingMismatch
 	}
 	if spec.Child || spec.WorkflowPlanet || spec.WorkflowStar || ref != "" && b.PriorToolsSHA256 == "" {

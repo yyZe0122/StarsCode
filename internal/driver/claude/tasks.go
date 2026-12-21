@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
@@ -13,11 +12,13 @@ import (
 )
 
 type taskInvocation struct {
-	id     json.RawMessage
-	work   driver.TaskWork
-	models *driver.ListModelsArguments
-	image  *driver.ImageArguments
-	recall *driver.RecallArgs
+	id           json.RawMessage
+	work         driver.TaskWork
+	batch        *driver.TaskBatch
+	approveBatch bool
+	models       *driver.ListModelsArguments
+	image        *driver.ImageArguments
+	recall       *driver.RecallArgs
 }
 
 func (h *Handle) mcpInteraction(ctx context.Context, turn *turnProjection, state *turnInteractions, frame streamFrame) (interactionJob, error) {
@@ -69,7 +70,23 @@ func (h *Handle) mcpInteraction(ctx context.Context, turn *turnProjection, state
 		return job, nil
 	}
 	invocation := &taskInvocation{id: m.ID}
-	if name == "recall_context" {
+	if name == "task_batch" {
+		if h.workflowStar {
+			return job, errToolOwnership
+		}
+		if state.taskApproved[toolID] {
+			tool := turn.tools[toolID]
+			if tool.approvalBatch == nil {
+				return job, errToolOwnership
+			}
+			invocation.batch, tool.approvalBatch = tool.approvalBatch, nil
+			job.deadline = invocation.batch.Deadline()
+		} else {
+			job.deadline = frame.receivedAt.Add(driver.HostToolTimeout(true, state.taskTimeout))
+			invocation.batch, err = driver.ParseTaskBatch(rawArgs, job.deadline, nil)
+			invocation.approveBatch = h.permissionMode != "bypassPermissions" || h.taskApprovalRequired[hostTaskTool]
+		}
+	} else if name == "recall_context" {
 		var args driver.RecallArgs
 		args, err = driver.ParseRecallArgs(rawArgs)
 		invocation.recall = &args
@@ -97,23 +114,13 @@ func (h *Handle) mcpInteraction(ctx context.Context, turn *turnProjection, state
 	return job, nil
 }
 
-func dispatchTask(ctx context.Context, dispatch func(context.Context, []driver.TaskWork) ([]driver.TaskResult, error), work driver.TaskWork) (driver.TaskResult, error) {
-	if !time.Now().Before(work.Deadline) {
-		return driver.TaskResult{Err: context.DeadlineExceeded}, nil
-	}
-	// The work deadline bounds child admission and execution. The parent context
-	// stays live through the slot reacquisition even if that deadline has elapsed.
-	results, err := dispatch(ctx, []driver.TaskWork{work})
-	if err != nil {
-		return driver.TaskResult{}, err
-	}
-	if len(results) != 1 {
-		return driver.TaskResult{}, errors.New("Claude Code task dispatch returned the wrong number of results")
-	}
-	return results[0], nil
-}
-
 func (h *Handle) taskReply(requestID string, id json.RawMessage, out driver.TaskResult) any {
+	if out.Batch != nil {
+		text := out.Batch.Text(h.promptLanguage, id)
+		return mcpResponse(requestID, mcpReply{JSONRPC: "2.0", ID: id, Result: map[string]any{
+			"content": []map[string]string{{"type": "text", "text": text}}, "isError": false,
+		}})
+	}
 	out = out.ForToolIn(h.promptLanguage)
 	data := map[string]string{"result": boundTaskText(out.Text)}
 	out.Node.AddReceipt(data)

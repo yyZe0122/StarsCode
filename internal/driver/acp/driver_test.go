@@ -675,6 +675,50 @@ func TestResumeCapabilitySelection(t *testing.T) {
 	}
 }
 
+func TestLocalCommandResumeRequiresExplicitInitializeEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name, init, bind string
+		unavailable      bool
+	}{
+		{"missing", `{"protocolVersion":1,"agentCapabilities":{}}`, "", true},
+		{"malformed", `{"protocolVersion":1,"agentCapabilities":{"loadSession":"no"}}`, "", false},
+		{"unknown-session", resumeOnly, "unknown", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, scenario{InitializeResult: json.RawMessage(tc.init), Bind: tc.bind})
+			writeJSON(t, filepath.Join(f.configDir, providerconfig.Filename), wireObject{
+				"model": "work/" + testModel, "provider": wireObject{"work": wireObject{
+					"driver": ID, "executable": fixtureBinary, "acp_profile": "local-command", "auth_mode": "local",
+				}},
+			})
+			snapshot, err := providerconfig.LoadSnapshot(f.configDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.instance, err = snapshot.OfficialInstance(ID, "work")
+			if err != nil {
+				t.Fatal(err)
+			}
+			h, err := f.backend().Resume(t.Context(), opaqueRef, f.spec(opaqueRef))
+			if h != nil || err == nil || (err == ErrResumeUnavailable) != tc.unavailable {
+				t.Fatalf("unexpected resume outcome %v %v", h, err)
+			}
+			if tc.bind != "" {
+				f.requests(t, "initialize", "session/resume")
+			} else {
+				f.requests(t, "initialize")
+			}
+			f.checkExited(t)
+			if tc.unavailable {
+				writeScenario(t, f, scenario{InitializeResult: json.RawMessage(tc.init)})
+				h := f.open(t, t.Context())
+				requireTreeClose(t, h)
+				f.requests(t, "initialize", "session/new")
+			}
+		})
+	}
+}
+
 func TestResumeFailuresNeverOpenANewSession(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

@@ -391,6 +391,92 @@ func TestClaudeHostTaskValidatesArgumentsAndRedactsErrors(t *testing.T) {
 	}
 }
 
+func TestClaudeHostTaskBatchesOnlyQueuedIndependentCalls(t *testing.T) {
+	for _, withdraw := range []bool{false, true} {
+		t.Run(map[bool]string{false: "ordered replies", true: "active follower withdrawal"}[withdraw], func(t *testing.T) {
+			arg := func(s string) wireObject { return wireObject{"prompt": s, "independent": true} }
+			actions := []fixtureAction{initPolicy(),
+				toolUse("one", hostTaskTool, arg("one")), callTask("r1", 1, "one", arg("one")),
+				{Wait: "queue"}, toolUse("two", hostTaskTool, arg("two")), callTask("r2", 2, "two", arg("two")),
+				toolUse("three", hostTaskTool, arg("three")), callTask("r3", "2", "three", arg("three")),
+				initPolicy(), {Signal: "queued"}, {Reply: "r1"}, toolResult("one"), {Wait: "late"}}
+			if withdraw {
+				actions = append(actions, cancelRequest("r3"))
+			} else {
+				actions = append(actions, toolUse("four", hostTaskTool, arg("four")), callTask("r4", 4, "four", arg("four")),
+					initPolicy(), fixtureAction{Signal: "late-arrived"}, fixtureAction{Reply: "r2"}, toolResult("two"),
+					fixtureAction{Reply: "r3"}, toolResult("three"), fixtureAction{Reply: "r4"}, toolResult("four"), finishTurn("completed"))
+			}
+			f := scriptedFixture(t, actions...)
+			h := openTaskFixture(t, f, "", driver.RuleBundle{})
+			opts := noInteractions(t)
+			dispatched := make(chan string, 4)
+			release := make(chan struct{}, 2)
+			opts.Tasks.Dispatch = func(ctx context.Context, work []driver.TaskWork) ([]driver.TaskResult, error) {
+				var names []string
+				var results []driver.TaskResult
+				for _, w := range work {
+					if !w.IndependentNew() {
+						t.Error("lost explicit independence")
+					}
+					names = append(names, w.Prompt)
+					results = append(results, taskOutput(w.Prompt, "done"))
+				}
+				dispatched <- strings.Join(names, "+")
+				if work[0].Prompt != "four" {
+					select {
+					case <-ctx.Done():
+						return nil, context.Cause(ctx)
+					case <-release:
+					}
+				}
+				return results, nil
+			}
+			result := runTurnAsync(h, t.Context(), turnInput, opts)
+			expect := func(want string) {
+				t.Helper()
+				select {
+				case got := <-dispatched:
+					if got != want {
+						t.Fatalf("dispatch = %q, expected %q", got, want)
+					}
+				case <-time.After(startupWait):
+					t.Fatalf("missing dispatch %q", want)
+				}
+			}
+			queue := func(signal, event string) {
+				t.Helper()
+				policy := h.initTools.Load()
+				signalFixture(t, f, signal)
+				f.waitEvent(t, event)
+				if err := waitForFixturePolicy(h, policy); err != nil {
+					t.Fatal(err)
+				}
+				release <- struct{}{}
+			}
+			expect("one")
+			queue("queue", "queued")
+			expect("two+three")
+			if withdraw {
+				signalFixture(t, f, "late")
+				checkTurnError(t, waitTurn(t, result, teardownWait).err, errWithdrawn)
+				checkNoNativeResponses(t, f, "r2", "r3")
+				return
+			}
+			queue("late", "late-arrived")
+			expect("four")
+			if got := waitTurn(t, result, startupWait); got.err != nil {
+				t.Fatal(got.err)
+			}
+			closeTree(t, h)
+			checkDecisionOrder(t, f, "r1", "r2", "r3", "r4")
+			if f.taskReply(t, "r2", "2", "")["task_id"] != "two" || f.taskReply(t, "r3", `"2"`, "")["task_id"] != "three" {
+				t.Fatal("MCP identities crossed between the two control requests")
+			}
+		})
+	}
+}
+
 func TestClaudeHostTaskWithdrawsQueuedCallWithoutDisturbingFIFO(t *testing.T) {
 	first, drop, last := wireObject{"prompt": "first"}, wireObject{"prompt": "drop"}, wireObject{"prompt": "last"}
 	wrongQueued, wrongActive := cancelRequest("last"), cancelRequest("first")

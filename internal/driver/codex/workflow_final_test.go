@@ -19,7 +19,7 @@ func TestWorkflowFinalCodex(t *testing.T) {
 	foreign := rpcMessage{Method: "item/completed", Params: json.RawMessage(`{"threadId":"thread","turnId":"other","item":{"id":"stale","type":"agentMessage","text":"stale"}}`)}
 	end := notice("turn/completed", `"turn":{"id":"turn","status":"completed"}`)
 	const answer = " 前缀 {\"outputs\":[]}\n"
-	const display = `{"review":"approved"}` + answer
+	const display = `{"review":"approved"}` + "\n\n" + answer
 	for _, planet := range []bool{true, false} {
 		var visible strings.Builder
 		p := turnProjection{threadID: "thread", turnID: "turn", workflowPlanet: planet, items: map[string]*projectedItem{}, emit: func(e driver.Event) {

@@ -13,14 +13,14 @@ func TestAntigravityHandoffInputLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	input := strings.Repeat("&", 1<<20)
-	line, err := encodeUser(input, &h)
-	if err != nil || len(line)+1 <= 36<<20 || len(line)+1 > driver.MaxHandoffLineBytes {
+	line, message, err := encodeUser(input, &h)
+	if err != nil || message != h.UserMessage(input) || len(line)+1 <= 36<<20 || len(line)+1 > driver.MaxHandoffLineBytes {
 		t.Fatal("handoff line", len(line), err)
 	}
-	if _, err := encodeUser(input+"x", &h); err != errInput {
+	if _, _, err := encodeUser(input+"x", &h); err != errInput {
 		t.Fatal("oversized new question", err)
 	}
-	if _, err := encodeUser(input, nil); err != errInput {
+	if _, _, err := encodeUser(input, nil); err != errInput {
 		t.Fatal("oversized ordinary line", err)
 	}
 }

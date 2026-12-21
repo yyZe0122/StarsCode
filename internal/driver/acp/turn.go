@@ -196,16 +196,27 @@ func (h *Handle) runTurn(req turnRequest) (string, error) {
 	if stop := h.promptCancellation(req.ctx, end.buffered); stop.terminal() {
 		end.err, end.localCancel = stop.err, stop.localCancel
 	} else if end.err == nil {
-		if h.bridge != nil {
-			h.bridge.live.Store(turn.applyHandoff == nil)
-		}
 		jobs, answers := h.approvalWorker(worker, req.opts)
 		end = h.receivePrompt(ctx, req.ctx, id, &turn, end.buffered, jobs, answers)
 	}
 	if h.bridge != nil {
-		h.bridge.live.Store(false)
-		if turn.activeTask != nil && end.err == nil {
-			end.err = errUnresolved
+		err := h.bridge.seal()
+		if err != nil {
+			t.budget.start(cleanupStart(req.ctx, err))
+			if end.err == nil {
+				end.err = err
+			}
+		}
+		if end.err == nil && turn.tasks.calls != nil {
+			// A final reply may have reached the peer before Write has
+			// returned. A withdrawn branch may still be giving back its slot.
+			end.err = turn.tasks.wait(ctx)
+			if end.err == nil {
+				end.err = turn.publishStaged()
+			}
+			if stop := h.promptCancellation(req.ctx, end.buffered); stop.terminal() {
+				end.err, end.localCancel = stop.err, stop.localCancel
+			}
 		}
 	}
 	if end.err != nil {
@@ -220,10 +231,13 @@ func (h *Handle) runTurn(req turnRequest) (string, error) {
 		}
 		at := cleanupStart(req.ctx, end.err)
 		t.budget.start(at)
-		if !end.localCancel && (len(turn.pending) != 0 || turn.activeTask != nil || errors.Is(end.err, ErrInterrupted)) && req.opts.Tasks.Cancel != nil {
+		if !end.localCancel && (len(turn.pending) != 0 || turn.tasks.calls != nil || errors.Is(end.err, ErrInterrupted)) && req.opts.Tasks.Cancel != nil {
 			// Core records the original cause before its synchronous approval
 			// callback can observe the worker cancellation.
 			req.opts.Tasks.Cancel(driver.Cancellation{At: at, Cause: end.err})
+		}
+		if turn.tasks.calls != nil {
+			cancel()
 		}
 	}
 	stopWorker(end.err)
@@ -488,8 +502,7 @@ func (h *Handle) receivePrompt(ctx, work context.Context, id int64, turn *prompt
 		}
 	}()
 	var answer *approvalAnswer
-	var settled <-chan driver.TaskResult
-	var result driver.TaskResult
+	var bridgeOpen bool
 	for {
 		if end := h.promptCancellation(work, buffered); end.terminal() {
 			return end
@@ -499,8 +512,12 @@ func (h *Handle) receivePrompt(ctx, work context.Context, id int64, turn *prompt
 			expired.buffered = buffered
 			return expired
 		}
-		active := turn.activeTask
-		if len(buffered) == 0 && active == nil {
+		if h.bridge != nil && !bridgeOpen && turn.applyHandoff == nil {
+			h.bridge.open(turn.hooks.ToolTimeout)
+			bridgeOpen = true
+		}
+		active := turn.tasks.calls != nil
+		if len(buffered) == 0 && turn.tasks.settled == nil && turn.tasks.written == nil {
 			// Give frames already available, especially tool terminal updates,
 			// precedence over opening a ledger item or delivering a decision.
 			if m, ok := t.poll(ctx); ok {
@@ -522,29 +539,32 @@ func (h *Handle) receivePrompt(ctx, work context.Context, id int64, turn *prompt
 		}
 
 		var dispatch chan<- approvalJob
-		var calls <-chan *mcpCall
+		var changed <-chan struct{}
 		var outputIdle, rootExited <-chan struct{}
 		if h.bridge != nil {
-			ready := turn.applyHandoff == nil && len(turn.pending) == 0
-			h.bridge.live.Store(ready && active == nil)
+			changed = h.bridge.wake
+			ready := !active && bridgeOpen && len(turn.pending) == 0 && !turn.staging
+			busy := turn.out.pending.Load() != 0
+			calls, err := h.bridge.take(ready && !busy)
+			if err != nil {
+				return promptEnd{err: err}
+			}
 			switch {
-			case active != nil && settled != nil:
-				// The child owns the slot. Keep reading and validating ACP
-				// requests, but defer host interactions and buffer all output.
-			case active != nil && turn.out.pending.Load() != 0:
+			case len(calls) != 0:
+				if err := t.checkLive(ctx); err != nil {
+					if end := h.promptCancellation(work, nil); end.terminal() {
+						return end
+					}
+					return promptEnd{err: err}
+				}
+				turn.staging = true
+				turn.tasks.start(ctx, calls, turn.hooks)
+			case turn.tasks.settled != nil || turn.tasks.written != nil:
+				// Keep consuming ACP frames while Core or the writer is busy.
+			case busy:
 				outputIdle = turn.out.idle
-			case active != nil && turn.staging:
-				// The last pre-dispatch Emit has returned.
-				settled = h.bridge.start(ctx, active, turn.hooks)
-			case active != nil:
-				// Every staged Emit has returned before the peer gets its reply.
-				h.bridge.live.Store(ready)
-				active.done <- result
-				turn.activeTask = nil
-				result = driver.TaskResult{}
-				continue
-			default:
-				calls = h.bridge.calls
+			case active:
+				turn.tasks.write(ctx, h.bridge)
 			}
 		}
 		var request approvalJob
@@ -581,7 +601,7 @@ func (h *Handle) receivePrompt(ctx, work context.Context, id int64, turn *prompt
 				}
 				answer = nil
 				continue
-			case active != nil || turn.staging || !ready:
+			case active || turn.staging || !ready:
 			case turn.out.pending.Load() != 0:
 				outputIdle = turn.out.idle
 			default:
@@ -589,18 +609,32 @@ func (h *Handle) receivePrompt(ctx, work context.Context, id int64, turn *prompt
 			}
 		}
 		select {
-		case call := <-calls:
-			if !h.bridge.live.Load() {
-				call.done <- driver.TaskResult{Err: driver.PermissionUnsupported}
-				continue
-			}
-			turn.activeTask, turn.staging = call, true
-		case result = <-settled:
+		case <-changed:
+			// Poll ACP again before taking the queue, especially if a
+			// permission request became ready on the other channel.
+		case result := <-turn.tasks.settled:
 			// Dispatch returns after Core reacquires the parent slot.
-			settled = nil
+			turn.tasks.settled = nil
+			if result.err != nil {
+				if end := h.promptCancellation(work, nil); end.terminal() {
+					return end
+				}
+				return promptEnd{err: result.err}
+			}
+			turn.tasks.items = result.items
 			if err := turn.publishStaged(); err != nil {
 				return promptEnd{err: err}
 			}
+		case err := <-turn.tasks.written:
+			turn.tasks.written = nil
+			if err != nil {
+				if end := h.promptCancellation(work, nil); end.terminal() {
+					end.err = errors.Join(end.err, err)
+					return end
+				}
+				return promptEnd{err: err}
+			}
+			turn.tasks = mcpBatch{}
 		case m := <-t.incoming:
 			buffered = append(buffered, m)
 		case <-ctx.Done():
@@ -635,7 +669,7 @@ func (h *Handle) promptFrame(m rpcMessage, id int64, turn *promptTurn, settling 
 	switch {
 	case m.method != "" && (m.id != nil || m.method == permissionMethod || m.method == elicitationMethod):
 		if h.bridge != nil {
-			h.bridge.live.Store(false)
+			h.bridge.barrier()
 		}
 		if !turn.rpcIDs.claim(m) {
 			return permissionFault(nil, errPermission)
@@ -751,6 +785,11 @@ func (h *Handle) finishPrompt(ctx, work context.Context, id int64, written bool,
 		}
 		if drainErr != nil {
 			firstErr = errors.Join(firstErr, drainErr)
+		}
+	}
+	if firstErr != nil && turn.tasks.calls != nil {
+		if err := turn.tasks.wait(protocolCtx); err != nil && !errors.Is(err, context.Canceled) {
+			firstErr = errors.Join(firstErr, err)
 		}
 	}
 	t.promptWindow.Store(0)

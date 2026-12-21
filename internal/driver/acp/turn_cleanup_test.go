@@ -35,10 +35,10 @@ func TestTurnCancelDrainsTailAndKeepsOutcome(t *testing.T) {
 			done := runAsync(h, work, turnInput, driver.TurnOptions{Emit: func(e driver.Event) { projected <- e }})
 			before := waitForResult(t, projected)
 			start := waitForResult(t, projected)
-			if before != (driver.Event{Type: "delta", Text: "before"}) || start != (driver.Event{Type: "tool_start", Tool: "read"}) {
+			if before != (driver.Event{Type: "delta", Text: "before"}) || start.ToolCall == nil || start != (driver.Event{Type: "tool_start", Tool: "read", ToolCall: start.ToolCall}) {
 				t.Fatalf("before cancel: %+v, %+v", before, start)
 			}
-			if progress := waitForResult(t, projected); progress != (driver.Event{Type: "tool_progress", Tool: "read", Text: "in_progress"}) {
+			if progress := waitForResult(t, projected); progress != (driver.Event{Type: "tool_progress", Tool: "read", Text: "in_progress", ToolCall: start.ToolCall}) {
 				t.Fatalf("unexpected progress before cancellation: %+v", progress)
 			}
 			text, err := h.RunTurn(t.Context(), "second prompt", driver.TurnOptions{})

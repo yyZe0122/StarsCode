@@ -311,9 +311,9 @@ read:
 			}
 			if request != nil {
 				frame.mcp, frame.Request = request, nil
-				frame.taskPolicyReady = h.initTools.Load() != nil
-				frame.handoffReady = handoffReady
 			}
+			frame.taskPolicyReady = h.initTools.Load() != nil
+			frame.handoffReady = handoffReady
 			frame.receivedAt, frame.bytes = receivedAt, len(line)
 		}
 		select {

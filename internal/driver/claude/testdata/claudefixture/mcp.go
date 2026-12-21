@@ -84,7 +84,7 @@ func discoverTools(in *bufio.Reader, id string) ([]string, error) {
 	}
 	var names []string
 	for _, tool := range reply.Result.Tools {
-		if (tool.Name != "task" && tool.Name != "list_models" && tool.Name != "generate_image" && tool.Name != "recall_context") ||
+		if (tool.Name != "task" && tool.Name != "task_batch" && tool.Name != "list_models" && tool.Name != "generate_image" && tool.Name != "recall_context") ||
 			tool.Description == "" || !tool.Meta["anthropic/alwaysLoad"] {
 			return nil, errors.New("invalid SDK MCP tool registration")
 		}

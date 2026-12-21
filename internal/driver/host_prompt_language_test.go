@@ -20,7 +20,7 @@ func TestHostToolPromptLanguage(t *testing.T) {
 		star   bool
 		nested int
 	}{
-		{"task", false, 5}, {"task", true, 6}, {"list_models", false, 2}, {"generate_image", false, 0}, {"recall_context", false, 1},
+		{"task", false, 5}, {"task_batch", false, 5}, {"task", true, 6}, {"list_models", false, 2}, {"generate_image", false, 0}, {"recall_context", false, 1},
 	} {
 		en, base := HostToolText("", tc.name, tc.star)
 		zh, schema := HostToolText(promptlang.ZH, tc.name, tc.star)

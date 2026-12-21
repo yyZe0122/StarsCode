@@ -1,7 +1,9 @@
 package driver
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -62,7 +64,7 @@ func TestTaskModelChoiceAndResume(t *testing.T) {
 		t.Fatalf("changed task arguments: %+v, %v", spec, err)
 	}
 	hosted, err := ParseHostedTask(raw, false)
-	if err != nil || hosted.Spec.Selection != spec.Selection || hosted.Spec.Effort == nil || *hosted.Spec.Effort != "high" {
+	if err != nil || !hosted.IndependentNew() || hosted.Spec.Selection != spec.Selection || hosted.Spec.Effort == nil || *hosted.Spec.Effort != "high" {
 		t.Fatalf("hosted task changed the choice: %+v, %v", hosted, err)
 	}
 	resume, err := ParseTaskArguments([]byte(`{"prompt":"inspect","task_id":"old","independent":true}`))
@@ -90,6 +92,38 @@ func TestTaskModelChoiceAndResume(t *testing.T) {
 		}
 		if _, err := ParseHostedTask(raw, false); err != WorktreeBindingMismatch {
 			t.Errorf("hosted resume lost its worktree binding error: %v", err)
+		}
+	}
+}
+
+func TestHostedTaskDispatchOwnsOneParentHandoff(t *testing.T) {
+	for _, raw := range []string{`{"prompt":"inspect"}`, `{"prompt":"inspect","independent":false}`,
+		`{"prompt":"inspect","task_id":"existing","independent":true}`} {
+		work, err := ParseHostedTask([]byte(raw), false)
+		if err != nil || work.IndependentNew() {
+			t.Fatalf("invalid independent dispatch for %s: %v", raw, err)
+		}
+	}
+	if (TaskWork{Independent: true, Workflow: &WorkflowAction{Action: "state"}}).IndependentNew() {
+		t.Fatal("workflow joined ordinary tasks")
+	}
+	restore := errors.New("failed to resume")
+	batch := []TaskWork{{Prompt: "a", Independent: true}, {Prompt: "b", Independent: true}}
+	for _, tc := range []struct {
+		n         int
+		err, want error
+	}{{1, nil, InvalidSelection}, {3, nil, InvalidSelection}, {2, restore, restore}, {2, nil, nil}} {
+		calls := 0
+		var host MCPTaskHost = TaskHooks{Dispatch: func(_ context.Context, work []TaskWork) ([]TaskResult, error) {
+			calls++
+			if len(work) != 2 || work[0].Prompt != "a" || work[1].Prompt != "b" {
+				t.Fatal("dispatch changed input positions")
+			}
+			return make([]TaskResult, tc.n), tc.err
+		}}
+		got, err := host.DispatchTasks(t.Context(), batch)
+		if calls != 1 || err != tc.want || err != nil && got != nil || err == nil && len(got) != 2 {
+			t.Fatal("unexpected handoff", calls, got, err)
 		}
 	}
 }

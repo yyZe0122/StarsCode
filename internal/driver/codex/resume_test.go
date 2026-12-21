@@ -138,10 +138,16 @@ func TestCodexResumedHandoff(t *testing.T) {
 				},
 			}
 			var finals []string
+			var process strings.Builder
 			if behavior == "child" || behavior == "commentary" {
 				spec.Child = true
 				setup.HostTurns = map[string]codexfixture.HostTurn{"first": {Text: "answer", Behavior: behavior}}
 				opts.ChildFinal = func(text string) { finals = append(finals, text) }
+				opts.Emit = func(e driver.Event) {
+					if e.Type == "thinking" {
+						process.WriteString(e.Text)
+					}
+				}
 			}
 			write(filepath.Join(work, codexfixture.ConfigFile), setup)
 			h, err := backend.Open(t.Context(), spec)
@@ -153,8 +159,9 @@ func TestCodexResumedHandoff(t *testing.T) {
 				t.Fatal(err, closeErr)
 			}
 			if spec.Child {
-				if text != "answer" || len(points) != 0 || behavior == "child" && !slices.Equal(finals, []string{"answer"}) || behavior == "commentary" && len(finals) != 0 {
-					t.Fatal(text, points, finals)
+				if len(points) != 0 || behavior == "child" && (text != "answer" || process.Len() != 0 || !slices.Equal(finals, []string{"answer"})) ||
+					behavior == "commentary" && (text != "" || process.String() != "answer" || len(finals) != 0) {
+					t.Fatal(text, process.String(), points, finals)
 				}
 				return
 			}

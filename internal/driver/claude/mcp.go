@@ -14,6 +14,7 @@ const (
 	hostMCPServer         = "starscode"
 	hostMCPPrefix         = "mcp__" + hostMCPServer + "__"
 	hostTaskTool          = hostMCPPrefix + "task"
+	hostTaskBatchTool     = hostMCPPrefix + "task_batch"
 	hostListModelsTool    = hostMCPPrefix + "list_models"
 	hostGenerateImageTool = hostMCPPrefix + "generate_image"
 	hostRecallTool        = hostMCPPrefix + "recall_context"

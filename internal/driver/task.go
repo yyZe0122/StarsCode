@@ -224,31 +224,44 @@ func (n AdmittedNode) AddReceipt(data map[string]string) {
 // Core or scheduler object is exposed to the external agent.
 type MCPTaskHost interface {
 	DispatchTask(context.Context, TaskWork) (TaskResult, error)
+	DispatchTasks(context.Context, []TaskWork) ([]TaskResult, error)
 	ModelPage(context.Context, ListModelsArguments, time.Time) TaskResult
 }
 
 func (hooks TaskHooks) DispatchTask(ctx context.Context, work TaskWork) (TaskResult, error) {
-	if hooks.Dispatch == nil {
-		return TaskResult{}, PermissionUnsupported
-	}
-	results, err := hooks.Dispatch(ctx, []TaskWork{work})
+	results, err := hooks.DispatchTasks(ctx, []TaskWork{work})
 	if err != nil {
 		return TaskResult{}, err
 	}
-	if len(results) != 1 {
-		return TaskResult{}, InvalidSelection
-	}
 	return results[0], nil
+}
+
+// DispatchTasks yields the parent once. Never deliver partial results if
+// the host could not resume the parent or lost the positional mapping.
+func (hooks TaskHooks) DispatchTasks(ctx context.Context, work []TaskWork) ([]TaskResult, error) {
+	if hooks.Dispatch == nil {
+		return nil, PermissionUnsupported
+	}
+	results, err := hooks.Dispatch(ctx, work)
+	if err != nil {
+		return nil, err
+	}
+	if len(results) != len(work) {
+		return nil, InvalidSelection
+	}
+	return results, nil
 }
 
 // TaskWork has passed tool validation. The host selects the driver for a
 // tool prompt. Run lets Native reuse its parent's meter for a Native child.
 type TaskWork struct {
-	Workflow *WorkflowAction // A host action instead of a free-form child request.
-	Spec     NodeSpec
-	Prompt   string
-	Deadline time.Time
-	Run      func(context.Context, AdmittedNode, TurnOptions) (string, error)
+	Workflow    *WorkflowAction // A host action instead of a free-form child request.
+	Spec        NodeSpec
+	Prompt      string
+	Deadline    time.Time
+	Independent bool
+	Withdraw    context.Context // Optional per-request cancellation, independent of the parent context.
+	Run         func(context.Context, AdmittedNode, TurnOptions) (string, error)
 	// A Native supervisor shares its meter with a Native planet. Only the
 	// host knows the prompt and session binding after checking the step.
 	RunWorkflow func(ctx context.Context, node AdmittedNode, prompt string, create bool, turn TurnOptions) (string, error)
@@ -257,7 +270,12 @@ type TaskWork struct {
 	Settled func(TaskResult)
 }
 
+func (w TaskWork) IndependentNew() bool {
+	return w.Independent && w.Workflow == nil && w.Spec.TaskID == ""
+}
+
 type TaskResult struct {
+	Batch       *TaskBatch `json:"-"` // aggregate for one explicit host tool reply only
 	Node        AdmittedNode
 	Text        string
 	Models      string        // complete, bounded list_models JSON for an official tool reply

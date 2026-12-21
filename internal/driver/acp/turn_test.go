@@ -131,8 +131,8 @@ func TestTurnProjectionOrderAndRedaction(t *testing.T) {
 		{Type: driver.EventPlan, Plan: &driver.PlanSnapshot{Entries: []driver.PlanEntry{{Content: "Review", Status: "pending"}}}},
 		{Type: driver.EventNotification, Notification: &driver.Notification{Level: "info", Message: "ACP session title · Review"}},
 		{Type: driver.EventCommands, Commands: &driver.CommandsSnapshot{Commands: []driver.CommandInfo{}}},
-		{Type: "tool_start", Tool: "read"}, {Type: "tool_end", Tool: "read", ToolEvidence: &driver.ToolEvidence{Kind: "read", State: "completed"}},
-		{Type: "tool_start", Tool: "other"}, {Type: "tool_progress", Tool: "other", Text: "in_progress"}, {Type: "tool_end", Tool: "other", ToolEvidence: &driver.ToolEvidence{Kind: "other", State: "failed"}},
+		{Type: "tool_start", Tool: "read", ToolCall: new(driver.ToolCallMarker)}, {Type: "tool_end", Tool: "read", ToolCall: new(driver.ToolCallMarker), ToolEvidence: &driver.ToolEvidence{Kind: "read", State: "completed"}},
+		{Type: "tool_start", Tool: "other", ToolCall: new(driver.ToolCallMarker)}, {Type: "tool_progress", Tool: "other", ToolCall: new(driver.ToolCallMarker), Text: "in_progress"}, {Type: "tool_end", Tool: "other", ToolCall: new(driver.ToolCallMarker), ToolEvidence: &driver.ToolEvidence{Kind: "other", State: "failed"}},
 	}
 	out := events.snapshot()
 	if len(out) <= len(want)+1 || !reflect.DeepEqual(out[:len(want)], want) {

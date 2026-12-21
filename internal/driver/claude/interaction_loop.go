@@ -26,16 +26,20 @@ var (
 // The turn loop owns the queue, tool bindings and delivery state. The one
 // worker runs only bridge calls, which return after the host reacquires its slot.
 type bridgeStep struct {
-	approval  driver.ApprovalRequest
-	questions []driver.Question
-	task      *taskInvocation
+	approval      driver.ApprovalRequest
+	approvalBatch *driver.TaskBatch
+	requestID     string
+	questions     []driver.Question
+	task          *taskInvocation
+	batch         []driver.TaskWork
 }
 
 type bridgeAnswer struct {
-	decision driver.ApprovalDecision
-	answers  []string
-	task     driver.TaskResult
-	err      error
+	decision  driver.ApprovalDecision
+	answers   []string
+	task      driver.TaskResult
+	remaining []driver.TaskResult
+	err       error
 }
 
 func (h *Handle) interactionWorker(ctx context.Context, opts driver.TurnOptions) (chan<- bridgeStep, <-chan bridgeAnswer) {
@@ -53,15 +57,35 @@ func (h *Handle) interactionWorker(ctx context.Context, opts driver.TurnOptions)
 				}
 				var answer bridgeAnswer
 				switch {
+				case step.approvalBatch != nil:
+					// Allow the SDK to request the aggregate. Its immutable per-item
+					// decisions are consumed only by the matching tools/call.
+					answer.err = step.approvalBatch.Approve(ctx, opts, step.requestID)
+					answer.decision = driver.Allow
+				case len(step.batch) != 0:
+					results, err := opts.Tasks.DispatchTasks(ctx, step.batch)
+					answer.err = err
+					if err == nil {
+						answer.task, answer.remaining = results[0], results[1:]
+					}
 				case step.task != nil:
-					if step.task.recall != nil {
+					if step.task.batch != nil {
+						if step.task.approveBatch {
+							answer.err = step.task.batch.Approve(ctx, opts, step.requestID)
+						}
+						if answer.err == nil {
+							answer.task, answer.err = step.task.batch.Dispatch(ctx, opts.Tasks)
+						}
+					} else if step.task.recall != nil {
 						answer.task = opts.RecallContext.Hosted(ctx, *step.task.recall, step.task.work.Deadline)
 					} else if step.task.image != nil {
 						answer.task = opts.GenerateImage.Hosted(ctx, *step.task.image, step.task.work.Deadline, opts.PromptLanguage)
 					} else if step.task.models != nil {
 						answer.task = opts.Tasks.ModelPage(ctx, *step.task.models, step.task.work.Deadline)
+					} else if !time.Now().Before(step.task.work.Deadline) {
+						answer.task.Err = context.DeadlineExceeded
 					} else {
-						answer.task, answer.err = dispatchTask(ctx, opts.Tasks.Dispatch, step.task.work)
+						answer.task, answer.err = opts.Tasks.DispatchTask(ctx, step.task.work)
 					}
 				case len(step.questions) != 0:
 					answer.answers, answer.err = opts.AskQuestions(ctx, step.questions)
@@ -78,14 +102,15 @@ func (h *Handle) interactionWorker(ctx context.Context, opts driver.TurnOptions)
 type runningInteraction struct {
 	job         interactionJob
 	taskAllowed bool
+	batch       []driver.TaskWork
 }
 
 func (i *runningInteraction) step() bridgeStep {
 	if i.job.task != nil {
-		return bridgeStep{task: i.job.task}
+		return bridgeStep{task: i.job.task, batch: i.batch, requestID: i.job.requestID}
 	}
 	if len(i.job.questions) == 0 {
-		return bridgeStep{approval: i.job.approval}
+		return bridgeStep{approval: i.job.approval, approvalBatch: i.job.approvalBatch, requestID: i.job.requestID}
 	}
 	questions := make([]driver.Question, len(i.job.questions))
 	for j, q := range i.job.questions {
@@ -103,6 +128,7 @@ type turnInteractions struct {
 	active         *runningInteraction
 	write          *responseWrite
 	answer         *bridgeAnswer
+	remaining      []driver.TaskResult
 	output         []driver.Event
 	outputSize     int
 	outputOverflow bool
@@ -176,6 +202,9 @@ func (h *Handle) receiveTurn(ctx context.Context, turn *turnProjection, opts dri
 		if err == nil {
 			return
 		}
+		// EOF or interruption can win the select after the writer published
+		// its result. Collect it in this turn without advancing another write.
+		writeErr := state.pollWrite()
 		interrupt := errors.Is(err, errWithdrawn) && state.write == nil
 		var unknown bool
 		if state.write != nil {
@@ -186,6 +215,9 @@ func (h *Handle) receiveTurn(ctx context.Context, turn *turnProjection, opts dri
 			unknown = phase != responseSkipped && phase != responseComplete
 		}
 		err = seal(err, turnFailure{replyID: state.errorReply, interrupt: interrupt})
+		if writeErr != nil {
+			err = errors.Join(err, writeErr)
+		}
 		if unknown && !errors.Is(err, errWriteUnknown) {
 			err = errors.Join(err, errWriteUnknown)
 		}
@@ -439,7 +471,15 @@ func (h *Handle) queueInteraction(ctx context.Context, turn *turnProjection, sta
 	if tool := turn.tools[request.toolID]; tool != nil && tool.taskCalled {
 		return errToolOwnership
 	}
-	if err := state.enqueue(interactionJob{toolRequest: request, bytes: frame.bytes}); err != nil {
+	job := interactionJob{toolRequest: request, bytes: frame.bytes}
+	if request.name == hostTaskBatchTool {
+		deadline := frame.receivedAt.Add(driver.HostToolTimeout(true, state.taskTimeout))
+		job.approvalBatch, err = driver.ParseTaskBatch(request.input, deadline, nil)
+		if err != nil || !frame.handoffReady || !frame.taskPolicyReady || h.workflowStar {
+			job.reply = controlResponse(request.requestID, map[string]string{"behavior": "deny", "message": "Invalid task batch"})
+		}
+	}
+	if err := state.enqueue(job); err != nil {
 		return err
 	}
 	state.toolIDs[request.toolID] = true
@@ -464,6 +504,10 @@ func (h *Handle) withdrawInteraction(ctx context.Context, state *turnInteraction
 	}
 	for i, job := range state.pending {
 		if job.requestID == frame.RequestID {
+			if state.active != nil && i+1 < len(state.active.batch) {
+				// Followers have already entered the same host dispatch.
+				return driver.Cancellation{At: time.Now(), Cause: errWithdrawn}
+			}
 			state.requestBytes -= job.bytes
 			state.pending = slices.Delete(state.pending, i, i+1)
 			break
@@ -502,7 +546,23 @@ func (h *Handle) prepareNextInteraction(turn *turnProjection, state *turnInterac
 			return nil, err
 		}
 	}
-	return &runningInteraction{job: job}, nil
+	next := &runningInteraction{job: job}
+	if job.task != nil && job.task.work.IndependentNew() {
+		for _, follower := range state.pending[1:] {
+			if follower.task == nil || !follower.task.work.IndependentNew() {
+				break
+			}
+			owned, err := turn.checkOwner(follower.toolRequest)
+			if err != nil || !owned {
+				return nil, errToolOwnership
+			}
+			if next.batch == nil {
+				next.batch = []driver.TaskWork{job.task.work}
+			}
+			next.batch = append(next.batch, follower.task.work)
+		}
+	}
+	return next, nil
 }
 
 func (h *Handle) checkDecision(ctx context.Context, turn *turnProjection, state *turnInteractions) error {
@@ -529,6 +589,7 @@ func (h *Handle) deliverDecision(ctx context.Context, turn *turnProjection, stat
 	active, answer := state.active, *state.answer
 	state.answer = nil
 	if active.job.task != nil {
+		state.remaining = answer.remaining
 		if page := answer.task.Recall; active.job.task.recall != nil && page != nil && page.Received != nil {
 			turn.tools[active.job.toolID].recall = page.Receipt(ctx, active.job.deadline, func() error {
 				if state.active == active {
@@ -554,8 +615,11 @@ func (h *Handle) deliverDecision(ctx context.Context, turn *turnProjection, stat
 	} else {
 		switch answer.decision {
 		case driver.Allow:
+			if active.job.approvalBatch != nil {
+				turn.tools[active.job.toolID].approvalBatch = active.job.approvalBatch
+			}
 			active.taskAllowed = active.job.name == hostTaskTool || active.job.name == hostListModelsTool ||
-				active.job.name == hostGenerateImageTool || active.job.name == hostRecallTool
+				active.job.name == hostTaskBatchTool || active.job.name == hostGenerateImageTool || active.job.name == hostRecallTool
 			payload = map[string]any{"behavior": "allow", "updatedInput": active.job.input}
 		case driver.Deny:
 			payload = map[string]string{"behavior": "deny", "message": h.promptLanguage.Text("用户拒绝了此操作。", "User denied this operation")}
@@ -649,7 +713,7 @@ func (h *Handle) writeResponse(ctx context.Context, write *responseWrite, messag
 		if job.task != nil {
 			id = job.task.id
 		}
-		result.Err, result.Text = context.DeadlineExceeded, ""
+		result.Err, result.Text, result.StartReason = context.DeadlineExceeded, "", ""
 		line, err = encodeFrame(h.taskReply(job.requestID, id, result))
 		if err != nil {
 			return err
@@ -731,16 +795,25 @@ func (s *turnInteractions) finishWrite(err error) error {
 			s.taskApproved[s.active.job.toolID] = true
 		}
 		s.requestBytes -= s.active.job.bytes
-		s.active = nil
+		if len(s.remaining) == 0 {
+			s.active = nil
+		} else {
+			// The followers keep their own control and MCP identities in the
+			// FIFO. Advance one reply only after the preceding write succeeded.
+			s.start(&runningInteraction{job: s.pending[0], batch: s.active.batch[1:]})
+			s.answer = &bridgeAnswer{task: s.remaining[0], remaining: s.remaining[1:]}
+			s.remaining = nil
+		}
 	}
 	return err
 }
 
 func (s *turnInteractions) settleWrite(ctx context.Context, overlap error) error {
+	current := s.active
 	if err := s.pollWrite(); err != nil {
 		return err
 	}
-	if s.active == nil {
+	if s.active == nil || s.active != current {
 		return nil
 	}
 	if s.write == nil {
@@ -768,7 +841,7 @@ func (s *turnInteractions) settleWrite(ctx context.Context, overlap error) error
 		if err := s.pollWrite(); err != nil {
 			return errors.Join(overlap, err)
 		}
-		if s.active == nil {
+		if s.active != current {
 			return nil
 		}
 		return errors.Join(overlap, errWriteUnknown)

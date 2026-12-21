@@ -38,6 +38,10 @@ func TestClaudeToolStatusMatchesExplicitResult(t *testing.T) {
 		t.Fatal(err)
 	}
 	var statuses, proofs []string
+	if len(events) != 13 || events[0].ToolCall == nil || events[1].ToolCall == nil || events[0].ToolCall == events[1].ToolCall ||
+		events[7].ToolCall != events[1].ToolCall || events[8].ToolCall != events[0].ToolCall {
+		t.Fatal("tool results were not bound to the corresponding tool_use")
+	}
 	for _, e := range events {
 		if e.Type == "tool_end" {
 			statuses = append(statuses, e.Tool+"/"+e.Text)

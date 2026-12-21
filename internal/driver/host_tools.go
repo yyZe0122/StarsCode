@@ -14,6 +14,7 @@ import (
 type HostTools struct {
 	TaskRegistered          bool `json:"task"`
 	ListModelsRegistered    bool `json:"list_models"`
+	TaskBatchRegistered     bool `json:"task_batch,omitempty"`
 	GenerateImageRegistered bool `json:"generate_image,omitempty"`
 	RecallRegistered        bool `json:"recall_context,omitempty"`
 }
@@ -21,8 +22,10 @@ type HostTools struct {
 func (t *HostTools) UnmarshalJSON(raw []byte) error {
 	var next HostTools
 	fields := map[string]any{"task": &next.TaskRegistered, "list_models": &next.ListModelsRegistered,
+		"task_batch":     &next.TaskBatchRegistered,
 		"generate_image": &next.GenerateImageRegistered, "recall_context": &next.RecallRegistered}
 	if decodeTaskFields(raw, fields) != nil || fields["task"] != nil || fields["list_models"] != nil ||
+		next.TaskBatchRegistered && !next.ListModelsRegistered ||
 		!next.TaskRegistered && (next.ListModelsRegistered || !next.GenerateImageRegistered && !next.RecallRegistered) {
 		return BindingMismatch
 	}
@@ -34,6 +37,8 @@ func (t HostTools) Allows(name string) bool {
 	switch name {
 	case "task":
 		return t.TaskRegistered
+	case "task_batch":
+		return t.TaskBatchRegistered && t.TaskRegistered && t.ListModelsRegistered
 	case "list_models":
 		return t.ListModelsRegistered
 	case "generate_image":
@@ -46,6 +51,7 @@ func (t HostTools) Allows(name string) bool {
 
 func (t HostTools) Ready(opts TurnOptions) bool {
 	return (!t.TaskRegistered || opts.Tasks.Dispatch != nil && !opts.WorkflowPlanet) &&
+		(!t.TaskBatchRegistered || t.Allows("task_batch")) &&
 		(!t.ListModelsRegistered || opts.Tasks.ListModels != nil && !opts.Tasks.WorkflowStar) &&
 		(!t.GenerateImageRegistered || opts.GenerateImage != nil && !opts.Tasks.WorkflowStar && !opts.WorkflowPlanet) &&
 		t.RecallRegistered == (opts.RecallContext != nil) &&
@@ -54,6 +60,10 @@ func (t HostTools) Ready(opts TurnOptions) bool {
 }
 
 func (s TurnSpec) CheckHostTools() error {
+	if s.TaskBatchRegistered && (!s.Allows("task_batch") || s.Selection.Driver != "codex" &&
+		s.Selection.Driver != "claude" && s.Selection.Driver != "acp") {
+		return PermissionUnsupported
+	}
 	if s.RecallRegistered && (s.Child || s.WorkflowStar || s.WorkflowPlanet) {
 		return PermissionUnsupported
 	}
@@ -75,7 +85,7 @@ func (s TurnSpec) CheckHostTools() error {
 
 const TaskDescription = "Delegate separable work. Prefer a planet by exact profile_ref, omitting kind, effort and worktree. Choose an eligible model when appropriate. Without a planet use defaults or select a model and effort. Explore is always read-only. Resume your own child with its task_id and prompt only."
 
-const taskSchemaStart = `{"type":"object","required":["prompt"],"additionalProperties":false,"properties":{
+const taskSchemaProperties = `,"additionalProperties":false,"properties":{
 "prompt":{"type":"string","minLength":1,"pattern":"\\S"},"kind":{"type":"string","minLength":1`
 
 // Official schemas stay fixed on the UUID. Native can narrow its enum to
@@ -83,7 +93,15 @@ const taskSchemaStart = `{"type":"object","required":["prompt"],"additionalPrope
 var TaskSchema = TaskDirectory{}.NativeTaskSchemaFor(promptlang.EN)
 
 func (d TaskDirectory) NativeTaskSchemaFor(lang promptlang.Language) string {
-	start := taskSchemaStart
+	return d.taskSchema(lang, false)
+}
+
+func (d TaskDirectory) taskSchema(lang promptlang.Language, batch bool) string {
+	required, identity := `["prompt"]`, `"task_id":{"type":"string","minLength":1},"independent":{"type":"boolean"}`
+	if batch {
+		required, identity = `["prompt","independent"]`, `"independent":{"type":"boolean","enum":[true]}`
+	}
+	start := `{"type":"object","required":` + required + taskSchemaProperties
 	if kinds := d.KindEnumJSON(); kinds != "" {
 		start += `,"enum":` + kinds
 	}
@@ -91,7 +109,7 @@ func (d TaskDirectory) NativeTaskSchemaFor(lang promptlang.Language) string {
 "model":{"type":"string","minLength":1,"description":"` + lang.Text("新子任务使用的已配置 provider/model 完整引用", "Exact configured provider/model reference for a new child") + `"},
 "effort":{"type":"string","minLength":1,"pattern":"^\\S(?:.*\\S)?$","description":"` + lang.Text("新子任务的目标模型支持的一个推理强度", "One supported effort of the target model for this new child") + `"},
 "profile_ref":` + taskProfileRefSchema(lang) + `,
-"task_id":{"type":"string","minLength":1},"independent":{"type":"boolean"},"worktree":{"type":"boolean","description":"` + lang.Text("为新的可写 Native 子任务申请保留独立工作树", "Request a retained isolated checkout for a new writable Native child") + `"}}}`
+` + identity + `,"worktree":{"type":"boolean","description":"` + lang.Text("为新的可写 Native 子任务申请保留独立工作树", "Request a retained isolated checkout for a new writable Native child") + `"}}}`
 }
 
 const ListModelsDescription = "List eligible models for a planet by exact profile_ref, or for an ordinary child by kind and worktree. Only ordinary children accept effort. This local read does not verify online availability. Continue with next_offset."
@@ -109,6 +127,11 @@ func listModelsSchema(lang promptlang.Language) string {
 // Only Native adds an invocation-specific kind enum.
 func HostToolText(lang promptlang.Language, name string, workflowStar bool) (description, schema string) {
 	switch name {
+	case "task_batch":
+		if workflowStar {
+			return "", ""
+		}
+		return taskBatchDescription(lang), `{"type":"object","required":["tasks"],"additionalProperties":false,"properties":{"tasks":{"type":"array","minItems":2,"maxItems":8,"items":` + TaskDirectory{}.taskSchema(lang, true) + `}}}`
 	case "task":
 		if workflowStar {
 			return workflowTaskDescription(lang), workflowTaskSchema(lang)
@@ -194,6 +217,9 @@ func InvocationPromptFor(lang promptlang.Language, selected Selection, child boo
 	var tasks, models, drawing bool
 	for _, name := range names {
 		tasks = tasks || name == hostPrefix+"task"
+		if name == hostPrefix+"task_batch" {
+			text += "\n" + name + " " + taskBatchDescription(lang)
+		}
 		models = models || name == hostPrefix+"list_models"
 		drawing = drawing || name == hostPrefix+"generate_image"
 		if name == hostPrefix+"recall_context" {

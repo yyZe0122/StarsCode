@@ -8,9 +8,14 @@ import (
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
-func TestResumeHandoffNotSupported(t *testing.T) {
-	if (Driver{}).Describe().ProgressProof {
-		t.Fatal("unverified handoff resume advertised")
+func TestResumeHandoffRequiresAntigravityEvidence(t *testing.T) {
+	caps := (Driver{}).Describe()
+	if !caps.NativeResume || !caps.ProgressProof || !caps.TextContext || !caps.DeliveryReceipt || caps.ContextRecall || caps.StructuredHistory {
+		t.Fatalf("unexpected continuity: %+v", caps)
+	}
+	d := Driver{point: driver.ResumePoint{AgyStep: 1}, priorStep: 1}
+	if _, err := d.Resume(t.Context(), "", driver.TurnSpec{}); err != driver.HandoffResumeUnverified {
+		t.Fatal(err)
 	}
 }
 

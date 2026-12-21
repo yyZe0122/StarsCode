@@ -122,7 +122,7 @@ func (t *transport) newTaskBridge(spec driver.TurnSpec) (*taskBridge, mcpServer,
 	ctx, cancel := context.WithCancel(t.work)
 	t.taskKey.Store(&server.Env[0].Value)
 	b := &taskBridge{ctx: ctx, cancel: cancel, done: make(chan struct{}), tools: spec.HostTools, key: &t.taskKey,
-		lang: spec.PromptLanguage, calls: make(chan *mcpCall)}
+		lang: spec.PromptLanguage, wake: make(chan struct{}, 1)}
 	go func() {
 		defer close(b.done)
 		defer listener.Close()

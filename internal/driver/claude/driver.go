@@ -57,7 +57,8 @@ func NewDriver(instance providerconfig.OfficialInstance, configDir string, ephem
 func (Driver) Describe() driver.Capabilities {
 	return driver.Capabilities{
 		Modes: []driver.Mode{driver.Agent}, Effects: driver.MutatingEffects | driver.Task, PermissionRules: true,
-		CanBeChild: true, HostTasks: true, NativeResume: true, NeedsApprovalBridge: true, SupportsHandoff: true, ContextRecall: true,
+		CanBeChild: true, HostTasks: true, NativeResume: true, NeedsApprovalBridge: true, ContextRecall: true,
+		TextContext: true, DeliveryReceipt: true, SupportsHandoff: true,
 		ImageInput: true, MaxImagesPerTurn: maxImagesPerTurn, MaxImageBytes: maxImageBytes,
 		MaxImageRequestBytes: maxImageRequestBytes, ContextUsage: true, Notifications: true,
 	}

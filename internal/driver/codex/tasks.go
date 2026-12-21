@@ -2,6 +2,7 @@ package codex
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"time"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/promptlang"
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 )
 
 const (
@@ -18,7 +20,17 @@ const (
 
 func (h *Handle) hostTools() driver.HostTools {
 	return driver.HostTools{TaskRegistered: h.taskRegistered, ListModelsRegistered: h.listModelsRegistered,
+		TaskBatchRegistered:     h.taskBatchRegistered,
 		GenerateImageRegistered: h.generateImageRegistered, RecallRegistered: h.recallRegistered}
+}
+
+func batchInputFingerprint(raw json.RawMessage) [sha256.Size]byte {
+	var input providerconfig.Fields
+	if input.UnmarshalJSON(raw) != nil {
+		return [sha256.Size]byte{}
+	}
+	canonical, _ := json.Marshal(input)
+	return sha256.Sum256(canonical)
 }
 
 func (h *Handle) taskInteraction(turn *turnProjection, req serverInteraction, tasks driver.TaskHooks) (serverInteraction, error) {
@@ -45,6 +57,24 @@ func (h *Handle) taskInteraction(turn *turnProjection, req serverInteraction, ta
 	}
 	req.identity = requestIdentity{method: taskCall, item: call.CallID}
 	req.verify = func() bool { return !item.finished }
+	at := req.message.receivedAt
+	if at.IsZero() {
+		at = time.Now()
+	}
+	if call.Tool == "task_batch" {
+		if h.workflowStar {
+			return req, errUnsupportedRequest
+		}
+		batch, err := driver.ParseTaskBatch(call.Arguments, at.Add(driver.HostToolTimeout(true, tasks.ToolTimeout)), nil)
+		if err != nil {
+			return req, nil
+		}
+		if item.batchInput == ([sha256.Size]byte{}) || item.batchInput != batchInputFingerprint(call.Arguments) {
+			return req, errors.New("Codex task batch does not match the active tool input")
+		}
+		req.taskBatch, req.approveBatch = batch, h.approveBatch
+		return req, nil
+	}
 	var work driver.TaskWork
 	var err error
 	if call.Tool == "recall_context" {
@@ -67,7 +97,7 @@ func (h *Handle) taskInteraction(turn *turnProjection, req serverInteraction, ta
 	}
 	if err == nil {
 		timeout := driver.HostToolTimeout(call.Tool == "task", tasks.ToolTimeout)
-		work.Deadline = time.Now().Add(timeout)
+		work.Deadline = at.Add(timeout)
 		req.task = &work
 	}
 	return req, nil
@@ -88,18 +118,20 @@ func (r serverInteraction) answerTask(ctx context.Context, hooks driver.TaskHook
 	if r.models != nil {
 		return hooks.ModelPage(ctx, *r.models, r.task.Deadline), nil
 	}
-	results, err := hooks.Dispatch(ctx, []driver.TaskWork{*r.task})
-	if err != nil {
-		return driver.TaskResult{}, err
+	if !time.Now().Before(r.task.Deadline) {
+		return driver.TaskResult{Err: context.DeadlineExceeded}, nil
 	}
-	return results[0], nil
+	return hooks.DispatchTask(ctx, *r.task)
 }
 
 func (r serverInteraction) taskResponse(out driver.TaskResult, lang promptlang.Language) taskResponse {
+	if out.Batch != nil {
+		return taskResponse{Success: true, Content: []inputText{{Type: "inputText", Text: out.Batch.Text(lang, r.message.ID)}}}
+	}
 	// The child's retirement stops its budget timer. The tool's wall-clock
 	// limit still runs while its parent is queued and through event flushing.
 	if r.task != nil && !r.task.Deadline.IsZero() && !time.Now().Before(r.task.Deadline) {
-		out.Err = context.DeadlineExceeded
+		out.Err, out.Text, out.StartReason = context.DeadlineExceeded, "", ""
 	}
 	if out.Err == nil && r.recall != nil {
 		return taskResponse{Success: true, Content: []inputText{{Type: "inputText", Text: out.Recall.JSON}}}

@@ -47,18 +47,20 @@ type requestIdentity struct {
 }
 
 type serverInteraction struct {
-	message    rpcMessage
-	key        rpcID
-	identity   requestIdentity
-	approval   driver.ApprovalRequest
-	denyAction string
-	questions  []nativeQuestion
-	task       *driver.TaskWork
-	taskError  error
-	models     *driver.ListModelsArguments
-	image      *driver.ImageArguments
-	recall     *driver.RecallArgs
-	verify     func() bool // evaluates the reader's current item bindings
+	message      rpcMessage
+	key          rpcID
+	identity     requestIdentity
+	approval     driver.ApprovalRequest
+	denyAction   string
+	questions    []nativeQuestion
+	task         *driver.TaskWork
+	taskBatch    *driver.TaskBatch
+	approveBatch bool
+	taskError    error
+	models       *driver.ListModelsArguments
+	image        *driver.ImageArguments
+	recall       *driver.RecallArgs
+	verify       func() bool // evaluates the reader's current item bindings
 }
 
 func (h *Handle) interaction(turn *turnProjection, message rpcMessage, key rpcID, tasks driver.TaskHooks) (serverInteraction, error) {
@@ -417,6 +419,14 @@ func (r serverInteraction) questionResult(values []string) any {
 func (r serverInteraction) answer(ctx context.Context, opts driver.TurnOptions) (any, error) {
 	switch r.message.Method {
 	case taskCall:
+		if r.taskBatch != nil {
+			if r.approveBatch {
+				if err := r.taskBatch.Approve(ctx, opts, string(r.message.ID)+"/"+r.identity.item); err != nil {
+					return nil, err
+				}
+			}
+			return r.taskBatch.Dispatch(ctx, opts.Tasks)
+		}
 		if r.recall != nil && r.task != nil {
 			return opts.RecallContext.Hosted(ctx, *r.recall, r.task.Deadline), nil
 		}

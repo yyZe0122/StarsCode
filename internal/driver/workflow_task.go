@@ -62,7 +62,7 @@ func ParseHostedTask(raw json.RawMessage, workflowStar bool) (TaskWork, error) {
 	if err != nil {
 		return TaskWork{}, err
 	}
-	return TaskWork{Spec: args.Spec(), Prompt: args.Prompt}, nil
+	return TaskWork{Spec: args.Spec(), Prompt: args.Prompt, Independent: args.Independent}, nil
 }
 
 func ParseWorkflowAction(raw json.RawMessage) (*WorkflowAction, error) {

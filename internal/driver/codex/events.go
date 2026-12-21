@@ -1,9 +1,11 @@
 package codex
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -45,6 +47,7 @@ type itemNotice struct {
 	Questions []json.RawMessage `json:"questions"`
 	mcpTarget
 	Namespace json.RawMessage `json:"namespace"`
+	Arguments json.RawMessage `json:"arguments"`
 }
 
 type turnNotice struct {
@@ -58,21 +61,25 @@ type turnNotice struct {
 }
 
 type projectedItem struct {
-	kind     string
-	started  bool
-	finished bool
-	silent   bool
-	terminal commandTarget
-	changes  []fileChange
-	mcp      mcpTarget
-	parts    map[int]*strings.Builder
-	recall   func(string) error
+	marker     *driver.ToolCallMarker
+	kind       string
+	started    bool
+	finished   bool
+	silent     bool
+	channel    string
+	sent       int
+	terminal   commandTarget
+	changes    []fileChange
+	mcp        mcpTarget
+	batchInput [sha256.Size]byte
+	parts      map[int]*strings.Builder
+	recall     func(string) error
 }
 
 type commandTarget struct{ cwd, processID string }
 
 func (p *turnProjection) project(message rpcMessage) (bool, error) {
-	if !projectedMethod(message.Method) {
+	if p.ended || !projectedMethod(message.Method) {
 		return false, nil
 	}
 	// Route before decoding item contents so another thread's output
@@ -99,9 +106,11 @@ func (p *turnProjection) project(message rpcMessage) (bool, error) {
 	}
 	switch message.Method {
 	case "turn/completed":
+		validFinal := !p.workflowPlanet || p.final != ""
+		p.finishMessages(n.Turn.Status == "completed" && validFinal)
 		switch n.Turn.Status {
 		case "completed":
-			if p.workflowPlanet && p.final == "" {
+			if !validFinal {
 				return true, providerapi.WithFailure(errors.New("Codex turn lacks a complete final answer"), providerapi.OfficialFailure(ID, "protocol_invalid"))
 			}
 			return true, nil
@@ -185,6 +194,9 @@ func (p *turnProjection) item(id, kind string) (*projectedItem, error) {
 	if !exists {
 		item = &projectedItem{kind: kind}
 		p.items[id] = item
+		if kind == "agentMessage" {
+			p.messages = append(p.messages, item)
+		}
 		if p.workflowPlanet || p.childFinal {
 			// Later work invalidates an earlier answer, even if the new message never completes.
 			p.final = ""
@@ -196,7 +208,8 @@ func (p *turnProjection) item(id, kind string) (*projectedItem, error) {
 			}
 		}
 		if name := toolName(kind); name != "" {
-			p.emit(driver.Event{Type: "tool_start", Tool: name})
+			item.marker = new(driver.ToolCallMarker)
+			p.emit(driver.Event{Type: "tool_start", Tool: name, ToolCall: item.marker})
 		}
 	} else if item.kind != kind {
 		return nil, errors.New("Codex item changed type within the turn")
@@ -213,16 +226,8 @@ func (p *turnProjection) lifecycle(n itemNotice, done bool) error {
 	if err != nil || item.finished {
 		return err
 	}
-	if n.Type == "agentMessage" && len(n.Questions) != 0 {
-		item.silent = true
-	}
-	if item == p.finalItem {
-		// An explicit non-final phase at either boundary disqualifies this message.
-		switch string(n.Phase) {
-		case "", "null", `"final_answer"`:
-		default:
-			p.finalItem = nil
-		}
+	if n.Type == "agentMessage" {
+		return p.message(item, n, done)
 	}
 	if !done {
 		return item.bindTargets(n)
@@ -233,18 +238,13 @@ func (p *turnProjection) lifecycle(n itemNotice, done bool) error {
 			return errors.New("Codex dynamic tool item changed its target")
 		}
 		// Dynamic arguments and response contents belong only to the RPC.
-	case "agentMessage":
-		if !item.silent {
-			err = p.finishText(item, 0, n.Text)
-			if err == nil && item == p.finalItem && (!p.childFinal || string(n.Phase) == `"final_answer"`) {
-				p.final = n.Text
-			}
-		}
 	case "reasoning":
 		for index, text := range n.Summary {
-			if err := p.finishText(item, index, text); err != nil {
+			suffix, err := item.suffix(index, text)
+			if err != nil {
 				return err
 			}
+			p.emitText("thinking", suffix)
 		}
 	default:
 		status := ""
@@ -269,7 +269,7 @@ func (p *turnProjection) lifecycle(n itemNotice, done bool) error {
 		if status == "" {
 			proof.State = "unknown"
 		}
-		p.emit(driver.Event{Type: "tool_end", Tool: name, Text: status, ToolEvidence: proof})
+		p.emit(driver.Event{Type: "tool_end", Tool: name, Text: status, ToolCall: item.marker, ToolEvidence: proof})
 	}
 	item.finished, item.parts = true, nil
 	return err
@@ -282,6 +282,9 @@ func (item *projectedItem) bindTargets(n itemNotice) error {
 			return errors.New("invalid Codex dynamic tool item")
 		}
 		item.mcp = n.mcpTarget
+		if n.Tool == "task_batch" {
+			item.batchInput = batchInputFingerprint(n.Arguments)
+		}
 	case "commandExecution":
 		target := commandTarget{cwd: n.Cwd}
 		if n.Source == "unifiedExecStartup" {
@@ -311,7 +314,7 @@ func (p *turnProjection) progress(id, kind string) error {
 	item, err := p.item(id, kind)
 	if err == nil && !item.finished {
 		// Tool output may echo command arguments, patches or credentials.
-		p.emit(driver.Event{Type: "tool_progress", Tool: toolName(kind)})
+		p.emit(driver.Event{Type: "tool_progress", Tool: toolName(kind), ToolCall: item.marker})
 	}
 	return err
 }
@@ -324,6 +327,23 @@ func (p *turnProjection) delta(id, kind string, index int, delta string) error {
 	if err != nil || item.finished || item.silent || delta == "" {
 		return err
 	}
+	item.part(index).WriteString(delta)
+	if kind == "reasoning" || item.channel == "thinking" {
+		p.emitText("thinking", delta)
+		item.sent += len(delta)
+	} else if item.channel == "" {
+		if p.preview != item {
+			p.clearPreview()
+			p.preview = item
+		}
+		p.emitText(driver.EventMessagePreview, delta)
+	} else {
+		p.publishMessages()
+	}
+	return nil
+}
+
+func (item *projectedItem) part(index int) *strings.Builder {
 	if item.parts == nil {
 		item.parts = make(map[int]*strings.Builder)
 	}
@@ -332,35 +352,121 @@ func (p *turnProjection) delta(id, kind string, index int, delta string) error {
 		part = new(strings.Builder)
 		item.parts[index] = part
 	}
-	part.WriteString(delta)
-	p.emitItemText(kind, delta)
-	return nil
+	return part
 }
 
-func (p *turnProjection) finishText(item *projectedItem, index int, full string) error {
+func (item *projectedItem) suffix(index int, full string) (string, error) {
 	if part := item.parts[index]; part != nil {
 		var ok bool
 		full, ok = strings.CutPrefix(full, part.String())
 		if !ok {
-			return errors.New("Codex completed text disagrees with its streamed prefix")
+			return "", errors.New("Codex completed text disagrees with its streamed prefix")
 		}
 	}
-	p.emitItemText(item.kind, full)
+	return full, nil
+}
+
+func (p *turnProjection) message(item *projectedItem, n itemNotice, done bool) error {
+	item.silent = item.silent || len(n.Questions) != 0
+	phase := string(n.Phase)
+	if phase != "" && phase != "null" && phase != `"final_answer"` {
+		// An explicit non-final phase at either boundary rules out final evidence.
+		if item == p.finalItem {
+			p.finalItem = nil
+		}
+		if item.channel == "delta" && item.sent != 0 {
+			return errors.New("Codex changed the phase of a streamed answer")
+		}
+		item.channel = "thinking"
+	}
+	if done && !item.silent {
+		suffix, err := item.suffix(0, n.Text)
+		if err != nil {
+			return err
+		}
+		item.part(0).WriteString(suffix)
+		if item == p.finalItem && (!p.childFinal || phase == `"final_answer"`) {
+			p.final = n.Text
+		}
+	}
+	// A late phase can promote a preview only after its prefix is verified.
+	if phase == `"final_answer"` && item.channel == "" {
+		item.channel = "delta"
+	}
+	if p.preview == item && (item.channel != "" || item.silent || done) {
+		p.clearPreview()
+	}
+	item.started, item.finished = true, done
+	// Process updates can overlap a reply without delaying or splitting it.
+	if item.channel == "thinking" && !item.silent {
+		if part := item.parts[0]; part != nil {
+			p.emitText("thinking", part.String()[item.sent:])
+			item.sent = part.Len()
+		}
+		if done {
+			item.parts = nil
+		}
+	}
+	p.publishMessages()
 	return nil
 }
 
-func (p *turnProjection) emitItemText(kind, text string) {
-	if kind == "agentMessage" {
-		if !p.workflowPlanet {
-			p.text.WriteString(text)
-		}
-		p.emitText("delta", "", text)
-	} else {
-		p.emitText("thinking", "", text)
+func (p *turnProjection) clearPreview() {
+	if p.preview != nil {
+		p.emit(driver.Event{Type: driver.EventMessagePreview})
+		p.preview = nil
 	}
 }
 
-func (p *turnProjection) emitText(kind, tool, text string) {
+func (p *turnProjection) finishMessages(completed bool) {
+	if p.ended {
+		return
+	}
+	p.ended = true
+	p.clearPreview()
+	if !completed {
+		// Unfinished previews can no longer be classified. Keep later answers.
+		p.messages = slices.DeleteFunc(p.messages, func(item *projectedItem) bool {
+			return !item.finished && item.channel == ""
+		})
+	}
+	p.publishMessages()
+}
+
+// Keep each answer contiguous even if a later item finishes first. An
+// unphased stream becomes an ordinary reply only on item completion or a
+// successful turn end. Neither fallback provides ChildFinal evidence.
+func (p *turnProjection) publishMessages() {
+	for len(p.messages) != 0 {
+		item := p.messages[0]
+		if item.silent || item.channel == "thinking" {
+			p.messages = p.messages[1:]
+			continue
+		}
+		if item.channel == "" && !item.finished && !p.ended {
+			return
+		}
+		if part := item.parts[0]; part != nil && part.Len() > item.sent {
+			text := part.String()[item.sent:]
+			if item.sent == 0 && p.hasAnswer {
+				text = "\n\n" + text
+			}
+			p.hasAnswer = true
+			if !p.workflowPlanet {
+				p.text.WriteString(text)
+			}
+			p.emitText("delta", text)
+			item.sent = part.Len()
+		}
+		if !item.finished && !p.ended {
+			return
+		}
+		item.parts = nil
+		p.messages = p.messages[1:]
+	}
+}
+
+func (p *turnProjection) emitText(kind, text string) {
 	// Each UTF-8 byte can grow to at most six JSON bytes. The remaining
 	// space in a 256 KiB line covers driver, log and CRC metadata.
 	const chunkBytes = 32 << 10
@@ -369,7 +475,7 @@ func (p *turnProjection) emitText(kind, tool, text string) {
 		for end < len(text) && !utf8.RuneStart(text[end]) {
 			end--
 		}
-		p.emit(driver.Event{Type: kind, Tool: tool, Text: text[:end]})
+		p.emit(driver.Event{Type: kind, Text: text[:end]})
 		text = text[end:]
 	}
 }

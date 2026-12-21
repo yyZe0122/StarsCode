@@ -120,6 +120,9 @@ func (s HostTools) Names(prefix string) []string {
 	if s.ListModelsRegistered {
 		names = append(names, prefix+"list_models")
 	}
+	if s.Allows("task_batch") {
+		names = append(names, prefix+"task_batch")
+	}
 	if s.GenerateImageRegistered {
 		names = append(names, prefix+"generate_image")
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -17,6 +18,8 @@ type Event struct {
 	Type         string             `json:"type"`
 	Text         string             `json:"text,omitempty"`
 	Tool         string             `json:"tool,omitempty"`
+	ToolCallSeq  int64              `json:"tool_call_seq,string,omitempty"`
+	ToolCall     *ToolCallMarker    `json:"-"`
 	Usage        *providerapi.Usage `json:"usage,omitempty"`
 	ContextUsage *ContextUsage      `json:"context_usage,omitempty"`
 	Plan         *PlanSnapshot      `json:"plan,omitempty"`
@@ -28,6 +31,12 @@ type Event struct {
 	ToolEvidence *ToolEvidence `json:"-"`
 }
 
+// ToolCallMarker is shared only by the events of one live invocation. Drivers
+// allocate a fresh marker and never set StartSeq. Core owns the binding.
+type ToolCallMarker struct {
+	StartSeq atomic.Int64
+}
+
 type ToolEvidence struct {
 	Kind, State, Path, SHA256, Reason string
 	ExitCode                          *int
@@ -35,10 +44,14 @@ type ToolEvidence struct {
 
 const ModelFallback = "model_fallback"
 
+// EventMessagePreview appends provisional text to the live root display.
+// An empty fragment clears it. Only delta events contribute to the reply.
+const EventMessagePreview = "message_preview"
+
 // IsModelFallback recognizes only the public scope marker, never a provider message.
 func (e Event) IsModelFallback() bool {
 	return e.Type == ModelFallback && (e.Text == "session" || e.Text == "local") &&
-		e.Purpose == "" && e.Tool == "" && e.Usage == nil && !e.IsSnapshot() && e.State == "" && e.ToolEvidence == nil
+		e.Purpose == "" && e.Tool == "" && e.ToolCall == nil && e.ToolCallSeq == 0 && e.Usage == nil && !e.IsSnapshot() && e.State == "" && e.ToolEvidence == nil
 }
 
 type TurnRequest struct {
@@ -127,8 +140,9 @@ type TurnOptions struct {
 }
 
 type ApprovalRequest struct {
-	Effects Permission
-	Summary string
+	Effects      Permission
+	Summary      string
+	TaskDeadline time.Time // A batch item may expire without cancelling its parent.
 }
 
 type ApprovalDecision string

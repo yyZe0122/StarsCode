@@ -312,7 +312,11 @@ func TestPermissionsAreSerialAndHoldOutputUntilDelivery(t *testing.T) {
 			n := count.Add(1)
 			if n == 1 {
 				want := []driver.Event{{Type: "delta", Text: "prefix"}, {Type: "tool_start", Tool: "read"}, {Type: "tool_progress", Tool: "read", Text: "in_progress"}}
-				if actual := events.snapshot(); !slices.Equal(actual, want) {
+				actual := events.snapshot()
+				if len(actual) == len(want) {
+					want[1].ToolCall, want[2].ToolCall = actual[1].ToolCall, actual[1].ToolCall
+				}
+				if want[1].ToolCall == nil || !slices.Equal(actual, want) {
 					t.Errorf("first approval preceded output: %+v", actual)
 				}
 				started <- n

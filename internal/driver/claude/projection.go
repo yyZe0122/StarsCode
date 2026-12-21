@@ -45,6 +45,7 @@ type turnProjection struct {
 }
 
 type toolCall struct {
+	marker          *driver.ToolCallMarker
 	name            string
 	file            string
 	index           int
@@ -53,6 +54,7 @@ type toolCall struct {
 	fingerprint     [sha256.Size]byte
 	complete, ended bool
 	taskCalled      bool
+	approvalBatch   *driver.TaskBatch // consumed only by this exact tool_use
 	recall          func(string) error
 }
 
@@ -170,7 +172,7 @@ func (p *turnProjection) assistant(frame streamFrame) error {
 			delete(p.streamed, index)
 			p.delta(block.Text[len(prefix):])
 		case "tool_use":
-			p.emit(driver.Event{Type: "tool_start", Tool: block.Name})
+			p.emit(driver.Event{Type: "tool_start", Tool: block.Name, ToolCall: p.tools[block.ID].marker})
 		}
 	}
 	if !fragment && len(p.streamed) != 0 {
@@ -201,6 +203,7 @@ func (p *turnProjection) completeTool(index int, block contentBlock) error {
 		delete(p.partialTools, index)
 	}
 	tool.complete, tool.fingerprint = true, fingerprint
+	tool.marker = new(driver.ToolCallMarker)
 	switch block.Name {
 	case "Read", "Write", "Edit", "NotebookEdit":
 		var args map[string]json.RawMessage
@@ -268,7 +271,7 @@ func (p *turnProjection) toolResults(raw json.RawMessage) error {
 				}
 			}
 			proof := tool.settlement(p.workspace, block.IsError)
-			event := driver.Event{Type: "tool_end", Tool: tool.name, ToolEvidence: proof}
+			event := driver.Event{Type: "tool_end", Tool: tool.name, ToolCall: tool.marker, ToolEvidence: proof}
 			if proof != nil && (proof.State == "completed" || proof.State == "failed") {
 				event.Text = proof.State
 			}

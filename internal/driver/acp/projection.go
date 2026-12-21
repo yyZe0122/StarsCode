@@ -31,6 +31,7 @@ var (
 )
 
 type toolProjection struct {
+	marker        *driver.ToolCallMarker
 	label, status string
 	evidence      toolEvidence
 	owned         bool
@@ -254,7 +255,10 @@ func (p *turnProjection) tool(fields map[string]json.RawMessage, create bool) er
 		if p.kimi && tool.owned && p.turnID == "" {
 			p.turnID = kimiTurnID(id)
 		}
-		if err := p.publish(driver.Event{Type: "tool_start", Tool: tool.label}); err != nil {
+		if tool.owned {
+			tool.marker = new(driver.ToolCallMarker)
+		}
+		if err := p.publish(driver.Event{Type: "tool_start", Tool: tool.label, ToolCall: tool.marker}); err != nil {
 			return err
 		}
 	}
@@ -274,7 +278,7 @@ func (p *turnProjection) tool(fields map[string]json.RawMessage, create bool) er
 			return errToolUpdate
 		}
 	case terminalToolStatus(status):
-		event := driver.Event{Type: "tool_end", Tool: tool.label}
+		event := driver.Event{Type: "tool_end", Tool: tool.label, ToolCall: tool.marker}
 		if tool.owned && tool.label != "think" {
 			kind := tool.label
 			switch kind {
@@ -309,7 +313,7 @@ func (p *turnProjection) tool(fields map[string]json.RawMessage, create bool) er
 		return errToolUpdate
 	default:
 		if status != tool.status {
-			if err := p.publish(driver.Event{Type: "tool_progress", Tool: tool.label, Text: status}); err != nil {
+			if err := p.publish(driver.Event{Type: "tool_progress", Tool: tool.label, Text: status, ToolCall: tool.marker}); err != nil {
 				return err
 			}
 		}

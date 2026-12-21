@@ -38,6 +38,7 @@ type toolRequest struct {
 type interactionJob struct {
 	toolRequest
 	approval          driver.ApprovalRequest
+	approvalBatch     *driver.TaskBatch
 	paths             []checkedPath
 	questions         []questionItem
 	originalQuestions json.RawMessage
@@ -100,7 +101,7 @@ func (h *Handle) parseToolRequest(frame streamFrame) (toolRequest, error) {
 }
 
 func toolFingerprint(name string, raw []byte) ([sha256.Size]byte, bool) {
-	if name != hostRecallTool && name != "AskUserQuestion" {
+	if name != hostRecallTool && name != hostTaskBatchTool && name != "AskUserQuestion" {
 		return inputFingerprint(raw)
 	}
 	// Reject ambiguous keys and malformed Unicode before computing ownership.
@@ -125,6 +126,12 @@ func inputFingerprint(raw []byte) ([sha256.Size]byte, bool) {
 
 func (h *Handle) prepareInteraction(job interactionJob) (interactionJob, error) {
 	request := job.toolRequest
+	if request.name == hostTaskBatchTool {
+		if job.approvalBatch == nil {
+			return job, errControlRequest
+		}
+		return job, nil
+	}
 	if request.name == hostRecallTool {
 		if _, err := driver.ParseRecallArgs(request.input); err != nil {
 			return job, errControlRequest

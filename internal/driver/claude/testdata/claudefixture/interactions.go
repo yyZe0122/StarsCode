@@ -87,6 +87,7 @@ func sendTurnInit(ref, mode string, hostTools []string) error {
 		servers = append(servers, map[string]string{"name": "starscode", "source": "sdk", "status": "connected"})
 		for _, tool := range hostTools {
 			if mode == "task-missing-tool" && tool == "mcp__starscode__task" ||
+				mode == "missing-task-batch" && tool == "mcp__starscode__task_batch" ||
 				mode == "missing-list-models" && tool == "mcp__starscode__list_models" ||
 				mode == "missing-recall" && tool == "mcp__starscode__recall_context" ||
 				mode == "missing-generate-image" && tool == "mcp__starscode__generate_image" {
@@ -102,6 +103,8 @@ func sendTurnInit(ref, mode string, hostTools []string) error {
 		names = append(names, "Agent")
 	case "turn-init-mcp":
 		names = append(names, "mcp__starscode__task")
+	case "extra-task-batch":
+		names = append(names, "mcp__starscode__task_batch")
 	case "turn-init-duplicate-tool":
 		names = append(names, "Bash")
 	case "task-extra-server":
