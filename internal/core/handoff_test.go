@@ -187,6 +187,29 @@ func maxHandoffBody() string {
 	return prefix + strings.Repeat("<", driver.MaxHandoffBytes-len(prefix))
 }
 
+func finishMaxHandoff(t *testing.T, c *Core, l *testListener, run localipc.StartTurnResult, stage string) {
+	t.Helper()
+	// The 5 MiB history still has to reach the backend after start_turn.
+	// Codex alone allows 10s for turn/start. Use the Core integration
+	// budget from dialClaudePeer for delivery, persistence and teardown.
+	const timeout = 40 * time.Second
+	started := time.Now()
+	tree := c.tree(run.TreeID)
+	defer c.releaseTree(tree)
+	if lease := tree.lease.Load(); lease != nil {
+		if lease.id != run.RunID {
+			t.Fatalf("%s: lease belongs to run %s, want %s", stage, lease.id, run.RunID)
+		}
+		select {
+		case <-lease.root.done:
+		case <-time.After(timeout):
+			t.Fatalf("%s: run %s did not finish within %s after start_turn", stage, run.RunID, timeout)
+		}
+	}
+	t.Logf("%s: root finished after %s, checking IPC status and lease release", stage, time.Since(started))
+	handoffFinish(t, c, l, run, completed)
+}
+
 func TestHandoffRoundTripAcrossBackendsAndInstances(t *testing.T) {
 	f := newHandoffCase(t, func(w http.ResponseWriter, input string, last providerapi.Message) {
 		if input == "original Native" && last.Content == input {
@@ -249,7 +272,7 @@ func TestHandoffRoundTripAcrossBackendsAndInstances(t *testing.T) {
 			maxIPC = max(maxIPC, len(encoded)-4)
 		}
 		run := handoffStart(t, peer, id, params)
-		handoffFinish(t, c, l, run, completed)
+		finishMaxHandoff(t, c, l, run, model)
 		record := handoffQueryRun(t, peer, run)
 		if run.TreeID != first.TreeID || record == nil || record.State != localipc.HandoffApplied ||
 			record.SHA256 != confirmation.SHA256 || record.ConfirmationSHA256 != confirmation.ConfirmationSHA256 ||
@@ -287,7 +310,7 @@ func TestHandoffRoundTripAcrossBackendsAndInstances(t *testing.T) {
 	target = f.switchParams(first.TreeID, "native", "test/vendor/new", &body)
 	confirmation := handoffPrepare(t, peer, target)
 	back := handoffStart(t, peer, "back-native", confirmedHandoff(target, confirmation, "/edit 中文指令"))
-	handoffFinish(t, c, l, back, completed)
+	finishMaxHandoff(t, c, l, back, target.Model)
 	last := handoffQueryRun(t, peer, back)
 	if back.TreeID != first.TreeID || last == nil || last.State != localipc.HandoffApplied ||
 		last.Target.Driver != driver.NativeID || refs[last.Effective.Selection.BackendRef] {
