@@ -16,6 +16,7 @@ const controllers = [
   'export { createHttpModels } from "./provider-inspection";',
   'export { clearInspections, httpCredentialsReady, inspectionSlot } from "./discovery-cache";',
   'export { createSessionQuota, mountQuotas } from "./official-quotas";',
+  'export { createUsageCenter } from "./usage-center";',
   'export { createModelUsage } from "./model-usage";',
   'export { createProfileUsage } from "./profile-usage";',
   'export { validMainConnection, supportsMethod } from "./protocol-helpers";',
@@ -75,6 +76,7 @@ class Element {
   close() { this.open = false; this.onclose?.(); }
   contains(node) { return !!node && (node === this || this.contains(node.parentElement)); }
   matches(key) {
+    if (key === '[role="tab"]') return this.attributes.role === "tab";
     if (key.includes(", ")) return key.split(", ").some(selector => this.matches(selector));
     if (key === "[hidden]") return this.hidden;
     if (key === "[inert]") return !!this.inert;
@@ -146,7 +148,7 @@ function environment(ctx, capabilities, language) {
     Element, HTMLElement: Element, HTMLButtonElement: Element, isTauri: true,
     HTMLSelectElement: class { static [Symbol.hasInstance](node) { return node.tag === "select"; } },
     Option: class extends Element { constructor(text, value) { super("option"); this.textContent = text; this.value = value; } },
-    innerWidth: 1280, innerHeight: 720, MouseEvent: class extends Event {},
+    innerWidth: 1920, innerHeight: 1080, MouseEvent: class extends Event {},
     MutationObserver: class { observe() {} disconnect() {} }, ResizeObserver: class { observe() {} disconnect() {} },
     matchMedia: () => ({ matches: true }),
     document: { body, addEventListener() {}, removeEventListener() {}, getElementById: get, createElement: tag => new Element(tag),
@@ -937,6 +939,47 @@ for (const state of ["failed", "cancelled"]) {
 
 const quotaAccess = ["core", "profiles", "inspection"];
 const saved_revision = "d".repeat(64);
+const genericInspection = { category: "unclassified", code: "command_failed", source: "core", stage: "command", retryable: false };
+
+function quotaClock(ctx) {
+  let now = Date.now();
+  ctx.mock.method(Date, "now", () => now);
+  const target = new EventTarget(), tasks = new Map();
+  document.addEventListener = target.addEventListener.bind(target);
+  document.removeEventListener = target.removeEventListener.bind(target);
+  window.setTimeout = (fn, delay) => { tasks.set(fn, now + delay); return fn; };
+  window.clearTimeout = fn => tasks.delete(fn);
+  return {
+    tasks,
+    async advance(ms) {
+      now += ms;
+      for (const [fn, due] of [...tasks]) if (due <= now && tasks.delete(fn)) fn();
+      await settle();
+    },
+    async hide(hidden) {
+      document.hidden = hidden;
+      target.dispatchEvent(new Event("visibilitychange"));
+      await settle();
+    },
+  };
+}
+
+function quotaCenter({ get, session, ui }, snapshot = () => {}) {
+  const panel = get("usage-home");
+  panel.hidden = true;
+  for (const id of ["quota", "models", "roles"]) {
+    const tab = get(id + "-tab", "button");
+    tab.setAttribute("role", "tab");
+    tab.setAttribute("aria-controls", id + "-home");
+    panel.append(tab, get(id + "-home"));
+  }
+  const center = ui.createUsageCenter(session, { reset() {}, panel: get("roles-home") }, snapshot);
+  document.querySelector("main").dataset.panel = "usage";
+  center.select(0);
+  const host = get("quota-home");
+  return { center, list: host.querySelector(".quota-list"), all: host.querySelector("button"), status: host.querySelector(".quota-progress") };
+}
+
 function quotaResponses(handlers) {
   const allowed = new Set(["alpha", "beta"]);
   handlers.config_get = ({ provider_id }) => ({ state: "editable", saved_revision,
@@ -1202,7 +1245,7 @@ test("overview moves unavailable information into details and keeps the tree, pe
     { task_id: "2", parent_task_id: tree_id, state: "completed" },
   ] };
   status.update();
-  assert.match(tasks.textContent, /子任务 2.*失败 1.*待处理 1/);
+  assert.match(tasks.textContent, /2 个子任务.*失败 1.*待处理 1/);
   assert.doesNotMatch(tasks.textContent, /等待 0|运行中 0/);
   tasks.querySelector(".status-failed").click();
   tasks.querySelector(".status-pending").click();
@@ -1210,7 +1253,7 @@ test("overview moves unavailable information into details and keeps the tree, pe
   assert.deepEqual(visits, ["tree", "quota", "failure"]);
   session.projection.view = { ...root, handoff_state: "unconfirmed" };
   status.update();
-  assert.match(get("status-quota").textContent, /交接结果待核实/);
+  assert.match(get("status-quota").textContent, /交接投递未确认/);
   assert.doesNotMatch(tasks.textContent, /失败|待处理/);
 });
 
@@ -1237,7 +1280,7 @@ test("only an entirely completed subtask summary may yield its row to an attachm
   const summary = get("subtask-summary");
   let previous = null;
   for (const state of ["completed", "waiting", "queued", "running", "failed", "cancelled", "completed"]) {
-    const current = { tree_id, run_id, tree_state: [
+    const current = { tree_id, run_id, state: "running", pending: [], tree_state: [
       { task_id: tree_id, parent_task_id: "", state: "running" },
       { task_id: "1", parent_task_id: tree_id, state: "completed" },
       { task_id: "2", parent_task_id: tree_id, state },
@@ -1246,7 +1289,9 @@ test("only an entirely completed subtask summary may yield its row to an attachm
     assert.equal(summary.hidden, false);
     assert.equal(summary.classList.contains("all-completed"), state === "completed");
     assert.equal(summary.classList.contains("has-failures"), state === "failed");
-    assert.doesNotMatch(summary.title, /失败 0|活动 0/);
+    assert.doesNotMatch(summary.title, /失败 0/);
+    assert.equal(get("task-active").textContent, "已完成 " + (state === "completed" ? 2 : 1)
+      + " · 活动 " + (["completed", "failed", "cancelled"].includes(state) ? 0 : 1));
     previous = current;
   }
 });
@@ -1268,6 +1313,7 @@ test("docked overview shows current project, tools, tasks, workflow, quota and c
   const view = handlers.root_view;
   handlers.root_view = () => ({ ...view(), selection: { driver: "codex", provider: "alpha" } });
   await session.openTree(tree_id);
+  session.root.state = "running";
   session.root.tree_state = ["running", "queued", "failed"].map((state, i) => ({ task_id: String(i), parent_task_id: tree_id, state }));
   session.root.snapshots = new Map([[tree_id, { context_usage: { run_id, binding_seq: "1", used_tokens: "100", window_tokens: "400", at } }]]);
   session.markWorkflowTree(tree_id);
@@ -1322,7 +1368,10 @@ test("docked overview shows current project, tools, tasks, workflow, quota and c
     assert.equal(prefs.get(storage), expected);
     assert.equal(requests("open_in_external_editor").length, 1);
   }
-  assert.match(get("status-tasks").textContent, /子任务 3 · 运行中 1 · 等待 1.*失败 1/);
+  assert.match(get("status-tasks").textContent, /3 个子任务 · 已完成 0 · 活动 2.*失败 1/);
+  const treeButton = get("status-tasks").firstElementChild;
+  assert.match(treeButton.title, /本轮 3 个子任务 · 已完成 0 · 活动 2 · 失败 1 · 运行中 1 · 排队中 1/);
+  assert.equal(treeButton.getAttribute("aria-label"), treeButton.title);
   assert.equal(get("inspect-workflow").hidden, false);
   assert.equal(get("inspect-workflow").textContent, "群星进度 ›");
   assert.equal(get("workflow-progress").hidden, true);
@@ -1409,7 +1458,7 @@ test("quota refreshes only when due, clears former targets and rechecks saved ac
   assert.match(quota.textContent, /25% 剩余/);
   await sync("alpha");
   assert.doesNotMatch(quota.textContent, /25%/);
-  assert.deepEqual(reads(), [["alpha", false], ["beta", false], ["alpha", false]]);
+  assert.deepEqual(reads(), [["alpha", false], ["beta", false]]);
   refresh.click();
   await settle();
   assert.match(quota.textContent, /70% 剩余/);
@@ -1420,7 +1469,7 @@ test("quota refreshes only when due, clears former targets and rechecks saved ac
   assert.equal(quota.querySelector(".usage-toggle"), undefined);
   refresh.click();
   await settle();
-  assert.deepEqual(reads(), [["alpha", false], ["beta", false], ["alpha", false], ["alpha", true]]);
+  assert.deepEqual(reads(), [["alpha", false], ["beta", false], ["alpha", true]]);
 });
 
 test("floating overview keeps Escape reachable across quota refresh, access loss and context invalidation", async ctx => {
@@ -1597,7 +1646,7 @@ test("quota cards return focus only from replaced readings and leave the user's 
   assert.equal(document.activeElement, tab);
 });
 
-test("quota page reads only the synced provider, shares its overview request and offers an explicit authorized batch", async ctx => {
+test("quota page automatically checks all authorized local logins without a session and shares the overview read", async ctx => {
   const { ui, session, body, get, handlers, requests, timers } = await setup(ctx, quotaAccess);
   const normal = handlers.root_view;
   handlers.root_view = () => ({ ...normal(), selection: { driver: "codex", provider: "alpha", model: "alpha/model" } });
@@ -1622,40 +1671,575 @@ test("quota page reads only the synced provider, shares its overview request and
   const mount = (refresh = false) => ui.mountQuotas(session, list, () => true, { refresh }, overview.snapshot);
   let close = mount();
   await settle();
-  assert.deepEqual(reads(), []);
-  close();
+  assert.deepEqual(reads(), [["alpha", false], ["beta", false]]);
+  assert.equal(get("status-quota").textContent, "");
   await session.openTree(tree_id);
   overview.update();
-  close = mount();
   await settle();
-  assert.deepEqual(reads(), [["alpha", false]]);
+  assert.deepEqual(reads(), [["alpha", false], ["beta", false]]);
   assert.equal(list.children.length, 3);
+  assert.match(list.children[2].textContent, /未使用受支持的本机登录/);
   delayed.resolve(base({ provider_id: "alpha" }));
   await settle();
+  const replies = handlers.official_quota_read;
+  handlers.official_quota_read = request => request.provider_id === "alpha" ? base(request) : replies(request);
   assert.match(list.textContent, /70%/);
   assert.match(get("status-quota").textContent, /70%/);
   const manual = list.children[1].querySelector("button");
   manual.click();
   await settle();
-  assert.deepEqual(reads(), [["alpha", false], ["beta", true]]);
+  assert.deepEqual(reads(), [["alpha", false], ["beta", false], ["beta", true]]);
   close();
   close = mount(true);
   await settle();
-  assert.deepEqual(reads(), [["alpha", false], ["beta", true], ["alpha", true], ["beta", true]]);
+  assert.deepEqual(reads(), [["alpha", false], ["beta", false], ["beta", true], ["alpha", true], ["beta", true]]);
   const now = Date.now();
   ctx.mock.method(Date, "now", () => now + 300001);
   for (const tick of [...timers]) tick();
   await settle();
-  assert.equal(reads().length, 5);
-  assert.deepEqual(reads().at(-1), ["alpha", false]);
+  assert.equal(reads().length, 7);
+  assert.deepEqual(reads().slice(-2).sort(), [["alpha", false], ["beta", false]]);
   close();
   session.root.handoff_state = "pending";
   overview.update();
   close = mount();
   await settle();
-  assert.equal(reads().length, 5);
-  assert.doesNotMatch(list.textContent + get("status-quota").textContent, /70%/);
+  assert.equal(reads().length, 7);
+  assert.match(list.textContent, /70%/);
+  assert.doesNotMatch(get("status-quota").textContent, /70%/);
   close();
+});
+
+test("refresh all joins pending config and tickets in place, follows the catalog and settles every active card", async ctx => {
+  const env = await setup(ctx, quotaAccess, "en");
+  const { session, handlers, requests } = env;
+  const allowed = quotaResponses(handlers);
+  const catalog = () => ({ view: "saved", basis: "saved", main: "alpha/model",
+    items: [...allowed].map(provider_id => ({ provider_id, driver: "codex" })) });
+  handlers.config_catalog = catalog;
+  const { center, list, all, status } = quotaCenter(env);
+  await settle();
+  const [alpha, beta] = list.children;
+  const first = alpha.querySelector("button"), second = beta.querySelector("button");
+  const config = handlers.config_get, base = handlers.official_quota_read;
+  const check = Promise.withResolvers(), reply = Promise.withResolvers();
+  let hold = true;
+  handlers.config_get = params => {
+    if (params.provider_id === "alpha" && hold) {
+      hold = false;
+      return check.promise;
+    }
+    return config(params);
+  };
+  const reads = () => requests("official_quota_read").map(({ provider_id, refresh }) => [provider_id, refresh]);
+  first.click();
+  first.click();
+  await settle();
+  assert.equal(first.ariaDisabled, "true");
+  assert.equal(first.getAttribute("aria-busy"), "true");
+  assert.equal(all.ariaDisabled, "false");
+  all.focus();
+  all.click();
+  all.click();
+  await settle();
+  assert.equal(status.getAttribute("role"), "status");
+  assert.match(status.textContent, /Reading quotas.*1\/2/);
+  assert.equal(second.ariaDisabled, "true");
+  assert.equal(all.ariaDisabled, "true");
+  assert.deepEqual(reads(), [["alpha", false], ["beta", false], ["beta", true]]);
+  await session.openTree(tree_id);
+  center.update(false, false);
+  session.projection.view = { ...session.root, handoff_state: "unconfirmed" };
+  center.update(false, false);
+  assert.equal(list.children[0], alpha);
+  assert.equal(list.children[1], beta);
+  assert.equal(document.activeElement, all);
+  check.resolve(config({ provider_id: "alpha" }));
+  await settle();
+  assert.deepEqual(reads().slice(2), [["beta", true], ["alpha", true]]);
+  assert.equal(status.textContent, "");
+  assert.equal(all.ariaDisabled, "false");
+  assert.equal(second.ariaDisabled, "false");
+  handlers.official_quota_read = params => params.provider_id === "alpha" ? reply.promise : base(params);
+  first.click();
+  await settle();
+  const directory = Promise.withResolvers();
+  handlers.config_catalog = () => directory.promise;
+  all.click();
+  await settle();
+  reply.resolve(base({ provider_id: "alpha" }));
+  await settle();
+  allowed.delete("beta");
+  allowed.add("gamma");
+  directory.resolve(catalog());
+  await settle();
+  assert.equal(list.children[0], alpha);
+  assert.match(list.children[1].textContent, /gamma/);
+  assert.equal(beta.isConnected, false);
+  assert.deepEqual(reads().slice(4), [["alpha", true], ["gamma", true]]);
+  assert.equal(requests("config_catalog").length, 3);
+  session.workspace = otherWorkspace;
+  center.update(true, false);
+  await settle();
+  assert.equal(requests("config_catalog").length, 4);
+  assert.equal(list.children[0] === alpha, false);
+  center.hide();
+});
+
+for (const method of ["config_get", "config_catalog"]) {
+  test("visible quota page retries a failed initial " + method + " once per 30 seconds", async ctx => {
+    const env = await setup(ctx, quotaAccess, "en");
+    const { handlers, get, requests } = env;
+    const clock = quotaClock(ctx);
+    quotaResponses(handlers);
+    handlers.config_catalog = () => ({ view: "saved", basis: "saved", main: "alpha/model",
+      items: [{ provider_id: "alpha", driver: "codex" }] });
+    const original = handlers[method];
+    handlers[method] = () => { throw { code: "deadline_exceeded", failure: genericInspection }; };
+    const { center, list, all, status } = quotaCenter(env);
+    await settle();
+    assert.match(list.textContent, /Check timed out/);
+    assert.equal(status.textContent, "");
+    assert.equal(all.ariaDisabled, "false");
+    assert.equal(clock.tasks.size, 1);
+    await clock.advance(29999);
+    assert.equal(requests(method).length, 1);
+    await clock.advance(1);
+    assert.equal(requests(method).length, 2);
+    assert.equal(clock.tasks.size, 1);
+    assert.deepEqual(requests("official_quota_read"), []);
+    list.querySelector(".sc-diag-copy").focus();
+    handlers[method] = original;
+    await clock.advance(30000);
+    assert.match(list.textContent, /70% left/);
+    assert.equal(document.activeElement, get("quota-tab"));
+    assert.deepEqual(requests("official_quota_read").map(p => p.refresh), [false]);
+    center.hide();
+    assert.equal(clock.tasks.size, 0);
+  });
+}
+
+test("a failed refresh-all catalog keeps a live ticket, hides unverified readings and recovers without resubmission", async ctx => {
+  const env = await setup(ctx, quotaAccess);
+  const { handlers, requests } = env;
+  const clock = quotaClock(ctx);
+  const allowed = quotaResponses(handlers);
+  const catalog = () => ({ view: "saved", basis: "saved", main: "alpha/model",
+    items: [...allowed].map(provider_id => ({ provider_id, driver: "codex" })) });
+  handlers.config_catalog = catalog;
+  const { center, list, all } = quotaCenter(env);
+  await settle();
+  const [alpha, beta] = list.children;
+  const late = Promise.withResolvers(), base = handlers.official_quota_read;
+  handlers.official_quota_read = (p, call) => call.cancel ? undefined : p.provider_id === "alpha" ? late.promise : base(p);
+  alpha.querySelector("button").click();
+  await settle();
+  beta.querySelector(".usage-toggle").focus();
+  handlers.config_catalog = () => { throw { code: "deadline_exceeded" }; };
+  all.click();
+  await settle();
+  const reads = () => requests("official_quota_read").map(p => [p.provider_id, p.refresh]);
+  assert.deepEqual(reads(), [["alpha", false], ["beta", false], ["alpha", true]]);
+  assert.equal(document.activeElement, beta.querySelector("button"));
+  assert.equal(alpha.querySelector("button").ariaDisabled, "true");
+  assert.doesNotMatch(list.textContent, /70%|25%/);
+  assert.match(list.textContent, /检查超时/);
+  late.resolve(base({ provider_id: "alpha" }));
+  await settle();
+  assert.match(list.textContent, /70%/);
+  assert.doesNotMatch(list.textContent, /25%/);
+  allowed.delete("beta");
+  handlers.config_catalog = catalog;
+  await clock.advance(29999);
+  assert.equal(requests("config_catalog").length, 2);
+  await clock.advance(1);
+  assert.equal(requests("config_catalog").length, 3);
+  assert.equal(list.children[0], alpha);
+  assert.equal(beta.isConnected, false);
+  assert.match(list.textContent, /70%/);
+  assert.doesNotMatch(list.textContent, /检查超时|25%/);
+  assert.equal(reads().length, 3);
+  center.hide();
+  assert.equal(clock.tasks.size, 0);
+});
+
+test("a quota retry finding a new revision withdraws every old card before the replacement catalog arrives", async ctx => {
+  const env = await setup(ctx, quotaAccess);
+  const { handlers, requests, get } = env;
+  const clock = quotaClock(ctx);
+  const allowed = quotaResponses(handlers);
+  const config = handlers.config_get, base = handlers.official_quota_read;
+  const catalog = () => ({ view: "saved", basis: "saved", main: "alpha/model",
+    items: [...allowed].map(provider_id => ({ provider_id, driver: "codex" })) });
+  let revision = saved_revision;
+  handlers.config_get = p => ({ ...config(p), saved_revision: revision });
+  handlers.config_catalog = catalog;
+  handlers.official_quota_read = p => {
+    if (p.provider_id === "alpha" && revision === saved_revision) throw { code: "inspection_busy" };
+    return { ...base(p), saved_revision: p.expected_revision };
+  };
+  const { center, list, all } = quotaCenter(env);
+  await settle();
+  assert.match(list.textContent, /25%/);
+  list.querySelector(".usage-toggle").focus();
+  const directory = Promise.withResolvers();
+  handlers.config_catalog = () => directory.promise;
+  revision = "e".repeat(64);
+  allowed.delete("beta");
+  allowed.add("gamma");
+  await clock.advance(30000);
+  assert.doesNotMatch(list.textContent, /beta|25%/);
+  assert.equal(document.activeElement, get("quota-tab"));
+  assert.equal(all.ariaDisabled, "true");
+  assert.equal(requests("config_catalog").length, 2);
+  directory.resolve(catalog());
+  await settle();
+  assert.match(list.children[0].textContent, /alpha.*70%/);
+  assert.match(list.children[1].textContent, /gamma.*25%/);
+  await clock.advance(30000);
+  assert.equal(requests("config_catalog").length, 2);
+  assert.deepEqual(requests("official_quota_read").map(p => [p.provider_id, p.expected_revision]),
+    [["alpha", saved_revision], ["beta", saved_revision], ["alpha", revision], ["gamma", revision]]);
+  allowed.clear();
+  revision = "f".repeat(64);
+  handlers.config_catalog = catalog;
+  await clock.advance(270000);
+  assert.equal(requests("config_catalog").length, 3);
+  assert.match(list.textContent, /尚未授权/);
+  await clock.advance(300000);
+  assert.equal(requests("official_quota_read").length, 4);
+  assert.equal(clock.tasks.size, 0);
+  center.hide();
+});
+
+test("quota revocation during a ticket retires the old revision before the page can read settings again", async ctx => {
+  const env = await setup(ctx, quotaAccess);
+  const { handlers, get, requests } = env;
+  const clock = quotaClock(ctx);
+  const allowed = quotaResponses(handlers);
+  const config = handlers.config_get, base = handlers.official_quota_read;
+  let revision = saved_revision;
+  const page = Promise.withResolvers(), late = Promise.withResolvers();
+  handlers.config_get = p => {
+    if (!p.provider_id && revision !== saved_revision) return page.promise;
+    return { ...config(p), saved_revision: revision };
+  };
+  handlers.config_catalog = () => ({ view: "saved", basis: "saved", main: "alpha/model",
+    items: [...allowed].map(provider_id => ({ provider_id, driver: "codex" })) });
+  const { center, list, all } = quotaCenter(env);
+  await settle();
+  handlers.official_quota_read = p => p.provider_id === "alpha" ? late.promise : { ...base(p), saved_revision: revision };
+  list.children[0].querySelector("button").click();
+  await settle();
+  list.children[1].querySelector(".usage-toggle").focus();
+  allowed.delete("alpha");
+  revision = "e".repeat(64);
+  late.resolve(base({ provider_id: "alpha" }));
+  await settle();
+  assert.equal(document.activeElement, get("quota-tab"));
+  assert.equal(all.ariaDisabled, "true");
+  assert.doesNotMatch(list.textContent, /70%|25%/);
+  page.resolve({ state: "editable", saved_revision: revision });
+  await settle();
+  assert.match(list.textContent, /beta.*25%/);
+  assert.doesNotMatch(list.textContent, /alpha/);
+  await clock.advance(30000);
+  assert.equal(requests("config_catalog").length, 2);
+  assert.equal(requests("official_quota_read").length, 4);
+  center.hide();
+});
+
+test("quota catalog retries stop in Settings and a manual refresh can recover early without a leftover timer", async ctx => {
+  const env = await setup(ctx, quotaAccess);
+  const { handlers, get, requests } = env;
+  const clock = quotaClock(ctx);
+  quotaResponses(handlers);
+  const settings = get("settings-panel");
+  let update;
+  globalThis.MutationObserver = class {
+    constructor(callback) { this.callback = callback; }
+    observe(node) { if (node === settings) update = this.callback; }
+  };
+  handlers.config_catalog = () => { throw { code: "deadline_exceeded" }; };
+  const { center, list, all } = quotaCenter(env);
+  await settle();
+  settings.open = true;
+  settings.setAttribute("open", "");
+  update();
+  await clock.advance(30000);
+  assert.equal(requests("config_catalog").length, 1);
+  assert.equal(clock.tasks.size, 0);
+  settings.open = false;
+  settings.removeAttribute("open");
+  update();
+  await settle();
+  assert.equal(requests("config_catalog").length, 2);
+  handlers.config_catalog = () => ({ view: "saved", basis: "saved", main: "alpha/model",
+    items: [{ provider_id: "alpha", driver: "codex" }] });
+  all.focus();
+  all.click();
+  await settle();
+  assert.match(list.textContent, /70%/);
+  assert.equal(document.activeElement, all);
+  await clock.advance(30000);
+  assert.equal(requests("config_catalog").length, 3);
+  assert.deepEqual(requests("official_quota_read").map(p => p.refresh), [true]);
+  center.hide();
+  assert.equal(clock.tasks.size, 0);
+});
+
+test("quota catalog backoff pauses on hide and cannot cross project or unsupported results", async ctx => {
+  const env = await setup(ctx, quotaAccess);
+  const { handlers, session, requests } = env;
+  const clock = quotaClock(ctx);
+  quotaResponses(handlers);
+  const directory = Promise.withResolvers();
+  handlers.config_catalog = () => { throw { code: "transport_error" }; };
+  const { center, list, all } = quotaCenter(env);
+  await settle();
+  await clock.hide(true);
+  await clock.advance(60000);
+  assert.equal(requests("config_catalog").length, 1);
+  await clock.hide(false);
+  assert.equal(requests("config_catalog").length, 2);
+  handlers.config_catalog = () => directory.promise;
+  all.click();
+  await settle();
+  assert.equal(requests("config_catalog").length, 3);
+  assert.equal(clock.tasks.size, 0);
+  handlers.config_catalog = () => { throw { code: "unsupported_command" }; };
+  session.workspace = otherWorkspace;
+  center.update(true, false);
+  await settle();
+  directory.resolve({ view: "saved", basis: "saved", main: "alpha/model", items: [{ provider_id: "alpha", driver: "codex" }] });
+  await clock.advance(60000);
+  assert.equal(requests("config_catalog").length, 4);
+  assert.match(list.textContent, /不支持/);
+  assert.deepEqual(requests("official_quota_read"), []);
+  handlers.config_catalog = () => { throw { code: "deadline_exceeded" }; };
+  all.click();
+  await settle();
+  assert.equal(clock.tasks.size, 1);
+  center.hide();
+  await clock.advance(60000);
+  assert.equal(requests("config_catalog").length, 5);
+  assert.equal(clock.tasks.size, 0);
+});
+
+test("overview and quota page hand off the same in-flight read in both directions", async ctx => {
+  const env = await setup(ctx, quotaAccess);
+  const { session, handlers, requests, ui, get } = env;
+  quotaResponses(handlers);
+  handlers.config_catalog = () => ({ view: "saved", basis: "saved", main: "alpha/model",
+    items: [{ provider_id: "alpha", driver: "codex" }] });
+  const old = handlers.root_view;
+  handlers.root_view = () => ({ ...old(), selection: { driver: "codex", provider: "alpha" } });
+  await session.openTree(tree_id);
+  const base = handlers.official_quota_read, wait = Promise.withResolvers();
+  handlers.official_quota_read = () => wait.promise;
+  const overview = ui.createSessionQuota(session, new Element("span"));
+  overview.update();
+  await settle();
+  const { center, list } = quotaCenter(env, overview.snapshot);
+  await settle();
+  assert.match(list.textContent, /正在读取配额/);
+  assert.equal(get("status-quota").textContent, "");
+  document.querySelector("main").dataset.panel = "agent";
+  center.hide();
+  await settle();
+  assert.equal(requests("official_quota_read").length, 1);
+  wait.resolve(base({ provider_id: "alpha" }));
+  await settle();
+  assert.match(get("status-quota").textContent, /70%/);
+  assert.equal(list.textContent, "");
+  assert.equal(requests("official_quota_read").length, 1);
+});
+
+test("quota timer and visibility catch-up keep a two-read limit and skip revoked queued cards", async ctx => {
+  const env = await setup(ctx, quotaAccess);
+  const { handlers, requests } = env;
+  const clock = quotaClock(ctx);
+  const allowed = quotaResponses(handlers);
+  for (const id of ["gamma", "delta", "epsilon"]) allowed.add(id);
+  const items = [...allowed].map(provider_id => ({ provider_id, driver: "codex" }));
+  handlers.config_catalog = () => ({ view: "saved", basis: "saved", main: "alpha/model", items });
+  const base = handlers.official_quota_read;
+  const outstanding = new Map();
+  let maximum = 0;
+  handlers.official_quota_read = (params, data) => {
+    if (data.cancel) return;
+    const gate = Promise.withResolvers();
+    outstanding.set(data.ticket, () => gate.resolve(base(params)));
+    maximum = Math.max(maximum, outstanding.size);
+    return gate.promise.finally(() => outstanding.delete(data.ticket));
+  };
+  async function drain(total) {
+    while (outstanding.size) {
+      for (const release of outstanding.values()) release();
+      await settle();
+    }
+    assert.equal(maximum, 2);
+    assert.equal(requests("official_quota_read").filter(p => p.provider_id).length, total);
+  }
+  const { center, list } = quotaCenter(env);
+  await settle();
+  assert.equal(outstanding.size, 2);
+  allowed.delete("epsilon");
+  await drain(4);
+  assert.match(list.children[4].textContent, /允许用量访问/);
+  await clock.hide(true);
+  assert.equal(clock.tasks.size, 0);
+  await clock.advance(10000);
+  await clock.hide(false);
+  await drain(4);
+  await clock.advance(289999);
+  assert.equal(outstanding.size, 0);
+  await clock.advance(1);
+  assert.equal(outstanding.size, 2);
+  await drain(8);
+  await clock.hide(true);
+  await clock.advance(300001);
+  assert.equal(outstanding.size, 0);
+  await clock.hide(false);
+  assert.equal(outstanding.size, 2);
+  await drain(12);
+  await clock.advance(300001);
+  await clock.hide(true);
+  assert.equal(requests("official_quota_read").filter(p => p.cancel).length, 2);
+  await drain(14);
+  assert.doesNotMatch(list.textContent, /70%|25%/);
+  await clock.hide(false);
+  await drain(18);
+  center.hide();
+  assert.equal(clock.tasks.size, 0);
+});
+
+test("transient quota failures keep a marked zero with its original time, clear summary, expire at reset and observe backoff", async ctx => {
+  const { session, handlers, requests, ui, get } = await setup(ctx, quotaAccess, "en");
+  const clock = quotaClock(ctx);
+  quotaResponses(handlers);
+  const old = handlers.root_view;
+  handlers.root_view = () => ({ ...old(), selection: { driver: "codex", provider: "alpha" } });
+  await session.openTree(tree_id);
+  const base = handlers.official_quota_read;
+  const zero = base({ provider_id: "alpha" });
+  zero.groups[0].buckets[0].remaining_percent = 0;
+  zero.groups[0].buckets[0].resets_at = new Date(Date.now() + 45000).toISOString();
+  handlers.official_quota_read = () => zero;
+  const summary = new Element("span");
+  const overview = ui.createSessionQuota(session, summary);
+  overview.update();
+  await settle();
+  assert.equal(summary.textContent, "Left 0%");
+  const quota = get("status-quota");
+  await clock.advance(1000);
+  const correlation = "b".repeat(32);
+  let request;
+  handlers.official_quota_read = (_, { ticket }) => {
+    request = ticket;
+    throw { code: "inspection_busy", request_id: ticket, correlation_id: correlation, detail: "PRIVATE", failure: genericInspection };
+  };
+  get("quota-refresh").click();
+  get("quota-refresh").click();
+  await settle();
+  assert.equal(requests("official_quota_read").length, 2);
+  assert.match(quota.textContent, /concurrency limit/);
+  assert.match(quota.textContent, /Stale reading/);
+  assert.match(quota.textContent, /0% left/);
+  assert.equal(quota.querySelector("time").dateTime, zero.checked_at);
+  assert.equal(summary.textContent, "");
+  assert.ok(quota.textContent.includes("Request ID  " + request));
+  assert.ok(quota.textContent.includes("Diagnostic ID  " + correlation));
+  assert.doesNotMatch(quota.textContent, /PRIVATE|command_failed|unknown reason/);
+  const copy = ctx.mock.fn(async () => {});
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: copy } });
+  ctx.after(() => { delete navigator.clipboard; });
+  quota.querySelector(".sc-diag-copy").click();
+  await settle();
+  const [copied] = copy.mock.calls[0].arguments;
+  assert.match(copied, /inspection_busy/);
+  assert.ok(copied.includes(request) && copied.includes(correlation));
+  assert.doesNotMatch(copied, /PRIVATE|command_failed/);
+  await clock.advance(29999);
+  assert.equal(requests("official_quota_read").length, 2);
+  handlers.official_quota_read = (_, { ticket }) => {
+    throw { code: "deadline_exceeded", request_id: ticket, correlation_id: "A".repeat(32), failure: genericInspection };
+  };
+  await clock.advance(1);
+  assert.equal(requests("official_quota_read").length, 3);
+  assert.match(quota.textContent, /Check timed out/);
+  assert.doesNotMatch(quota.textContent, /Diagnostic ID|unknown reason/);
+  assert.match(quota.textContent, /0% left/);
+  assert.equal(quota.querySelector("time").dateTime, zero.checked_at);
+  await clock.advance(14000);
+  assert.doesNotMatch(quota.textContent, /0% left/);
+  assert.equal(quota.querySelector(".usage-meter"), undefined);
+  handlers.official_quota_read = base;
+  await clock.advance(16000);
+  assert.equal(summary.textContent, "Left 70%");
+  assert.doesNotMatch(quota.textContent, /Stale reading|Check timed out/);
+});
+
+test("quota failures reject mismatched receipts, invalid login, changed source and unconfirmed revisions", async ctx => {
+  const { session, handlers, ui, get } = await setup(ctx, quotaAccess);
+  quotaResponses(handlers);
+  const old = handlers.root_view;
+  handlers.root_view = () => ({ ...old(), selection: { driver: "codex", provider: "alpha" } });
+  await session.openTree(tree_id);
+  const quota = get("status-quota");
+  const overview = ui.createSessionQuota(session, new Element("span"));
+  const base = handlers.official_quota_read, config = handlers.config_get;
+  const refresh = async () => { get("quota-refresh").click(); await settle(); };
+  overview.update();
+  await settle();
+  const busy = { code: "inspection_busy", failure: genericInspection };
+  const auth = { category: "authentication", code: "not_authenticated", stage: "initialize", source: "codex", retryable: false };
+  for (const [error, reason] of [
+    [{ code: "auth_required", failure: genericInspection }, /账号已变化/],
+    [{ code: "command_failed", failure: auth }, /未登录/],
+    [{ code: "auth_required", failure: auth }, /未登录/],
+    [{ code: "auth_required", failure: { ...auth, category: "network", code: "timeout" } }, /账号已变化.*网络请求超时/],
+    [{ code: "forbidden", failure: genericInspection }, /允许用量访问/],
+    [{ code: "unsupported_driver", failure: genericInspection }, /不支持此后端/],
+    [{ code: "command_failed", failure: { ...auth, category: "version", code: "installation_changed" } }, /安装已变化/],
+    [{ ...busy, request_id: "another", correlation_id: "a".repeat(32) }, /未能取得检查结果/],
+  ]) {
+    assert.match(quota.textContent, /70%/);
+    handlers.official_quota_read = (_, { ticket }) => { throw { request_id: ticket, ...error }; };
+    await refresh();
+    assert.match(quota.textContent, reason);
+    assert.doesNotMatch(quota.textContent, /70%|401|another|诊断关联号|原因未确定/);
+    handlers.official_quota_read = () => { throw busy; };
+    await refresh();
+    assert.doesNotMatch(quota.textContent, /70%/);
+    handlers.official_quota_read = base;
+    await refresh();
+  }
+  handlers.official_quota_read = () => { throw busy; };
+  handlers.config_get = params => ({ ...config(params), provider: { ...config(params).provider, executable: "different" } });
+  await refresh();
+  assert.doesNotMatch(quota.textContent, /70%/);
+  handlers.official_quota_read = base;
+  await refresh();
+  assert.match(quota.textContent, /70%/);
+  handlers.official_quota_read = () => {
+    handlers.config_get = params => ({ ...config(params), saved_revision: "e".repeat(64) });
+    throw busy;
+  };
+  await refresh();
+  assert.doesNotMatch(quota.textContent, /70%/);
+  assert.match(quota.textContent, /配置或凭据已变化/);
+  handlers.config_get = config;
+  handlers.official_quota_read = base;
+  await refresh();
+  assert.match(quota.textContent, /70%/);
+  session.connection = { status: "disconnected", error: null };
+  overview.update();
+  handlers.official_quota_read = () => { throw busy; };
+  session.connection = handlers.connection_state();
+  overview.update();
+  await settle();
+  assert.doesNotMatch(quota.textContent, /70%/);
 });
 
 test("quota revocation while queued or in flight cannot publish a stale account or trigger a late read", async ctx => {
@@ -1732,7 +2316,7 @@ test("model graphs weight cache hits across pages and keep costs and missing tok
   assert.equal(host.querySelector(".usage-chart"), undefined);
 });
 
-test("role share uses all recorded calls, leaves a zero denominator blank and preserves the edit action", async ctx => {
+test("role share uses all recorded executions, leaves a zero denominator blank and preserves the edit action", async ctx => {
   const { ui, session, get, handlers } = await setup(ctx, quotaAccess, "en");
   const role = { scope: "global", profile_id: "writer", kind: "star", state: "active", display_name: "Writer" };
   handlers.profiles_list = ({ scope }) => ({ profiles: scope === "global" ? [role] : [], truncated: false });
@@ -1751,7 +2335,7 @@ test("role share uses all recorded calls, leaves a zero denominator blank and pr
   assert.equal(writer.querySelector(".share-track").getAttribute("aria-valuenow"), "75");
   assert.match(writer.getAttribute("aria-label"), /^Writer · .+ · writer$/);
   assert.match(writer.textContent, /0Partial/);
-  assert.match(writer.title, /3 \/ 4 calls\nReported tokens 0\nCoverage 2 \/ 3 calls/);
+  assert.match(writer.title, /3 \/ 4 executions\nReported tokens 0\nCoverage 2 \/ 3 executions/);
   assert.match(host.querySelector("summary").title, /75%/);
   writer.click();
   assert.deepEqual(visits, [role]);
@@ -2167,6 +2751,10 @@ test("IPC 2.0 grants method groups by mode and keeps diagnostics off the main co
   assert.deepEqual(ui.capabilityGroups, groups);
   const ack = { ...session.connection.negotiated, capabilities: groups.slice(0, -1) };
   assert.ok(ui.validMainConnection(ack));
+  assert.ok(ui.validMainConnection({ ...ack, tool_call_sequences: true }));
+  for (const tool_call_sequences of [false, null, "true", 1]) {
+    assert.equal(ui.validMainConnection({ ...ack, tool_call_sequences }), false);
+  }
   for (const invalid of [{ minor: 1 }, { mode: undefined }, { mode: "other" }, { capabilities: groups },
     { capabilities: ["media"] }, { capabilities: ["core", "core"] }, { capabilities: ["core", "other"] }]) {
     assert.equal(ui.validMainConnection({ ...ack, ...invalid }), false);
@@ -2181,6 +2769,21 @@ test("IPC 2.0 grants method groups by mode and keeps diagnostics off the main co
   }
   assert.equal(ui.supportsMethod(ack, "logs_query"), false);
   assert.equal(ui.supportsMethod({ ...ack, capabilities: ["diagnostics"] }, "logs_query"), true);
+});
+
+test("numbered tool history reopens at a fresh head when the same Core changes its projection", async ctx => {
+  const { session, handlers, requests } = await setup(ctx);
+  const changes = requests("connection_state")[0].connection_changed.onmessage;
+  const old = handlers.connection_state();
+  const numbered = { ...old, negotiated: { ...old.negotiated, tool_call_sequences: true } };
+  await session.openTree(tree_id);
+  for (const [connection, count] of [[numbered, 2], [numbered, 2], [old, 3]]) {
+    changes({ status: "connecting" });
+    changes(connection);
+    await settle();
+    assert.equal(requests("root_view").length, count);
+    assert.equal(requests("subscribe_open").length, count);
+  }
 });
 
 test("the desktop ships all six controllers in one Vite entry chunk alongside one stylesheet", async () => {
@@ -2500,7 +3103,7 @@ function pendingRoot(id, ...items) {
 
 function pendingDetail(item) {
   const lineage = [{ task_id: item.tree_id, admission_seq: "1" }];
-  if (item.task_id !== item.tree_id) lineage.push({ task_id: item.task_id, admission_seq: String(Number(item.id) - 3) });
+  if (item.task_id !== item.tree_id) lineage.push({ task_id: item.task_id, admission_seq: String(BigInt(item.id) - 3n) });
   return { ...item, run_id, lineage,
     ...(item.kind === "approval" ? { effects: 1, summary: "Allow?" }
       : item.id === "5" ? { questions: [{ key: "a", question: "First page" }, { key: "b", question: "Second page" }] }
@@ -2520,6 +3123,14 @@ test("pending command unfolds, steps by request and wraps without submitting or 
   const editor = () => active().querySelector("textarea");
   const panel = get("pending-view");
   const jump = () => commandsFor(env, "待处理")[0].click();
+  for (const keyword of ["子任务", "任务历史", "历次执行", "历次调用", "subtask", "task history", "call history"]) {
+    assert.ok(commandsFor(env, keyword).some(row => row.textContent.startsWith("打开任务树")), keyword);
+    get("command-trigger").click();
+  }
+  for (const keyword of ["待审批", "待回答", "待决", "待决交互", "待答", "审批", "提问", "approval", "question"]) {
+    assert.ok(commandsFor(env, keyword).some(row => row.textContent.startsWith("跳到下一个待处理项")), keyword);
+    get("command-trigger").click();
+  }
   get("draft").value = "composer";
   active().querySelector(".primary").click();
   editor().value = "  keep this answer  ";
@@ -2528,7 +3139,7 @@ test("pending command unfolds, steps by request and wraps without submitting or 
   assert.ok(panel.hidden);
   const options = commandsFor(env, "");
   assert.ok(options[0].textContent.startsWith("打开项目"));
-  assert.equal(options[1].textContent, "跳到下一项待处理当前会话");
+  assert.equal(options[1].textContent, "跳到下一个待处理项当前会话");
   options[1].click();
   assert.equal(document.activeElement, panel);
   assert.match(active().textContent, /Second page/);
@@ -2555,7 +3166,7 @@ test("pending command unfolds, steps by request and wraps without submitting or 
   assert.equal(editor().value, "  keep this answer  ");
   session.root.pending = [];
   interactions.update();
-  assert.deepEqual(commandsFor(env, "待处理"), []);
+  for (const keyword of ["待处理", "待决", "待答", "待审批", "待回答"]) assert.deepEqual(commandsFor(env, keyword), []);
   assert.equal(requests("root_view").length, 1);
   assert.equal(requests("get_interaction").length, 3);
   for (const method of ["answer_question", "answer_approval", "workflow_gate_answer", "cancel_run"]) assert.deepEqual(requests(method), []);

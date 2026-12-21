@@ -118,7 +118,7 @@ function tokens(counts?: Counts) {
 }
 
 function coverage(counts: Counts) {
-  return t("覆盖 ", "Coverage ") + number(counts.reported) + " / " + number(counts.calls) + t(" 次", " calls");
+  return t("覆盖 ", "Coverage ") + number(counts.reported) + " / " + number(counts.calls) + t(" 次执行", " executions");
 }
 
 export function createProfileUsage(session: ThreadSession, manage: (target?: ProfileScope | ProfileSummary) => void) {
@@ -151,8 +151,8 @@ export function createProfileUsage(session: ThreadSession, manage: (target?: Pro
     if (summary && summary.display_name !== profile_id) info.append(element("code", profile_id));
     identity.append(starIcon(kind), info);
     const share = counts && total?.calls ? percent(counts.calls, total.calls) : "—";
-    const shareName = t("占全部角色调用", "Share of all role calls");
-    const shareText = counts && total?.calls ? share + " · " + number(counts.calls) + " / " + number(total.calls) + t(" 次", " calls")
+    const shareName = t("占全部角色执行次数", "Share of all role executions");
+    const shareText = counts && total?.calls ? share + " · " + number(counts.calls) + " / " + number(total.calls) + t(" 次", " executions")
       : t("未知", "Unknown");
     const reading = [shareName + " " + shareText, t("已上报 Token ", "Reported tokens ") + tokens(counts),
       counts && coverage(counts)].filter(Boolean).join("\n");
@@ -211,11 +211,12 @@ export function createProfileUsage(session: ThreadSession, manage: (target?: Pro
     const rows: HTMLElement[] = visible.flatMap(roleRow);
     if (rows.length) {
       const header = element("div", "", "usage-row usage-head");
-      header.append(element("span", t("角色与来源", "Role and source")), element("span", t("调用次数 · 全部占比", "Calls · Share of all")),
+      header.append(element("span", t("角色与来源", "Role and source")), element("span", t("执行次数 · 全部占比", "Executions · Share of all")),
         element("span", t("已上报 Token", "Reported tokens")));
       rows.unshift(header);
     }
-    const metrics = total ? [metric(t("全部调用", "Total calls"), number(total.calls)),
+    const metrics = total ? [metric(t("执行次数", "Executions"), number(total.calls),
+      t("实际启动后计次，角色候选切换不重复计次。", "Counted on start. Role candidate switches add no executions.")),
       metric(t("已上报 Token", "Reported tokens"), tokens(total), coverage(total)),
       metric(t("使用过的角色", "Roles used"), roles.filter(row => row.counts?.calls).length.toLocaleString(locale))] : [];
     const empty = !connected || busy ? "" : !total || warnings.length ? t("没有可展示的角色记录", "No role data available")

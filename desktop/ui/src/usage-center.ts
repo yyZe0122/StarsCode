@@ -2,6 +2,7 @@ import { t } from "./i18n";
 import { createModelUsage } from "./model-usage";
 import { mountQuotas, type QuotaSnapshot } from "./official-quotas";
 import { action } from "./panel-home";
+import { iconReason } from "./star-icons";
 import type { createProfileUsage } from "./profile-usage";
 import type { ThreadSession } from "./session";
 import { element } from "./turn";
@@ -14,14 +15,24 @@ export function createUsageCenter(session: ThreadSession, roles: ReturnType<type
   const models = createModelUsage(session, views[1]);
   const list = element("div", "", "quota-list");
   const header = element("div", "", "overview-heading");
-  header.append(element("h2", t("官方配额", "Official Quotas")),
-    action("refresh", t("刷新全部配额", "Refresh all quotas"), () => select(0, false, true), "quiet"));
+  const status = element("span", "", "quota-progress");
+  status.setAttribute("role", "status");
+  const refresh = action("refresh", t("刷新全部配额", "Refresh all quotas"), () => {
+    if (refresh.ariaDisabled !== "true") void dispose?.refresh();
+  }, "quiet");
+  function progress(message: string, busy: boolean) {
+    status.textContent = message;
+    refresh.ariaDisabled = String(busy);
+    refresh.setAttribute("aria-busy", String(busy));
+    iconReason(refresh, message);
+  }
+  header.append(element("h2", t("官方配额", "Official Quotas")), status, refresh);
   views[0].append(header, list);
   let index = 0;
   const positions = tabs.map(() => 0);
   let restoring: ResizeObserver | undefined;
   let owner: (() => boolean) | undefined;
-  let dispose: (() => void) | undefined;
+  let dispose: ReturnType<typeof mountQuotas> | undefined;
 
   function leave() {
     if (panel.hidden) return;
@@ -35,8 +46,8 @@ export function createUsageCenter(session: ThreadSession, roles: ReturnType<type
     views[index].hidden = true;
   }
 
-  function select(next = index, focus = false, refresh = false) {
-    if (!panel.hidden && next === index && !refresh && owner?.()) {
+  function select(next = index, focus = false) {
+    if (!panel.hidden && next === index && owner?.()) {
       if (focus) tabs[index].focus({ preventScroll: true });
       return;
     }
@@ -48,13 +59,11 @@ export function createUsageCenter(session: ThreadSession, roles: ReturnType<type
       tab.setAttribute("aria-selected", String(i === index));
     });
     if (focus) tabs[index].focus({ preventScroll: true });
-    const { connection, workspace, caughtUp } = session;
-    const selected = session.selectionGuard();
-    const valid = index === 1 ? () => connection === session.connection && workspace === session.workspace
-      : index === 0 ? () => selected() && caughtUp === session.caughtUp : selected;
+    const { connection, workspace } = session;
+    const valid = index === 2 ? session.selectionGuard() : () => connection === session.connection && workspace === session.workspace;
     owner = valid;
     const current = () => owner === valid && valid() && !panel.hidden;
-    if (index === 0) dispose = mountQuotas(session, list, current, { refresh }, snapshot);
+    if (index === 0) dispose = mountQuotas(session, list, current, { progress }, snapshot);
     else if (index === 1) models.open(current);
     else void roles.reload();
     // Quota cards arrive asynchronously. Stop restoring as soon as the
@@ -79,7 +88,7 @@ export function createUsageCenter(session: ThreadSession, roles: ReturnType<type
     owner = undefined;
     dispose?.();
     dispose = undefined;
-    list.textContent = t("设置或会话已变化。请重新读取实例。", "Settings or session changed. Reload providers to check access.");
+    list.textContent = t("关闭设置后将重新核对实例。", "Providers will be checked again when you close Settings.");
   }
 
   // Re-read local access after leaving Settings. The shared inspection
@@ -127,5 +136,11 @@ export function createUsageCenter(session: ThreadSession, roles: ReturnType<type
     else if (finished && !roles.panel.hidden) void roles.reload();
   }
 
-  return { panel, update, select, openQuotas: () => select(0, true), hide() { leave(); panel.hidden = true; } };
+  function hide() {
+    // Let the overview claim a matching quota read before releasing the page.
+    if (dispose) snapshot();
+    leave();
+    panel.hidden = true;
+  }
+  return { panel, update, select, openQuotas: () => select(0, true), hide };
 }

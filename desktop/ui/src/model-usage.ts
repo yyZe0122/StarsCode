@@ -44,7 +44,7 @@ function tokenFields(total: Totals) {
 
 function overview(total: Totals) {
   const stats = element("dl", "", "model-metrics");
-  stats.append(metric(t("总调用", "Calls"), total.calls.toLocaleString(locale)),
+  stats.append(metric(t("模型调用", "Model calls"), total.calls.toLocaleString(locale)),
     metric(t("已报总 Token", "Reported total tokens"), total.total_tokens?.toLocaleString(locale) ?? "—"),
     costsMetric(total));
   const detail = element("div", "", "model-breakdown");
@@ -58,7 +58,7 @@ function modelDetail(row: UsageIdentity & Totals) {
   const summary = element("summary");
   const rates = usageRates(row, true);
   const hit = percent(row.cache_sample_read_tokens, row.cache_sample_denominator_tokens);
-  const calls = row.calls.toLocaleString(locale) + t(" 次调用", " calls");
+  const calls = row.calls.toLocaleString(locale) + t(" 次模型调用", " model calls");
   const total = t("已报总 Token ", "Reported total tokens ") + (row.total_tokens?.toLocaleString(locale) ?? "—");
   summary.append(element("strong", row.model_id), element("span", " · " + purposeLabels[row.purpose] + " · " + calls),
     element("span", t("缓存命中 ", "Cache hit ") + hit, "model-hit"), element("code", row.model_ref));
@@ -265,7 +265,7 @@ export function createModelUsage(session: ThreadSession, panel: HTMLElement) {
       if (partial) result.append(element("p", t("统计不完整，部分记录无法读取。以下汇总仅包含可读记录。",
         "Partial results. Totals include only the records that could be read."), "usage-note usage-warning"));
       result.append(...overview(total));
-      if (!rows.length) result.append(element("p", t("没有匹配的调用。", "No matching calls.")));
+      if (!rows.length) result.append(element("p", t("没有匹配的模型调用。", "No matching model calls.")));
       for (const row of rows) result.append(modelDetail(row));
       body.replaceChildren(result);
       note.textContent = t("查询完成。", "Query complete.");

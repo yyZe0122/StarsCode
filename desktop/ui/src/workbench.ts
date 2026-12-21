@@ -103,12 +103,13 @@ export function createWorkbench(session: ThreadSession, watch: WatchProfile, sta
   // A direct tree route owns its selection, including the target workspace.
   function show(panel: Panel, route = false, usageTab?: number, next: View = route ? "console" : "home") {
     const change = panel !== "usage" && workflow !== (panel === "workflow");
-    if (active === "usage" && panel !== "usage") center.hide();
+    const leavingUsage = active === "usage" && panel !== "usage";
     if (panel !== "usage") workflow = panel === "workflow";
     main.querySelectorAll<HTMLElement>(".status-panel:popover-open").forEach(item => item.hidePopover());
     groups[active].removeAttribute("aria-current");
     active = panel;
     main.dataset.panel = panel;
+    if (leavingUsage) center.hide();
     groups[active].setAttribute("aria-current", "page");
     heading.hidden = active === "agent";
     if (!heading.hidden) heading.querySelector("h2")!.textContent = active === "usage" ? groups.usage.title : groups.workflow.querySelector("span")!.textContent;
@@ -230,7 +231,7 @@ export function createWorkbench(session: ThreadSession, watch: WatchProfile, sta
     if (!workflow || reconnect) {
       badge.hidden = !count || workflow;
       badge.textContent = count ? count.toLocaleString(locale) : "";
-      badge.setAttribute("aria-label", t("等你处理 ", "Needs you · ") + count);
+      badge.setAttribute("aria-label", t("待处理 ", "Pending · ") + count);
     }
     connection = session.connection;
     workspace = session.workspace;
