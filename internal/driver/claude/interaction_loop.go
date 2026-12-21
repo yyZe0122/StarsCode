@@ -257,6 +257,15 @@ func (h *Handle) receiveTurn(ctx context.Context, turn *turnProjection, opts dri
 	handle := func(frame streamFrame) (bool, error) {
 		return h.handleTurnFrame(ctx, turn, &state, frame, emit)
 	}
+	stoppingError := func() error {
+		// An early stream failure can trigger shutdown before this loop starts.
+		select {
+		case <-h.streamFailed:
+			return h.streamErr
+		default:
+			return errClosing
+		}
+	}
 	for {
 		if err := workError(ctx); err != nil {
 			return err
@@ -269,7 +278,7 @@ func (h *Handle) receiveTurn(ctx context.Context, turn *turnProjection, opts dri
 		case <-h.streamFailed:
 			return h.streamErr
 		case <-h.stopping:
-			return errClosing
+			return stoppingError()
 		case <-cutoff:
 			return driver.Cancellation{At: exitAt, Cause: errProcessExit}
 		default:
@@ -334,7 +343,7 @@ func (h *Handle) receiveTurn(ctx context.Context, turn *turnProjection, opts dri
 		case <-h.streamFailed:
 			return h.streamErr
 		case <-h.stopping:
-			return errClosing
+			return stoppingError()
 		case <-exit:
 			observeExit()
 		case <-cutoff:
