@@ -15,6 +15,7 @@ type Failure struct {
 	Source            string `json:"source"`
 	Stage             string `json:"stage"`
 	Retryable         bool   `json:"retryable"`
+	Check             string `json:"check,omitempty"`
 	File              string `json:"file,omitempty"`
 	Offset            int64  `json:"offset,omitempty"`
 	HTTPStatus        int    `json:"http_status,omitempty"`
@@ -119,6 +120,17 @@ func (f Failure) Valid() bool {
 	} else if f.Source != s.source {
 		return false
 	}
+	if f.Check != "" {
+		if f.Source != "codex" || f.Code != "protocol_invalid" {
+			return false
+		}
+		switch f.Check {
+		case "version_probe", "initialize", "config_read", "config_hooks", "config_requirements",
+			"model_provider", "account_read", "model_list", "result_validation":
+		default:
+			return false
+		}
+	}
 	if f.RPCCode != nil && f.Stage != "rpc" || f.ExitCode != nil && f.Code != "process_exit" {
 		return false
 	}
@@ -177,7 +189,8 @@ func (f Failure) MarshalJSON() ([]byte, error) {
 func (f *Failure) UnmarshalJSON(data []byte) error {
 	var v Failure
 	fields := map[string]any{"category": &v.Category, "code": &v.Code, "source": &v.Source, "stage": &v.Stage, "retryable": &v.Retryable,
-		"file": &v.File, "offset": &v.Offset, "http_status": &v.HTTPStatus, "rpc_code": &v.RPCCode, "exit_code": &v.ExitCode, "retry_after_seconds": &v.RetryAfterSeconds}
+		"check": &v.Check, "file": &v.File, "offset": &v.Offset, "http_status": &v.HTTPStatus,
+		"rpc_code": &v.RPCCode, "exit_code": &v.ExitCode, "retry_after_seconds": &v.RetryAfterSeconds}
 	d := json.NewDecoder(bytes.NewReader(data))
 	if t, err := d.Token(); err != nil || t != json.Delim('{') {
 		return errFailure
@@ -195,7 +208,7 @@ func (f *Failure) UnmarshalJSON(data []byte) error {
 		return errFailure
 	}
 	if _, err := d.Token(); err != io.EOF || fields["retryable"] != nil || !v.Valid() ||
-		fields["file"] == nil && v.File == "" || fields["offset"] == nil && v.Offset == 0 ||
+		fields["check"] == nil && v.Check == "" || fields["file"] == nil && v.File == "" || fields["offset"] == nil && v.Offset == 0 ||
 		fields["http_status"] == nil && v.HTTPStatus == 0 || fields["retry_after_seconds"] == nil && v.RetryAfterSeconds == 0 {
 		return errFailure
 	}

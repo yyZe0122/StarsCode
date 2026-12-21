@@ -199,20 +199,27 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (_ d
 }
 
 func startAppServer(ctx context.Context, launch agentenv.Launch, policy func(context.Context) error) (*transport, error) {
+	rpc, _, err := startAppServerWithCheck(ctx, launch, policy)
+	return rpc, err
+}
+
+// Only model discovery publishes the failed check. Other callers keep the
+// same startup error, including its identity and any structured failure.
+func startAppServerWithCheck(ctx context.Context, launch agentenv.Launch, policy func(context.Context) error) (*transport, string, error) {
 	if err := agentenv.ProbeCodex(ctx, launch); err != nil {
-		return nil, err
+		return nil, "version_probe", err
 	}
 	if policy == nil {
 		policy = launch.CheckCodexCredentialPolicy
 	}
 	if err := policy(ctx); err != nil {
 		if errors.Is(err, driver.OfficialPermissionUnavailable) {
-			return nil, providerapi.WithFailure(driver.OfficialPermissionUnavailable, providerapi.OfficialFailure(ID, "permission_denied"))
+			return nil, "", providerapi.WithFailure(driver.OfficialPermissionUnavailable, providerapi.OfficialFailure(ID, "permission_denied"))
 		}
-		return nil, err
+		return nil, "", err
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	args := launch.ArgsPrefix
 	if launch.LocalAuth || launch.CodexRoute || launch.CodexDiscovery {
@@ -246,21 +253,21 @@ func startAppServer(ctx context.Context, launch agentenv.Launch, policy func(con
 	}
 	args = append(args, "app-server", "--listen", "stdio://", "--strict-config")
 	if !launch.EffortPermit.Current(agentenv.Account{}) {
-		return nil, driver.InvalidSelection
+		return nil, "", driver.InvalidSelection
 	}
 	cmd := exec.Command(launch.Path, args...)
 	cmd.Dir, cmd.Env = launch.Dir, launch.Env
-	rpc, err := openTransport(cmd, launch.CodexRoute)
+	rpc, err := openTransport(cmd, launch)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	rpc.effortPermit = launch.EffortPermit
-	if err := rpc.initialize(ctx, launch); err != nil {
+	if check, err := rpc.initialize(ctx, launch); err != nil {
 		cleanup, cancel := proctree.TeardownContext(ctx, proctree.TeardownDeadline(ctx))
 		defer cancel()
-		return nil, errors.Join(err, reclaimError(rpc.shutdown(cleanup)))
+		return nil, check, errors.Join(err, reclaimError(rpc.shutdown(cleanup)))
 	}
-	return rpc, nil
+	return rpc, "", nil
 }
 
 type initResponse struct {
@@ -268,7 +275,7 @@ type initResponse struct {
 	CodexHome string `json:"codexHome"`
 }
 
-func (t *transport) initialize(ctx context.Context, launch agentenv.Launch) error {
+func (t *transport) handshake(ctx context.Context, launch agentenv.Launch) error {
 	capabilities := map[string]bool{"experimentalApi": true}
 	if launch.LocalAuth || launch.CodexRoute || launch.CodexDiscovery {
 		// Never let initialization trigger automatic gateway browser login.
@@ -296,30 +303,40 @@ func (t *transport) initialize(ctx context.Context, launch agentenv.Launch) erro
 	if err := t.send(ctx, rpcRequest{Method: "initialized"}, false); err != nil {
 		return fmt.Errorf("Codex initialized: %w", err)
 	}
+	return nil
+}
+
+func (t *transport) initialize(ctx context.Context, launch agentenv.Launch) (string, error) {
+	if err := t.handshake(ctx, launch); err != nil {
+		return "initialize", err
+	}
 	if err := t.checkConfig(ctx, launch); err != nil {
-		return err
+		if err == errConfigHooks {
+			return "config_hooks", err
+		}
+		return "config_read", err
 	}
 	if err := t.checkRequirements(ctx, launch); err != nil {
-		return err
+		return "config_requirements", err
 	}
 	if launch.LocalAuth || launch.CodexRoute || launch.CodexDiscovery {
 		if err := t.checkProvider(ctx, launch.CodexProvider); err != nil {
-			return err
+			return "model_provider", err
 		}
 	}
 	if launch.LocalAuth && launch.CodexSandboxMode() == "workspace-write" && runtime.GOOS == "windows" {
 		data, err := t.call(ctx, "windowsSandbox/readiness", nil, nil, nil)
 		if err != nil {
-			return err
+			return "", err
 		}
 		var readiness struct {
 			Status string `json:"status"`
 		}
 		if json.Unmarshal(data, &readiness) != nil || readiness.Status != "ready" {
-			return providerapi.WithFailure(driver.OfficialPermissionUnavailable, providerapi.OfficialFailure(ID, "permission_denied"))
+			return "", providerapi.WithFailure(driver.OfficialPermissionUnavailable, providerapi.OfficialFailure(ID, "permission_denied"))
 		}
 	}
-	return nil
+	return "", nil
 }
 
 type configResponse struct {
@@ -373,9 +390,11 @@ func (t *transport) checkConfig(ctx context.Context, launch agentenv.Launch) err
 			return errors.New("Codex effective configuration conflicts with the selected provider")
 		}
 		if launch.CodexDiscovery || launch.CodexRoute {
-			if len(cfg.Hooks) > 0 ||
-				!requiredFlag(cfg.Features.Hooks, false) || cfg.Features.PluginHooks || !requiredFlag(cfg.Features.Plugins, false) ||
-				!requiredFlag(cfg.Features.Apps, false) || !requiredFlag(cfg.Features.SkipSkills, true) {
+			// Discovery already checked the original hook records. Routing still requires an empty map.
+			if (launch.CodexRoute && len(cfg.Hooks) > 0) || !requiredFlag(cfg.Features.Hooks, false) || cfg.Features.PluginHooks {
+				return errConfigHooks
+			}
+			if !requiredFlag(cfg.Features.Plugins, false) || !requiredFlag(cfg.Features.Apps, false) || !requiredFlag(cfg.Features.SkipSkills, true) {
 				return errors.New("Codex effective configuration conflicts with the local integration policy")
 			}
 			if cfg.SandboxMode != launch.CodexSandboxMode() || len(cfg.Notify) > 0 ||
@@ -418,25 +437,36 @@ func (t *transport) checkProvider(ctx context.Context, provider agentenv.CodexPr
 	if err != nil {
 		return err
 	}
-	var result struct {
-		DefaultID string `json:"defaultProviderId"`
-		Data      []struct {
-			ID      string `json:"id"`
-			BaseURL string `json:"baseUrl"`
-		} `json:"data"`
-	}
-	if json.Unmarshal(data, &result) != nil || result.DefaultID != provider.ID {
+	var result providerconfig.Fields
+	if result.UnmarshalJSON(data) != nil || hasConfigAlias(result, "defaultProviderId", "data") || result["defaultProviderId"] != provider.ID {
 		return errors.New("Codex returned an unexpected default provider")
 	}
+	rows, _ := result["data"].([]any)
 	found := false
-	for _, entry := range result.Data {
-		if entry.ID != provider.ID {
+	for _, row := range rows {
+		entry, _ := row.(providerconfig.Fields)
+		id, _ := entry["id"].(string)
+		if !driver.SelectionValue(id) || hasConfigAlias(entry, "id") {
+			return errors.New("Codex returned an invalid provider entry")
+		}
+		// Only isolated routing requires every row's endpoint to be well typed.
+		if id != provider.ID && !t.routing {
 			continue
 		}
-		if t.routing && (found || entry.BaseURL != provider.BaseURL) {
-			return errRoute
+		base, ok := entry["baseUrl"].(string)
+		if hasConfigAlias(entry, "baseUrl") || !ok && entry["baseUrl"] != nil {
+			return errors.New("Codex returned an invalid provider endpoint")
 		}
-		found = found || entry.BaseURL == provider.BaseURL
+		if id != provider.ID {
+			continue
+		}
+		if found || base != provider.BaseURL {
+			if t.routing {
+				return errRoute
+			}
+			return errors.New("Codex did not confirm the selected provider endpoint")
+		}
+		found = true
 	}
 	if !found {
 		return errors.New("Codex did not confirm the selected provider endpoint")

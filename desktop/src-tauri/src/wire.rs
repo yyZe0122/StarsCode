@@ -649,6 +649,7 @@ impl Command {
                                             | Reply::CapabilityVersion(_)
                                             | Reply::PrepareHandoff(_)
                                             | Reply::ConfigCatalog(_)
+                                            | Reply::OfficialModelsDiscover(_)
                                             | Reply::TurnRules(_)
                                             | Reply::TurnUsage(_)
                                     )
@@ -658,6 +659,7 @@ impl Command {
                             Ok(Frame::Error(err)) => {
                                 err.request_id.as_ref() == Some(&p.request_id)
                                     && err.detail.is_none()
+                                    && !err.has_model_check()
                                     && (!(run_write || start)
                                         || err.diagnostic.is_none()
                                             && err.supported_major.is_none()
@@ -2005,8 +2007,11 @@ fn decode_error(fields: &mut Fields) -> BridgeResult<BridgeError> {
     let request_id: Option<RequestId> = fields.optional("request_id")?;
     let detail: Option<String> = fields.optional("detail")?;
     let supported_major = fields.optional("supported_major")?;
-    let failure = fields.optional("failure")?;
-    if failure.is_some() && (request_id.is_none() || matches!(code.as_str(), "cancelled" | "core_closing")) {
+    let failure: Option<Box<Failure<true>>> = fields.optional("failure")?;
+    if failure.is_some() && (request_id.is_none() || matches!(code.as_str(), "cancelled" | "core_closing"))
+        || failure.as_ref().is_some_and(|f| f.has_model_check())
+            && matches!(code.as_str(), "deadline_exceeded" | "run_unresolved" | "instance_changed")
+    {
         return Err(BridgeError::protocol("invalid command failure"));
     }
     let scope_valid = match code.as_str() {

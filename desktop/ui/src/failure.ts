@@ -1,7 +1,7 @@
 import { t } from "./i18n";
 import { iconButton } from "./star-icons";
 import { bindContextMenu, controlItem, disclosureItem } from "./context-menu";
-import { inspectionErrorCodes } from "./inspection-types";
+import { codexModelCheck, codexModelFailureReport, inspectionErrorCodes } from "./inspection-types";
 import { element } from "./turn";
 import type { BridgeError, Failure, FailureCategory } from "./types";
 import "./failure.css";
@@ -10,6 +10,19 @@ const local = t("本地配置与环境", "Local setup");
 const network = t("网络与代理", "Network & proxy");
 const cloud = t("云端与协议", "Service & protocol");
 type Action = "providers" | "diagnostics" | "reconnect";
+
+const modelCheckMessages: Record<NonNullable<Failure["check"]>, string> = {
+  version_probe: t("无法核实 Codex 的版本探测结果", "Could not verify the Codex version probe response"),
+  initialize: t("Codex 握手响应未通过校验", "The Codex handshake response failed validation"),
+  config_read: t("Codex 的生效配置未通过只读检查", "The effective Codex configuration failed the read-only check"),
+  config_hooks: t("Codex 的 Hooks 配置未通过只读检查，请核对启用状态和事件处理程序",
+    "The Codex Hooks configuration failed the read-only check. Review enabled hooks and event handlers"),
+  config_requirements: t("Codex 的托管要求未通过检查", "The Codex managed requirements check failed"),
+  model_provider: t("Codex 的模型提供方列表未通过校验", "The Codex model provider list failed validation"),
+  account_read: t("无法核实 Codex 返回的登录状态", "Could not verify the sign-in status returned by Codex"),
+  model_list: t("Codex 的模型列表分页或候选项未通过校验", "Codex model list pagination or model entries failed validation"),
+  result_validation: t("Codex 模型查询结果未通过 Core 校验", "Core rejected the Codex model discovery result"),
+};
 
 const groups: Record<FailureCategory, { label: string; action: Action; messages: Record<string, string> }> = {
   config: { label: local, action: "providers", messages: {
@@ -117,8 +130,10 @@ export function inspectionFailure(error: unknown) {
 
 export function inspectionIDs(error: unknown): Receipt {
   const { request_id, correlation_id } = (error ?? {}) as BridgeError;
-  if (typeof request_id !== "string" || !/^[A-Za-z0-9_.:-]{1,64}$/.test(request_id)) return [];
-  const rows: Receipt = [[t("请求 ID", "Request ID"), request_id]];
+  const rows: Receipt = [];
+  if (typeof request_id === "string" && /^[A-Za-z0-9_.:-]{1,64}$/.test(request_id)) {
+    rows.push([t("请求 ID", "Request ID"), request_id]);
+  } else if (!codexModelFailureReport(error)) return rows;
   if (typeof correlation_id === "string" && /^[0-9a-f]{32}$/.test(correlation_id)) {
     rows.push([t("诊断关联号", "Diagnostic ID"), correlation_id]);
   }
@@ -148,7 +163,9 @@ export function failureInfo(f: Failure) {
   const { action, messages } = groups[f.category];
   const label = failureOrigin(f);
   const unknown429 = f.category === "unclassified" && f.code === "http_unknown" && f.http_status === 429;
-  const message = unknown429 ? t("服务未说明拒绝原因", "The service did not specify the cause")
+  const check = codexModelCheck(f);
+  const message = check ? modelCheckMessages[check]
+    : unknown429 ? t("服务未说明拒绝原因", "The service did not specify the cause")
     : f.source === "agentenv" && f.code === "version_mismatch" ? t("程序版本信息未通过检查", "Program version information failed validation")
     : messages[f.code] ?? t("失败原因未确定", "Cause unknown");
   const wait = f.retry_after_seconds;
@@ -173,6 +190,7 @@ export function receipt(f: Failure): Receipt {
   field(t("类别", "Category"), f.category);
   field(t("细码", "Code"), f.code);
   field(t("阶段", "Stage"), f.stage);
+  field(t("检查项", "Check"), codexModelCheck(f));
   field(t("来源组件", "Component"), f.source);
   field(t("可重试", "Retryable"), f.retryable ? t("稍后可重试", "Can retry later") : t("否", "No"));
   field(t("HTTP 状态", "HTTP status"), f.http_status);

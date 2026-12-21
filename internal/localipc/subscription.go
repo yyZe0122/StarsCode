@@ -225,7 +225,7 @@ func (e TreeEvent) takeFailure(payload object) error {
 	}
 	var f providerapi.Failure
 	var state string
-	if payload.take("failure", &f) != nil {
+	if payload.take("failure", &f) != nil || f.Check != "" {
 		return errors.New("localipc: invalid event failure")
 	}
 	switch e.Type {

@@ -264,7 +264,7 @@ impl LogsWire {
             "error" => {
                 let err = super::decode_error(&mut fields)?;
                 let id = err.request_id.as_ref().ok_or_else(protocol)?;
-                if err.detail.is_some() {
+                if err.detail.is_some() || err.has_model_check() {
                     return Err(protocol());
                 }
                 if live.is_some_and(|(owner, _, _)| owner == id)

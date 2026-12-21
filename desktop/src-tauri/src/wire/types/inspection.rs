@@ -10,12 +10,16 @@ use super::{
 // provider identifier, candidate or version string.
 macro_rules! inspection_object {
     ($name:ident { $( $(#[$attr:meta])* $field:ident: $ty:ty, )* }
-        optional { $( $opt:ident: $kind:ty, )* }) => {
+        optional { $( $opt:ident: $kind:ty, )* }
+        $(desktop { $local:ident: $output:ty, })?) => {
         #[derive(Clone, Serialize)]
         pub struct $name {
             $(pub $field: $ty,)*
             $(#[serde(skip_serializing_if = "Option::is_none")]
               pub $opt: Option<$kind>,)*
+            // A desktop-only field is absent from the strict peer decoder.
+            $(#[serde(skip_serializing_if = "Option::is_none")]
+              pub $local: Option<$output>,)?
         }
 
         impl fmt::Debug for $name {
@@ -35,7 +39,7 @@ macro_rules! inspection_object {
                 }
                 let Fields { $($field,)* $($opt,)* } = deserialize_object(deserializer)
                     .map_err(|_| <D::Error as de::Error>::custom("invalid inspection object"))?;
-                Ok(Self { $($field,)* $($opt,)* })
+                Ok(Self { $($field,)* $($opt,)* $($local: None,)? })
             }
         }
     };
@@ -922,17 +926,23 @@ inspection_object!(OfficialModelsDiscoverReport {
     models: Vec<OfficialModel>,
     state: String,
 } optional {
-    failure: super::Failure,
+    failure: super::Failure<true>,
     provider_id: String,
     expected_revision: String,
     installation_id: String,
     login: String,
+} desktop {
+    correlation_id: super::CoreId,
 });
 
 impl OfficialModelsDiscoverReport {
     pub(crate) fn valid(&self) -> bool {
         let login = self.login.as_deref();
-        if self.failure.is_some() && matches!(self.state.as_str(), "ok" | "empty") {
+        if self.failure.as_ref().is_some_and(|f| {
+            matches!(self.state.as_str(), "ok" | "empty")
+                || f.has_model_check()
+                    && (self.product != OfficialModelsProduct::Codex || self.state != "failed")
+        }) {
             return false;
         }
         if !valid_discovery_target(

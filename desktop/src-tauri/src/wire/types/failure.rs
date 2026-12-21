@@ -3,9 +3,26 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 use super::{deserialize_object, present};
 
 /// Closed diagnostic fields. Never deserialize into an arbitrary details map.
+/// Only discovery reports, command errors and log entries opt in to a model
+/// check. Each of those envelopes also verifies the operation or target.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
-pub struct Failure(Data);
+pub struct Failure<const ALLOW_MODEL_CHECK: bool = false>(Data);
+
+wire_enum!(
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+    pub enum CodexModelCheck {
+        VersionProbe => "version_probe",
+        Initialize => "initialize",
+        ConfigRead => "config_read",
+        ConfigHooks => "config_hooks",
+        ConfigRequirements => "config_requirements",
+        ModelProvider => "model_provider",
+        AccountRead => "account_read",
+        ModelList => "model_list",
+        ResultValidation => "result_validation",
+    }
+);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -15,6 +32,12 @@ struct Data {
     source: String,
     stage: String,
     retryable: bool,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    check: Option<CodexModelCheck>,
     #[serde(
         default,
         deserialize_with = "present",
@@ -53,14 +76,20 @@ struct Data {
     retry_after_seconds: Option<u32>,
 }
 
-impl<'de> Deserialize<'de> for Failure {
+impl<'de, const ALLOW_MODEL_CHECK: bool> Deserialize<'de> for Failure<ALLOW_MODEL_CHECK> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let data: Data =
             deserialize_object(d).map_err(|_| de::Error::custom("invalid failure fields"))?;
-        if !data.valid() {
+        if !data.valid() || !ALLOW_MODEL_CHECK && data.check.is_some() {
             return Err(de::Error::custom("invalid failure"));
         }
         Ok(Self(data))
+    }
+}
+
+impl Failure<true> {
+    pub(crate) fn has_model_check(&self) -> bool {
+        self.0.check.is_some()
     }
 }
 
@@ -159,7 +188,8 @@ impl Data {
         } else if self.source != source {
             return false;
         }
-        if self.rpc_code.is_some() && self.stage != "rpc"
+        if self.check.is_some() && (self.source != "codex" || self.code != "protocol_invalid")
+            || self.rpc_code.is_some() && self.stage != "rpc"
             || self.code == "rpc_authentication" && self.rpc_code != Some(-32000)
             || self.code == "rpc_rejected" && self.source == "acp" && self.rpc_code == Some(-32000)
             || self.code == "rpc_rejected" && !matches!(self.source.as_str(), "codex" | "acp")

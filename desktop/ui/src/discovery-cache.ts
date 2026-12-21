@@ -404,13 +404,14 @@ export async function inspectSaved<K extends Operation>(target: SavedDiscoveryTa
       const runtime = await verify();
       if (!valid()) throw { code: "cancelled" };
       if (runtime_revision !== undefined && runtime !== runtime_revision) throw { code: "config_conflict" };
-      // Recheck the declaration even for a failed quota read. A previous
-      // sample cannot survive an unverified revision or withdrawn access.
+      // A previous quota sample or a correlated Codex model error must still
+      // belong to the same saved declaration when the reply arrives.
       const report = await read().catch((error: unknown) => {
         const problem = error as BridgeError;
         const signedOut = problem?.code === "auth_required" || problem?.failure?.code === "not_authenticated"
           || problem?.failure?.category === "authentication";
-        if (operation !== "quota" && !signedOut && !programInvalid(problem)) throw error;
+        const modelReceipt = operation === "models" && product === "codex" && problem?.correlation_id;
+        if (operation !== "quota" && !modelReceipt && !signedOut && !programInvalid(problem)) throw error;
         return { error: problem, signedOut };
       });
       if (!valid()) throw { code: "cancelled" };

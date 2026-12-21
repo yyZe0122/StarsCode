@@ -1612,6 +1612,17 @@
       "slow_consumer",
       "command_failed"
     ],
+    "codexModelChecks": [
+      "version_probe",
+      "initialize",
+      "config_read",
+      "config_hooks",
+      "config_requirements",
+      "model_provider",
+      "account_read",
+      "model_list",
+      "result_validation"
+    ],
     "inspectionReasons": [
       "config_invalid",
       "credential_unavailable",
@@ -3087,7 +3098,8 @@
         {"name": "Login", "type": "string", "json": "login,omitempty", "ts": "\"chatgpt\" | \"api_key\" | \"none\" | \"unknown\""}
       ],
       "view": {
-        "wire": true
+        "wire": true,
+        "extends": ["Pick<BridgeError, \"correlation_id\">"]
       }
     },
     {
@@ -6277,6 +6289,7 @@
       "view": {
         "fields": {
           "category": "FailureCategory",
+          "check?": "typeof codexModelChecks[number]",
           "code": "string",
           "source": "string",
           "stage": "string",

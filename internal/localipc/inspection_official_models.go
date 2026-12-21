@@ -38,6 +38,11 @@ func (p OfficialModelsDiscoverParams) Valid() bool {
 		p.TimeoutMS >= 0 && p.TimeoutMS <= MaxInspectionTimeoutMS
 }
 
+func (p OfficialModelsDiscoverParams) matches(value any) bool {
+	result, ok := value.(OfficialModelsDiscoverResult)
+	return ok && result.OfficialModelsDiscover.Matches(p)
+}
+
 func decodeOfficialModelsParams(o object) (any, error) {
 	p := OfficialModelsDiscoverParams{TimeoutMS: DefaultInspectionTimeoutMS}
 	if o.decode(map[string]any{"product": &p.Product}, map[string]any{
@@ -66,11 +71,11 @@ func (r OfficialModelsDiscoverReport) Matches(p OfficialModelsDiscoverParams) bo
 
 func decodeOfficialModelsReport(o object, at string) (any, error) {
 	r := OfficialModelsDiscoverReport{CheckedAt: at}
-	if o.decode(map[string]any{
+	if o["failure"] != nil && o.take("failure", &r.Failure) != nil || o.decode(map[string]any{
 		"product": &r.Product, "programs": &r.Programs, "models": &r.Models, "state": &r.State,
 	}, map[string]any{
 		"provider_id": &r.ProviderID, "expected_revision": &r.ExpectedRevision,
-		"installation_id": &r.InstallationID, "login": &r.Login, "failure": &r.Failure,
+		"installation_id": &r.InstallationID, "login": &r.Login,
 	}) != nil || o["installation_id"] != nil && r.InstallationID == "" || o["login"] != nil && r.Login == "" ||
 		o["provider_id"] != nil && r.ProviderID == "" || o["expected_revision"] != nil && r.ExpectedRevision == "" || !r.Valid() {
 		return nil, errInspectionResult
@@ -116,9 +121,7 @@ func (p OfficialProgram) valid() bool {
 }
 
 func validOfficialText(s string) bool {
-	return len(s) <= 256 && driver.SelectionValue(s) && !strings.ContainsAny(s, "\\{}") &&
-		!strings.HasPrefix(s, "/") && !strings.Contains(s, ":/") && !strings.Contains("/"+s+"/", "/../") &&
-		!strings.ContainsFunc(s, func(r rune) bool { return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) })
+	return driver.ValidOfficialText(s)
 }
 
 func (m OfficialModel) valid(product string) bool {
@@ -139,7 +142,8 @@ func (m OfficialModel) valid(product string) bool {
 
 // Valid checks both host output before encoding and untrusted peer receipts.
 func (r OfficialModelsDiscoverReport) Valid() bool {
-	if r.Failure != nil && (!r.Failure.Valid() || r.State == "ok" || r.State == "empty") {
+	if r.Failure != nil && (!r.Failure.Valid() || r.State == "ok" || r.State == "empty" ||
+		r.Failure.Check != "" && (r.Product != providerconfig.CodexDriver || r.State != "failed")) {
 		return false
 	}
 	if !validDiscoveryTarget(r.Product, r.ProviderID, r.ExpectedRevision) || !validTimestamp(r.CheckedAt) ||

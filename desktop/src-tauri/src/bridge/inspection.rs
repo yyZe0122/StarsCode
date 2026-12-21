@@ -208,19 +208,29 @@ impl Bridge {
             } => opened.map_err(failure)?,
         };
 
+        let correlation = || {
+            inspection_correlation_id(
+                &main.negotiated.instance_id,
+                request.command.method(),
+                &request.id,
+            )
+        };
         // Exchange checks the short ACK against the frozen instance and method.
         // Cancellation stops only its router. Always drain the original waiter:
         // a receipt already delivered to it wins even if cancellation followed.
         match short.exchange(&request).await {
+            // The router has matched both the ticket and the discovery target.
+            Ok(Reply::OfficialModelsDiscover(mut report)) => {
+                if report.product == OfficialModelsProduct::Codex && report.failure.is_some() {
+                    report.correlation_id = correlation();
+                }
+                Ok(Reply::OfficialModelsDiscover(report))
+            }
             Ok(reply) => Ok(reply),
             // Only Received has passed the router's exact ticket and peer-code checks.
             Err(ExchangeError::Received(err)) => {
                 let mut err = failure(err);
-                err.correlation_id = inspection_correlation_id(
-                    &main.negotiated.instance_id,
-                    request.command.method(),
-                    &request.id,
-                );
+                err.correlation_id = correlation();
                 Err(err)
             }
             Err(ExchangeError::Lost(_))

@@ -104,12 +104,11 @@ func parseModelList(raw []byte) ([]agentenv.OfficialModel, error) {
 	for _, row := range rows {
 		fields, _ := row.(providerconfig.Fields)
 		id, _ := fields["id"].(string)
-		label, _ := fields["label"].(string)
-		if !ValidModelID(id) || !driver.SelectionValue(label) {
+		if !ValidModelID(id) {
 			return nil, errModelList
 		}
 		// Effort variants are distinct CLI slugs. Only the UI groups them.
-		models = append(models, agentenv.OfficialModel{ID: id, Name: label})
+		models = append(models, agentenv.OfficialModel{ID: id, Name: driver.OfficialDisplayName(fields["label"])})
 	}
 	return models, nil
 }

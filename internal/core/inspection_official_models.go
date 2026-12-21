@@ -84,6 +84,9 @@ func (c *Core) OfficialModelsDiscover(ctx context.Context, p localipc.OfficialMo
 	// A failed CLI query still leaves the scanned installations available.
 	report.CheckedAt = providerCheckedAt()
 	if !report.Valid() {
+		if p.Product == codex.ID && report.State == "ok" && report.Failure == nil {
+			report.Failure = codexModelResultFailure()
+		}
 		report.State, report.Login, report.Models = "failed", "", []localipc.OfficialModel{}
 	}
 	success := report.State == "ok" || report.State == "empty"
@@ -107,19 +110,41 @@ func (c *Core) OfficialModelsDiscover(ctx context.Context, p localipc.OfficialMo
 	return localipc.OfficialModelsDiscoverResult{OfficialModelsDiscover: report}, nil
 }
 
+func codexModelResultFailure() *providerapi.Failure {
+	f := providerapi.OfficialFailure(codex.ID, "protocol_invalid")
+	f.Check = "result_validation"
+	return f
+}
+
 func (i *inspection) finishOfficialModels(p localipc.OfficialModelsDiscoverParams, report localipc.OfficialModelsDiscoverReport, source *officialModelReport) error {
 	c := i.core
 	if !report.Matches(p) || !report.Valid() {
 		return localipc.CommandError("response_invalid")
 	}
+	codexModels := p.Product == codex.ID && report.State == "ok"
+	resultError := func(code localipc.CommandError, rejectedModels bool) error {
+		if p.Product != codex.ID {
+			return code
+		}
+		if err := i.interrupted(); err != nil {
+			return err
+		}
+		if report.Failure != nil {
+			return providerapi.WithFailure(code, report.Failure)
+		}
+		if rejectedModels {
+			return providerapi.WithFailure(code, codexModelResultFailure())
+		}
+		return code
+	}
 	// Check the actual escaped result with the largest request ID before
 	// publishing a report that would be impossible to deliver.
 	_, err := localipc.EncodeFrame(localipc.Result{RequestID: longestHistoryRequestID, Value: localipc.OfficialModelsDiscoverResult{OfficialModelsDiscover: report}})
 	if errors.Is(err, localipc.ErrFrameSize) {
-		return localipc.CommandError("response_too_large")
+		return resultError("response_too_large", codexModels)
 	}
 	if err != nil {
-		return localipc.CommandError("response_invalid")
+		return resultError("response_invalid", codexModels)
 	}
 	var text strings.Builder
 	add := func(value string) { text.WriteString(value); text.WriteByte(0) }
@@ -128,6 +153,7 @@ func (i *inspection) finishOfficialModels(p localipc.OfficialModelsDiscoverParam
 		add(program.Version)
 		add(program.AppVersion)
 	}
+	programs := text.String()
 	for _, model := range report.Models {
 		add(model.ID)
 		add(model.Name)
@@ -137,7 +163,7 @@ func (i *inspection) finishOfficialModels(p localipc.OfficialModelsDiscoverParam
 		}
 	}
 	if sensitiveCredentialLiteral(text.String()) {
-		return localipc.CommandError("response_invalid")
+		return resultError("response_invalid", codexModels && !sensitiveCredentialLiteral(programs))
 	}
 	c.configMu.Lock()
 	defer c.configMu.Unlock()
@@ -149,7 +175,9 @@ func (i *inspection) finishOfficialModels(p localipc.OfficialModelsDiscoverParam
 		return localipc.CommandError("config_conflict")
 	}
 	if c.privateSelectionLocked(text.String()) || in.ContainsDeclaredCredential(text.String()) {
-		return localipc.CommandError("response_invalid")
+		// The same guard also covers installation metadata and a saved
+		// configuration that could not be decoded. Neither implicates a model.
+		return resultError("response_invalid", codexModels && !c.privateSelectionLocked(programs) && !in.ContainsDeclaredCredential(programs))
 	}
 	if err := i.interrupted(); err != nil {
 		return err
@@ -251,8 +279,13 @@ func (i *inspection) discoverOfficialModels(instance providerconfig.OfficialInst
 	switch {
 	case login == "none":
 		report.State = "signed_out"
-	case err != nil || len(models) > localipc.MaxOfficialModels:
+	case err != nil:
 		report.State = "failed"
+	case len(models) > localipc.MaxOfficialModels:
+		report.State = "failed"
+		if report.Product == codex.ID {
+			report.Failure = codexModelResultFailure()
+		}
 	case len(models) == 0:
 		report.State = "empty"
 	default:

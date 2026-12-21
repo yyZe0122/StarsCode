@@ -4,6 +4,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/promptlang"
@@ -41,6 +42,33 @@ func SplitModelRef(ref string) (provider, model string, ok bool) {
 
 func SelectionValue(value string) bool {
 	return value != "" && strings.TrimSpace(value) == value && utf8.ValidString(value)
+}
+
+// ValidOfficialText checks the text shared by official discovery and IPC.
+func ValidOfficialText(s string) bool {
+	return len(s) <= 256 && SelectionValue(s) && !strings.ContainsAny(s, "\\{}") &&
+		!strings.HasPrefix(s, "/") && !strings.Contains(s, ":/") && !strings.Contains("/"+s+"/", "/../") &&
+		!strings.ContainsFunc(s, func(r rune) bool { return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) })
+}
+
+// OfficialDisplayName omits an unusable optional label from a CLI model row.
+func OfficialDisplayName(raw any) string {
+	name, _ := raw.(string)
+	if !ValidOfficialText(name) {
+		return ""
+	}
+	return name
+}
+
+var quotaLabel = regexp.MustCompile(`^[\pL\pN][\pL\pN ._()&+/-]{0,127}$`)
+
+// QuotaLabel leaves the choice of a verified fallback ID to the caller.
+func QuotaLabel(raw any) string {
+	name, _ := raw.(string)
+	if !quotaLabel.MatchString(name) {
+		return ""
+	}
+	return name
 }
 
 type Mode string

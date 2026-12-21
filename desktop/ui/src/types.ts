@@ -36,6 +36,7 @@ export const maxVideoBytes = 8388608;
 export const mediaChunkBytes = 262144;
 export const payload = 1048576;
 export const receiptFrame = 1024;
+export const codexModelChecks = ["version_probe","initialize","config_read","config_hooks","config_requirements","model_provider","account_read","model_list","result_validation"] as const;
 export const counts = ["calls","usage_reported_calls","cache_sample_calls","cache_sample_read_tokens","cache_sample_denominator_tokens"] as const;
 export const gitIncompleteReasons = ["conflicts","binary","truncated","unreadable","subrepo_limit"] as const;
 export const inspectionErrorCodes = ["config_invalid","credential_unavailable","auth_required","unsupported","unsupported_profile","unsupported_driver","executable_missing","executable_unsafe","executable_unknown","forbidden","rate_limited","remote_unavailable","redirect_blocked","response_invalid","response_too_large","deadline_exceeded","version_mismatch","protocol_error","unsupported_command","instance_changed","run_unresolved","command_failed","invalid_result","receipt_too_large","inspection_busy","core_closing","cancelled","unknown_provider","config_conflict","config_io_error","config_unsafe","invalid_workspace","invalid_argument","not_connected","closed","not_running","identity_mismatch","transport_error","random_failed","slow_consumer","request_id_conflict"] as const;
@@ -476,7 +477,7 @@ export interface OfficialModelsDiscoverParams {
   timeout_ms?: number;
 }
 
-export interface OfficialModelsDiscoverReport {
+export interface OfficialModelsDiscoverReport extends Pick<BridgeError, "correlation_id"> {
   failure?: Failure;
   product: OfficialModelsProduct;
   checked_at: string;
@@ -1717,6 +1718,7 @@ export type FailureCategory = | "config" | "executable" | "version" | "runtime_d
 
 export interface Failure {
   category: FailureCategory;
+  check?: typeof codexModelChecks[number];
   code: string;
   exit_code?: number;
   file?: string;

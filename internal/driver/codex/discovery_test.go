@@ -73,12 +73,13 @@ func TestOfficialEffortCodexRows(t *testing.T) {
 		}
 		return providerconfig.Fields{"id": "not-the-wire-model", "model": id, "hidden": hidden, "supportedReasoningEfforts": values, "defaultReasoningEffort": def}
 	}
-	index := map[string]int{}
 	tooLong := row("vendor/id", false, "low", "low")
 	tooLong["displayName"] = strings.Repeat("a", 257)
-	if _, err := appendModels(nil, index, []any{tooLong}); err == nil {
-		t.Fatal("oversized display name accepted")
+	single, err := appendModels(nil, map[string]int{}, []any{tooLong})
+	if err != nil || len(single) != 1 || single[0].ID != "vendor/id" || single[0].Name != "" {
+		t.Fatalf("expected original ID without oversized display name: %+v %v", single, err)
 	}
+	index := map[string]int{}
 	first, err := appendModels(nil, index, []any{row("vendor/id", true, "hidden", "hidden"), row("other", true, "missing", "low")})
 	if err != nil {
 		t.Fatal(err)

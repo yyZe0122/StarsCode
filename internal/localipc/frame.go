@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"time"
 	"unicode/utf8"
+
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 const (
@@ -1247,6 +1249,11 @@ func (o object) decode(required, optional map[string]any) error {
 		}
 		if err := decodeField(key, raw, target); err != nil {
 			return err
+		}
+		// Model discovery reports and command errors consume their own
+		// failure before decoding ordinary optional fields.
+		if f, ok := target.(**providerapi.Failure); ok && (*f).Check != "" {
+			return errors.New("localipc: unexpected model discovery check")
 		}
 	}
 	return nil

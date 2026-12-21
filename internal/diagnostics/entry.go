@@ -282,6 +282,9 @@ func NewRecord(level Level, op Operation, result Result, fields Fields) (Record,
 }
 
 func (b body) valid() bool {
+	if b.Failure != nil && b.Failure.Check != "" && (b.Operation != OfficialModelsDiscover || b.Result == DeadlineExceeded || b.Result == "core_closing") {
+		return false
+	}
 	return (b.Failure == nil || b.Failure.Valid() && b.Result != OK && b.Result != Cancelled) && b.Level.Valid() && b.Component != "" && b.Component == b.Operation.Component() &&
 		(b.CorrelationID == "" || b.Component == "inspection") &&
 		b.Operation.allows(b.Result) && (b.Result != UnknownProvider || b.ProviderID.digest == "") && b.Fields.valid()

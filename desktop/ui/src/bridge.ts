@@ -5,7 +5,7 @@ import { logsErrorCodes } from "./diagnostics-types";
 import { language } from "./i18n";
 import { isFrozen } from "./edit-queue";
 import { officialEffortDriver, validThoughtLevel } from "./effort";
-import { inspectionErrorCodes, officialSetupPolicies } from "./inspection-types";
+import { codexModelCheck, codexModelFailureReport, inspectionErrorCodes, officialSetupPolicies } from "./inspection-types";
 import { officialPrograms } from "./model-presets";
 import {
   mediaChunkOrCommitErrorCodes, mediaExportErrorCodes, mediaUploadErrorCodes, profileErrorCodes, profileStartErrorCodes, profileWriteErrorCodes,
@@ -1112,6 +1112,13 @@ async function invokeInspectionOnce<T>(
         (failure.request_id === undefined || failure.request_id === ticket)) {
       const code = failure.code;
       const { correlation_id } = failure;
+      if (failure.failure?.check !== undefined && (method !== "official_models_discover"
+          || !("ticket" in payload) || failure.request_id !== payload.ticket
+          || !("product" in payload.params) || payload.params.product !== "codex"
+          || ["cancelled", "deadline_exceeded", "core_closing", "instance_changed"].includes(code)
+          || !codexModelCheck(failure.failure))) {
+        throw { code: "protocol_error" } satisfies Wire.BridgeError;
+      }
       const correlated = loggedInspections.has(method)
         && failure.request_id === ticket && typeof correlation_id === "string" && /^[0-9a-f]{32}$/.test(correlation_id);
       throw ticket ? { code, request_id: ticket, ...failureField(failure), ...(correlated && { correlation_id }) } : { code };
@@ -1167,6 +1174,10 @@ function validOfficialModels(params: Wire.OfficialModelsDiscoverParams, report: 
   if (!sameOfficialTarget(params, report) || !Array.isArray(report.programs) || report.programs.length > 32 ||
       !Array.isArray(report.models) || report.models.length > 1024 ||
       (report.state === "ok") !== (report.models.length > 0)) return false;
+  if ("request_id" in report || "code" in report
+      || report.failure?.check !== undefined && (report.product !== "codex" || report.state !== "failed" || !codexModelCheck(report.failure))
+      || report.correlation_id !== undefined && (!codexModelFailureReport(report)
+        || typeof report.correlation_id !== "string" || !/^[0-9a-f]{32}$/.test(report.correlation_id))) return false;
   if (params.installation_id !== undefined ? report.installation_id !== params.installation_id :
       report.installation_id !== undefined && report.installation_id !== report.programs[0]?.id) return false;
   const ids = new Set<string>();
@@ -1360,6 +1371,12 @@ async function inspect<M extends InspectionMethod>(
     }
     checkInspectionReport(method, params, report, ticket);
     return report;
+  } catch (error) {
+    // A command error can arrive after a change of target just like a report.
+    if (method === "official_models_discover" && "product" in params && params.product === "codex" && expired()) {
+      throw { code: "cancelled" } satisfies Wire.BridgeError;
+    }
+    throw error;
   } finally {
     signal.removeEventListener("abort", cancel);
   }

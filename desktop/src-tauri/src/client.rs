@@ -768,7 +768,10 @@ impl Router {
                 Frame::Error(err)
                     if err.request_id.as_ref() == Some(id)
                         && err.diagnostic.is_none()
-                        && inspection_peer_code(&err.code) =>
+                        && inspection_peer_code(&err.code)
+                        && (!err.has_model_check()
+                            || matches!(waiter.command.as_ref(), Command::OfficialModelsDiscover(p)
+                                if p.product == OfficialModelsProduct::Codex)) =>
                 {
                     Err(inspection_error(err))
                 }
@@ -779,6 +782,9 @@ impl Router {
         }
         match frame {
             Frame::Result(id, reply) => self.reply(&mut routes, &id, Ok(*reply), frame_size),
+            Frame::Error(err) if err.has_model_check() => {
+                Err(BridgeError::protocol("unexpected model discovery check"))
+            }
             Frame::Error(err) => {
                 if let Some(id) = err.request_id.clone() {
                     self.reply(&mut routes, &id, Err(err), frame_size)

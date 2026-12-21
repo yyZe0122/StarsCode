@@ -1567,6 +1567,11 @@ func (c *Client) Send(id, method string, params any) error {
 		c.privateRequests.Store(id, workspaceGitSummaryReply{})
 	} else if method == OfficialQuotaRead {
 		c.privateRequests.Store(id, params)
+	} else if method == OfficialModelsDiscover {
+		_ = checkTypedRequestParams(params, func(p OfficialModelsDiscoverParams) error {
+			c.privateRequests.Store(id, p)
+			return nil
+		})
 	} else if executionIndexMethod(method) {
 		c.privateRequests.Store(id, params.(interface{ indexReply() executionIndexReply }).indexReply())
 	} else if steeringMethod(method) {
@@ -1841,7 +1846,7 @@ func (c *Client) Read() (Frame, error) {
 				}
 			}
 			switch value := f.Value.(type) {
-			case OfficialQuotaReadResult, ConfigGetResult, ModelRuleGetResult, ModelRulePreviewResult, ModelRuleSaveResult,
+			case OfficialModelsDiscoverResult, OfficialQuotaReadResult, ConfigGetResult, ModelRuleGetResult, ModelRulePreviewResult, ModelRuleSaveResult,
 				ProfileGetResult, ProfilePreflightResult, WorkflowsListResult, WorkflowGetResult, WorkflowWriteResult, WorkflowPreflightResult,
 				WorkflowViewResult, WorkflowSubscribeResult, UsagePage, ModelUsagePage, WorkflowRunsPage, WorkflowSessionsPage, MediaUploadResult, MediaUploadBeginResult, MediaUploadChunkResult,
 				CheckpointResult, RootWorktreeBranchesResult, RootWorktreeCreateResult, RootWorktreeDiffResult, RootWorktreeCleanResult,
@@ -1894,6 +1899,11 @@ func (c *Client) Read() (Frame, error) {
 			}
 		case Error:
 			method, _ := c.privateRequests.LoadAndDelete(f.RequestID)
+			if f.hasModelCheck() {
+				if want, ok := method.(OfficialModelsDiscoverParams); !ok || want.Product != f.Failure.Source {
+					return Error{RequestID: f.RequestID, Code: CodeProtocolError}, nil
+				}
+			}
 			if name, ok := method.(string); ok && (name == HandoffCapabilities || name == ToolCallCapabilities) && (!slices.Contains(Methods[name].Errors, f.Code) ||
 				f != (Error{RequestID: f.RequestID, Code: f.Code})) {
 				return Error{RequestID: f.RequestID, Code: CodeProtocolError}, nil

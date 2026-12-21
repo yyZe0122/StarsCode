@@ -51,14 +51,14 @@ func (r CommandReceipt) ValidateFor(requestID string) error {
 				reply := frame.(Result)
 				switch reply.Value.(type) {
 				case GetCommandReceiptResult, HandoffCapabilitiesResult, ToolCallCapabilitiesResult, PrepareHandoffResult, ConfigCatalogResult,
-					RootHistoryResult, TaskHistoryResult, RootTurnItemsResult:
+					RootHistoryResult, TaskHistoryResult, RootTurnItemsResult, OfficialModelsDiscoverResult:
 					// A read-only reply cannot settle a write.
 				default:
 					id = reply.RequestID
 				}
 			}
 		case "error":
-			if frame, err := decodeError(o, size); err == nil && frame.(Error).Detail == "" {
+			if frame, err := decodeError(o, size); err == nil && frame.(Error).Detail == "" && !frame.(Error).hasModelCheck() {
 				failure := frame.(Error)
 				if failure.Code != CodeResumeUnavailable || failure == (Error{RequestID: failure.RequestID, Code: CodeResumeUnavailable}) {
 					id = failure.RequestID

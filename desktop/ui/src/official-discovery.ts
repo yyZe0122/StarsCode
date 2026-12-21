@@ -1,5 +1,5 @@
 import { t, locale } from "./i18n";
-import { inspectionFailure, failureSlot, programRepair } from "./failure";
+import { inspectionFailure, inspectionFields, failureSlot, programRepair } from "./failure";
 import { official_models_discover } from "./bridge";
 import { reselectProgram } from "./cli-verification";
 import { canDiscover, discoveryState, localProduct, officialSlot } from "./discovery-cache";
@@ -168,13 +168,13 @@ export function officialDiscovery({ connection, product, saved, program, models,
     if (!browsing && result.state === "signed_out") retry.textContent = t("已完成登录，获取模型", "Signed in, fetch models");
     const blocked = result.state === "unverified" || verificationFailure(result.failure);
     if (ui && !browsing) {
-      ui.issue("discovery", inspectionFailure(result), blocked, result.state);
+      ui.issue("discovery", inspectionFailure(result), blocked, result.state, inspectionFields(result));
       const returned = result.state === "ok" || result.state === "empty";
       const count = result.models.length.toLocaleString(locale);
       const title = returned ? t(`返回 ${count} 项`, `${count} returned`) : blocked ? rejected
         : result.state === "signed_out" ? t("未登录", "Signed out") : failed;
       ui.status("models", title, returned ? "ok" : blocked ? "warn" : "error", result.checked_at);
-    } else problem.show(inspectionFailure(result));
+    } else problem.inspect(result);
     status.classList.toggle("warning", !browsing && result.state !== "ok");
     status.textContent = browsing ? programs.some(item => item.state === "verified")
       ? t("请在「安装版本」中选择已校验的 CLI，原路径尚未更改。",

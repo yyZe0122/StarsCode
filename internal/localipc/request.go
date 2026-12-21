@@ -778,6 +778,10 @@ func decodeResult(o object, frameBytes int) (Frame, error) {
 	return result, nil
 }
 
+func (e Error) hasModelCheck() bool {
+	return e.Failure != nil && e.Failure.Check != ""
+}
+
 func decodeError(o object, frameBytes int) (Frame, error) {
 	var frame Error
 	_, hasRequestID := o["request_id"]
@@ -785,13 +789,17 @@ func decodeError(o object, frameBytes int) (Frame, error) {
 	if !takeWorkflowDiagnostic(o, &frame.Diagnostic) {
 		return nil, errWorkflowResult
 	}
+	if o["failure"] != nil && o.take("failure", &frame.Failure) != nil {
+		return nil, errors.New("invalid command failure")
+	}
 	err := o.decode(map[string]any{"code": &frame.Code}, map[string]any{
-		"request_id": &frame.RequestID, "supported_major": &frame.SupportedMajor, "detail": &frame.Detail, "failure": &frame.Failure,
+		"request_id": &frame.RequestID, "supported_major": &frame.SupportedMajor, "detail": &frame.Detail,
 	})
 	if err != nil {
 		return nil, err
 	}
-	if frame.Failure != nil && (!hasRequestID || frame.Code == "cancelled" || frame.Code == "core_closing") {
+	if frame.Failure != nil && (!hasRequestID || frame.Code == "cancelled" || frame.Code == "core_closing") ||
+		frame.hasModelCheck() && (frame.Code == "deadline_exceeded" || frame.Code == "run_unresolved" || frame.Code == "instance_changed") {
 		return nil, errors.New("invalid command failure")
 	}
 	if !tokenPattern.MatchString(frame.Code) || (hasRequestID && !validRequestID(frame.RequestID)) {

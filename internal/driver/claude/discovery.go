@@ -99,13 +99,11 @@ func projectModels(rows []any) ([]agentenv.OfficialModel, error) {
 	for _, row := range rows {
 		fields, _ := row.(providerconfig.Fields)
 		value, _ := fields["value"].(string)
-		name, _ := fields["displayName"].(string)
-		if !ValidModelID(value) || len(value) > 256 || seen[value] ||
-			fields["displayName"] != nil && (!driver.SelectionValue(name) || len(name) > 256) {
+		if !ValidModelID(value) || len(value) > 256 || seen[value] {
 			return nil, errModelList
 		}
 		seen[value] = true
-		m := agentenv.OfficialModel{ID: value, Name: name}
+		m := agentenv.OfficialModel{ID: value, Name: driver.OfficialDisplayName(fields["displayName"])}
 		if enabled, present := fields["supportsEffort"]; !present || enabled == true {
 			levels, _ := fields["supportedEffortLevels"].([]any)
 			for _, raw := range levels {

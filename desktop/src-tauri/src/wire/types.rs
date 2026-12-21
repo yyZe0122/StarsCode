@@ -25,10 +25,14 @@ pub struct BridgeError {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diagnostic: Option<Box<WorkflowDiagnostic>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub failure: Option<Box<Failure>>,
+    pub failure: Option<Box<Failure<true>>>,
 }
 
 impl BridgeError {
+    pub(crate) fn has_model_check(&self) -> bool {
+        self.failure.as_ref().is_some_and(|f| f.has_model_check())
+    }
+
     pub(crate) fn local(code: &str, detail: impl Into<String>) -> Self {
         Self {
             code: code.into(),

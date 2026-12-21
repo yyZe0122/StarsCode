@@ -7,6 +7,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
@@ -25,6 +26,19 @@ func discoveryError(err error) error {
 	return providerapi.WithFailure(err, providerapi.OfficialFailure(ID, "protocol_invalid"))
 }
 
+func modelDiscoveryError(err error, check string) error {
+	if check == "" || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrAccountChanged) {
+		return err
+	}
+	f := providerapi.FailureOf(err)
+	if f == nil || f.Source != ID || f.Code != "protocol_invalid" || f.Check != "" {
+		return err
+	}
+	checked := *f
+	checked.Check = check
+	return providerapi.WithFailure(err, &checked)
+}
+
 // DiscoverModels uses a prepared local discovery launch. No thread, turn,
 // configuration write or login request is part of this exchange.
 func DiscoverModels(ctx context.Context, launch agentenv.Launch) (models []agentenv.OfficialModel, login string, err error) {
@@ -32,7 +46,13 @@ func DiscoverModels(ctx context.Context, launch agentenv.Launch) (models []agent
 		return nil, "unknown", providerapi.WithFailure(providerconfig.ConfigError, providerapi.NewFailure("config_invalid"))
 	}
 	launch.CodexDiscovery = true
-	rpc, err := startAppServer(ctx, launch, nil)
+	rpc, check, err := startAppServerWithCheck(ctx, launch, nil)
+	// Classify only after teardown, when cancellation is final.
+	defer func() {
+		if err != nil && ctx.Err() == nil {
+			err = modelDiscoveryError(err, check)
+		}
+	}()
 	if err != nil {
 		return nil, "unknown", discoveryError(err)
 	}
@@ -48,9 +68,13 @@ func DiscoverModels(ctx context.Context, launch agentenv.Launch) (models []agent
 	}()
 	login, err = rpc.loginType(ctx, launch.DiscoveryAccount)
 	if err != nil {
+		check = "account_read"
 		return nil, login, err
 	}
 	models, err = rpc.listModels(ctx, launch.CodexProvider.ID)
+	if err != nil {
+		check = "model_list"
+	}
 	return models, login, err
 }
 
@@ -139,14 +163,7 @@ func appendModels(models []agentenv.OfficialModel, index map[string]int, data []
 		if !catalogText(id) || strings.ContainsFunc(id, unicode.IsSpace) || row["hidden"] != nil && !flag {
 			return nil, errModelList
 		}
-		m := agentenv.OfficialModel{ID: id, Hidden: hidden}
-		name, _ := row["displayName"].(string)
-		if len(name) > 256 {
-			return nil, errModelList
-		}
-		if catalogText(name) {
-			m.Name = name
-		}
+		m := agentenv.OfficialModel{ID: id, Hidden: hidden, Name: driver.OfficialDisplayName(row["displayName"])}
 		levels, _ := row["supportedReasoningEfforts"].([]any)
 		for _, level := range levels {
 			option, _ := level.(providerconfig.Fields)

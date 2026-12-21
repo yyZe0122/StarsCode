@@ -29,12 +29,13 @@ const (
 )
 
 type rpcMessage struct {
-	receivedAt time.Time
-	ID         json.RawMessage `json:"id,omitempty"`
-	Method     string          `json:"method,omitempty"`
-	Params     json.RawMessage `json:"params,omitempty"`
-	Result     json.RawMessage `json:"result,omitempty"`
-	Error      json.RawMessage `json:"error,omitempty"`
+	receivedAt   time.Time
+	resultFields providerconfig.Fields
+	ID           json.RawMessage `json:"id,omitempty"`
+	Method       string          `json:"method,omitempty"`
+	Params       json.RawMessage `json:"params,omitempty"`
+	Result       json.RawMessage `json:"result,omitempty"`
+	Error        json.RawMessage `json:"error,omitempty"`
 }
 
 type rpcRequest struct {
@@ -92,6 +93,7 @@ type transport struct {
 	effortPermit    *agentenv.EffortPermit
 	rateLimits      AccountRateLimits
 	routing         bool
+	discovery       bool
 	process         *proctree.InteractiveProcess
 	incoming        chan rpcRead
 	writeSlot       chan struct{}
@@ -110,13 +112,13 @@ type transport struct {
 	stopExitCleanup atomic.Pointer[context.CancelFunc]
 }
 
-func openTransport(cmd *exec.Cmd, routing bool) (*transport, error) {
+func openTransport(cmd *exec.Cmd, launch agentenv.Launch) (*transport, error) {
 	process, err := proctree.StartInteractive(cmd)
 	if err != nil {
 		return nil, providerapi.WithFailure(errors.New("could not start managed Codex app-server"), providerapi.OfficialFailure(ID, "process_start"))
 	}
 	t := &transport{
-		routing: routing,
+		routing: launch.CodexRoute, discovery: launch.CodexDiscovery && !launch.CodexRoute,
 		process: process, incoming: make(chan rpcRead, 1), writeSlot: make(chan struct{}, 1),
 		draining: make(chan struct{}), stdoutEnd: make(chan struct{}), stderrEnd: make(chan struct{}),
 	}
@@ -193,7 +195,7 @@ func (t *transport) readStdout() {
 			read.err = t.stdoutErr
 		case t.routing && (remaining < 0 || fields.UnmarshalJSON(line) != nil):
 			read.err = errRoute
-		case !utf8.Valid(line) || json.Unmarshal(line, &read.message) != nil || !read.message.valid():
+		case !read.message.decode(line, t.discovery):
 			read.err = providerapi.WithFailure(errors.New("invalid Codex RPC message"), providerapi.OfficialFailure(ID, "protocol_invalid"))
 		case start != nil && (len(line) > maxRPCLine || read.message.Method == "item/started" || read.message.Method == "item/completed"):
 			// Two sub-limit user echoes can also crowd out early replies.
@@ -219,6 +221,21 @@ func (t *transport) readStdout() {
 			return
 		}
 	}
+}
+
+func (m *rpcMessage) decode(line []byte, discovery bool) bool {
+	if discovery {
+		// Reject duplicates before the struct decoder can merge fields. Reuse
+		// the parsed result for policy checks after matching the response ID.
+		var fields providerconfig.Fields
+		if fields.UnmarshalJSON(line) != nil || hasConfigAlias(fields, "id", "method", "params", "result", "error") {
+			return false
+		}
+		m.resultFields, _ = fields["result"].(providerconfig.Fields)
+	} else if !utf8.Valid(line) {
+		return false
+	}
+	return json.Unmarshal(line, m) == nil && m.valid()
 }
 
 func (m rpcMessage) valid() bool {
@@ -465,6 +482,11 @@ func (t *transport) callRequest(ctx context.Context, req rpcRequest, onNotificat
 					}
 				}
 				return nil, providerapi.WithFailure(cause, f)
+			}
+			if t.discovery {
+				if err := checkDiscoveryHooks(method, message.resultFields); err != nil {
+					return nil, err
+				}
 			}
 			return message.Result, nil
 		}
