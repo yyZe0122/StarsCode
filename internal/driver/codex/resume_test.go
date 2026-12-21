@@ -89,6 +89,7 @@ func TestCodexResumedHandoff(t *testing.T) {
 	for _, behavior := range []string{
 		"success", "resume-external", "resume-rollback", "resume-wrong-rpc", "resume-started", "busy",
 		"resume-queued", "resume-injected", "resume-interleaved", "resume-tail-rpc", "handoff-lost-ack", "handoff-early-mismatch",
+		"resume-reverted", "handoff-reverted", "delivered-reverted", "other-reverted",
 		"failed", "legacy", "ordinary", "child", "commentary",
 	} {
 		t.Run(behavior, func(t *testing.T) {
@@ -235,7 +236,7 @@ func TestCodexResumedHandoff(t *testing.T) {
 			want := []string{"thread/inject_items", "turn/start", list, "thread/resume", list, "thread/inject_items", list, "turn/start", list}
 			receipts := []string{"progress"}
 			switch behavior {
-			case "resume-external", "resume-rollback", "resume-wrong-rpc", "resume-started":
+			case "resume-external", "resume-rollback", "resume-wrong-rpc", "resume-started", "resume-reverted":
 				want = want[:3]
 			case "busy":
 				want = want[:4]
@@ -244,11 +245,11 @@ func TestCodexResumedHandoff(t *testing.T) {
 			case "resume-injected":
 				want = want[:7]
 				receipts = append(receipts, "rules")
-			case "handoff-lost-ack", "handoff-early-mismatch":
+			case "handoff-lost-ack", "handoff-early-mismatch", "handoff-reverted":
 				want = want[:8]
 				receipts = append(receipts, "rules")
-			case "failed", "resume-interleaved", "resume-tail-rpc":
-				if behavior == "failed" {
+			case "failed", "delivered-reverted", "resume-interleaved", "resume-tail-rpc":
+				if behavior == "failed" || behavior == "delivered-reverted" {
 					want = want[:8]
 				}
 				receipts = append(receipts, "rules", "receipt")
@@ -257,16 +258,19 @@ func TestCodexResumedHandoff(t *testing.T) {
 				if behavior == "ordinary" {
 					receipts = append(receipts, "progress")
 				}
-			case "success":
+			case "success", "other-reverted":
 				receipts = append(receipts, "rules", "receipt", "progress")
 			}
 			if !slices.Equal(methods, want) || !slices.Equal(sequence, receipts) {
 				t.Fatalf("methods %v / %v, receipts %v / %v, err=%v", methods, want, sequence, receipts, err)
 			}
 			unsent := len(want) < 8 && !ordinary
-			historyFailed := behavior == "resume-interleaved" || behavior == "resume-tail-rpc"
+			historyFailed := behavior == "delivered-reverted" || behavior == "resume-interleaved" || behavior == "resume-tail-rpc"
+			unconfirmed := behavior == "handoff-lost-ack" || behavior == "handoff-early-mismatch" || behavior == "handoff-reverted"
 			if errors.Is(err, driver.HandoffHistoryUnverified) != historyFailed ||
-				errors.Is(err, driver.HandoffResumeUnverified) != unsent || (err == nil) != (ordinary || behavior == "success") {
+				errors.Is(err, driver.HandoffResumeUnverified) != unsent ||
+				errors.Is(err, driver.HandoffUnconfirmed) != unconfirmed ||
+				(err == nil) != (ordinary || behavior == "success" || behavior == "other-reverted") {
 				t.Fatal("wrong delivery outcome", err)
 			}
 			if len(points) == 2 && (points[1].TurnID == points[0].TurnID || points[1].ToolsSHA256 != points[0].ToolsSHA256) {

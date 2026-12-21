@@ -180,7 +180,7 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (_ d
 	if d.binding.ResumeHandoff != nil {
 		h.resumeTurn = d.binding.ResumeHandoff.TurnID
 		// Apply the requested policy to notifications even before resume replies.
-		rpc.policy = threadPolicy{id: ref, cwd: launch.Dir, approval: launch.CodexApprovalPolicy(), full: launch.CodexFullAccess, resumeModel: model}
+		rpc.policy = newThreadPolicy(ref, launch, model)
 		if err := h.verifyTurns(startup, ""); err != nil {
 			return nil, err
 		}
@@ -190,6 +190,9 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (_ d
 	}
 	thread, err := rpc.bindThread(startup, ref, launch, model, tools, h.observeBeforeTurn, spec.PromptLanguage)
 	if err != nil {
+		return nil, err
+	}
+	if err := rpc.checkFeatures(startup, launch, thread, h.observeBeforeTurn); err != nil {
 		return nil, err
 	}
 	if err := startup.Err(); err != nil {
@@ -252,7 +255,9 @@ func startAppServerWithCheck(ctx context.Context, launch agentenv.Launch, policy
 			"-c", "sandbox_workspace_write.exclude_slash_tmp=true",
 		)
 	}
-	args = append(args, "app-server", "--listen", "stdio://", "--strict-config")
+	// Use the verified CLI's normal parser in one process. Check both
+	// merged settings and resolved features before using this process.
+	args = append(args, "app-server", "--listen", "stdio://")
 	if !launch.EffortPermit.Current(agentenv.Account{}) {
 		return nil, "", driver.InvalidSelection
 	}
@@ -344,7 +349,7 @@ func (t *transport) initialize(ctx context.Context, launch agentenv.Launch) (str
 		return check, err
 	}
 	if err := t.checkConfig(ctx, launch); err != nil {
-		if err == errConfigHooks {
+		if errors.Is(err, errConfigHooks) {
 			return "config_hooks", err
 		}
 		return "config_read", err
@@ -356,6 +361,9 @@ func (t *transport) initialize(ctx context.Context, launch agentenv.Launch) (str
 		if err := t.checkProvider(ctx, launch.CodexProvider); err != nil {
 			return "model_provider", err
 		}
+	}
+	if err := t.checkFeatures(ctx, launch, "", nil); err != nil {
+		return "", err
 	}
 	if launch.LocalAuth && launch.CodexSandboxMode() == "workspace-write" && runtime.GOOS == "windows" {
 		data, err := t.call(ctx, "windowsSandbox/readiness", nil, nil, nil)
@@ -394,75 +402,67 @@ type configResponse struct {
 		Agents    struct {
 			Enabled *bool `json:"enabled"`
 		} `json:"agents"`
-		Features struct {
-			MultiAgentV2 json.RawMessage `json:"multi_agent_v2"`
-			MCPElicit    *bool           `json:"tool_call_mcp_elicitation"`
-			UserInput    *bool           `json:"default_mode_request_user_input"`
-			Hooks        *bool           `json:"hooks"`
-			PluginHooks  bool            `json:"plugin_hooks"`
-			Plugins      *bool           `json:"plugins"`
-			Apps         *bool           `json:"apps"`
-			SkipSkills   *bool           `json:"skip_host_skill_discovery"`
-		} `json:"features"`
 	} `json:"config"`
 }
 
 func (t *transport) checkConfig(ctx context.Context, launch agentenv.Launch) error {
-	result, err := t.call(ctx, "config/read", map[string]any{"cwd": launch.Dir, "includeLayers": false}, nil, nil)
+	result, err := t.call(ctx, "config/read", map[string]any{"cwd": launch.Dir, "includeLayers": launch.CodexRoute}, nil, nil)
 	if err != nil {
 		return err
 	}
+	var fields providerconfig.Fields
+	if fields.UnmarshalJSON(result) != nil || hasConfigAlias(fields, "config") {
+		return errConfigEvidence
+	}
+	config, _ := fields["config"].(providerconfig.Fields)
+	if err := checkConfigFields(config, launch); err != nil {
+		return err
+	}
 	var response configResponse
-	if err := json.Unmarshal(result, &response); err != nil {
-		return errors.New("invalid Codex config/read response")
+	if json.Unmarshal(result, &response) != nil {
+		return errConfigEvidence
 	}
 	cfg := response.Config
 	if launch.LocalAuth || launch.CodexRoute || launch.CodexDiscovery {
 		if !launch.CodexProvider.MatchesConfig(cfg.ModelProvider, cfg.OpenAIBaseURL, cfg.ModelProviders) ||
 			cfg.ChatGPTBaseURL != nil && *cfg.ChatGPTBaseURL != chatGPTBaseURL {
-			return errors.New("Codex effective configuration conflicts with the selected provider")
+			return errConfigConflict
+		}
+		if cfg.CheckForUpdate == nil {
+			return errConfigEvidence
+		}
+		if *cfg.CheckForUpdate {
+			return errConfigConflict
 		}
 		if launch.CodexDiscovery || launch.CodexRoute {
-			// Discovery already checked the original hook records. Routing still requires an empty map.
-			if (launch.CodexRoute && len(cfg.Hooks) > 0) || !requiredFlag(cfg.Features.Hooks, false) || cfg.Features.PluginHooks {
-				return errConfigHooks
+			if cfg.SandboxMode == "" || cfg.Analytics.Enabled == nil {
+				return errConfigEvidence
 			}
-			if !requiredFlag(cfg.Features.Plugins, false) || !requiredFlag(cfg.Features.Apps, false) || !requiredFlag(cfg.Features.SkipSkills, true) {
-				return errors.New("Codex effective configuration conflicts with the local integration policy")
-			}
-			if cfg.SandboxMode != launch.CodexSandboxMode() || len(cfg.Notify) > 0 ||
-				!requiredFlag(cfg.CheckForUpdate, false) || !requiredFlag(cfg.Analytics.Enabled, false) {
-				return errors.New("Codex model discovery requires read-only settings and disabled background integrations")
+			if cfg.SandboxMode != launch.CodexSandboxMode() || len(cfg.Notify) > 0 || *cfg.Analytics.Enabled ||
+				launch.CodexRoute && len(cfg.Hooks) > 0 {
+				return errConfigConflict
 			}
 			for _, server := range cfg.MCPServers {
-				if !requiredFlag(server.Enabled, false) {
-					return errors.New("Codex model discovery requires disabled MCP servers")
+				if server.Enabled == nil {
+					return errConfigEvidence
+				}
+				if *server.Enabled {
+					return errConfigConflict
 				}
 			}
 		}
 	}
+	if cfg.AuthStore == "" || cfg.MCPStore == "" || cfg.DocsBytes == nil || cfg.Agents.Enabled == nil {
+		return errConfigEvidence
+	}
 	if cfg.AuthStore != launch.CodexAuthStore || cfg.MCPStore != credentialStore ||
-		cfg.DocsBytes == nil || *cfg.DocsBytes != projectDocMaxBytes ||
-		!requiredFlag(cfg.Agents.Enabled, false) || !featureDisabled(cfg.Features.MultiAgentV2) ||
-		!requiredFlag(cfg.Features.MCPElicit, !launch.CodexRoute) || !requiredFlag(cfg.Features.UserInput, !launch.CodexRoute) {
-		return errors.New("Codex effective configuration disagrees with the fixed runtime policy")
+		*cfg.DocsBytes != projectDocMaxBytes || *cfg.Agents.Enabled {
+		return errConfigConflict
 	}
 	if launch.CodexRoute {
-		return checkRouteConfig(result, launch)
+		return checkRouteConfig(fields, launch)
 	}
 	return nil
-}
-
-// A CLI boolean overlay on an existing feature table preserves its
-// other keys and sets the nested enabled flag in config/read.
-func featureDisabled(raw json.RawMessage) bool {
-	if string(raw) == "false" {
-		return true
-	}
-	var table struct {
-		Enabled *bool `json:"enabled"`
-	}
-	return json.Unmarshal(raw, &table) == nil && requiredFlag(table.Enabled, false)
 }
 
 func (t *transport) checkProvider(ctx context.Context, provider agentenv.CodexProvider) error {
@@ -471,8 +471,13 @@ func (t *transport) checkProvider(ctx context.Context, provider agentenv.CodexPr
 		return err
 	}
 	var result providerconfig.Fields
-	if result.UnmarshalJSON(data) != nil || hasConfigAlias(result, "defaultProviderId", "data") || result["defaultProviderId"] != provider.ID {
-		return errors.New("Codex returned an unexpected default provider")
+	if result.UnmarshalJSON(data) != nil || hasConfigAlias(result, "defaultProviderId", "data") {
+		return errConfigEvidence
+	}
+	if id, ok := result["defaultProviderId"].(string); !ok || id == "" {
+		return errConfigEvidence
+	} else if id != provider.ID {
+		return errConfigConflict
 	}
 	rows, _ := result["data"].([]any)
 	found := false
@@ -480,7 +485,7 @@ func (t *transport) checkProvider(ctx context.Context, provider agentenv.CodexPr
 		entry, _ := row.(providerconfig.Fields)
 		id, _ := entry["id"].(string)
 		if !driver.SelectionValue(id) || hasConfigAlias(entry, "id") {
-			return errors.New("Codex returned an invalid provider entry")
+			return errConfigEvidence
 		}
 		// Only isolated routing requires every row's endpoint to be well typed.
 		if id != provider.ID && !t.routing {
@@ -488,21 +493,21 @@ func (t *transport) checkProvider(ctx context.Context, provider agentenv.CodexPr
 		}
 		base, ok := entry["baseUrl"].(string)
 		if hasConfigAlias(entry, "baseUrl") || !ok && entry["baseUrl"] != nil {
-			return errors.New("Codex returned an invalid provider endpoint")
+			return errConfigEvidence
 		}
 		if id != provider.ID {
 			continue
 		}
-		if found || base != provider.BaseURL {
-			if t.routing {
-				return errRoute
-			}
-			return errors.New("Codex did not confirm the selected provider endpoint")
+		if found {
+			return errConfigEvidence
+		}
+		if base != provider.BaseURL {
+			return errConfigConflict
 		}
 		found = true
 	}
 	if !found {
-		return errors.New("Codex did not confirm the selected provider endpoint")
+		return errConfigEvidence
 	}
 	return nil
 }
@@ -522,7 +527,7 @@ type managedRequirements struct {
 	ApprovalPolicies  []json.RawMessage          `json:"allowedApprovalPolicies"`
 	ApprovalsReviewer []string                   `json:"allowedApprovalsReviewers"`
 	Sandboxes         []string                   `json:"allowedSandboxModes"`
-	Features          map[string]bool            `json:"featureRequirements"`
+	CheckForUpdate    *bool                      `json:"checkForUpdateOnStartup"`
 }
 
 func (t *transport) checkRequirements(ctx context.Context, launch agentenv.Launch) error {
@@ -535,41 +540,39 @@ func (t *transport) checkRequirements(ctx context.Context, launch agentenv.Launc
 		Requirements json.RawMessage `json:"requirements"`
 	}
 	var required managedRequirements
-	if json.Unmarshal(data, &response) != nil || json.Unmarshal(response.Requirements, &required) != nil {
-		return fmt.Errorf("invalid Codex %s response", method)
+	var fields providerconfig.Fields
+	if fields.UnmarshalJSON(data) != nil || hasConfigAlias(fields, "requirements") ||
+		json.Unmarshal(data, &response) != nil || json.Unmarshal(response.Requirements, &required) != nil {
+		return errConfigEvidence
 	}
 	approvalAllowed, err := allowsApproval(required.ApprovalPolicies, launch.CodexApprovalPolicy())
 	if err != nil {
 		return fmt.Errorf("invalid Codex %s response: %w", method, err)
 	}
-	mcpEnabled, mcpSpecified := required.Features[mcpElicitation]
-	inputEnabled, inputSpecified := required.Features[defaultUserInput]
+	if !approvalAllowed || !allowed(required.ApprovalsReviewer, approvalsReviewer) ||
+		!allowed(required.Sandboxes, launch.CodexSandboxMode()) {
+		return providerapi.WithFailure(driver.OfficialPermissionUnavailable, providerapi.OfficialFailure(ID, "permission_denied"))
+	}
+	requirements, _ := fields["requirements"].(providerconfig.Fields)
+	if err := checkManagedFields(requirements, launch); err != nil {
+		return err
+	}
 	if launch.LocalAuth || launch.CodexRoute || launch.CodexDiscovery {
 		provider := launch.CodexProvider.ID
 		if required.AllowLocal != nil && !*required.AllowLocal ||
 			required.ModelProvider != nil && *required.ModelProvider != provider ||
 			!allowed(required.AllowedProviders, provider) || required.ModelProviders[provider] != nil ||
-			required.ChatGPTBaseURL != nil && *required.ChatGPTBaseURL != chatGPTBaseURL {
-			return errors.New("Codex managed requirements conflict with the selected provider or local execution")
+			required.ChatGPTBaseURL != nil && *required.ChatGPTBaseURL != chatGPTBaseURL ||
+			required.CheckForUpdate != nil && *required.CheckForUpdate {
+			return errConfigConflict
 		}
-		skipSkills, specified := required.Features["skip_host_skill_discovery"]
-		if required.Features["hooks"] || required.Features["plugin_hooks"] || required.Features["plugins"] ||
-			required.Features["apps"] || specified && !skipSkills {
-			return errors.New("Codex managed requirements enable external integrations")
-		}
-	}
-	if !approvalAllowed || !allowed(required.ApprovalsReviewer, approvalsReviewer) ||
-		!allowed(required.Sandboxes, launch.CodexSandboxMode()) {
-		return providerapi.WithFailure(driver.OfficialPermissionUnavailable, providerapi.OfficialFailure(ID, "permission_denied"))
 	}
 	if (required.AuthStore != nil && *required.AuthStore != launch.CodexAuthStore) ||
-		(required.MCPStore != nil && *required.MCPStore != credentialStore) ||
-		required.Features["multi_agent_v2"] ||
-		(mcpSpecified && mcpEnabled == launch.CodexRoute) || (inputSpecified && inputEnabled == launch.CodexRoute) {
-		return errors.New("Codex managed requirements conflict with the fixed runtime policy")
+		(required.MCPStore != nil && *required.MCPStore != credentialStore) {
+		return errConfigConflict
 	}
 	if launch.CodexRoute {
-		return checkRouteRequirements(response.Requirements, required.Features, launch.CodexVersion)
+		return checkRouteRequirements(response.Requirements)
 	}
 	return nil
 }
@@ -687,6 +690,30 @@ func (t *transport) bindThread(ctx context.Context, ref string, launch agentenv.
 		method = "thread/resume"
 		params["threadId"], params["excludeTurns"] = ref, true
 	}
+	// A handoff already checks settings while proving the previous turn.
+	resumeHandoff := t.policy.id != ""
+	if !resumeHandoff {
+		t.policy = newThreadPolicy(ref, launch, model)
+	}
+	// A new thread's ID is only known after the reply. Recheck any earlier
+	// settings against that ID before allowing the first turn.
+	var earlySettings []json.RawMessage
+	if ref == "" && !launch.CodexRoute {
+		observe := onNotification
+		size := 0
+		onNotification = func(m rpcMessage) error {
+			if m.Method == "thread/settings/updated" {
+				size += m.size()
+				if len(earlySettings) == maxQueuedMessages || size > maxQueuedBytes {
+					return providerapi.WithFailure(errors.New("too many Codex settings before thread/start response"), providerapi.OfficialFailure(ID, "protocol_invalid"))
+				}
+				earlySettings = append(earlySettings, m.Params)
+			} else if observe != nil {
+				return observe(m)
+			}
+			return nil
+		}
+	}
 	raw, err := t.call(ctx, method, params, onNotification, nil)
 	if err != nil {
 		return "", err
@@ -699,8 +726,11 @@ func (t *transport) bindThread(ctx context.Context, ref string, launch agentenv.
 	if thread.CLIVersion != launch.CodexVersion {
 		return "", providerapi.WithFailure(providerconfig.ConfigError, providerapi.OfficialFailure(ID, "version_mismatch"))
 	}
+	policy := t.policy
+	policy.id = thread.ID
 	if (launch.LocalAuth || launch.CodexRoute) &&
-		(reply.ModelProvider != launch.CodexProvider.ID || thread.ModelProvider != launch.CodexProvider.ID) {
+		(reply.ModelProvider != launch.CodexProvider.ID || thread.ModelProvider != launch.CodexProvider.ID) ||
+		!policy.acceptProvider(reply.ModelProvider) || !policy.acceptProvider(thread.ModelProvider) {
 		return "", providerapi.WithFailure(fmt.Errorf("Codex %s returned an unexpected provider", method), providerapi.OfficialFailure(ID, "protocol_invalid"))
 	}
 	for _, root := range reply.WorkspaceRoots {
@@ -713,38 +743,53 @@ func (t *transport) bindThread(ctx context.Context, ref string, launch agentenv.
 		reply.Model != model || (thread.Model != "" && thread.Model != model) {
 		return "", providerapi.WithFailure(fmt.Errorf("Codex %s returned an incompatible thread binding", method), providerapi.OfficialFailure(ID, "protocol_invalid"))
 	}
-	policy := threadPolicy{id: thread.ID, cwd: cwd, approval: launch.CodexApprovalPolicy(), full: launch.CodexFullAccess, resumeModel: t.policy.resumeModel}
-	if launch.CodexRoute {
-		if !isolatedThread(raw) || thread.Model != model {
-			return "", errRoute
-		}
-		policy.routeModel, policy.routeProvider = model, reply.ModelProvider
+	if launch.CodexRoute && (!isolatedThread(raw) || thread.Model != model) {
+		return "", errRoute
 	}
 	if !policy.matches(reply.ApprovalPolicy, reply.ApprovalsReviewer, reply.Sandbox) {
 		return "", providerapi.WithFailure(driver.OfficialPermissionUnavailable, providerapi.OfficialFailure(ID, "permission_denied"))
 	}
 	if thread.Status.Type != "idle" {
-		if policy.resumeModel != "" {
+		if resumeHandoff {
 			return "", driver.HandoffResumeUnverified
 		}
 		return "", fmt.Errorf("Codex %s did not return an idle thread", method)
+	}
+	for _, settings := range earlySettings {
+		if err := policy.checkUpdate(settings); err != nil {
+			return "", err
+		}
 	}
 	t.policy = policy
 	return thread.ID, nil
 }
 
 type threadPolicy struct {
-	id, cwd, approval         string
-	resumeModel               string
-	full                      bool
-	routeModel, routeProvider string
+	id, cwd, approval string
+	full, routing     bool
+	model, provider   string
+}
+
+func newThreadPolicy(id string, launch agentenv.Launch, model string) threadPolicy {
+	return threadPolicy{
+		id: id, cwd: launch.Dir, approval: launch.CodexApprovalPolicy(), full: launch.CodexFullAccess,
+		routing: launch.CodexRoute, model: model, provider: launch.CodexProvider.ID,
+	}
+}
+
+// Isolated logins may omit the provider. Once reported it cannot change.
+func (p *threadPolicy) acceptProvider(provider string) bool {
+	if p.provider == "" {
+		p.provider = provider
+	}
+	return provider == "" || provider == p.provider
 }
 
 func (p threadPolicy) matches(approval any, reviewer string, s sandboxPolicy) bool {
 	if approval != p.approval || reviewer != approvalsReviewer {
 		return false
 	}
-	if p.routeModel != "" {
+	if p.routing {
 		return s.Type == "readOnly" && requiredFlag(s.NetworkAccess, false) && len(s.WritableRoots) == 0
 	}
 	if p.full {
@@ -756,7 +801,7 @@ func (p threadPolicy) matches(approval any, reviewer string, s sandboxPolicy) bo
 
 // The settings notification uses sandboxPolicy instead of the thread
 // binding's sandbox field. Check it before dispatching any further calls.
-func (p threadPolicy) checkUpdate(raw json.RawMessage) error {
+func (p *threadPolicy) checkUpdate(raw json.RawMessage) error {
 	var update struct {
 		ThreadID string `json:"threadId"`
 		Settings struct {
@@ -773,15 +818,15 @@ func (p threadPolicy) checkUpdate(raw json.RawMessage) error {
 		return providerapi.WithFailure(driver.OfficialPermissionUnavailable, providerapi.OfficialFailure(ID, "permission_denied"))
 	}
 	s := update.Settings
-	if p.routeModel != "" && (update.ThreadID != p.id || s.Model != p.routeModel || s.Provider != p.routeProvider ||
+	if p.routing && (update.ThreadID != p.id || s.Model != p.model || s.Provider != p.provider ||
 		s.Environments == nil || len(s.Environments) != 0) {
 		return errRoute
 	}
 	if update.ThreadID == p.id && (!samePath(s.Cwd, p.cwd) || !p.matches(s.Approval, s.Reviewer, s.Sandbox)) {
 		return providerapi.WithFailure(driver.OfficialPermissionUnavailable, providerapi.OfficialFailure(ID, "permission_denied"))
 	}
-	if update.ThreadID == p.id && p.resumeModel != "" && s.Model != "" && s.Model != p.resumeModel {
-		return driver.BindingMismatch
+	if update.ThreadID == p.id && (s.Model != "" && s.Model != p.model || !p.acceptProvider(s.Provider)) {
+		return providerapi.WithFailure(driver.BindingMismatch, providerapi.OfficialFailure(ID, "protocol_invalid"))
 	}
 	return nil
 }

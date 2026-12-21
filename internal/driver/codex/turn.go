@@ -282,7 +282,7 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 	}}
 	raw, err := h.rpc.callRequest(startCtx, request, func(message rpcMessage) error {
 		earlyStart := message.Method == "turn/started"
-		if h.resumeTurn != "" && (message.Method == "thread/rollback" || message.Method == "thread/rolledBack") && unexpectedTurn(message, h.ref, "") {
+		if h.resumeTurn != "" && historyChanged(message.Method) && unexpectedTurn(message, h.ref, "") {
 			return errors.New("Codex thread rolled back during handoff")
 		}
 		if !earlyStart && !projectedMethod(message.Method) && message.Method != requestResolved {

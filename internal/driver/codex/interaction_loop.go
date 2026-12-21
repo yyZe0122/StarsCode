@@ -357,6 +357,8 @@ func (h *Handle) receiveTurn(ctx context.Context, turn *turnProjection, early []
 			}
 		case <-ctx.Done():
 			return context.Cause(ctx)
+		case <-h.rpc.configFallback:
+			return errConfigFallback
 		case <-h.rpc.process.Done():
 			return h.rpc.exitFailure()
 		case <-h.rpc.draining:
@@ -432,6 +434,11 @@ func (h *Handle) handleTurnMessage(ctx context.Context, turn *turnProjection, st
 	}
 	if h.resumeTurn != "" && unexpectedTurn(message, turn.threadID, turn.turnID) {
 		h.active.Store(nil)
+		if historyChanged(message.Method) {
+			// Delivery is already committed. The interrupted turn will skip
+			// the final history check, so invalidate the resume point here.
+			return driver.HandoffHistoryUnverified
+		}
 		return errors.New("Codex thread changed during a delivered handoff")
 	}
 	done, err := turn.project(message)

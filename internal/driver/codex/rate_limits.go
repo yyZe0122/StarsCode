@@ -65,7 +65,7 @@ func (s *RateLimitSnapshot) UnmarshalJSON(raw []byte) error {
 var ErrAccountChanged = errors.New("account changed")
 
 func checkAccountChange(m rpcMessage) error {
-	if m.Method == "account/updated" && !routeBackground(m) {
+	if m.Method == "account/updated" && !routeBackground(m, "") {
 		return ErrAccountChanged
 	}
 	return nil

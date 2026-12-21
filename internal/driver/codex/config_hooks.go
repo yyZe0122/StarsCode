@@ -6,53 +6,10 @@ import (
 	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
-var errConfigHooks = errors.New("Codex effective configuration conflicts with the local integration policy")
-
-// The struct decoder accepts case-folded aliases and decodes null into a
-// boolean as false. Check both paths against the original RPC fields.
-func checkDiscoveryHooks(method string, result providerconfig.Fields) error {
-	switch method {
-	case "config/read":
-		config, _ := result["config"].(providerconfig.Fields)
-		if hasConfigAlias(result, "config") || hasConfigAlias(config, "features") {
-			return errors.New("invalid Codex config/read response")
-		}
-		features, _ := config["features"].(providerconfig.Fields)
-		if hasConfigAlias(config, "hooks") || !disabledHookFeatures(features, true) {
-			return errConfigHooks
-		}
-		return checkInactiveHooks(config["hooks"])
-	case "configRequirements/read":
-		required, _ := result["requirements"].(providerconfig.Fields)
-		features, _ := required["featureRequirements"].(providerconfig.Fields)
-		if hasConfigAlias(result, "requirements") || hasConfigAlias(required, "featureRequirements") ||
-			!disabledHookFeatures(features, false) {
-			return errors.New("Codex managed requirements enable external integrations")
-		}
-	}
-	return nil
-}
-
-func disabledHookFeatures(features providerconfig.Fields, allowTable bool) bool {
-	for _, name := range []string{"hooks", "plugin_hooks", "codex_hooks"} {
-		if hasConfigAlias(features, name) {
-			return false
-		}
-		value, present := features[name]
-		if !present || value == false {
-			continue
-		}
-		// Only the config/read alias may be a table. A disabled flag must
-		// not mask a handler or another unrecognized setting in that table.
-		table, _ := value.(providerconfig.Fields)
-		if !allowTable || name != "codex_hooks" || len(table) != 1 || table["enabled"] != false {
-			return false
-		}
-	}
-	return true
-}
+var errConfigHooks = providerapi.WithFailure(errors.New("could not verify the Codex hook configuration"), providerapi.OfficialFailure(ID, "protocol_invalid"))
 
 func hasConfigAlias(fields providerconfig.Fields, names ...string) bool {
 	for key := range fields {

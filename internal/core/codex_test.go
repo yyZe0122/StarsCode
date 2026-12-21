@@ -359,10 +359,11 @@ func TestCodexStartupAndAdmission(t *testing.T) {
 		{name: "empty policy value", policy: "allowed_sandbox_modes =", code: "config_error", detail: "cannot parse managed TOML policy", probes: 1},
 		{name: "handshake version", behavior: "bad-handshake-version", code: "config_error", detail: "version_mismatch", probes: 1, launches: 1},
 		{name: "handshake home", behavior: "bad-handshake-home", code: "config_error", detail: "protocol_invalid", probes: 1, launches: 1},
-		{name: "effective config", behavior: "bad-config", code: "engine_error", detail: "effective configuration", probes: 1, launches: 1},
-		{name: "MCP elicitation missing", behavior: "no-mcp-elicitation", code: "engine_error", detail: "effective configuration", probes: 1, launches: 1},
-		{name: "user input missing", behavior: "no-user-input", code: "engine_error", detail: "effective configuration", probes: 1, launches: 1},
-		{name: "requirements", behavior: "bad-requirements", code: "engine_error", detail: "managed requirements", probes: 1, launches: 1},
+		{name: "configuration fallback", behavior: "config-fallback", code: "engine_error", detail: "config_fallback", probes: 1, launches: 1},
+		{name: "effective config", behavior: "bad-config", code: "engine_error", detail: "config_policy_conflict", probes: 1, launches: 1},
+		{name: "MCP elicitation missing", behavior: "no-mcp-elicitation", code: "engine_error", detail: "protocol_invalid", probes: 1, launches: 1},
+		{name: "user input missing", behavior: "no-user-input", code: "engine_error", detail: "protocol_invalid", probes: 1, launches: 1},
+		{name: "requirements", behavior: "bad-requirements", code: "engine_error", detail: "config_policy_conflict", probes: 1, launches: 1},
 		{name: "Native step limit", fields: `,"chat":{"max_iterations":50}`},
 		{name: "plan", change: func(p *localipc.StartTurnParams) { p.Mode = new("plan") }, code: "strict_plan_unsupported", detail: "strict_plan_unsupported"},
 		{name: "explore", change: func(p *localipc.StartTurnParams) { p.Role = new("explore") }, code: "strict_plan_unsupported", detail: "strict_plan_unsupported"},
@@ -417,7 +418,8 @@ func TestCodexStartupAndAdmission(t *testing.T) {
 				return
 			}
 			requireCode(t, err, localipc.CommandError(test.code))
-			if result != (localipc.StartTurnResult{}) || !strings.Contains(err.Error(), test.detail) {
+			if result != (localipc.StartTurnResult{}) || !strings.Contains(err.Error(), test.detail) ||
+				strings.Contains(err.Error(), codexfixture.RPCSentinel) || strings.Contains(err.Error(), codexfixture.ImageSentinel) {
 				t.Fatalf("admission = %+v, %v", result, err)
 			}
 			methods := f.methods(t)
@@ -429,6 +431,25 @@ func TestCodexStartupAndAdmission(t *testing.T) {
 				if _, err := os.Lstat(filepath.Join(f.config, "platform", "v2", "auth")); !errors.Is(err, os.ErrNotExist) {
 					t.Fatalf("pre-probe refusal changed the auth directory: %v", err)
 				}
+			}
+		})
+	}
+}
+
+func TestCodexConfigRejectedAfterBinding(t *testing.T) {
+	install := newCodexInstall(t)
+	for behavior, want := range map[string]string{"bind-config-fallback": "config_fallback", "thread-feature-conflict": "config_policy_conflict"} {
+		t.Run(behavior, func(t *testing.T) {
+			f := install.scenario(t, behavior, "")
+			c, _ := f.core(t, f.log, allowFixturePolicy)
+			_, err := c.StartTurn(f.params())
+			methods := f.methods(t)
+			failure := providerapi.FailureOf(err)
+			if failure == nil || failure.Code != want || strings.Contains(err.Error(), codexfixture.RPCSentinel) ||
+				strings.Contains(err.Error(), codexfixture.ImageSentinel) || countMethod(methods, "launch") != 1 ||
+				countMethod(methods, "thread/start") != 1 || countMethod(methods, "eof") != 1 ||
+				slices.Contains(methods, "thread/inject_items") || slices.Contains(methods, "turn/start") {
+				t.Fatalf("failed admission: %v, %v", err, methods)
 			}
 		})
 	}

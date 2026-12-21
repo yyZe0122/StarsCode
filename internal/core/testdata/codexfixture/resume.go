@@ -103,9 +103,20 @@ func (f *fakeCodexServer) listTurns(msg fakeCodexRPC, thread string) error {
 		if err := f.announce("turn/started", map[string]any{"turn": other}); err != nil {
 			return err
 		}
+	case "resume-reverted", "other-reverted":
+		if f.setup.Behavior == "other-reverted" {
+			thread = AltThread
+		}
+		if err := f.reverted(thread); err != nil {
+			return err
+		}
 	}
 	if err := f.saveTurns(turns); err != nil {
 		return err
 	}
 	return f.reply(msg, map[string]any{"data": turns[:min(limit, len(turns))]})
+}
+
+func (f *fakeCodexServer) reverted(thread string) error {
+	return f.output.Encode(map[string]any{"method": "thread/reverted", "params": map[string]string{"threadId": thread}})
 }

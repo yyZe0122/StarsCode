@@ -29,13 +29,12 @@ const (
 )
 
 type rpcMessage struct {
-	receivedAt   time.Time
-	resultFields providerconfig.Fields
-	ID           json.RawMessage `json:"id,omitempty"`
-	Method       string          `json:"method,omitempty"`
-	Params       json.RawMessage `json:"params,omitempty"`
-	Result       json.RawMessage `json:"result,omitempty"`
-	Error        json.RawMessage `json:"error,omitempty"`
+	receivedAt time.Time
+	ID         json.RawMessage `json:"id,omitempty"`
+	Method     string          `json:"method,omitempty"`
+	Params     json.RawMessage `json:"params,omitempty"`
+	Result     json.RawMessage `json:"result,omitempty"`
+	Error      json.RawMessage `json:"error,omitempty"`
 }
 
 type rpcRequest struct {
@@ -105,6 +104,8 @@ type transport struct {
 	reaped          proctree.Termination
 	stdoutEnd       chan struct{}
 	stderrEnd       chan struct{}
+	configFallback  chan struct{}
+	fallbackOnce    sync.Once
 	stdoutErr       error                     // published by stdoutEnd
 	stderrErr       error                     // published by stderrEnd
 	failTurn        func(driver.Cancellation) // owned by the RPC reader during RunTurn
@@ -121,11 +122,12 @@ func openTransport(cmd *exec.Cmd, launch agentenv.Launch) (*transport, error) {
 		routing: launch.CodexRoute, discovery: launch.CodexDiscovery && !launch.CodexRoute,
 		process: process, incoming: make(chan rpcRead, 1), writeSlot: make(chan struct{}, 1),
 		draining: make(chan struct{}), stdoutEnd: make(chan struct{}), stderrEnd: make(chan struct{}),
+		configFallback: make(chan struct{}),
 	}
 	go t.readStdout()
 	go func() {
 		defer close(t.stderrEnd)
-		if _, err := io.Copy(io.Discard, process.Stderr); err != nil {
+		if _, err := io.Copy(&fallbackDetector{signal: t.noteFallback}, process.Stderr); err != nil {
 			t.stderrErr = errors.New("read Codex stderr: pipe error")
 		}
 	}()
@@ -178,7 +180,6 @@ func (t *transport) readStdout() {
 			line, err = driver.ReadHandoffLine(r, line)
 		}
 		var read rpcRead
-		var fields providerconfig.Fields
 		if t.routing {
 			remaining -= len(line)
 		}
@@ -193,14 +194,24 @@ func (t *transport) readStdout() {
 		case err != nil:
 			t.stdoutErr = errors.New("read Codex stdout: pipe error")
 			read.err = t.stdoutErr
-		case t.routing && (remaining < 0 || fields.UnmarshalJSON(line) != nil):
+		case t.routing && remaining < 0:
 			read.err = errRoute
-		case !read.message.decode(line, t.discovery):
+		case !read.message.decode(line, t.discovery || t.routing):
 			read.err = providerapi.WithFailure(errors.New("invalid Codex RPC message"), providerapi.OfficialFailure(ID, "protocol_invalid"))
 		case start != nil && (len(line) > maxRPCLine || read.message.Method == "item/started" || read.message.Method == "item/completed"):
-			// Two sub-limit user echoes can also crowd out early replies.
+			// Only a verified echo can exceed the ordinary limit, even for
+			// notifications we would otherwise discard. Compact small item
+			// echoes too so two of them cannot crowd out early replies.
 			if !start.compactEcho(&read.message, len(line)) && len(line) > maxRPCLine {
 				read.err = providerapi.WithFailure(errors.New("Codex protocol line exceeds 1 MiB"), providerapi.OfficialFailure(ID, "protocol_invalid"))
+			}
+		case read.message.Method == "configWarning" && !read.message.serverRequest():
+			read.err = configWarning(read.message.Params)
+			if read.err == nil {
+				continue
+			}
+			if read.err == errConfigFallback {
+				t.noteFallback()
 			}
 		}
 		if read.err != nil {
@@ -223,19 +234,19 @@ func (t *transport) readStdout() {
 	}
 }
 
-func (m *rpcMessage) decode(line []byte, discovery bool) bool {
-	if discovery {
-		// Reject duplicates before the struct decoder can merge fields. Reuse
-		// the parsed result for policy checks after matching the response ID.
+func (m *rpcMessage) decode(line []byte, checkAll bool) bool {
+	if !utf8.Valid(line) || json.Unmarshal(line, m) != nil || !m.valid() {
+		return false
+	}
+	if checkAll || len(line) <= maxRPCLine && (m.Method == "configWarning" || m.Method == "") {
+		// Reject duplicate envelope fields on configuration and binding
+		// responses. Large handoff echoes follow their own size checks.
 		var fields providerconfig.Fields
 		if fields.UnmarshalJSON(line) != nil || hasConfigAlias(fields, "id", "method", "params", "result", "error") {
 			return false
 		}
-		m.resultFields, _ = fields["result"].(providerconfig.Fields)
-	} else if !utf8.Valid(line) {
-		return false
 	}
-	return json.Unmarshal(line, m) == nil && m.valid()
+	return true
 }
 
 func (m rpcMessage) valid() bool {
@@ -255,11 +266,17 @@ func (t *transport) send(ctx context.Context, message any, try bool) error {
 	if err != nil {
 		return err
 	}
+	fallback := t.configFallback
+	if req, ok := message.(rpcRequest); ok && req.Method == "turn/interrupt" {
+		fallback = nil
+	}
 	select {
 	case err := <-write.result:
 		return err
 	case <-ctx.Done():
 		return context.Cause(ctx)
+	case <-fallback:
+		return errConfigFallback
 	case <-t.process.Done():
 		return t.exitFailure()
 	case <-t.draining:
@@ -277,9 +294,16 @@ func workError(ctx context.Context) error {
 	return nil
 }
 
-func (t *transport) checkWrite(ctx context.Context) error {
+func (t *transport) checkWrite(ctx context.Context, method string) error {
 	if err := workError(ctx); err != nil {
 		return err
+	}
+	if method != "turn/interrupt" {
+		select {
+		case <-t.configFallback:
+			return errConfigFallback
+		default:
+		}
 	}
 	select {
 	case <-t.process.Done():
@@ -326,7 +350,7 @@ func (t *transport) beginSend(ctx context.Context, message any, try bool) (*pipe
 	// Commit a turn synchronously while owning the pipe. The caller can
 	// stop waiting for the write, but must not race a late dispatch receipt.
 	if req.dispatch != nil {
-		if err = t.checkWrite(ctx); err == nil {
+		if err = t.checkWrite(ctx, req.Method); err == nil {
 			err = req.dispatch()
 		}
 		if err != nil {
@@ -337,14 +361,8 @@ func (t *transport) beginSend(ctx context.Context, message any, try bool) (*pipe
 	write := &pipeWrite{result: make(chan error, 1)}
 	_, response := message.(rpcResult)
 	go func() {
-		// A metered request has passed the live check. Still honor a
-		// cancellation that arrived while its receipt was committing.
-		var err error
-		if req.dispatch != nil {
-			err = workError(ctx)
-		} else {
-			err = t.checkWrite(ctx)
-		}
+		// Recheck cancellation and fallback while the receipt committed.
+		err := t.checkWrite(ctx, req.Method)
 		if err == nil {
 			if !write.state.CompareAndSwap(writeReady, writeSending) {
 				err = errors.New("Codex server response was withdrawn before writing")
@@ -389,6 +407,8 @@ func (t *transport) next(ctx context.Context) (rpcMessage, error) {
 	select {
 	case <-ctx.Done():
 		return rpcMessage{}, context.Cause(ctx)
+	case <-t.configFallback:
+		return rpcMessage{}, errConfigFallback
 	case <-t.draining:
 		return rpcMessage{}, errors.New("Codex transport is closing")
 	case <-t.process.Done():
@@ -399,13 +419,18 @@ func (t *transport) next(ctx context.Context) (rpcMessage, error) {
 }
 
 func (t *transport) received(read rpcRead, ok bool) (rpcMessage, error) {
+	select {
+	case <-t.configFallback:
+		return rpcMessage{}, errConfigFallback
+	default:
+	}
 	if !ok {
 		return rpcMessage{}, t.exitFailure()
 	}
 	if read.err == nil && !read.message.serverRequest() {
 		switch read.message.Method {
 		case "account/updated":
-			if t.effortPermit != nil && !routeBackground(read.message) {
+			if t.effortPermit != nil && !routeBackground(read.message, t.policy.id) {
 				t.effortPermit.Current(agentenv.Account{State: "changed"})
 			}
 		case "thread/settings/updated":
@@ -455,7 +480,7 @@ func (t *transport) callRequest(ctx context.Context, req rpcRequest, onNotificat
 			continue
 		}
 		if message.Method != "" {
-			if t.routing && onNotification == nil && !routeBackground(message) {
+			if t.routing && onNotification == nil && !routeBackground(message, t.policy.id) {
 				return nil, errRoute
 			}
 			if onNotification != nil {
@@ -482,11 +507,6 @@ func (t *transport) callRequest(ctx context.Context, req rpcRequest, onNotificat
 					}
 				}
 				return nil, providerapi.WithFailure(cause, f)
-			}
-			if t.discovery {
-				if err := checkDiscoveryHooks(method, message.resultFields); err != nil {
-					return nil, err
-				}
 			}
 			return message.Result, nil
 		}

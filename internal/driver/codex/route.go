@@ -13,9 +13,11 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
 	"github.com/yyZe0122/starscode/v2/internal/promptlang"
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
-var errRoute = errors.New("Codex did not confirm an isolated, tool-free model selection")
+var errRoute = providerapi.WithFailure(errors.New("Codex did not confirm an isolated, tool-free model selection"), providerapi.OfficialFailure(ID, "protocol_invalid"))
 
 // Route uses a fresh app-server and an ephemeral root. In all pinned versions
 // an explicit empty environments array disables executor access. Omitting the
@@ -32,7 +34,7 @@ func Route(ctx context.Context, launch agentenv.Launch, model, effort, prompt st
 		"-c", "suppress_unstable_features_warning=true",
 		"-c", "tools.update_plan.enabled=false", "-c", "tools.experimental_request_user_input.enabled=false",
 	)
-	for _, name := range routeDisabledFeatures(launch.CodexVersion) {
+	for _, name := range routeDisabledFeatures() {
 		launch.ArgsPrefix = append(launch.ArgsPrefix, "-c", "features."+name+"=false")
 	}
 	// Built-in OpenAI ignores provider retry overrides. Never replace it
@@ -44,25 +46,35 @@ func Route(ctx context.Context, launch agentenv.Launch, model, effort, prompt st
 	defer cancel()
 	rpc, err := startAppServer(startup, launch, nil)
 	if err != nil {
-		return "", errRoute
+		return "", routeFailure(err)
 	}
 	defer func() {
 		cleanup, stop := proctree.TeardownContext(ctx, proctree.TeardownDeadline(ctx))
 		defer stop()
-		if rpc.shutdown(cleanup).Err != nil || ctx.Err() != nil {
-			answer, err = "", errRoute
+		if problem := reclaimError(rpc.shutdown(cleanup)); problem != nil {
+			answer, err = "", errors.Join(err, providerapi.WithFailure(problem, providerapi.OfficialFailure(ID, "process_exit")))
+		}
+		if ctx.Err() != nil {
+			answer, err = "", errors.Join(err, ctx.Err())
 		}
 	}()
 	var account agentenv.Account
 	if _, err := rpc.loginType(startup, &account); err != nil {
-		return "", errRoute
+		return "", routeFailure(err)
 	}
 	if !launch.EffortPermit.Current(account) {
 		return "", driver.InvalidSelection
 	}
 	thread, err := rpc.bindThread(startup, "", launch, model, nil, nil, lang)
-	if err != nil || startup.Err() != nil {
-		return "", errRoute
+	if err != nil {
+		return "", routeFailure(err)
+	}
+	reply := routeReply{policy: rpc.policy}
+	if err := rpc.checkFeatures(startup, launch, thread, reply.observeBeforeTurn); err != nil {
+		return "", routeFailure(err)
+	}
+	if err := startup.Err(); err != nil {
+		return "", err
 	}
 	cancel()
 	params := map[string]any{
@@ -73,7 +85,6 @@ func Route(ctx context.Context, launch agentenv.Launch, model, effort, prompt st
 	if effort != "" {
 		params["effort"] = effort
 	}
-	reply := routeReply{policy: rpc.policy}
 	if len(meter) > 0 {
 		reply.meter = meter[0]
 	}
@@ -90,76 +101,155 @@ func Route(ctx context.Context, launch agentenv.Launch, model, effort, prompt st
 	var started struct {
 		Turn routeTurn `json:"turn"`
 	}
-	if err != nil || json.Unmarshal(raw, &started) != nil || !started.Turn.inProgress() || !reply.matches(started.Turn.ID) {
+	if err != nil {
+		return "", routeFailure(err)
+	}
+	if json.Unmarshal(raw, &started) != nil || !started.Turn.inProgress() || !reply.matches(started.Turn.ID) {
 		return "", errRoute
 	}
 	for !reply.done {
 		message, err := rpc.next(ctx)
-		if err != nil || message.ID != nil || reply.observe(message) != nil {
+		if err != nil {
+			return "", routeFailure(err)
+		}
+		if message.ID != nil {
 			return "", errRoute
+		}
+		if err := reply.observe(message); err != nil {
+			return "", routeFailure(err)
 		}
 	}
 	return reply.text, nil
 }
 
+// Preserve only proven public failures. In particular, never surface a
+// private selection prompt or a backend error string.
+func routeFailure(err error) error {
+	if f := providerapi.FailureOf(err); f != nil {
+		return providerapi.WithFailure(err, f)
+	}
+	for _, cause := range []error{context.Canceled, context.DeadlineExceeded, driver.InvalidSelection, providerconfig.ConfigError} {
+		if errors.Is(err, cause) {
+			return cause
+		}
+	}
+	return providerapi.WithFailure(err, providerapi.OfficialFailure(ID, "driver_unknown"))
+}
+
 // Executor isolation does not cover hosted tools, plugins or subagents.
 // Keep overrides and both effective/managed policy checks in sync.
-func routeDisabledFeatures(version string) []string {
-	features := []string{
+// config_tools cannot be set via -c on all builds that report it. It
+// defaults off and is verified separately in each resolved feature list.
+func routeDisabledFeatures() []string {
+	return []string{
 		"shell_tool", "view_image", "shell_snapshot", "code_mode", "code_mode_only", "incremental_tools",
 		"standalone_web_search", "image_generation", "browser_use", "computer_use",
 		"memories", "goals", "request_permissions_tool", "send_message_to_user_async",
 		"step_model_switching", "unbounded_connection_retries",
 	}
-	if version != agentenv.CodexVersion {
-		features = append(features, "config_tools")
-	}
-	return features
 }
 
-func checkRouteConfig(raw json.RawMessage, launch agentenv.Launch) error {
-	var reply struct {
-		Config struct {
-			Features  map[string]json.RawMessage `json:"features"`
-			Providers map[string]struct {
-				RequestRetries *int `json:"request_max_retries"`
-				StreamRetries  *int `json:"stream_max_retries"`
-			} `json:"model_providers"`
-			Web     string `json:"web_search"`
-			SQLite  string `json:"sqlite_home"`
-			Log     string `json:"log_dir"`
-			History struct {
-				Persistence string `json:"persistence"`
-			} `json:"history"`
-		} `json:"config"`
+func checkRouteConfig(fields providerconfig.Fields, launch agentenv.Launch) error {
+	cfg, _ := fields["config"].(providerconfig.Fields)
+	history, _ := cfg["history"].(providerconfig.Fields)
+	web, _ := cfg["web_search"].(string)
+	persist, _ := history["persistence"].(string)
+	sqlite, _ := cfg["sqlite_home"].(string)
+	logDir, _ := cfg["log_dir"].(string)
+	if web == "" || persist == "" || sqlite == "" || logDir == "" ||
+		hasConfigAlias(cfg, "web_search", "history", "sqlite_home", "log_dir", "tools") || hasConfigAlias(history, "persistence") {
+		return errConfigEvidence
 	}
-	cfg := &reply.Config
 	state := filepath.Join(filepath.Dir(launch.Dir), "state")
-	if json.Unmarshal(raw, &reply) != nil || cfg.Web != "disabled" || cfg.History.Persistence != "none" ||
-		!samePath(cfg.SQLite, state) || !samePath(cfg.Log, state) {
-		return errRoute
+	if web != "disabled" || persist != "none" || !samePath(sqlite, state) || !samePath(logDir, state) {
+		return errConfigConflict
 	}
 	if id := launch.CodexProvider.ID; id != "openai" {
-		p := cfg.Providers[id]
-		if p.RequestRetries == nil || *p.RequestRetries != 0 || p.StreamRetries == nil || *p.StreamRetries != 0 {
-			return errRoute
+		providers, _ := cfg["model_providers"].(providerconfig.Fields)
+		provider, _ := providers[id].(providerconfig.Fields)
+		for _, key := range []string{"request_max_retries", "stream_max_retries"} {
+			number, _ := provider[key].(json.Number)
+			retries, err := number.Int64()
+			if err != nil || hasConfigAlias(provider, key) {
+				return errConfigEvidence
+			}
+			if retries != 0 {
+				return errConfigConflict
+			}
 		}
 	}
-	for _, key := range routeDisabledFeatures(launch.CodexVersion) {
-		if !featureDisabled(cfg.Features[key]) {
-			return errRoute
+	tools, ok := cfg["tools"].(providerconfig.Fields)
+	if !ok && cfg["tools"] != nil {
+		return errConfigEvidence
+	}
+	return checkRouteTools(fields, tools)
+}
+
+// ToolsV2 only projects web_search on some CLIs. For an omitted switch,
+// require both the winning origin and its unique active session layer.
+// Never infer the effective value from layer order or from the CLI alone.
+func checkRouteTools(fields, tools providerconfig.Fields) error {
+	var missing []string
+	for _, key := range []string{"update_plan", "experimental_request_user_input"} {
+		if hasConfigAlias(tools, key) {
+			return errConfigEvidence
+		}
+		if _, present := tools[key]; !present {
+			missing = append(missing, key)
+		} else if err := checkToolDisabled(tools[key]); err != nil {
+			return err
 		}
 	}
-	// Older spellings can coexist with the canonical keys in config/read.
-	for _, alias := range []string{"connectors", "memory_tool", "imagegenext", "codex_hooks", "collab"} {
-		if raw := cfg.Features[alias]; raw != nil && !featureDisabled(raw) {
-			return errRoute
+	if len(missing) == 0 {
+		return nil
+	}
+	origins, _ := fields["origins"].(providerconfig.Fields)
+	layers, _ := fields["layers"].([]any)
+	var session providerconfig.Fields
+	for _, raw := range layers {
+		layer, _ := raw.(providerconfig.Fields)
+		name, _ := layer["name"].(providerconfig.Fields)
+		if name["type"] != "sessionFlags" {
+			continue
+		}
+		if session != nil || layer["disabledReason"] != nil {
+			return errConfigUnverified
+		}
+		session = layer
+	}
+	version, _ := session["version"].(string)
+	config, _ := session["config"].(providerconfig.Fields)
+	flags, _ := config["tools"].(providerconfig.Fields)
+	if version == "" || hasConfigAlias(fields, "origins", "layers") || hasConfigAlias(config, "tools") {
+		return errConfigUnverified
+	}
+	for _, key := range missing {
+		path := "tools." + key + ".enabled"
+		origin, _ := origins[path].(providerconfig.Fields)
+		name, _ := origin["name"].(providerconfig.Fields)
+		if name["type"] != "sessionFlags" || origin["version"] != version || hasConfigAlias(origins, path) || hasConfigAlias(flags, key) {
+			return errConfigUnverified
+		}
+		if err := checkToolDisabled(flags[key]); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-func checkRouteRequirements(raw json.RawMessage, features map[string]bool, version string) error {
+func checkToolDisabled(raw any) error {
+	tool, _ := raw.(providerconfig.Fields)
+	enabled, ok := tool["enabled"].(bool)
+	if !ok || hasConfigAlias(tool, "enabled") {
+		return errConfigUnverified
+	}
+	if enabled {
+		return errConfigConflict
+	}
+	return nil
+}
+
+func checkRouteRequirements(raw json.RawMessage) error {
 	var required struct {
 		Web       []string `json:"allowedWebSearchModes"`
 		Hooks     any      `json:"hooks"`
@@ -167,14 +257,11 @@ func checkRouteRequirements(raw json.RawMessage, features map[string]bool, versi
 		Log       any      `json:"logDir"`
 		Telemetry any      `json:"otel"`
 	}
-	if json.Unmarshal(raw, &required) != nil || !allowed(required.Web, "disabled") ||
-		required.Hooks != nil || required.SQLite != nil || required.Log != nil || required.Telemetry != nil {
-		return errRoute
+	if json.Unmarshal(raw, &required) != nil {
+		return errConfigEvidence
 	}
-	for _, key := range routeDisabledFeatures(version) {
-		if features[key] {
-			return errRoute
-		}
+	if !allowed(required.Web, "disabled") || required.Hooks != nil || required.SQLite != nil || required.Log != nil || required.Telemetry != nil {
+		return errConfigConflict
 	}
 	return nil
 }
@@ -195,8 +282,14 @@ func isolatedThread(raw json.RawMessage) bool {
 		thread.Path == nil && thread.Forked == nil && thread.Attached == nil && len(thread.Turns) == 0 && len(reply.Sources) == 0
 }
 
-func routeBackground(m rpcMessage) bool {
+func routeBackground(m rpcMessage, threadID string) bool {
 	switch m.Method {
+	case "warning":
+		// A thread can repeat ignored-setting notices after thread/start.
+		// These carry no policy evidence. configWarning is handled at read time.
+		var fields providerconfig.Fields
+		return !m.serverRequest() && fields.UnmarshalJSON(m.Params) == nil && !hasConfigAlias(fields, "threadId") &&
+			(fields["threadId"] == nil || threadID != "" && fields["threadId"] == threadID)
 	case "account/updated":
 		// Codex announces initial workspace routing for the same owner.
 		// A login change has no such reason and invalidates this query.
@@ -252,8 +345,16 @@ func (r *routeReply) matches(turn string) bool {
 	return validItemID(turn) && turn == r.turn
 }
 
+func (r *routeReply) observeBeforeTurn(m rpcMessage) error {
+	if !routeBackground(m, r.policy.id) && m.Method != "thread/started" && m.Method != "thread/status/changed" &&
+		m.Method != "thread/settings/updated" && m.Method != "thread/readState/changed" {
+		return errRoute
+	}
+	return r.observe(m)
+}
+
 func (r *routeReply) observe(m rpcMessage) error {
-	if routeBackground(m) {
+	if routeBackground(m, r.policy.id) {
 		return nil
 	}
 	var n struct {
@@ -273,11 +374,11 @@ func (r *routeReply) observe(m rpcMessage) error {
 		return errRoute
 	}
 	if m.Method == "thread/started" && n.Thread.ID == r.policy.id && n.Thread.Parent == "" &&
-		n.Thread.Model == r.policy.routeModel && n.Thread.ModelProvider == r.policy.routeProvider &&
+		n.Thread.Model == r.policy.model && n.Thread.ModelProvider == r.policy.provider &&
 		samePath(n.Thread.Cwd, r.policy.cwd) && requiredFlag(n.Thread.Ephemeral, true) && isolatedThread(m.Params) {
 		return nil
 	}
-	if n.ThreadID != r.policy.id || n.Model != "" && n.Model != r.policy.routeModel {
+	if n.ThreadID != r.policy.id || n.Model != "" && n.Model != r.policy.model {
 		return errRoute
 	}
 	switch m.Method {
@@ -310,7 +411,16 @@ func (r *routeReply) observe(m rpcMessage) error {
 	case "thread/readState/changed", "thread/settings/updated":
 		return nil // settings are checked by transport.received
 	case "turn/started", "turn/completed":
-		if !r.matches(n.Turn.ID) || n.Turn.Error != nil || r.done {
+		if !r.matches(n.Turn.ID) || r.done {
+			return errRoute
+		}
+		if m.Method == "turn/completed" && n.Turn.Status == "failed" {
+			return providerapi.WithFailure(errors.New("Codex model selection failed"), providerapi.OfficialFailure(ID, "turn_failed"))
+		}
+		if m.Method == "turn/completed" && n.Turn.Status == "interrupted" {
+			return ErrInterrupted
+		}
+		if n.Turn.Error != nil {
 			return errRoute
 		}
 		if m.Method == "turn/started" && n.Turn.inProgress() {

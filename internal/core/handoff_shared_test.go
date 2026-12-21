@@ -469,7 +469,11 @@ func TestSharedHandoffCurrentRoleAcrossRestart(t *testing.T) {
 }
 
 func TestSharedHandoffCodexVerification(t *testing.T) {
-	for _, behavior := range []string{"resume-external", "resume-rollback", "resume-wrong-rpc", "resume-started", "resume-queued", "resume-injected", "resume-interleaved", "resume-tail-request", "handoff-lost-ack", "early-turn-id", "hold"} {
+	for _, behavior := range []string{
+		"resume-external", "resume-rollback", "resume-reverted", "resume-wrong-rpc", "resume-started",
+		"resume-queued", "resume-injected", "resume-interleaved", "resume-tail-request", "delivered-reverted",
+		"handoff-lost-ack", "handoff-reverted", "early-turn-id", "hold",
+	} {
 		t.Run(behavior, func(t *testing.T) {
 			f, c, l, peer := newSharedHandoff(t)
 			to, original := leaveSharedCodex(t, f, c, l, peer)
@@ -487,7 +491,7 @@ func TestSharedHandoffCodexVerification(t *testing.T) {
 			start := sharedConfirmation(to, v, "return")
 			frame := callWire(t, peer, "try", "start_turn", start)
 			switch behavior {
-			case "resume-external", "resume-rollback", "resume-wrong-rpc", "resume-started":
+			case "resume-external", "resume-rollback", "resume-reverted", "resume-wrong-rpc", "resume-started":
 				handoffWireError(t, frame, "try", string(driver.HandoffResumeUnverified))
 				if int64(len(readTree(t, f.log, to.TreeID))) != v.BaseSeq {
 					t.Fatal("failed preflight advanced head")
@@ -512,7 +516,7 @@ func TestSharedHandoffCodexVerification(t *testing.T) {
 				c, l, _ = f.open(t, f.log)
 				peer = sharedHandoffPeer(t, l)
 				receipt := handoffQueryRun(t, peer, run)
-				if behavior == "resume-interleaved" || behavior == "resume-tail-request" || behavior == "hold" {
+				if behavior == "resume-interleaved" || behavior == "resume-tail-request" || behavior == "delivered-reverted" || behavior == "hold" {
 					reason, nextReason := "", "resume_point_missing"
 					if behavior != "hold" {
 						reason = string(driver.HandoffHistoryUnverified)
@@ -533,7 +537,7 @@ func TestSharedHandoffCodexVerification(t *testing.T) {
 				if receipt.State != localipc.HandoffUnconfirmed || receipt.Effective != v.Source {
 					t.Fatalf("unconfirmed changed binding: %+v", receipt)
 				}
-				if behavior == "handoff-lost-ack" || behavior == "early-turn-id" {
+				if behavior == "handoff-lost-ack" || behavior == "handoff-reverted" || behavior == "early-turn-id" {
 					if receipt.Reason != string(driver.HandoffUnconfirmed) {
 						t.Fatalf("unsafe delivery classification %+v", receipt)
 					}

@@ -8,6 +8,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 func readAccountRPC(ctx context.Context, launch agentenv.Launch, method string, params any) (raw json.RawMessage, err error) {
@@ -19,8 +20,8 @@ func readAccountRPC(ctx context.Context, launch agentenv.Launch, method string, 
 	defer func() {
 		cleanup, stop := proctree.TeardownContext(ctx, proctree.TeardownDeadline(ctx))
 		defer stop()
-		if result := rpc.shutdown(cleanup); result.Err != nil {
-			raw, err = nil, result.Err
+		if problem := reclaimError(rpc.shutdown(cleanup)); problem != nil {
+			raw, err = nil, errors.Join(err, providerapi.WithFailure(problem, providerapi.OfficialFailure(ID, "process_exit")))
 		}
 	}()
 	return rpc.call(ctx, method, params, checkAccountChange, nil)

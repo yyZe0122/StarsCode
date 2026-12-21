@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -16,40 +18,104 @@ import (
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
-// Reuse the test binary as an offline stdio peer for read-only queries.
+// Reuse the test binary as an offline stdio peer for queries and routing.
 func TestMain(m *testing.M) {
 	home := os.Getenv("STARSCODE_TEST_CODEX_QUOTA_HOME")
 	if home == "" {
 		os.Exit(m.Run())
 	}
+	mode := os.Getenv("STARSCODE_TEST_CODEX_CASE")
+	version := fixtureVersion(mode)
 	if os.Args[1] == "--version" {
-		fmt.Println("codex-cli", agentenv.CodexVersion)
+		fmt.Println("codex-cli", version)
 		return
 	}
+	route := strings.HasPrefix(mode, "route-")
+	if len(os.Args) < 4 || !slices.Equal(os.Args[len(os.Args)-3:], []string{"app-server", "--listen", "stdio://"}) ||
+		(mode == "route-isolated") != slices.Contains(os.Args, `cli_auth_credentials_store="file"`) ||
+		slices.Contains(os.Args, "--strict-config") || slices.Contains(os.Args, "features.config_tools=false") || !slices.Contains(os.Args, "features.hooks=false") ||
+		!slices.Contains(os.Args, "features.plugins=false") || !slices.Contains(os.Args, "features.apps=false") ||
+		!slices.Contains(os.Args, "features.skip_host_skill_discovery=true") || !slices.Contains(os.Args, "check_for_update_on_startup=false") ||
+		route != slices.Contains(os.Args, "tools.update_plan.enabled=false") || route != slices.Contains(os.Args, "tools.experimental_request_user_input.enabled=false") ||
+		route != slices.Contains(os.Args, "features.shell_tool=false") || route != slices.Contains(os.Args, "features.default_mode_request_user_input=false") {
+		os.Exit(2)
+	}
+	trace, err := os.OpenFile(filepath.Join(home, "calls"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		os.Exit(2)
+	}
+	defer trace.Close()
+	fmt.Fprintln(trace, "launch")
 	in, out := json.NewDecoder(os.Stdin), json.NewEncoder(os.Stdout)
 	accountType, nextType, _ := strings.Cut(os.Getenv("STARSCODE_TEST_QUOTA_TYPES"), ",")
+	var bound string
 	for {
 		var req rpcMessage
 		if in.Decode(&req) != nil {
 			return
 		}
+		fmt.Fprintln(trace, req.Method)
 		var result string
 		switch req.Method {
 		case "initialize":
-			raw, _ := json.Marshal(initResponse{UserAgent: "codex/" + agentenv.CodexVersion, CodexHome: home})
+			if mode == "stderr" {
+				fmt.Fprint(os.Stderr, "WARN configuration is unavailable; using default settings error=", strings.Repeat("PRIVATE", 20000))
+				continue // Never close stderr or reply. The signal must wake startup.
+			}
+			raw, _ := json.Marshal(initResponse{UserAgent: "codex/" + version, CodexHome: home})
 			result = string(raw)
 		case "initialized":
+			summary := ignoredRMCP
+			switch mode {
+			case "fallback", "route-fallback":
+				summary = "Invalid configuration; using defaults."
+			case "route-unknown":
+				summary = "Codex could not find bubblewrap on PATH and will use the bundled bubblewrap"
+				_ = out.Encode(map[string]any{"method": "configWarning", "params": map[string]string{"summary": "PRIVATE multiple new or retired keys"}})
+			}
+			_ = out.Encode(map[string]any{"method": "configWarning", "params": map[string]string{"summary": summary}})
 			continue
 		case "config/read":
-			result = `{"config":{"sandbox_mode":"read-only","check_for_update_on_startup":false,"analytics":{"enabled":false},
-				"cli_auth_credentials_store":"file","mcp_oauth_credentials_store":"file","project_doc_max_bytes":0,"agents":{"enabled":false},
-				"features":{"hooks":false,"plugins":false,"apps":false,"skip_host_skill_discovery":true,"multi_agent_v2":false,
-				"tool_call_mcp_elicitation":true,"default_mode_request_user_input":true}}}`
+			var params struct {
+				IncludeLayers *bool  `json:"includeLayers"`
+				Cwd           string `json:"cwd"`
+			}
+			if json.Unmarshal(req.Params, &params) != nil || params.Cwd != home || !requiredFlag(params.IncludeLayers, route) {
+				os.Exit(2)
+			}
+			result = fixtureConfig(home, mode, route)
 		case "configRequirements/read":
-			result = `{"requirements":null}`
+			result = `{"requirements":{"featureRequirements":{"future_setting":{"extra":123}}}}`
+			if mode == "managed" {
+				result = `{"requirements":{"checkForUpdateOnStartup":true}}`
+			} else if mode == "route-modern-managed" {
+				result = `{"requirements":{"featureRequirements":{"config_tools":true}}}`
+			}
+		case "experimentalFeature/list":
+			var params struct {
+				Thread string `json:"threadId"`
+			}
+			if json.Unmarshal(req.Params, &params) != nil || params.Thread != bound {
+				os.Exit(2)
+			}
+			if bound != "" {
+				_ = out.Encode(map[string]any{"method": "warning", "params": map[string]string{"threadId": bound, "message": "PRIVATE ignored settings"}})
+			}
+			if bound != "" && mode == "route-bound-fallback" {
+				_ = out.Encode(map[string]any{"method": "configWarning", "params": map[string]string{"summary": "Invalid configuration; using defaults.", "details": "PRIVATE"}})
+			}
+			if bound != "" && mode == "route-modern-bound" {
+				result = fixtureFeatureList("route-modern-on", route)
+			} else {
+				result = fixtureFeatureList(mode, route)
+			}
 		case "modelProvider/list":
 			result = `{"defaultProviderId":"openai","data":[{"id":"openai"}]}`
 		case "account/read":
+			if mode == "route-rejected" {
+				_ = out.Encode(rpcMessage{ID: req.ID, Error: json.RawMessage(`{"code":-32001,"message":"PRIVATE"}`)})
+				continue
+			}
 			if string(req.Params) != `{"refreshToken":false}` {
 				os.Exit(2)
 			}
@@ -88,11 +154,44 @@ func TestMain(m *testing.M) {
 			fmt.Println(`{"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":7,"windowDurationMins":300}}}}`)
 			result = `{"rateLimits":{"primary":{"usedPercent":100,"resetsAt":1800000000}},
 				"rateLimitsByLimitId":{"codex":{"secondary":{"usedPercent":0}},"review":{"primary":{}}}}`
+		case "thread/start":
+			if !route {
+				os.Exit(2)
+			}
+			result = fixtureRouteThread(home, version, req.Params)
+			bound = routeThreadID
+		case "turn/start":
+			if !route || !strings.Contains(string(req.Params), `"environments":[]`) {
+				os.Exit(2)
+			}
+			fixtureRouteAnswer(out, req.ID)
+			continue
 		default:
 			os.Exit(2)
 		}
 		if out.Encode(rpcMessage{ID: req.ID, Result: json.RawMessage(result)}) != nil {
 			os.Exit(2)
+		}
+	}
+}
+
+func TestRouteWarningScope(t *testing.T) {
+	reply := routeReply{policy: threadPolicy{id: routeThreadID}}
+	for _, tc := range []struct {
+		params string
+		accept bool
+	}{
+		{`{"threadId":null,"message":"PRIVATE"}`, true},
+		{`{"threadId":"` + routeThreadID + `","message":"PRIVATE","extra":true}`, true},
+		{`{"threadId":"other","message":"PRIVATE"}`, false},
+		{`{"threadId":false,"message":"PRIVATE"}`, false},
+		{`{"threadId":null,"ThreadId":"other"}`, false},
+	} {
+		m := rpcMessage{Method: "warning", Params: json.RawMessage(tc.params)}
+		for _, observe := range []func(rpcMessage) error{reply.observeBeforeTurn, reply.observe} {
+			if err := observe(m); (err == nil) != tc.accept || reply.turn != "" || reply.done || reply.text != "" {
+				t.Fatalf("unexpected warning result for %s: %v", tc.params, err)
+			}
 		}
 	}
 }

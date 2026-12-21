@@ -119,12 +119,18 @@ func (h *Handle) observeBeforeTurn(message rpcMessage) error {
 	return h.observeResumeUsage(message)
 }
 
+func historyChanged(method string) bool {
+	return method == "thread/rollback" || method == "thread/rolledBack" || method == "thread/reverted"
+}
+
 // Allow another thread to run, but never adopt work started on our thread.
 func unexpectedTurn(m rpcMessage, thread, active string) bool {
 	switch m.Method {
-	case "turn/started", "turn/completed", "thread/rolledBack", "thread/rollback", "thread/status/changed":
+	case "turn/started", "turn/completed", "thread/status/changed":
 	default:
-		return false
+		if !historyChanged(m.Method) {
+			return false
+		}
 	}
 	var n struct {
 		ThreadID string    `json:"threadId"`
@@ -169,6 +175,12 @@ func (h *Handle) verifyTurns(ctx context.Context, current string) error {
 	}, h.observeBeforeTurn, nil)
 	if err == nil && workError(check) == nil && matchesTurns(raw, want) {
 		return nil
+	}
+	if errors.Is(err, errConfigFallback) {
+		if current != "" {
+			return errors.Join(driver.HandoffHistoryUnverified, err, workError(ctx))
+		}
+		return err
 	}
 	if current != "" {
 		// Rejecting an unexpected RPC can already have sealed the turn.

@@ -9,6 +9,7 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 type handoffWriter struct{ bytes.Buffer }
@@ -43,11 +44,16 @@ func TestCodexLargeHandoffEcho(t *testing.T) {
 	item := `{"type":"userMessage","content":[{"type":"text","text":"` + input + `"}]}`
 	notice := `{"method":"item/started","params":{"threadId":"thread","turnId":"turn","item":` + item + `}}`
 	reply := `{"id":8,"result":{"threadId":"thread","turn":{"id":"turn","status":"inProgress","items":[` + item + `]}}}`
+	warning := `{"method":"configWarning","params":{"summary":"ignored key"}}`
+	atLimit := warning + strings.Repeat(" ", maxRPCLine-len(warning)-1)
 	for _, tc := range []struct {
 		line string
 		ok   bool
 	}{
 		{notice, true}, {reply, true},
+		{warning + "\n" + reply, true},
+		{atLimit + "\n" + notice, true},
+		{atLimit + " \n" + reply, false},
 		{strings.Replace(reply, `"id":8`, `"id":"8"`, 1), false},
 		{strings.Replace(reply, `"thread"`, `"other"`, 1), false},
 		{strings.Replace(notice, `"turn"`, `""`, 1), false},
@@ -58,13 +64,18 @@ func TestCodexLargeHandoffEcho(t *testing.T) {
 	} {
 		rpc := transport{
 			process:  &proctree.InteractiveProcess{Stdout: io.NopCloser(strings.NewReader(tc.line + "\n"))},
-			incoming: make(chan rpcRead, 1), stdoutEnd: make(chan struct{}),
+			incoming: make(chan rpcRead, 2), stdoutEnd: make(chan struct{}),
 		}
 		rpc.handoff.Store(&start)
 		rpc.readStdout()
-		got := <-rpc.incoming
-		if (got.err == nil) != tc.ok || got.message.size() > 256 {
+		got, ok := <-rpc.incoming
+		if !ok || len(rpc.incoming) != 0 || (got.err == nil) != tc.ok || got.message.size() > 256 {
 			t.Fatalf("echo %.60s: err=%v, queued %d bytes", tc.line, got.err, got.message.size())
+		}
+		if !tc.ok {
+			if f := providerapi.FailureOf(got.err); f == nil || f.Code != "protocol_invalid" {
+				t.Fatalf("expected protocol failure for %.60s, got %v", tc.line, got.err)
+			}
 		}
 		if tc.ok && got.message.Method != "" {
 			pending := []rpcMessage{got.message}

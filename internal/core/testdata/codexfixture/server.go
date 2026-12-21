@@ -116,7 +116,7 @@ func Run(exe string, args []string) error {
 			"-c", "sandbox_workspace_write.network_access=false", "-c", "sandbox_workspace_write.writable_roots=[]",
 			"-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true", "-c", "sandbox_workspace_write.exclude_slash_tmp=true")
 	}
-	wantArgs = append(wantArgs, "app-server", "--listen", "stdio://", "--strict-config")
+	wantArgs = append(wantArgs, "app-server", "--listen", "stdio://")
 	if !slices.Equal(args, wantArgs) {
 		return errors.New("app-server argv mismatch")
 	}
@@ -225,6 +225,7 @@ func (f *fakeCodexServer) announce(method string, extra map[string]any) error {
 
 func (f *fakeCodexServer) serve() error {
 	var initialized bool
+	var bound string
 	sandbox, approval := "danger-full-access", "never"
 	if !f.setup.Full || f.setup.Approval {
 		sandbox, approval = "workspace-write", "untrusted"
@@ -299,6 +300,11 @@ func (f *fakeCodexServer) serve() error {
 				return errors.New("initialized must be a notification")
 			}
 			initialized = true
+			if f.setup.Behavior == "config-fallback" {
+				if err := f.fallback(); err != nil {
+					return err
+				}
+			}
 		case "config/read":
 			cwd, _ := os.Getwd()
 			if !initialized || params.Cwd != cwd {
@@ -324,6 +330,18 @@ func (f *fakeCodexServer) serve() error {
 			if err := f.reply(msg, map[string]any{"requirements": f.requirements()}); err != nil {
 				return err
 			}
+		case "experimentalFeature/list":
+			if params.Thread != bound {
+				return errors.New("feature check targeted another configuration")
+			}
+			flags := []map[string]any{
+				{"name": "multi_agent_v2", "enabled": bound != "" && f.setup.Behavior == "thread-feature-conflict"},
+				{"name": "tool_call_mcp_elicitation", "enabled": true},
+				{"name": "default_mode_request_user_input", "enabled": true},
+			}
+			if err := f.reply(msg, map[string]any{"data": flags, "nextCursor": nil}); err != nil {
+				return err
+			}
 		case "thread/start":
 			cwd, _ := os.Getwd()
 			if params.Cwd != cwd || params.Sandbox != sandbox ||
@@ -335,6 +353,7 @@ func (f *fakeCodexServer) serve() error {
 			}
 			if f.setup.ReuseThread != "" {
 				f.ref = f.setup.ReuseThread
+				bound = f.ref
 				if err := f.bind(msg, params.Model); err != nil {
 					return err
 				}
@@ -343,6 +362,7 @@ func (f *fakeCodexServer) serve() error {
 			if f.setup.HostTurns != nil || f.setup.UniqueThreads {
 				f.ref = newFixtureThread()
 			}
+			bound = f.ref
 			if err := f.saveTurns(nil); err != nil {
 				return err
 			}
@@ -364,6 +384,7 @@ func (f *fakeCodexServer) serve() error {
 			}
 		case "thread/resume":
 			f.selectThread(params.Thread)
+			bound = f.ref
 			if params.Thread != f.ref || !params.Exclude || params.Model != "" || params.Cwd != "" || params.DynamicTools != nil ||
 				params.Sandbox != sandbox || params.Approval != approval || params.Reviewer != "user" {
 				return errors.New("invalid thread/resume binding")
@@ -551,6 +572,12 @@ func (f *fakeCodexServer) initialize(msg fakeCodexRPC) error {
 	return f.reply(msg, map[string]string{"codexHome": home, "userAgent": "starscode/" + version + " (fixture)"})
 }
 
+func (f *fakeCodexServer) fallback() error {
+	return f.output.Encode(map[string]any{"method": "configWarning", "params": map[string]string{
+		"summary": "Invalid configuration; using defaults.", "details": RPCSentinel, "path": ImageSentinel,
+	}})
+}
+
 func (f *fakeCodexServer) bind(msg fakeCodexRPC, model string) error {
 	cwd, _ := os.Getwd()
 	ref, state := f.ref, "idle"
@@ -588,10 +615,14 @@ func (f *fakeCodexServer) bind(msg fakeCodexRPC, model string) error {
 	case "wide-tmp":
 		sandbox["excludeTmpdirEnvVar"] = false
 	}
-	return f.reply(msg, map[string]any{
+	err := f.reply(msg, map[string]any{
 		"thread": map[string]any{"id": ref, "status": map[string]string{"type": state}, "cwd": cwd, "model": model, "ephemeral": false, "parentThreadId": parent, "cliVersion": "0.171.0"},
 		"cwd":    cwd, "model": model, "approvalPolicy": approval, "approvalsReviewer": reviewer, "sandbox": sandbox,
 	})
+	if err == nil && f.setup.Behavior == "bind-config-fallback" {
+		return f.fallback()
+	}
+	return err
 }
 
 func (f *fakeCodexServer) startTurn(msg fakeCodexRPC, input string) error {
@@ -618,6 +649,8 @@ func (f *fakeCodexServer) startTurn(msg fakeCodexRPC, input string) error {
 			return err
 		}
 		return os.Stdout.Close()
+	case "handoff-reverted":
+		return f.reverted(f.ref)
 	case "handoff-early-output", "handoff-early-mismatch":
 		id := f.turnID
 		if f.setup.Behavior == "handoff-early-mismatch" {
@@ -645,6 +678,12 @@ func (f *fakeCodexServer) startTurn(msg fakeCodexRPC, input string) error {
 		return f.runHostTurn(turn)
 	}
 	switch f.setup.Behavior {
+	case "delivered-reverted":
+		return f.reverted(f.ref)
+	case "other-reverted":
+		if err := f.reverted(AltThread); err != nil {
+			return err
+		}
 	case "workflow":
 		f.hostTurn = true
 		return f.runWorkflow(input)
