@@ -231,7 +231,9 @@ Core 支持以 `codex` 执行持久化 `agent` 根轮和子任务。完整模型
 
 Codex 本机登录按[系统和用户配置的加载顺序](https://github.com/openai/codex/blob/rust-v0.171.0/codex-rs/config/src/loader/mod.rs#L260-L291)核对[凭据存储方式](https://github.com/openai/codex/blob/rust-v0.171.0/codex-rs/config/src/types.rs#L128-L138)。机器配置目录在 Windows 上位于系统 ProgramData 下的 `OpenAI/Codex`，在 Linux 和 macOS 上为 `/etc/codex`。`RequirementsPath` 只改变要求文件的位置。由于 Codex [独立加载各配置层的执行规则](https://github.com/openai/codex/blob/rust-v0.171.0/codex-rs/core/src/exec_policy.rs#L715-L740)，本机模式也会检查机器配置目录下的 `rules/*.rules`。
 
-`StartInteractive` 托管 `app-server --listen stdio:// --strict-config`，stdio 每行一个省略 `jsonrpc` 的 JSON-RPC 消息。`initialize` 携带 StarsCode 版本及 `experimentalApi=true`，让 Driver 收到 `additionalPermissions` 等审批字段以核验授权范围。Driver 核对 `userAgent` 的构建版本和 `codexHome` 后发送无 ID 的 `initialized`。版本探测、握手和线程绑定共用 10 秒启动等待，受 Core 关停打断。[启动与握手](../../internal/driver/codex/driver.go) · [stdio 传输](../../internal/driver/codex/rpc.go)
+`StartInteractive` 托管 `app-server --listen stdio:// --strict-config`，stdio 每行一个省略 `jsonrpc` 的 JSON-RPC 消息。`initialize` 携带 StarsCode 版本及 `experimentalApi=true`，让 Driver 收到 `additionalPermissions` 等审批字段以核验授权范围。版本探测、握手和线程绑定共用 10 秒启动等待，受 Core 关停打断。[启动与握手](../../internal/driver/codex/driver.go) · [stdio 传输](../../internal/driver/codex/rpc.go)
+
+新建、续接、隔离路由及模型、账户和配额查询共用握手校验。`initialize` 的结果须为对象，拒绝重复键及 `userAgent`、`codexHome` 的大小写别名，忽略无关扩展字段。Driver 在 `userAgent` 的首个 `/` 处分隔产品名和版本。产品名非空，只允许在内部使用普通空格，不能含括号、控制字符或其他空白。版本从 `/` 后紧接的字符读到首个 ASCII 空格或结尾，不从后面的说明中找版本。版本须非空，与所选 CLI 的完整版本精确一致且满足兼容要求。`codexHome` 须为与本次启动的认证目录相同的绝对路径。全部通过后才发送无 ID 的 `initialized`。
 
 新建与续接均通过 `config/read` 核验 `cli_auth_credentials_store` 与装配时的选择一致。隔离登录固定为 `file`，本机登录支持 `file`、`keyring` 或 `auto`。另核验 `mcp_oauth_credentials_store` 固定为 `file`，以及 `project_doc_max_bytes=0`、`agents.enabled=false`、`features.multi_agent_v2=false`。MCP 审批与普通 `agent` 提问分别要求 `features.tool_call_mcp_elicitation=true` 和 `features.default_mode_request_user_input=true`。`configRequirements/read` 复核托管的凭据、审批、沙箱和功能约束。[有效配置核验](../../internal/driver/codex/driver.go)
 
@@ -757,7 +759,7 @@ Go 客户端可用 `Client.WatchWorkflow` 串行接收完整的只读 `WorkflowS
 
 命令、处理器、匹配器、策略、开关和托管目录等配置名不能用作事件名。启用记录、未知状态字段、非空事件或用 `null`、`{}` 代替事件数组均不通过检查。插件、MCP、Apps、`notify`、沙箱和托管要求仍需逐项核实。此规则不适用于实际轮次或 `CodexRoute`。
 
-**模型查询的失败证据。** IPC 2.0 沿用六个能力组。仅 `official_models_discover` 的 Codex 命令错误和 `product=codex`、`state=failed` 的报告可附一个 [`failure.check`](configuration.md#codex-模型查询失败)。其余五项须同时为 `source=codex`、`category=driver`、`code=protocol_invalid`、`stage=protocol`、`retryable=false`。[驱动](../../internal/driver/codex/discovery.go)按实际失败点标记，[Core](../../internal/core/inspection_official_models.go)仅在拒绝模型结果时标记 `result_validation`。缺少证据就省略，保留原有认证、权限、版本、RPC、进程、取消和超时错误。独立账户和配额查询不附此项。
+**模型查询的失败证据。** IPC 2.0 沿用六个能力组。仅 `official_models_discover` 的 Codex 命令错误和 `product=codex`、`state=failed` 的报告可附一个 [`failure.check`](configuration.md#codex-模型查询失败)。其余五项须同时为 `source=codex`、`category=driver`、`code=protocol_invalid`、`stage=protocol`、`retryable=false`。[驱动](../../internal/driver/codex/discovery.go)按实际失败点区分握手中的 RPC 消息、结果结构、产品与版本标识、账号目录及消息收发。[Core](../../internal/core/inspection_official_models.go)仅在拒绝模型结果时标记 `result_validation`。缺少证据就省略，保留原有认证、权限、版本、RPC 拒绝及数字码、进程、取消和超时错误。独立账户和配额查询、对话轮次及隔离路由均不附此项。
 
 要单独取消一项检查，Go 客户端可用 `OpenInspection` 另开同代专用短连接，按该连接的握手结果调用。关闭短连接即可取消其上的检查，主连接的订阅和活动轮次继续。这些操作均不留存可重取的写回执。缓存原子替换后即使断连也不会回滚，刷新请求发出后若结果无法确认，Go 客户端返回 `run_unresolved`，不会自动重放。[Go 客户端](../../internal/coreclient/inspection.go)
 

@@ -92,7 +92,7 @@ Core 用一个后台写入协程处理容量为 256 的队列。业务不等待�
 
 失败记录可带 [`failure`](../../pkg/providerapi/failure.go) 对象。类别、错误码、来源、阶段与可重试提示须匹配规定组合，附加信息限允许的配置文件标识、偏移、HTTP 状态、RPC 码、退出码、重试等待秒数或模型查询检查项。成功或已取消的诊断记录不携带该对象。[校验与记录](../../internal/diagnostics/entry.go)
 
-只有 `inspection/official_models_discover` 的 Codex 协议失败可带 [`failure.check`](configuration.md#codex-模型查询失败)。每次最多记录一个固定标识，省略时仍可恢复和续写。历史查询与实时推送沿用同一套校验。记录不含 Hooks 配置、信任哈希原值、模型列表或登录信息。旧版恢复含新字段的日志段时可能暂停诊断，请按[升级与回退说明](installation.md#升级前核对)保留原目录。
+只有 `inspection/official_models_discover` 的 Codex 协议失败可带 [`failure.check`](configuration.md#codex-模型查询失败)。每次最多记录一个固定标识。省略检查项、带 `initialize` 或带细分握手检查项的记录可以在同一日志段中恢复和续写。磁盘读回、历史查询和实时推送均拒绝空值、未知值及与操作或失败类型不符的检查项。记录不含原始 `userAgent`、账号目录、握手报文、Hooks 配置、信任哈希原值、模型列表或登录信息。旧版恢复含未知检查项的日志段时可能暂停诊断，请按[升级与回退说明](installation.md#升级前核对)保留原目录。
 
 记录入队和磁盘读回都按白名单校验。诊断中不含凭据、认证头、URL、路径、提示词、规则正文、审批与问答内容、工具参数和输出、媒体、原始标准流或底层错误文本。IPC 只发送重新编码的记录。
 

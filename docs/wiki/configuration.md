@@ -189,7 +189,12 @@ HTTP 模型表为空时，模型名直接传给服务。首次设置和使用新
 | 检查项 | 未通过校验的内容 |
 | --- | --- |
 | `version_probe` | 所选 CLI 的版本探测结果 |
-| `initialize` | Codex 应用服务器的握手响应 |
+| `initialize` | 旧回执只定位到握手阶段，无法区分下面五种情况 |
+| `initialize_rpc` | 握手时收到的 RPC 消息超限、截断、格式无效或错误对象无效 |
+| `initialize_response` | 握手结果不是对象、结构无效，或关键字段大小写不符 |
+| `initialize_user_agent` | `userAgent` 缺失、类型错误或无法分出有效的产品名和版本 |
+| `initialize_codex_home` | `codexHome` 缺失、类型错误、不是绝对路径或与所选账号目录不符 |
+| `initialize_exchange` | 握手收发失败、收到意外的服务端请求或无法发送 `initialized` 通知 |
 | `config_read` | 当前生效的配置与只读查询要求 |
 | `config_hooks` | Hooks 是否已关闭，配置中是否仍有事件处理程序或无法识别的内容 |
 | `config_requirements` | 托管要求及其与本机查询策略的兼容性 |
@@ -197,6 +202,8 @@ HTTP 模型表为空时，模型名直接传给服务。首次设置和使用新
 | `account_read` | 查询模型时读取的登录状态 |
 | `model_list` | 模型列表的分页或候选项 |
 | `result_validation` | Core 对返回结果的最终校验 |
+
+握手允许产品名中间有普通空格。若返回的版本与[所选 CLI](#官方-cli-版本检查) 不一致或不兼容，细码为 `version_mismatch`。遇到 `initialize_codex_home`，请核对所选程序和登录范围。诊断回执不显示原始产品标识或目录路径。
 
 遇到 `config_hooks`，请核对 Codex 的 Hooks 开关和事件配置。关闭 Hooks 后，只读查询允许保留停用状态、信任记录和[符合命名规则的事件空列表](architecture.md#实例检查与元数据刷新)，包括新事件。无须为此清空配置。事件列表中仍有处理程序、开关冲突或托管策略不允许时，查询会停止。
 
