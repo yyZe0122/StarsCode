@@ -11,6 +11,25 @@ const failed = { ...busy, seq: "3", result: "failed", correlation_id: "b".repeat
   failure: { category: "driver", code: "process_exit", stage: "process", source: "codex", exit_code: 17, retryable: false } };
 
 for (const [language, label] of [["zh", "诊断关联号"], ["en", "Diagnostic ID"]]) {
+  test("agent diagnostics keep the specific reason in both languages · " + language, async () => {
+    starsDOM();
+    globalThis.window = Object.assign(new EventTarget(), { __STARSCODE_SYSTEM_LANGUAGE__: language });
+    const { failureInfo, receipt } = await source("failure");
+    for (const [component, category, code, stage, zh, en] of [
+      ["codex", "config", "config_fallback", "initialize", "默认设置", "fallback to defaults"],
+      ["codex", "config", "config_policy_conflict", "initialize", "连接要求", "conflicts with this connection"],
+      ["codex", "config", "config_unverified", "initialize", "无法核实", "could not verify"],
+      ["claude", "driver", "session_reset", "protocol", "重置会话", "reset the session"],
+      ["claude", "driver", "tool_deferred", "turn", "推迟工具调用", "deferred a tool call"],
+    ]) {
+      const failure = { source: component, category, code, stage, retryable: false, detail: "PRIVATE" };
+      assert.ok(failureInfo(failure).summary.includes(language === "zh" ? zh : en), code);
+      const fields = receipt(failure).map(([, value]) => value);
+      for (const value of [component, code, stage]) assert.ok(fields.includes(value));
+      assert.ok(!fields.includes("PRIVATE"));
+    }
+  });
+
   test("diagnostic IDs in history, live details and copied receipts · " + language, async ctx => {
     starsDOM();
     const history = new StarsElement("div"), tail = new StarsElement("div");

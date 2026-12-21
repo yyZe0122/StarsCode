@@ -127,6 +127,9 @@ impl Data {
             "credential_missing" => ("config", "config", "resolve", false),
             "instance_disabled" => ("config", "config", "admission", false),
             "config_invalid" => ("config", "config", "resolve", false),
+            "config_fallback" | "config_policy_conflict" | "config_unverified" => {
+                ("config", "codex", "initialize", false)
+            }
             "executable_missing" => ("executable", "agentenv", "launch", false),
             "executable_unsafe" => ("executable", "agentenv", "launch", false),
             "verification_unknown" => ("unclassified", "agentenv", "initialize", false),
@@ -148,6 +151,8 @@ impl Data {
             "process_exit" => ("driver", "official", "process", false),
             "process_start" => ("driver", "official", "process", false),
             "protocol_invalid" => ("driver", "official", "protocol", false),
+            "session_reset" => ("driver", "claude", "protocol", false),
+            "tool_deferred" => ("driver", "claude", "turn", false),
             "turn_failed" => ("driver", "official", "turn", false),
             "driver_unknown" => ("unclassified", "official", "turn", false),
             "dns" => ("network", "http", "request", true),

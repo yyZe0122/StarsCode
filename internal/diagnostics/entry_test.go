@@ -39,6 +39,7 @@ func TestOperationResults(t *testing.T) {
 		{CoreStop, "core/stop", DeadlineExceeded},
 		{WorkspaceOpen, "core/workspace_open", Failed},
 		{SnapshotLoad, "core/snapshot_load", OK},
+		{ModelRoute, "core/model_route", Failed},
 		{TurnStart, "core/turn_start", OK},
 		{TurnFinish, "core/turn_finish", Cancelled},
 		{TreeCommit, "core/tree_commit", OK},

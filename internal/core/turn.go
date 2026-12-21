@@ -266,7 +266,7 @@ func (c *Core) startTurnWithOverrides(command context.Context, params localipc.S
 				}
 				// The isolated router never executes the task. Retain any
 				// failed routing charge and dispatch the task exactly once.
-				c.recordDiagnostic(diagnostics.Warn, diagnostics.TurnStart, diagnostics.Failed, diagnostics.Fields{Failure: knownFailure(err)})
+				c.recordDiagnostic(diagnostics.Warn, diagnostics.ModelRoute, diagnostics.Failed, diagnostics.Fields{Failure: knownFailure(err)})
 				choice = roots[0]
 			}
 			if !workspaceMatches(path, info, id) {

@@ -244,6 +244,7 @@ impl LogComponent {
             | "stop"
             | "workspace_open"
             | "snapshot_load"
+            | "model_route"
             | "turn_start"
             | "turn_finish"
             | "tree_commit"

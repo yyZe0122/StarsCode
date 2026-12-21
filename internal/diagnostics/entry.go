@@ -34,6 +34,7 @@ const (
 	CoreStop               Operation = "stop"
 	WorkspaceOpen          Operation = "workspace_open"
 	SnapshotLoad           Operation = "snapshot_load"
+	ModelRoute             Operation = "model_route"
 	TurnStart              Operation = "turn_start"
 	TurnFinish             Operation = "turn_finish"
 	TreeCommit             Operation = "tree_commit"
@@ -62,7 +63,7 @@ const (
 // Component is derived from the operation and is empty for unknown operations.
 func (op Operation) Component() string {
 	switch op {
-	case CoreStart, CoreStop, WorkspaceOpen, SnapshotLoad, TurnStart, TurnFinish, TreeCommit, InteractionRequest, InteractionAnswer:
+	case CoreStart, CoreStop, WorkspaceOpen, SnapshotLoad, ModelRoute, TurnStart, TurnFinish, TreeCommit, InteractionRequest, InteractionAnswer:
 		return "core"
 	case WorktreeGit:
 		return "worktree"

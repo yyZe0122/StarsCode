@@ -3,6 +3,31 @@ use super::*;
 const ID: &str = "5d09eff3b7755385d1093ca5c83561d7";
 
 #[test]
+fn agent_failures_preserve_their_source_and_stage() {
+    for (source, category, code, stage) in [
+        ("codex", "config", "config_fallback", "initialize"),
+        ("codex", "config", "config_policy_conflict", "initialize"),
+        ("codex", "config", "config_unverified", "initialize"),
+        ("claude", "driver", "session_reset", "protocol"),
+        ("claude", "driver", "tool_deferred", "turn"),
+    ] {
+        let receipt = json!({"source":source, "category":category, "code":code,
+            "stage":stage, "retryable":false});
+        let decode = |value: Value| serde_json::from_str::<Failure>(&value.to_string());
+        assert_eq!(json!(decode(receipt.clone()).unwrap()), receipt);
+        let row = json!({"seq":"1","at":"2026-01-02T03:04:05Z","level":"warn",
+            "component":"core","operation":"model_route","result":"failed","failure":receipt});
+        let entry = serde_json::from_str::<LogEntry>(&row.to_string()).unwrap();
+        assert_eq!(json!(entry), row);
+        for (key, wrong) in [("source", "acp"), ("stage", "rpc"), ("check", "initialize")] {
+            let mut bad = receipt.clone();
+            bad[key] = json!(wrong);
+            assert!(decode(bad).is_err());
+        }
+    }
+}
+
+#[test]
 fn diagnostics_inspection_vector_and_scope() {
     let instance = INSTANCE.parse().unwrap();
     let ticket = "ticket-1.A:B".parse().unwrap();
