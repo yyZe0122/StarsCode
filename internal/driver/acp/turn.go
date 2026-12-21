@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -185,7 +184,7 @@ func (h *Handle) runTurn(req turnRequest) (string, error) {
 	written, end := h.writePrompt(ctx, id, req.input, &turn, req.opts)
 	if written && end.err == nil && ctx.Err() == nil {
 		for _, update := range h.initial {
-			if end.err = turn.update(update); end.err != nil {
+			if _, end.err = turn.update(update); end.err != nil {
 				break
 			}
 		}
@@ -701,7 +700,8 @@ func (h *Handle) promptFrame(m rpcMessage, id int64, turn *promptTurn, settling 
 			return promptEnd{}
 		}
 		before := len(turn.staged)
-		if err := turn.update(update); err != nil {
+		reply, err := turn.update(update)
+		if err != nil {
 			return promptEnd{err: err}
 		}
 		if h.local != nil && toolID != "" && terminalToolStatus(turn.tools[toolID].status) {
@@ -727,15 +727,11 @@ func (h *Handle) promptFrame(m rpcMessage, id int64, turn *promptTurn, settling 
 		// tool evidence, but never wait for end_turn before showing it.
 		// A thought can already be staged. Only this frame's reply or
 		// validated tool event is evidence of delivery.
-		if turn.applyHandoff != nil {
-			for _, event := range turn.staged[before:] {
-				if toolID != "" && turn.tools[toolID].evidence.invalid {
-					return promptEnd{err: errToolUpdate}
-				}
-				if toolID != "" || event.Type == "delta" && (h.local == nil || strings.TrimSpace(event.Text) != "") {
-					return promptEnd{err: turn.confirmHandoff()}
-				}
+		if turn.applyHandoff != nil && len(turn.staged) > before && (toolID != "" || reply) {
+			if toolID != "" && turn.tools[toolID].evidence.invalid {
+				return promptEnd{err: errToolUpdate}
 			}
+			return promptEnd{err: turn.confirmHandoff()}
 		}
 		return promptEnd{}
 	case m.method == "" && m.numberID == id && m.window == id:

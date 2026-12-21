@@ -12,30 +12,30 @@ func (p *turnProjection) notify(level, message string) error {
 		Notification: &driver.Notification{Level: level, Message: message}})
 }
 
-func (p *turnProjection) content(kind string, raw json.RawMessage) error {
+func (p *turnProjection) content(kind string, raw json.RawMessage) (bool, error) {
 	content, ok := decodeObject(raw)
 	format, typed := readString(content["type"])
 	if !ok || !typed || format == "" {
-		return errInvalidUpdate
+		return false, errInvalidUpdate
 	}
 	if kind == "user_message_chunk" {
 		// session/load never reaches this projection. A live echo must not
 		// replay user text (possibly a handoff), or confirm a handoff.
 		if format == "image" && !matchesImage(content, p.images) || format == "text" && !hasToken(content["text"], '"') {
-			return errInvalidUpdate
+			return false, errInvalidUpdate
 		}
 		if p.echoed {
-			return nil
+			return false, nil
 		}
 		p.echoed = true
-		return p.notify("info", "ACP user message echoed")
+		return false, p.notify("info", "ACP user message echoed")
 	}
 	var text string
 	switch format {
 	case "text":
 		text, ok = readString(content["text"])
 		if !ok {
-			return errInvalidUpdate
+			return false, errInvalidUpdate
 		}
 	case "resource_link":
 		// URI, titles, the resource body and binary data may be private.
@@ -46,7 +46,7 @@ func (p *turnProjection) content(kind string, raw json.RawMessage) error {
 		}
 	case "resource":
 		if !p.caps.EmbeddedContext {
-			return errInvalidUpdate
+			return false, errInvalidUpdate
 		}
 		text = "[ACP embedded resource]"
 	case "image", "audio":
@@ -55,9 +55,10 @@ func (p *turnProjection) content(kind string, raw json.RawMessage) error {
 		text = "[Unsupported ACP content]"
 	}
 	if kind == "agent_thought_chunk" {
-		return p.text("thinking", text)
+		return false, p.text("thinking", text)
 	}
-	return p.text("delta", text)
+	// Placeholders are display deltas, never evidence of a reply.
+	return format == "text" && strings.TrimSpace(text) != "", p.text("delta", text)
 }
 
 func safeResourceMIME(mime string) bool {
@@ -85,14 +86,37 @@ func (p *turnProjection) snapshot(kind string, fields map[string]json.RawMessage
 			Name, Description string
 			Input             struct{ Hint string }
 		}
-		if json.Unmarshal(fields["availableCommands"], &rows) != nil || rows == nil || len(rows) > 128 {
+		if json.Unmarshal(fields["availableCommands"], &rows) != nil || rows == nil {
 			return errInvalidUpdate
 		}
-		commands := &driver.CommandsSnapshot{Commands: make([]driver.CommandInfo, len(rows))}
+		const limit = 128
+		commands := &driver.CommandsSnapshot{Commands: make([]driver.CommandInfo, 0, min(len(rows), limit))}
+		event := driver.Event{Type: driver.EventCommands, Commands: commands}
+		// Validate oversized lists in bounded batches, then clear the old
+		// snapshot. A prefix would look like a complete list.
+		seen := make(map[string]bool)
+		size := 0
 		for i, row := range rows {
-			commands.Commands[i] = driver.CommandInfo{Name: row.Name, Description: row.Description, InputHint: row.Input.Hint}
+			commands.Commands = append(commands.Commands, driver.CommandInfo{Name: row.Name, Description: row.Description, InputHint: row.Input.Hint})
+			if len(rows) <= limit {
+				continue
+			}
+			size += len(row.Name) + len(row.Description) + len(row.Input.Hint)
+			if seen[row.Name] || size > 64<<10 {
+				return errInvalidUpdate
+			}
+			seen[row.Name] = true
+			if len(commands.Commands) == limit || i == len(rows)-1 {
+				if !event.ValidSnapshot((Driver{}).Describe()) {
+					return errInvalidUpdate
+				}
+				commands.Commands = commands.Commands[:0]
+			}
 		}
-		return p.publish(driver.Event{Type: driver.EventCommands, Commands: commands})
+		if len(rows) > limit {
+			commands.Commands = []driver.CommandInfo{}
+		}
+		return p.publish(event)
 	case "notice":
 		title, ok := readString(fields["title"])
 		level, valid := readString(fields["severity"])

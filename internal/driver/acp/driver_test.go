@@ -45,8 +45,11 @@ type scenario struct {
 	BindingUpdates   []json.RawMessage `json:",omitempty"`
 	IdleUpdates      []json.RawMessage
 	Setter           string
-	SetNotice        json.RawMessage `json:",omitempty"`
-	SetResult        json.RawMessage `json:",omitempty"`
+	SetNotice        json.RawMessage   `json:",omitempty"`
+	SetResult        json.RawMessage   `json:",omitempty"`
+	AfterAck         []json.RawMessage `json:",omitempty"`
+	SetAfter         json.RawMessage   `json:",omitempty"`
+	SetRest          []json.RawMessage `json:",omitempty"`
 	Turn, Rules      string
 	Updates, Tail    []json.RawMessage
 	AfterTurn        []json.RawMessage

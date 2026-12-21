@@ -72,7 +72,26 @@ func (f *peer) runTurn(ref string) error {
 		if err := f.setModel(ref, prompt); err != nil {
 			return err
 		}
+		if f.Setter == "collect-after-ack" {
+			return f.collect()
+		}
 		prompt, err = f.read()
+		// A model snapshot can be queued behind the setter response and
+		// reach the client while it waits for the next option to be set.
+		if f.SetAfter != nil && err == nil {
+			if err := modelUpdate(ref, f.SetAfter); err != nil {
+				return err
+			}
+		}
+		for _, reply := range f.SetRest {
+			if err != nil || prompt.Method != "session/set_config_option" {
+				return errors.New("expected another configuration request")
+			}
+			if err := f.setterReply(prompt.ID, reply); err != nil {
+				return err
+			}
+			prompt, err = f.read()
+		}
 	}
 	if err == io.EOF {
 		return record("stdin-eof", nil)
@@ -215,10 +234,31 @@ func (f *peer) setModel(ref string, request message) error {
 	if f.Setter == "rpc-error" {
 		return rpcFailure(request.ID, -32603)
 	}
-	if f.SetResult == nil {
-		return result(request.ID, object{})
+	return f.setterReply(request.ID, f.SetResult)
+}
+
+func (f *peer) setterReply(id, reply json.RawMessage) error {
+	if reply == nil {
+		reply = json.RawMessage(`{}`)
 	}
-	return result(request.ID, f.SetResult)
+	if err := result(id, reply); err != nil || string(reply) != "{}" {
+		return err
+	}
+	if f.Setter == "collect-after-ack" {
+		if err := record("ack-written", nil); err != nil {
+			return err
+		}
+	}
+	// Send these frames before reading another setter or prompt.
+	for _, frame := range f.AfterAck {
+		if _, err := os.Stdout.Write(append(frame, '\n')); err != nil {
+			return err
+		}
+	}
+	if f.Setter == "eof-after-ack" {
+		return os.Stdout.Close()
+	}
+	return nil
 }
 
 func modelUpdate(ref string, options json.RawMessage) error {

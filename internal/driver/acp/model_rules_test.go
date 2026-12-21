@@ -198,6 +198,8 @@ func TestModelSelectorAndSetterEvidence(t *testing.T) {
 	}{
 		{name: "flat already selected", start: flatOptions(testModel), valid: true},
 		{name: "grouped already selected", start: grouped(testModel), valid: true},
+		{name: "numeric display name", start: asJSON([]any{selector(testModel, []any{map[string]any{"value": testModel, "name": 7}})}), valid: true},
+		{name: "absent group label", start: asJSON([]any{selector(testModel, []any{map[string]any{"group": "g", "name": nil, "options": []any{option(testModel, "Target")}}})}), valid: true},
 		{name: "flat notification then full response", start: flatOptions(otherModel), reply: flatOptions(testModel), set: true, valid: true},
 		{name: "grouped setter", start: grouped(otherModel), reply: grouped(testModel), set: true, valid: true},
 		{name: "notification plus wrong response ID and empty response", start: flatOptions(otherModel), setter: "wrong-id", set: true},
@@ -266,9 +268,7 @@ func TestInvalidModelChoicesMakeNoReceiptOrPrompt(t *testing.T) {
 		{"wrong selector ID type", []any{change("id", 7)}},
 		{"wrong current value type", []any{change("currentValue", nil)}},
 		{"wrong option value type", []any{change("options", []any{target, map[string]any{"value": 7, "name": "Other"}})}},
-		{"wrong option name type", []any{change("options", []any{map[string]any{"value": testModel, "name": 7}})}},
 		{"wrong group ID type", []any{change("options", []any{map[string]any{"group": 1, "name": "Group", "options": []any{target}}})}},
-		{"wrong group name type", []any{change("options", []any{map[string]any{"group": "g", "name": nil, "options": []any{target}}})}},
 		{"wrong options type", []any{change("options", "target")}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

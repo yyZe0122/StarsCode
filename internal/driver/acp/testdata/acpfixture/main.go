@@ -33,6 +33,9 @@ type scenario struct {
 	Setter           string
 	SetNotice        json.RawMessage
 	SetResult        json.RawMessage
+	AfterAck         []json.RawMessage
+	SetAfter         json.RawMessage
+	SetRest          []json.RawMessage
 	Turn, Rules      string
 	Updates, Tail    []json.RawMessage
 	AfterTurn        []json.RawMessage

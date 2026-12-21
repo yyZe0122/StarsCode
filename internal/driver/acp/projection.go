@@ -57,23 +57,24 @@ type turnProjection struct {
 	stagedBytes            int
 }
 
-func (p *turnProjection) update(fields map[string]json.RawMessage) error {
+// The boolean identifies nonblank assistant text in this frame only.
+func (p *turnProjection) update(fields map[string]json.RawMessage) (bool, error) {
 	kind, ok := readString(fields["sessionUpdate"])
 	if !ok || kind == "" {
-		return errInvalidUpdate
+		return false, errInvalidUpdate
 	}
 	switch kind {
 	case "agent_message_chunk", "agent_thought_chunk", "user_message_chunk":
 		return p.content(kind, fields["content"])
 	case "tool_call", "tool_call_update":
-		return p.tool(fields, kind == "tool_call")
+		return false, p.tool(fields, kind == "tool_call")
 	case "usage_update":
 		// These are window snapshots, without a turn-scoped billing total.
-		return p.contextSnapshot(fields)
+		return false, p.contextSnapshot(fields)
 	case "available_commands_update", "plan", "current_mode_update", "config_option_update", "session_info_update", "notice":
-		return p.snapshot(kind, fields)
+		return false, p.snapshot(kind, fields)
 	}
-	return nil
+	return false, nil
 }
 
 func (p *turnProjection) contextSnapshot(fields map[string]json.RawMessage) error {

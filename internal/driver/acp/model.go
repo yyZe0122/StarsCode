@@ -48,6 +48,14 @@ func (o SelectOption) contains(target string) bool {
 	return slices.ContainsFunc(o.Values, func(v SelectValue) bool { return v.Value == target })
 }
 
+func optionName(raw json.RawMessage, fallback string) string {
+	name, ok := readString(raw)
+	if !ok || !driver.ValidOfficialText(name) {
+		return fallback
+	}
+	return name
+}
+
 func readOptions(raw json.RawMessage) ([]SelectOption, error) {
 	options := []SelectOption{}
 	if absentOrNull(raw) {
@@ -63,12 +71,19 @@ func readOptions(raw json.RawMessage) ([]SelectOption, error) {
 		id, validID := readString(fields["id"])
 		kind, validKind := readString(fields["type"])
 		category, validCategory := readString(fields["category"])
-		name, named := readString(fields["name"])
-		if !ok || !validID || id == "" || ids[id] || !validKind || kind == "" || !named ||
-			(!validCategory && !absentOrNull(fields["category"])) || !optionalString(fields["description"]) {
+		if !ok || !validID || id == "" || ids[id] || !validKind || kind == "" ||
+			!validCategory && !absentOrNull(fields["category"]) {
 			return nil, errModelOptions
 		}
 		ids[id] = true
+		if kind != "select" && kind != "boolean" {
+			if category == "model" || category == "mode" || category == "thought_level" ||
+				id == "model" || id == "mode" || id == "thought_level" {
+				return nil, errModelOptions
+			}
+			continue
+		}
+		name := optionName(fields["name"], id)
 		if kind == "boolean" {
 			current := string(fields["currentValue"])
 			if current != "true" && current != "false" {
@@ -76,13 +91,6 @@ func readOptions(raw json.RawMessage) ([]SelectOption, error) {
 			}
 			options = append(options, SelectOption{ID: id, Type: kind, Name: name, Category: category,
 				CurrentValue: current, Values: []SelectValue{{"true", "true"}, {"false", "false"}}})
-			continue
-		}
-		if kind != "select" {
-			if category == "model" || category == "mode" || category == "thought_level" ||
-				category == "" && (id == "model" || id == "mode" || id == "thought_level") {
-				return nil, errModelOptions
-			}
 			continue
 		}
 		values, valid := selectValues(fields["options"])
@@ -105,13 +113,11 @@ func selectValues(raw json.RawMessage) ([]SelectValue, bool) {
 	seen, groups := make(map[string]bool), make(map[string]bool)
 	add := func(fields map[string]json.RawMessage) bool {
 		value, valid := readString(fields["value"])
-		name, named := readString(fields["name"])
-		if !valid || !named || seen[value] || fields["group"] != nil || fields["options"] != nil ||
-			!optionalString(fields["description"]) {
+		if !valid || seen[value] || fields["group"] != nil || fields["options"] != nil {
 			return false
 		}
 		seen[value] = true
-		values = append(values, SelectValue{Value: value, Name: name})
+		values = append(values, SelectValue{Value: value, Name: optionName(fields["name"], value)})
 		return true
 	}
 	var grouped bool
@@ -134,9 +140,8 @@ func selectValues(raw json.RawMessage) ([]SelectValue, bool) {
 			continue
 		}
 		id, hasID := readString(fields["group"])
-		_, named := readString(fields["name"])
 		var members []json.RawMessage
-		if !hasID || id == "" || groups[id] || !named || fields["value"] != nil ||
+		if !hasID || id == "" || groups[id] || fields["value"] != nil ||
 			!hasToken(fields["options"], '[') || json.Unmarshal(fields["options"], &members) != nil {
 			return nil, false
 		}
@@ -292,12 +297,12 @@ func (h *Handle) checkSelectionUpdate(update map[string]json.RawMessage) error {
 			if current == "" {
 				return errModelDrift
 			}
+			if pending := h.local.setting; pending.matches("mode") && current == pending.CurrentValue {
+				h.local.selected[pending.ID] = pending
+			}
 			return h.local.checkCurrent(update)
 		case "config_option_update":
-			if err := h.local.checkCurrent(update); err != nil {
-				return err
-			}
-			return h.local.replace(update["configOptions"])
+			return h.local.replace(update)
 		}
 		return nil
 	}

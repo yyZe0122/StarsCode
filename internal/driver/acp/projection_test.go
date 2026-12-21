@@ -4,12 +4,47 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 )
+
+func TestACPCommandOverflowClearsSnapshot(t *testing.T) {
+	commands := make([]wireObject, 129)
+	for i := range commands {
+		commands[i] = wireObject{"name": fmt.Sprintf("cmd%d", i), "description": "display"}
+	}
+	update := func(rows []wireObject) json.RawMessage {
+		return asJSON(wireObject{"sessionUpdate": "available_commands_update", "availableCommands": rows})
+	}
+	s := turnScenario("script")
+	s.BindingUpdates = []json.RawMessage{update(commands[:128])}
+	commands[128]["description"] = wireSecret
+	s.Updates = []json.RawMessage{update(commands), messageChunk("agent_message_chunk", "ok")}
+	f := newFixture(t, s)
+	h := f.open(t, t.Context())
+	var log eventLog
+	got, err := h.RunTurn(t.Context(), turnInput, driver.TurnOptions{Approve: unexpectedFixtureApproval, Emit: log.emit})
+	events := log.snapshot()
+	if err != nil || got != "ok" || len(events) != 3 || events[0].Type != driver.EventCommands || len(events[0].Commands.Commands) != 128 ||
+		events[1].Type != driver.EventCommands || events[1].Commands.Commands == nil || len(events[1].Commands.Commands) != 0 ||
+		strings.Contains(string(asJSON(events)), wireSecret) {
+		t.Fatalf("large command list: reply=%q, events=%d, err=%v", got, len(events), err)
+	}
+	requireTreeClose(t, h)
+	f.requests(t, "initialize", "session/new", "session/prompt")
+	p := turnProjection{staging: true}
+	for _, invalid := range []wireObject{nil, {"name": "cmd0"}, {"name": "bad name"}, {"name": "last", "input": 42}, {"name": "last", "description": strings.Repeat("a", 4097)}} {
+		commands[128] = invalid
+		fields, _ := decodeObject(update(commands))
+		if _, err := p.update(fields); !errors.Is(err, errInvalidUpdate) || len(p.staged) != 0 {
+			t.Fatalf("bad command in oversized list: %v", err)
+		}
+	}
+}
 
 func TestACPToolStatusByProfile(t *testing.T) {
 	for _, tc := range []struct {
@@ -36,7 +71,7 @@ func TestACPToolStatusByProfile(t *testing.T) {
 				if !ok {
 					t.Fatal("invalid test update")
 				}
-				if err := p.update(fields); err != nil {
+				if _, err := p.update(fields); err != nil {
 					t.Fatal(err)
 				}
 			}

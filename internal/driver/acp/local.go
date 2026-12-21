@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 
 	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
 )
@@ -81,12 +82,18 @@ type localSelection struct {
 	instance, mode, effort string
 	options                []SelectOption
 	selected               map[string]SelectOption
+	setting                SelectOption // target of the one outstanding setter
+	refreshLevel           bool         // the new model's first full snapshot may arrive after its setter
+}
+
+func (o SelectOption) matches(category string) bool {
+	return o.Category == category || o.Category == "" && o.ID == category
 }
 
 func findOption(options []SelectOption, category string) (SelectOption, bool) {
 	var found SelectOption
 	for _, option := range options {
-		if option.Category == category || option.Category == "" && option.ID == category {
+		if option.matches(category) {
 			if found.ID != "" {
 				return SelectOption{}, false
 			}
@@ -97,7 +104,8 @@ func findOption(options []SelectOption, category string) (SelectOption, bool) {
 }
 
 // Pin the session's own defaults before even the first idle drain. Setters
-// may refresh available choices, but only their target may change value.
+// may refresh available choices. Only a model switch can also change the
+// selector (and default value) for the model's reasoning level.
 func (s *localSelection) bindOptions(fields map[string]json.RawMessage) error {
 	options, err := sessionOptions(fields)
 	if err != nil {
@@ -127,8 +135,15 @@ func (h *Handle) confirmLocalOptions(ctx context.Context) error {
 			continue
 		}
 		option.CurrentValue = choice.value
-		s.selected[option.ID] = option
-		if err := h.setLocalOption(ctx, option, choice.value); err != nil {
+		s.setting = option
+		if choice.category == "model" {
+			// Require the requested model before accepting any related levels.
+			s.selected[option.ID] = option
+			s.refreshLevel = true
+		}
+		err := h.setLocalOption(ctx, option, choice.value)
+		s.setting = SelectOption{}
+		if err != nil {
 			return err
 		}
 	}
@@ -136,15 +151,29 @@ func (h *Handle) confirmLocalOptions(ctx context.Context) error {
 }
 
 func (s *localSelection) accept(options []SelectOption) error {
-	if len(options) != len(s.selected) {
+	pins := s.selected
+	if s.refreshLevel {
+		pins = maps.Clone(pins)
+		if old, ok := findOption(s.options, "thought_level"); ok {
+			delete(pins, old.ID)
+		}
+		if level, ok := findOption(options, "thought_level"); ok {
+			if _, collision := pins[level.ID]; collision {
+				return errModelDrift
+			}
+			pins[level.ID] = level
+		}
+	}
+	if len(options) != len(pins) {
 		return errModelDrift
 	}
 	for _, option := range options {
-		want, ok := s.selected[option.ID]
+		want, ok := pins[option.ID]
 		if !ok || option.Category != want.Category || option.Type != want.Type || option.CurrentValue != want.CurrentValue {
 			return errModelDrift
 		}
 	}
+	s.selected = pins
 	s.options = options
 	return nil
 }

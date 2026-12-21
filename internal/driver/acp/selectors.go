@@ -31,7 +31,8 @@ func (h *Handle) setLocalOption(ctx context.Context, option SelectOption, value 
 		return err
 	}
 	fields, _ := decodeObject(raw)
-	if err := h.local.setterResult(fields, option.ID, value); err != nil {
+	h.local.selected[option.ID] = option
+	if err := h.setterResult(ctx, fields); err != nil {
 		return errors.Join(errModelSet, err)
 	}
 	return nil
@@ -47,7 +48,7 @@ func sessionOptions(fields map[string]json.RawMessage) ([]SelectOption, error) {
 	for _, axis := range []string{"model", "mode", "thought_level"} {
 		count := 0
 		for _, o := range options {
-			if o.Category == axis || o.Category == "" && o.ID == axis {
+			if o.matches(axis) {
 				count++
 			}
 		}
@@ -87,15 +88,11 @@ func sessionOptions(fields map[string]json.RawMessage) ([]SelectOption, error) {
 		for _, item := range items {
 			fields, ok := capabilityObject(item)
 			id, _ := readString(fields[key])
-			name, _ := readString(fields["name"])
 			if !ok || !permissionToken(id) || seen[id] {
 				return nil, errModelOptions
 			}
-			if name == "" {
-				name = id
-			}
 			seen[id] = true
-			legacy.Values = append(legacy.Values, SelectValue{id, name})
+			legacy.Values = append(legacy.Values, SelectValue{id, optionName(fields["name"], id)})
 		}
 		if !seen[current] {
 			return nil, errModelOptions
@@ -107,12 +104,31 @@ func sessionOptions(fields map[string]json.RawMessage) ([]SelectOption, error) {
 
 // A config_option_update replaces the complete modern snapshot. Older
 // selectors are independent and can coexist with e.g. a thought-level option.
-func (s *localSelection) replace(raw json.RawMessage) error {
+func (s *localSelection) replace(update map[string]json.RawMessage) error {
+	raw := update["configOptions"]
 	if !hasToken(raw, '[') {
 		return errModelOptions
 	}
 	next, err := sessionOptions(map[string]json.RawMessage{"configOptions": raw})
 	if err != nil {
+		return err
+	}
+	// A notification duplicating the last reply can arrive during the next
+	// setter. The old mode or level stays pinned until we see the new value
+	// or its setter response. Once advanced it can never move back.
+	for _, got := range next {
+		if got.ID != s.setting.ID {
+			continue
+		}
+		if !got.contains(s.setting.CurrentValue) {
+			return errModelDrift
+		}
+		if got.CurrentValue == s.setting.CurrentValue {
+			s.selected[got.ID] = s.setting
+		}
+		break
+	}
+	if err := s.checkCurrent(update); err != nil {
 		return err
 	}
 	return s.replaceOptions(next)
@@ -125,16 +141,23 @@ func (s *localSelection) replaceOptions(next []SelectOption) error {
 				if slices.ContainsFunc(next, func(o SelectOption) bool { return o.ID == old.ID }) {
 					return errModelDrift
 				}
+				old.CurrentValue = s.selected[old.ID].CurrentValue
 				next = append(next, old)
 			}
 		}
 	}
-	return s.accept(next)
+	if err := s.accept(next); err != nil {
+		return err
+	}
+	s.refreshLevel = false
+	return nil
 }
 
 // Some adapters acknowledge with {} or echo only the changed option. Merge
 // that single acknowledgement, but check a complete snapshot as a replacement.
-func (s *localSelection) setterResult(fields map[string]json.RawMessage, id, value string) error {
+func (h *Handle) setterResult(ctx context.Context, fields map[string]json.RawMessage) error {
+	s := h.local
+	id, value := s.setting.ID, s.setting.CurrentValue
 	if fields["success"] != nil && string(fields["success"]) != "true" || fields["error"] != nil && !absentOrNull(fields["error"]) {
 		return errModelSet
 	}
@@ -159,22 +182,44 @@ func (s *localSelection) setterResult(fields map[string]json.RawMessage, id, val
 			}
 		}
 	}
-	s.options[index].CurrentValue = value
+	if err := s.checkCurrent(fields); err != nil {
+		return err
+	}
 	if raw := fields["configOptions"]; !absentOrNull(raw) {
 		next, err := sessionOptions(fields)
 		if err != nil {
 			return err
 		}
-		if len(next) == 1 && next[0].ID == id && next[0].Type == target.Type {
+		// A model-only list can be a complete snapshot after the reasoning
+		// selector disappeared. Merging it would resurrect the old selector.
+		if !s.setting.matches("model") && len(next) == 1 && next[0].ID == id && next[0].Type == target.Type {
 			s.options[index] = next[0]
-		} else if err := s.replaceOptions(next); err != nil {
+		} else {
+			return s.replaceOptions(next)
+		}
+	} else if s.setting.matches("model") && s.effort != "" ||
+		s.setting.matches("thought_level") && fields["value"] == nil && fields["currentValue"] == nil {
+		return h.awaitLocalOption(ctx, s.setting)
+	} else {
+		s.options[index].CurrentValue = value
+	}
+	return s.accept(s.options)
+}
+
+// An empty reply can precede or follow the snapshot. Only the observed
+// options, never the requested value pinned in selected, prove the switch.
+func (h *Handle) awaitLocalOption(ctx context.Context, want SelectOption) error {
+	confirmed := func(o SelectOption) bool { return o.ID == want.ID && o.CurrentValue == want.CurrentValue }
+	for !slices.ContainsFunc(h.local.options, confirmed) {
+		m, err := h.transport.next(ctx)
+		if err != nil {
+			return err
+		}
+		if err := h.idleMessage(m, true); err != nil {
 			return err
 		}
 	}
-	if err := s.checkCurrent(fields); err != nil {
-		return err
-	}
-	return s.accept(s.options)
+	return contextError(ctx)
 }
 
 func (s *localSelection) checkCurrent(fields map[string]json.RawMessage) error {
