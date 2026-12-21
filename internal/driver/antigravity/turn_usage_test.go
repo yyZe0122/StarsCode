@@ -51,6 +51,52 @@ func projected(t *testing.T, steps, text string, emit func(driver.Event)) (reply
 	return p.finish(answer, "input")
 }
 
+func TestAntigravityHeadlessExtensionsKeepTurnBoundaries(t *testing.T) {
+	h := Handle{model: "chat", workspace: t.TempDir(), permissionMode: "request-review"}
+	steps := testStep(0, "user_input", "DONE", "private input", "") +
+		testStep(1, "context_refresh", "DONE", "private step", sessionUsage) +
+		testStep(2, "agent_response", "ACTIVE", "answer ", "") +
+		testStep(2, "agent_response", "DONE", "done", firstUsage)
+	raw := testStream(h.workspace, steps, "answer done", sessionUsage, 2)
+	raw = strings.ReplaceAll(raw, `{"event":`, `{"trace":{"id":"private trace"},"event":`)
+	raw = strings.ReplaceAll(raw, `"conversation_id":`, `"new_field":true,"conversation_id":`)
+	raw = strings.Replace(raw, `"model":"chat"`, `"model":"chat","version":"next"`, 1)
+	var emitted strings.Builder
+	p := streamProjection{steps: make(map[int64]stepState), withhold: func(string) bool { return false }, emit: func(e driver.Event) {
+		if e.Type != "delta" {
+			t.Errorf("unexpected projected event %s", e.Type)
+		}
+		emitted.WriteString(e.Text)
+	}}
+	r := h.readStream(strings.NewReader(raw), func(step stepUpdate) bool { return p.update(step) == nil })
+	if r.err != nil {
+		t.Fatal(r.err)
+	}
+	r, err := p.finish(r, "input")
+	if err != nil || emitted.String() != "answer done" || r.usage == nil || r.usage.TotalTokens != 14278 || r.point != (driver.ResumePoint{}) {
+		t.Fatalf("projection=%q, usage=%+v, point=%+v, err=%v", emitted.String(), r.usage, r.point, err)
+	}
+	for _, tc := range []struct{ name, from, to, code string }{
+		{"model", `"step_type":"context_refresh"`, `"step_type":"context_refresh","model":"other"`, "protocol_invalid"},
+		{"permissions", `"step_type":"context_refresh"`, `"step_type":"context_refresh","permission_mode":"always-proceed"`, "permission_denied"},
+		{"session", `"conversation_id":"` + testConversation + `"`, `"conversation_id":"other"`, "protocol_invalid"},
+		{"error", `"status":"SUCCESS"`, `"status":"SUCCESS","error":"private failure"`, "turn_failed"},
+		{"failed", `"status":"SUCCESS"`, `"status":"FAILED"`, "turn_failed"},
+		{"trailing", `"status":"SUCCESS"`, `"status":"SUCCESS"`, "protocol_invalid"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := strings.Replace(raw, tc.from, tc.to, 1)
+			if tc.name == "trailing" {
+				bad += steps
+			}
+			got := h.readStream(strings.NewReader(bad), func(stepUpdate) bool { return true })
+			if f := providerapi.FailureOf(got.err); f == nil || f.Code != tc.code || strings.Contains(got.err.Error(), "private") {
+				t.Fatalf("unexpected refusal: %+v, %v", f, got.err)
+			}
+		})
+	}
+}
+
 func TestAntigravityStepUsageAndProof(t *testing.T) {
 	start := testStep(0, "user_input", "DONE", "", "")
 	active := testStep(1, "agent_response", "ACTIVE", " reply \n", sessionUsage)

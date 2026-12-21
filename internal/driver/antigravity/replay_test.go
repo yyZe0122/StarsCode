@@ -70,7 +70,8 @@ func simulateCLI(mode string) bool {
 	}
 	type fields = providerconfig.Fields
 	update := func(kind, text, id string) {
-		u := fields{"sessionUpdate": kind, "content": fields{"type": "text", "text": text}}
+		content := fields{"type": "text", "text": text}
+		u := fields{"sessionUpdate": kind, "content": content}
 		if id != "" {
 			u["messageId"] = id
 		}
@@ -78,7 +79,40 @@ func simulateCLI(mode string) bool {
 		if mode == "wrong-update" {
 			sid = "another"
 		}
-		_ = out.Encode(fields{"jsonrpc": "2.0", "method": "session/update", "params": fields{"sessionId": sid, "update": u}})
+		params := fields{"sessionId": sid, "update": u}
+		frame := fields{"jsonrpc": "2.0", "method": "session/update", "params": params}
+		switch mode {
+		case "metadata":
+			frame["_meta"] = fields{"traceId": "trace"}
+			params["_meta"] = fields{"timestamp": 7}
+			u["_meta"] = fields{}
+			content["_meta"] = fields{"label": "display"}
+			content["annotations"] = fields{"priority": 0.5, "lastModified": "2026-01-01T00:00:00Z", "_meta": nil}
+			if kind == "user_message_chunk" {
+				u["messageId"] = "user-1"
+			}
+		case "subsession":
+			params["_meta"] = fields{"subSessionId": "other"}
+		case "tool-owner":
+			u["_meta"] = fields{"claudecode/toolUseId": "other"}
+		case "role":
+			content["_meta"] = fields{"role": "assistant"}
+		case "audience":
+			content["annotations"] = fields{"audience": []string{"assistant"}}
+		case "bad-user-id":
+			if kind == "user_message_chunk" {
+				u["messageId"] = 2
+			}
+		case "update-request":
+			frame["id"] = 25
+		case "update-error":
+			frame["error"] = nil
+		case "non-text":
+			content["type"] = "image"
+		case "no-step":
+			delete(u, "messageId")
+		}
+		_ = out.Encode(frame)
 	}
 	for _, method := range []string{"initialize", "session/load", "session/close"} {
 		var req fields
@@ -139,6 +173,9 @@ func simulateCLI(mode string) bool {
 			if mode == "wrong-load" {
 				result["sessionId"] = "another"
 			}
+			if mode == "missing-load-id" {
+				delete(result, "sessionId")
+			}
 			if mode == "rpc-id" {
 				req["id"] = 0
 			}
@@ -150,7 +187,21 @@ func simulateCLI(mode string) bool {
 				update("user_message_chunk", "more", "")
 			}
 		}
-		if out.Encode(fields{"jsonrpc": "2.0", "id": req["id"], "result": result}) != nil {
+		reply := fields{"jsonrpc": "2.0", "id": req["id"], "result": result}
+		switch mode {
+		case "metadata":
+			reply["_meta"] = fields{}
+			result["_meta"] = fields{"traceId": "trace"}
+		case "mixed-error":
+			reply["error"] = fields{"code": -1, "message": "private"}
+		case "mixed-request":
+			reply["method"], reply["params"] = "session/request_permission", fields{}
+		case "bad-close":
+			if method == "session/close" {
+				result["_meta"] = []any{"unknown"}
+			}
+		}
+		if out.Encode(reply) != nil {
 			return false
 		}
 	}
@@ -175,7 +226,8 @@ func TestAntigravityHandoffReplayAndSingleDispatch(t *testing.T) {
 	}
 	rules := driver.NewRuleBundle("rule", driver.RuleSummary{SHA256: "rule-hash"})
 	message := history.UserMessage(rules.WithInput("question"))
-	for _, mode := range []string{"ok", "two-pairs", "unsupported", "permission", "tool", "wrong-load", "wrong-update", "changed-user", "changed-reply",
+	for _, mode := range []string{"ok", "two-pairs", "metadata", "unsupported", "permission", "tool", "wrong-load", "wrong-update", "changed-user", "changed-reply",
+		"subsession", "tool-owner", "role", "audience", "bad-user-id", "update-request", "update-error", "non-text", "no-step", "missing-load-id", "mixed-error", "mixed-request", "bad-close",
 		"changed-step", "noncanonical", "oversized", "reordered", "incomplete", "repeat", "new-user", "external", "late", "trailing", "rpc-id",
 		"abnormal-exit", "timeout", "not-admitted", "disconnect", "receipt-failed"} {
 		t.Run(mode, func(t *testing.T) {
@@ -232,7 +284,7 @@ func TestAntigravityHandoffReplayAndSingleDispatch(t *testing.T) {
 				t.Fatalf("cleanup %s: %v", h.ReclaimScope(), closeErr)
 			}
 			switch mode {
-			case "ok", "two-pairs":
+			case "ok", "two-pairs", "metadata":
 				if err != nil || text != "answer\n" || !slices.Equal(got, []string{"rule-hash", "dispatch", "receipt", "delta", "usage", "progress"}) ||
 					usage == nil || usage.InputTokens != 2785 || usage.CacheReadTokens != 11878 || usage.OutputTokens != 72 ||
 					usage.ReasoningTokens != 67 || usage.TotalTokens != 14735 || point != progress(testConversation, prior+3, message, "answer") {

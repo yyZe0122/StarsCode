@@ -6,6 +6,8 @@ import (
 	"errors"
 	"io"
 	"os/exec"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
@@ -45,12 +47,17 @@ func runQuery(ctx context.Context, launch agentenv.Launch, args ...string) (raw 
 		return nil, providerapi.WithFailure(errExit, providerapi.OfficialFailure(ID, "process_start"))
 	}
 	p.ShutdownOnCancel(ctx)
-	go io.Copy(io.Discard, p.Stderr)
+	signedOut := make(chan bool, 1)
+	go func() { signedOut <- drainQueryStderr(p.Stderr, args) }()
 	defer func() {
 		_ = p.Stdout.Close()
 		cleanup, stop := proctree.TeardownContext(ctx, proctree.TeardownDeadline(ctx))
 		defer stop()
-		if result := p.ShutdownContext(cleanup); result.Err != nil {
+		result := p.ShutdownContext(cleanup)
+		if err != nil {
+			raw, err = nil, queryFailure(ctx, cleanup, raw, err, signedOut)
+		}
+		if result.Err != nil {
 			raw, err = nil, errors.Join(err, providerapi.WithFailure(errExit, providerapi.OfficialFailure(ID, "process_exit")))
 		}
 		if ctx.Err() != nil {
@@ -67,19 +74,56 @@ func runQuery(ctx context.Context, launch agentenv.Launch, args ...string) (raw 
 	if len(raw) > maxFrame {
 		return nil, errStream
 	}
-	if err := waitForExit(ctx, p); err != nil {
-		// A refused command can return a structured diagnosis and exit nonzero.
-		// Preserve the exit code when the envelope offers no specific cause.
+	return raw, waitForExit(ctx, p)
+}
+
+// Only a match bit leaves the reader. Read one byte past the longest accepted
+// message so a longer diagnostic can never match by its prefix.
+func drainQueryStderr(r io.Reader, args []string) bool {
+	defer io.Copy(io.Discard, r)
+	var want string
+	switch {
+	case slices.Equal(args, []string{"--output-format", "json", "models"}):
+		want = "Fetching available models...\nError: Please sign in to view available models. Launch the CLI without arguments to sign in.\n"
+	case slices.Equal(args, []string{"usage", "--json"}):
+		want = "Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.\n"
+	default:
+		return false
+	}
+	crlf := strings.ReplaceAll(want, "\n", "\r\n")
+	data, err := io.ReadAll(io.LimitReader(r, int64(len(crlf)+1)))
+	return err == nil && (string(data) == want || string(data) == crlf)
+}
+
+func queryFailure(ctx, cleanup context.Context, raw []byte, exitErr error, signedOut <-chan bool) error {
+	if ctx.Err() != nil {
+		return exitErr
+	}
+	// A refused command can return a structured diagnosis and exit nonzero.
+	// Any stdout, including malformed JSON, excludes the stderr-only case.
+	if len(raw) != 0 {
 		var reply providerconfig.Fields
-		if ctx.Err() == nil && reply.UnmarshalJSON(raw) == nil {
+		if reply.UnmarshalJSON(raw) == nil {
 			diagnosis := resultFailure(reply)
 			if f := providerapi.FailureOf(diagnosis); f != nil && (f.Code == "not_authenticated" || f.Code == "permission_denied") {
-				return nil, diagnosis
+				return diagnosis
 			}
 		}
-		return nil, err
+		return exitErr
 	}
-	return raw, nil
+	f := providerapi.FailureOf(exitErr)
+	if f == nil || f.Code != "process_exit" || f.ExitCode == nil || *f.ExitCode != 1 {
+		return exitErr
+	}
+	select {
+	case matched := <-signedOut:
+		if matched && ctx.Err() == nil && cleanup.Err() == nil {
+			return providerapi.WithFailure(errExit, providerapi.OfficialFailure(ID, "not_authenticated"))
+		}
+	case <-ctx.Done():
+	case <-cleanup.Done():
+	}
+	return exitErr
 }
 
 func parseModelList(raw []byte) ([]agentenv.OfficialModel, error) {

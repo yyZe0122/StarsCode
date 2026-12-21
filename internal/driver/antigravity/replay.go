@@ -11,9 +11,11 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
@@ -83,7 +85,70 @@ func (r *replay) verify(cwd string, want driver.ResumePoint) bool {
 		return false
 	}
 	closed := r.call("session/close", providerconfig.Fields{"sessionId": r.session})
-	return closed != nil && len(closed) == 0 && !r.invalid && r.user == "" && r.point == want
+	return replayFields(closed) && !r.invalid && r.user == "" && r.point == want
+}
+
+// ACP permits _meta on session notifications, chunks and text blocks. Some
+// adapters also use it to route messages to a child session or tool. Only
+// accept unambiguous, scalar display and tracing metadata as replay evidence.
+func replayMeta(raw any) bool {
+	if raw == nil {
+		return true
+	}
+	meta, ok := raw.(providerconfig.Fields)
+	if !ok {
+		return false
+	}
+	for key, value := range meta {
+		switch key {
+		case "traceId", "spanId", "timestamp", "label", "title", "description":
+			switch value.(type) {
+			case nil, string, json.Number:
+			default:
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func replayFields(fields providerconfig.Fields, allowed ...string) bool {
+	if fields == nil || !replayMeta(fields["_meta"]) {
+		return false
+	}
+	for key := range fields {
+		if key != "_meta" && !slices.Contains(allowed, key) {
+			return false
+		}
+	}
+	return true
+}
+
+func replayText(content providerconfig.Fields) (string, bool) {
+	text, _ := content["text"].(string)
+	if !replayFields(content, "type", "text", "annotations") || content["type"] != "text" || text == "" {
+		return "", false
+	}
+	if content["annotations"] != nil {
+		// An audience can change who a message is for. Only display hints
+		// are irrelevant to the exact text and role in the stored digest.
+		hints, _ := content["annotations"].(providerconfig.Fields)
+		if !replayFields(hints, "priority", "lastModified") {
+			return "", false
+		}
+		if raw := hints["priority"]; raw != nil {
+			n, _ := raw.(json.Number)
+			if priority, err := n.Float64(); err != nil || priority < 0 || priority > 1 {
+				return "", false
+			}
+		}
+		if _, ok := hints["lastModified"].(string); !ok && hints["lastModified"] != nil {
+			return "", false
+		}
+	}
+	return text, true
 }
 
 // Only accept the matching response or, during load, a session/update
@@ -107,17 +172,18 @@ func (r *replay) call(method string, params providerconfig.Fields) providerconfi
 		line, err := r.output.ReadSlice('\n')
 		r.remaining -= len(line)
 		var frame providerconfig.Fields
-		if err != nil || r.remaining < 0 || frame.UnmarshalJSON(line) != nil || len(frame) != 3 || frame["jsonrpc"] != "2.0" {
+		if err != nil || r.remaining < 0 || frame.UnmarshalJSON(line) != nil || frame["jsonrpc"] != "2.0" {
 			return nil
 		}
 		if frame["id"] == json.Number(strconv.FormatInt(id, 10)) {
 			result, _ := frame["result"].(providerconfig.Fields)
-			if result == nil || <-written != nil {
+			_, failed := result["error"]
+			if !replayFields(frame, "jsonrpc", "id", "result") || result == nil || failed || !replayMeta(result["_meta"]) || <-written != nil {
 				return nil
 			}
 			return result
 		}
-		if method != "session/load" || frame["method"] != "session/update" {
+		if method != "session/load" || frame["method"] != "session/update" || !replayFields(frame, "jsonrpc", "method", "params") {
 			return nil
 		}
 		update, _ := frame["params"].(providerconfig.Fields)
@@ -133,20 +199,22 @@ func (r *replay) call(method string, params providerconfig.Fields) providerconfi
 func (r *replay) observe(params providerconfig.Fields) bool {
 	update, _ := params["update"].(providerconfig.Fields)
 	content, _ := update["content"].(providerconfig.Fields)
-	text, _ := content["text"].(string)
-	if params["sessionId"] != r.session || len(params) != 2 || len(content) != 2 || content["type"] != "text" || text == "" {
+	text, ok := replayText(content)
+	if !ok || params["sessionId"] != r.session || !replayFields(params, "sessionId", "update") ||
+		!replayFields(update, "sessionUpdate", "content", "messageId") {
 		return false
 	}
 	switch update["sessionUpdate"] {
 	case "user_message_chunk":
-		if r.user != "" || len(update) != 2 {
+		id, _ := update["messageId"].(string)
+		if r.user != "" || update["messageId"] != nil && (strings.TrimSpace(id) == "" || strings.ContainsFunc(id, unicode.IsControl)) {
 			return false
 		}
 		r.user = text
 	case "agent_message_chunk":
 		id, _ := update["messageId"].(string)
 		step, err := strconv.ParseInt(strings.TrimPrefix(id, "step-"), 10, 64)
-		if r.user == "" || len(update) != 3 || err != nil || step <= r.point.AgyStep || id != "step-"+strconv.FormatInt(step, 10) {
+		if r.user == "" || err != nil || step <= r.point.AgyStep || id != "step-"+strconv.FormatInt(step, 10) {
 			return false
 		}
 		r.point = progress(r.session, step, r.user, text)
