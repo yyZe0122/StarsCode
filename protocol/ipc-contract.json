@@ -1615,6 +1615,11 @@
     "codexModelChecks": [
       "version_probe",
       "initialize",
+      "initialize_rpc",
+      "initialize_response",
+      "initialize_user_agent",
+      "initialize_codex_home",
+      "initialize_exchange",
       "config_read",
       "config_hooks",
       "config_requirements",

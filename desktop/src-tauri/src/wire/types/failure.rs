@@ -14,6 +14,11 @@ wire_enum!(
     pub enum CodexModelCheck {
         VersionProbe => "version_probe",
         Initialize => "initialize",
+        InitializeRpc => "initialize_rpc",
+        InitializeResponse => "initialize_response",
+        InitializeUserAgent => "initialize_user_agent",
+        InitializeCodexHome => "initialize_codex_home",
+        InitializeExchange => "initialize_exchange",
         ConfigRead => "config_read",
         ConfigHooks => "config_hooks",
         ConfigRequirements => "config_requirements",

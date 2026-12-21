@@ -125,7 +125,8 @@ func (f Failure) Valid() bool {
 			return false
 		}
 		switch f.Check {
-		case "version_probe", "initialize", "config_read", "config_hooks", "config_requirements",
+		case "version_probe", "initialize", "initialize_rpc", "initialize_response", "initialize_user_agent",
+			"initialize_codex_home", "initialize_exchange", "config_read", "config_hooks", "config_requirements",
 			"model_provider", "account_read", "model_list", "result_validation":
 		default:
 			return false

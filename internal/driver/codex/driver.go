@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
@@ -275,7 +276,20 @@ type initResponse struct {
 	CodexHome string `json:"codexHome"`
 }
 
-func (t *transport) handshake(ctx context.Context, launch agentenv.Launch) error {
+func userAgentVersion(agent string) string {
+	// A product name may contain spaces. Never look for a version in the
+	// platform description or after another slash.
+	name, rest, _ := strings.Cut(agent, "/")
+	if name == "" || strings.TrimSpace(name) != name || strings.ContainsFunc(name, func(r rune) bool {
+		return r == '(' || r == ')' || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r != ' ' && unicode.IsSpace(r)
+	}) {
+		return ""
+	}
+	build, _, _ := strings.Cut(rest, " ")
+	return build
+}
+
+func (t *transport) handshake(ctx context.Context, launch agentenv.Launch) (string, error) {
 	capabilities := map[string]bool{"experimentalApi": true}
 	if launch.LocalAuth || launch.CodexRoute || launch.CodexDiscovery {
 		// Never let initialization trigger automatic gateway browser login.
@@ -286,29 +300,48 @@ func (t *transport) handshake(ctx context.Context, launch agentenv.Launch) error
 		"capabilities": capabilities,
 	}, nil, nil)
 	if err != nil {
-		return err
+		// Only frame errors already carry protocol_invalid at this point.
+		// Discovery classifies unstructured exchange failures after teardown.
+		if f := providerapi.FailureOf(err); f != nil && f.Code == "protocol_invalid" {
+			return "initialize_rpc", err
+		}
+		return "initialize_exchange", err
+	}
+	invalid := func(check string) (string, error) {
+		// Retain the typed decoder's distinction between a decoding error
+		// and a missing, null or invalid value (ConfigError).
+		cause := providerconfig.ConfigError
+		if json.Unmarshal(result, &initResponse{}) != nil {
+			cause = errors.New("invalid Codex initialize response")
+		}
+		return check, providerapi.WithFailure(cause, providerapi.OfficialFailure(ID, "protocol_invalid"))
+	}
+	var fields providerconfig.Fields
+	if fields.UnmarshalJSON(result) != nil || hasConfigAlias(fields, "userAgent", "codexHome") {
+		return invalid("initialize_response")
 	}
 	var info initResponse
-	if err := json.Unmarshal(result, &info); err != nil {
-		return providerapi.WithFailure(errors.New("invalid Codex initialize response"), providerapi.OfficialFailure(ID, "protocol_invalid"))
+	info.UserAgent, _ = fields["userAgent"].(string)
+	build := userAgentVersion(info.UserAgent)
+	if build == "" {
+		return invalid("initialize_user_agent")
 	}
-	product, _, _ := strings.Cut(info.UserAgent, " ")
-	name, build, _ := strings.Cut(product, "/")
-	if name != "" && build != "" && (build != launch.CodexVersion || !agentenv.CompatibleVersion(ID, build)) {
-		return providerapi.WithFailure(providerconfig.ConfigError, providerapi.OfficialFailure(ID, "version_mismatch"))
+	if build != launch.CodexVersion || !agentenv.CompatibleVersion(ID, build) {
+		return "", providerapi.WithFailure(providerconfig.ConfigError, providerapi.OfficialFailure(ID, "version_mismatch"))
 	}
-	if name == "" || build == "" || !samePath(info.CodexHome, launch.AuthDir) {
-		return providerapi.WithFailure(providerconfig.ConfigError, providerapi.OfficialFailure(ID, "protocol_invalid"))
+	info.CodexHome, _ = fields["codexHome"].(string)
+	if !samePath(info.CodexHome, launch.AuthDir) {
+		return invalid("initialize_codex_home")
 	}
 	if err := t.send(ctx, rpcRequest{Method: "initialized"}, false); err != nil {
-		return fmt.Errorf("Codex initialized: %w", err)
+		return "initialize_exchange", fmt.Errorf("Codex initialized: %w", err)
 	}
-	return nil
+	return "", nil
 }
 
 func (t *transport) initialize(ctx context.Context, launch agentenv.Launch) (string, error) {
-	if err := t.handshake(ctx, launch); err != nil {
-		return "initialize", err
+	if check, err := t.handshake(ctx, launch); err != nil {
+		return check, err
 	}
 	if err := t.checkConfig(ctx, launch); err != nil {
 		if err == errConfigHooks {

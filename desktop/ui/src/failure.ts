@@ -14,6 +14,11 @@ type Action = "providers" | "diagnostics" | "reconnect";
 const modelCheckMessages: Record<NonNullable<Failure["check"]>, string> = {
   version_probe: t("无法核实 Codex 的版本探测结果", "Could not verify the Codex version probe response"),
   initialize: t("Codex 握手响应未通过校验", "The Codex handshake response failed validation"),
+  initialize_rpc: t("Codex 握手时收到无效的 RPC 消息", "Received an invalid RPC message during the Codex handshake"),
+  initialize_response: t("Codex 握手结果的结构无效", "The Codex handshake result has an invalid structure"),
+  initialize_user_agent: t("无法解析 Codex 握手中的产品名和版本", "Could not read the product name and version from the Codex handshake"),
+  initialize_codex_home: t("Codex 握手时无法核实所选账号目录", "Could not verify the selected account directory during the Codex handshake"),
+  initialize_exchange: t("Codex 握手收发失败或收到意外请求", "Codex handshake I/O failed or the server sent an unexpected request"),
   config_read: t("Codex 的生效配置未通过只读检查", "The effective Codex configuration failed the read-only check"),
   config_hooks: t("Codex 的 Hooks 配置未通过只读检查，请核对启用状态和事件处理程序",
     "The Codex Hooks configuration failed the read-only check. Review enabled hooks and event handlers"),
