@@ -90,7 +90,9 @@ Core 用一个后台写入协程处理容量为 256 的队列。业务不等待�
 
 **诊断关联号。** 通过 IPC 发起且已有日志的只读检查可带 `correlation_id`。在报错详情和[诊断日志](installation.md#查看诊断日志)展开项或复制的回执中比对这个 32 位小写十六进制值。[Core](../../internal/localipc/inspection.go) 和[桌面桥](../../desktop/src-tauri/src/wire/types/inspection.rs) 分别将 `starscode/diagnostics/inspection/v1`、Core 实例 ID、方法名和请求号按 UTF-8 编码，相邻字段以单个零字节分隔，取 SHA-256 的前 16 字节。账户查询、写操作不生成关联号。历史记录可不含该字段，新旧记录能在同一段中续写。降级后旧版可能无法读取含新字段或新操作的日志段，诊断不可用时其他业务仍可继续。
 
-失败记录可带 [`failure`](../../pkg/providerapi/failure.go) 对象。类别、错误码、来源、阶段与可重试提示须匹配规定组合，附加信息限允许的配置文件标识、偏移、HTTP 状态、RPC 码、退出码或重试等待秒数。成功或已取消的诊断记录不携带该对象。[校验与记录](../../internal/diagnostics/entry.go)
+失败记录可带 [`failure`](../../pkg/providerapi/failure.go) 对象。类别、错误码、来源、阶段与可重试提示须匹配规定组合，附加信息限允许的配置文件标识、偏移、HTTP 状态、RPC 码、退出码、重试等待秒数或模型查询检查项。成功或已取消的诊断记录不携带该对象。[校验与记录](../../internal/diagnostics/entry.go)
+
+只有 `inspection/official_models_discover` 的 Codex 协议失败可带 [`failure.check`](configuration.md#codex-模型查询失败)。每次最多记录一个固定标识，省略时仍可恢复和续写。历史查询与实时推送沿用同一套校验。记录不含 Hooks 配置、信任哈希原值、模型列表或登录信息。旧版恢复含新字段的日志段时可能暂停诊断，请按[升级与回退说明](installation.md#升级前核对)保留原目录。
 
 记录入队和磁盘读回都按白名单校验。诊断中不含凭据、认证头、URL、路径、提示词、规则正文、审批与问答内容、工具参数和输出、媒体、原始标准流或底层错误文本。IPC 只发送重新编码的记录。
 

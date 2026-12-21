@@ -698,6 +698,8 @@ Go 客户端可用 `Client.WatchWorkflow` 串行接收完整的只读 `WorkflowS
 
 [官方配额页](../../desktop/ui/src/official-quotas.ts)在可见时自动读取全部已获准的本机 Codex 和 Antigravity CLI 实例，不依赖会话选择或交接状态。会话概览只读取当前已同步的获准实例，等待交接回执或交接投递未确认时暂停。新发起的自动查询传 `refresh=false`，手动刷新传 `true`。单卡、全页和概览对同一来源的相同查询共用在途请求。桌面[查询缓存](../../desktop/ui/src/discovery-cache.ts)与 Core 的配额快照分别计时。Core 在读前及发布前复核保存版本与授权。Codex 通过 `account/rateLimits/read` 合并默认与分类窗口，按 `100 - usedPercent` 计剩余比例，将 Unix 秒转成 `resets_at`。仅在安装、账号身份和修订均可核实时复用同实例内存结果，最长一分钟，遇更早重置提前失效。Antigravity 以禁止自动更新的进程环境运行 `usage --json`，将 `remaining_fraction` 转成百分比，保留有效的 `reset_time`，不跨查询复用。两种重置时间均按 RFC3339 读取。其他不支持的产品返回 `unsupported`。[Core 门禁与快照](../../internal/core/inspection_quota.go) · [配额线协议](../../internal/localipc/quota.go)
 
+[Codex 配额查询与通知](../../internal/driver/codex/rate_limits.go)按组 ID 合并 `primary`、`secondary` 窗口。缺失或无效的 `limitName` 不覆盖已有名称，合并后仍无名称时显示组 ID。配额中的 `credits`、`individualLimit` 和 `planType` 不参与合并，账户查询仍用账户的 `planType` 核对身份。[Antigravity 配额](../../internal/driver/antigravity/usage.go)要求有效的组名、桶 ID 和窗口标识。只有桶名缺失或无效时，才改用该桶的 ID。
+
 返回值含实例、保存版本、检查时间、产品、状态与 `groups[].buckets[]`。窗口可带 `window_duration_mins`，剩余比例未知时 `remaining_percent=null`。不以凭据到期日推算套餐到期。配额原文、账号标识、令牌和认证路径不写入会话、日志或模型输入。
 
 发起查询时，Core 从缓存撤下旧读数，只保留身份核对信息。Codex 的登录类型只能用于识别变化。没有可核实的账号标识时，即使类型相同也不复用读数。已确认换号、登录失效、程序或认证范围变化时，读取失败会返回 `auth_required`，桌面端清除旧读数并提示核对登录与账号。查询的[脱敏诊断记录](database.md#core-诊断日志)保留结果和耗时。
@@ -741,6 +743,21 @@ Go 客户端可用 `Client.WatchWorkflow` 串行接收完整的只读 `WorkflowS
 - Codex 查询使用 `read-only` 沙箱，不沿用对话的完全授权。调用 `account/read` 和 `model/list`，包含隐藏项并按 `nextCursor` 续页。[官方目录](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server/src/request_processors/catalog_processor.rs#L302-L357)可能使用缓存。读取每个模型的 `supportedReasoningEfforts[].reasoningEffort`，只标出确实在列表内的 `defaultReasoningEffort`。[同 ID 项优先保留可见行](../../internal/driver/codex/discovery.go)，不拼接各行的档位。若为模型设置强度，实际对话通过 `turn/start.effort` 指定。
 - Claude Code 通过 SDK 的 `initialize` 控制回包读取 `models[].value` 与对应的 `supportedEffortLevels`。若提供了 `supportsEffort`，只在其为真时采用该列表。单独的布尔值不能生成档位。[目录解析](../../internal/driver/claude/discovery.go)。发起对话时按明确选择传入 [`--effort`](https://code.claude.com/docs/en/cli-reference)。
 - Antigravity CLI 使用 [`agy --output-format json models`](https://antigravity.google/docs/models/)。Windows 上仅查询时使用私有临时主目录，通过系统钥匙串复用登录，避免加载桌面端的插件和钩子。仍核对本机的认证范围、服务商和环境覆盖，对话策略保持不变。界面仅折叠名称与后缀吻合的强度变体，保存原始 ID，调用时将其完整传给 `--model`。
+
+**Codex 提供方核对。** 本机登录的普通轮次和只读查询都通过 [`modelProvider/list`](../../internal/driver/codex/driver.go) 核对默认提供方和每行的 ID。所选 ID 必须与默认 ID 一致且只出现一次。所选行的 `baseUrl` 必须精确匹配，未设置基址时可省略、返回 `null` 或空字符串。其他行的 ID 确认后，忽略其 `baseUrl` 类型。隔离路由仍检查每行的端点类型。
+
+**Codex 只读查询。** 模型、账户和配额查询共用 `CodexDiscovery` 的[生效配置检查](../../internal/driver/codex/driver.go)。[RPC 解码](../../internal/driver/codex/rpc.go)拒绝消息内任一对象的重复键。RPC 信封字段、下述 Hooks 开关和各级字段名都须按原大小写拼写。
+
+`config/read` 返回的 `config.features.hooks` 必须为 `false`。`plugin_hooks` 如有也必须为 `false`。同级的 `codex_hooks` 可与 `hooks` 并存，只接受 `false` 或仅含 `enabled: false` 的开关表。`configRequirements/read` 可返回 `requirements: null` 或不要求这些开关。如在 `requirements.featureRequirements` 中指定，三个开关各自只接受布尔值 `false`。
+
+允许省略 `config.hooks`、返回 `null` 或空对象。非空对象只可包含以下两类[停用记录](../../internal/driver/codex/config_hooks.go)，可同时出现。
+
+- `state` 必须是对象，每条记录也必须是对象，只能含可选的 `enabled: false` 和可选的字符串 `trusted_hash`、`trusted_content_hash`。
+- 直接列在 `config.hooks` 下的事件只接受空数组。事件名以 ASCII 大写字母开头，其余字符只能是 ASCII 字母或数字。新事件如 `FutureEvent`、`PreMCPRequestV2` 也适用。已知事件须保持原拼写，如 `PreToolUse`。仅大小写不同的事件名不得同时出现。
+
+命令、处理器、匹配器、策略、开关和托管目录等配置名不能用作事件名。启用记录、未知状态字段、非空事件或用 `null`、`{}` 代替事件数组均不通过检查。插件、MCP、Apps、`notify`、沙箱和托管要求仍需逐项核实。此规则不适用于实际轮次或 `CodexRoute`。
+
+**模型查询的失败证据。** IPC 2.0 沿用六个能力组。仅 `official_models_discover` 的 Codex 命令错误和 `product=codex`、`state=failed` 的报告可附一个 [`failure.check`](configuration.md#codex-模型查询失败)。其余五项须同时为 `source=codex`、`category=driver`、`code=protocol_invalid`、`stage=protocol`、`retryable=false`。[驱动](../../internal/driver/codex/discovery.go)按实际失败点标记，[Core](../../internal/core/inspection_official_models.go)仅在拒绝模型结果时标记 `result_validation`。缺少证据就省略，保留原有认证、权限、版本、RPC、进程、取消和超时错误。独立账户和配额查询不附此项。
 
 要单独取消一项检查，Go 客户端可用 `OpenInspection` 另开同代专用短连接，按该连接的握手结果调用。关闭短连接即可取消其上的检查，主连接的订阅和活动轮次继续。这些操作均不留存可重取的写回执。缓存原子替换后即使断连也不会回滚，刷新请求发出后若结果无法确认，Go 客户端返回 `run_unresolved`，不会自动重放。[Go 客户端](../../internal/coreclient/inspection.go)
 
@@ -1213,6 +1230,8 @@ Core 通过[首屏查询](#根线程首屏查询)核实工作区归属。在概�
 [提供方管理页](../../desktop/ui/src/provider-management.ts)自动检查所选官方实例的本机和上游版本，按授权读取本机 Codex 或 Claude Code 的脱敏账户。[前台查询](../../desktop/ui/src/foreground-inspections.ts)按可见目标订阅，[缓存](../../desktop/ui/src/discovery-cache.ts)隔离连接、实例、操作、保存修订和来源，核对目录依据及程序、账户变化。同项共用请求，成功保留 5 分钟，普通失败等待 30 秒。隐藏时取消计时与无人使用的请求，重新显示时按需刷新。[手动查询与不支持的情况](configuration.md#检查实例与发现模型)
 
 每项操作由 Rust 在主连接上预留一次性请求 ID，另拨一个短连接，按普通握手核验同一 Core 实例及两条连接上的对应能力。取消会阻止尚未发送的请求或关闭该项短连接，不影响树订阅和轮次。已确认的结果优先。限额刷新或更新执行发出后丢失回执时，桥返回带原 ID 的 `run_unresolved`，不自动重发或回滚缓存。[检查短连接](../../desktop/src-tauri/src/bridge/inspection.rs) · [请求归属与取消](../../desktop/src-tauri/src/client.rs)
+
+对于纳入诊断日志的检查，桌面桥收到匹配票据的命令错误时，按[诊断关联号规则](database.md#core-诊断日志)派生 `correlation_id`。独立账户查询不生成关联号。Codex 模型查询也可能正常返回带 `failure` 的报告，以便保留可选程序。桥核对产品、安装选择、实例与修订后，给这类报告附加同一算法生成的关联号。报告中不放原请求号。Core 的错误帧和模型报告都不能指定关联号。断连、票据或目标不符时，不为未确认的结果生成关联号。
 
 [检查桥](../../desktop/ui/src/bridge.ts)用 `{prepare: instance_id}` 取得票据，再提交 `{ticket, params}`，或以 `{cancel: ticket}` 取消。页面同时核对连接、实例 ID、保存修订和当前请求。切换目标或编辑草稿使旧探测失效。[更新确认框](../../desktop/ui/src/provider-updates.ts)仅在预览含可执行项且已协商执行能力时显示确认。执行结果逐项区分 `updated`、`failed`、`skipped`、`cancelled` 和 `unverified`。丢失更新回执须重新检查本机版本，不推断失败或自动重试。
 

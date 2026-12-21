@@ -82,7 +82,7 @@ Engine 启动时创建主模型适配器，其余按需创建并复用。`starsc
 
 - HTTP 实例在本地校验已保存的地址、请求头及凭据引用。`executable` 为 `unsupported`，未联网时 `network` 和 `auth` 为 `unknown`。凭据引用无法解析时，`config` 为 `failed`，原因是 `credential_unavailable`，不发送请求。
 - `provider_probe` 对本机程序只检查声明和程序位置。即使指定 `scope=remote`，网络和认证仍为 `unsupported`，不启动程序或验证登录。程序位置检查不判断[官方 CLI 版本](configuration.md#官方-cli-版本检查)。另行点[“检查程序”](configuration.md#通用-acp-程序)会启动通用 ACP 实例。 `acp_inspect` 以协议版本 1 握手，优先使用已声明的 `session/options`，否则创建空会话，并在支持时调用 `session/close`。检查不发提示词、不注册宿主任务，也不会代为登录。[检查报告](architecture.md#实例检查与元数据刷新)
-- `official_models_discover` 只向已通过[来源和版本检查](configuration.md#官方-cli-版本检查)的选中程序查询模型。Windows 支持已知 SHA-256，Codex、Claude Code 和 Antigravity CLI 还可核对发布者签名、CLI 身份及最低版本。程序校验失败时，`failure.source` 为 `agentenv`，不会发出模型请求。登录、权限、进程退出和协议错误保留驱动返回的分类，配额查询也保留这些信息。
+- `official_models_discover` 只向已通过[来源和版本检查](configuration.md#官方-cli-版本检查)的选中程序查询模型。Windows 支持已知 SHA-256，Codex、Claude Code 和 Antigravity CLI 还可核对发布者签名、CLI 身份及最低版本。程序校验失败时，`failure.source` 为 `agentenv`，不会发出模型请求。登录、权限、进程退出和协议错误保留驱动返回的分类，配额查询也保留这些信息。仅本机 Codex 查询模型出现 `protocol_invalid` 时，可另带一个[检查项](configuration.md#codex-模型查询失败)，指出实际未通过的步骤。
 - 版本对照、[只读账户和安装更新](configuration.md#官方-cli-版本检查)各走独立命令。账户查询按实例与修订读取 Codex 或 Claude Code 的脱敏摘要。更新按共享安装聚合，确认仅引用预览计划。以上操作都不接受任意 HTTP 地址或临时程序参数。`usage_access` 本身不会访问服务。
 
 对 HTTP 实例，`scope=remote` 只读取模型列表首页，`provider_models_discover` 则按协议读取候选。两者都只用 GET 查询列表，不调用推理接口。请求沿用该实例的 `baseURL`、认证和合法覆盖头，保留基路径，末段已有对应的 `v1` 或 `v1beta` 时只拼一次。基址不得含用户信息、查询串或片段。禁止覆盖请求目标或方法，也禁止代理认证头。忽略 `completionPath`，不跟随重定向、`Link` 或响应中的下一页 URL。
@@ -158,6 +158,8 @@ StarsCode 按[本轮语言](skills.md#自带提示词的语言)生成交接消�
 OpenAI Chat Completions 流式请求带 `stream_options.include_usage=true`。服务在打开事件流前明确拒绝这个参数且允许安全重发时，可去掉该参数再发一次。它与响应格式降级共用一次机会。单次请求、视频请求或带绘图写入回调的请求不做此降级。[流式请求](../../internal/providers/openai/provider.go) · [分模型统计](architecture.md#模型用量查询)
 
 用量中保留后端实际报告的字段，区分缺失与零值。缓存读写、推理和费用口径依后端而定。Claude Code 的 SDK 模型明细与总费用是快照，续接时只有能核对上次金额且累计值未回退，才可计算费用差额。上下文窗口、限流通知、账户配额和 ACP 会话累计费用均不计作单轮 token 或费用增量。[Claude 用量](../../internal/driver/claude/usage.go) · [协议用量](../../internal/providers/internal/providerhttp/usage.go)
+
+Codex 普通轮次和恢复时的[用量通知](../../internal/driver/codex/events.go)先核对归属，再读取 `total` 和 `last`。展示用的 `modelContextWindow` 缺失、类型错误、超出整数范围或非正时，窗口大小视为未知，合法的 Token 计量仍保留。普通轮次收到新的有效用量却无法确定窗口时，清除已有的上下文读数。恢复时只更新累计基线，重复或回退的累计值不会重复计费。隔离选模仍严格解码窗口字段。
 
 Codex 驱动可合并限额更新，Claude Code 在限流拒绝时仅投影不含窗口、比例或重置时间细节的通用提醒。Antigravity 的配额读取与普通对话分开。[官方配额页](installation.md#用量与配额)在可见时自动查询所有已启用、获准使用本机登录查询配额的 Codex 和 Antigravity CLI 实例。会话概览只查询当前已同步的实例。查询失败时，可用[诊断关联号](database.md#core-诊断日志)核对错误码和耗时。[Codex 限额](../../internal/driver/codex/rate_limits.go) · [Claude 限流](../../internal/driver/claude/rate_limit.go) · [Antigravity 配额](../../internal/driver/antigravity/usage.go)
 
