@@ -78,7 +78,7 @@ func (h *Handle) serve() {
 		if t.idleFault == nil {
 			select {
 			case <-t.failed:
-				if !used || (!errors.Is(t.readFailure, errStdoutEOF) && !errors.Is(t.readFailure, errProcessExit)) {
+				if !used || !peerExit(t.readFailure) {
 					t.idleFault = t.readFailure
 				}
 			default:
@@ -438,7 +438,10 @@ func (h *Handle) writePrompt(ctx context.Context, id int64, input string, turn *
 	dispatch := func() error {
 		return opts.ModelCall.Start("", modelID, "", false)
 	}
-	written, err := h.transport.writeFrame(ctx, frame, dispatch, func(m rpcMessage) {
+	pendingPrompt := func() bool {
+		return len(end.buffered) != 0 && !confirmed && end.err == nil && pendingFault == nil
+	}
+	written, err := h.transport.writeFrame(ctx, frame, dispatch, pendingPrompt, func(m rpcMessage) {
 		if m.window != id {
 			if m.method != "" {
 				end = h.promptFrame(m, id, turn, nil)
@@ -512,7 +515,7 @@ func (h *Handle) receivePrompt(ctx, work context.Context, id int64, turn *prompt
 			expired.buffered = buffered
 			return expired
 		}
-		if h.bridge != nil && !bridgeOpen && turn.applyHandoff == nil {
+		if h.bridge != nil && !bridgeOpen && turn.applyHandoff == nil && t.checkLive(ctx) == nil {
 			h.bridge.open(turn.hooks.ToolTimeout)
 			bridgeOpen = true
 		}
@@ -767,7 +770,9 @@ func promptResponse(m rpcMessage) promptEnd {
 func (h *Handle) finishPrompt(ctx, work context.Context, id int64, written bool, turn *promptTurn, end promptEnd) (string, error) {
 	t := h.transport
 	firstErr := end.err
-	if !end.stopped && !end.localCancel {
+	drainOnExit := written && !end.stopped && !end.localCancel && !end.unsafeWrite && peerExit(firstErr) &&
+		!turn.staging && len(turn.pending) == 0 && turn.tasks.calls == nil
+	if !end.stopped && !end.localCancel && !drainOnExit {
 		// A protocol fault seals the published prefix immediately.
 		turn.out.seal()
 	}
@@ -778,7 +783,7 @@ func (h *Handle) finishPrompt(ctx, work context.Context, id int64, written bool,
 		protocolCtx, cancel = t.budget.protocolContext()
 		defer cancel()
 	}
-	if written && !end.unsafeWrite && (end.localCancel || !end.stopped) {
+	if written && !end.unsafeWrite && !drainOnExit && (end.localCancel || !end.stopped) {
 		stopped, drainErr := h.cancelAndDrain(protocolCtx, id, turn, end)
 		if end.localCancel {
 			end.stopped = stopped
@@ -794,13 +799,18 @@ func (h *Handle) finishPrompt(ctx, work context.Context, id int64, written bool,
 	}
 	t.promptWindow.Store(0)
 	turn.out.finish()
-	if end.stopped && firstErr != nil {
-		// The ordered peer terminal lets us reclaim while the host drains
-		// events already admitted to the publisher.
+	if firstErr != nil && (end.stopped || drainOnExit) {
+		// No more output can be admitted. Reclaim while the host drains
+		// the ordered queue, preserving the original failure even on EOF.
+		var interrupted <-chan struct{}
+		if drainOnExit {
+			interrupted = ctx.Done()
+		}
 		reclaimed := make(chan error, 1)
 		go func() { reclaimed <- t.reclaimProcess() }()
 		select {
 		case <-turn.out.done:
+		case <-interrupted:
 		case <-protocolCtx.Done():
 		}
 		text := turn.out.seal()
@@ -920,7 +930,7 @@ func (h *Handle) finishOutput(ctx context.Context, output *turnOutput, buffered 
 	incoming := t.incoming
 	failed := t.failed
 	recordFailed := func() {
-		if t.idleFault == nil && !errors.Is(t.readFailure, errStdoutEOF) && !errors.Is(t.readFailure, errProcessExit) {
+		if t.idleFault == nil && !peerExit(t.readFailure) {
 			t.idleFault = t.readFailure
 			t.budget.start(cleanupStart(t.work, t.idleFault))
 		}

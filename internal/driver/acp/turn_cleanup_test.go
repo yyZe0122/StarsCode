@@ -6,9 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
@@ -120,6 +123,213 @@ func auditStdin(h *Handle) *countingStdin {
 	pipe := &countingStdin{WriteCloser: p.Stdin}
 	p.Stdin = pipe
 	return pipe
+}
+
+func TestPrematureEOFWaitsForPromptWrite(t *testing.T) {
+	for _, mode := range []string{"written", "failed", "unknown", "cancelled", "no receipt"} {
+		t.Run(mode, func(t *testing.T) {
+			frames := []json.RawMessage{assistantOutput("prefix"), assistantOutput(" tail")}
+			if mode == "no receipt" {
+				frames = []json.RawMessage{wireUpdate(opaqueRef, messageChunk("agent_thought_chunk", "staged"))}
+			}
+			f, h, _ := mcpFixture(t, permissionStep{Frames: frames, Action: "eof"})
+			stdin := auditStdin(h)
+			release := make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			h.transport.process.Stdin = interceptedStdin{WriteCloser: stdin, write: func(w io.Writer, data []byte) (int, error) {
+				n, err := w.Write(data)
+				if bytes.Equal(data, []byte{'\n'}) {
+					<-release
+					if mode == "failed" {
+						return 0, io.ErrClosedPipe
+					}
+				}
+				return n, err
+			}}
+			// The peer keeps running after closing stdout. Only the receiver
+			// can sample the teardown budget, after it has seen EOF.
+			sampled := make(chan struct{})
+			signal := sync.OnceFunc(func() { close(sampled) })
+			var cutoff atomic.Pointer[time.Time]
+			work, cancel := context.WithCancel(proctree.WithTeardownDeadlineSource(t.Context(), func() time.Time {
+				signal()
+				if by := cutoff.Load(); by != nil {
+					return *by
+				}
+				return time.Time{}
+			}))
+			defer cancel()
+			history, err := driver.NewHandoff("history")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var calls atomic.Int32
+			var log eventLog
+			done := runMCP(t, work, h, driver.TurnOptions{
+				Emit: log.emit, Handoff: &history, HandoffApplied: func(string) error { calls.Add(1); return nil },
+				Tasks: driver.TaskHooks{Dispatch: func(context.Context, []driver.TaskWork) ([]driver.TaskResult, error) {
+					t.Error("dispatched a task after EOF")
+					return nil, errMCPDispatch
+				}},
+			})
+			waitForResult(t, sampled)
+			if calls.Load() != 0 || len(log.snapshot()) != 0 {
+				t.Fatal("published before the delimiter write returned")
+			}
+			by := time.Now().Add(time.Second)
+			switch mode {
+			case "unknown":
+				cutoff.Store(&by)
+			case "cancelled":
+				// Equal timestamps favor local cancellation. Establish a
+				// strictly later signal even with a coarse system clock.
+				waitUntil(t, "time after EOF", func() bool { return time.Now().After(h.transport.readFailure.At) })
+				cancel()
+			default:
+				unblock()
+			}
+			got := waitForResult(t, done)
+			requireACPFailure(t, got.err, "process_exit")
+			if mode == "written" {
+				want := []driver.Event{{Type: "delta", Text: "prefix"}, {Type: "delta", Text: " tail"}}
+				if got.text != "prefix tail" || calls.Load() != 1 || !slices.Equal(log.snapshot(), want) {
+					t.Fatalf("turn = %+v, receipts = %d, events = %+v", got, calls.Load(), log.snapshot())
+				}
+			} else if !errors.Is(got.err, driver.HandoffUnconfirmed) || got.text != "" || calls.Load() != 0 || len(log.snapshot()) != 0 {
+				t.Fatalf("unconfirmed turn = %+v, receipts = %d, events = %+v", got, calls.Load(), log.snapshot())
+			}
+			if mode == "failed" && !errors.Is(got.err, errStdin) {
+				t.Fatalf("lost the write failure: %v", got.err)
+			}
+			if time.Now().After(by.Add(350*time.Millisecond)) || stdin.writes.Load() != 2 {
+				t.Fatalf("late cleanup or additional write: %v, writes = %d", got.err, stdin.writes.Load())
+			}
+			requireTreeClose(t, h)
+			f.requests(t, "initialize", "session/new", "session/prompt")
+		})
+	}
+}
+
+func TestPrematureEOFAndPromptWriteReadyTogether(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		exit, writeErr     error
+		expired, cancelled bool
+	}{
+		{"written", errStdoutEOF, nil, false, false},
+		{"failed", errProcessExit, errStdin, false, false},
+		{"expired", errStdoutEOF, nil, true, false},
+		{"expired failure", errStdoutEOF, errStdin, true, false},
+		{"cancelled", errProcessExit, nil, false, true},
+		{"cancelled failure", errProcessExit, errStdin, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				// Both select choices must give the same delivery verdict.
+				for range 32 {
+					ctx, cancel := context.WithCancel(t.Context())
+					tr := &transport{
+						process:  &proctree.InteractiveProcess{Process: &proctree.Process{}},
+						incoming: make(chan rpcMessage), failed: make(chan struct{}),
+					}
+					var cutoff time.Time
+					tr.budget.addWork(proctree.WithTeardownDeadlineSource(ctx, func() time.Time { return cutoff }))
+					var pending bool
+					written, err := tr.writeWhile(ctx, func(m rpcMessage) {
+						pending = m.window == 1
+						// The writer publishes both EOF and its result before we
+						// can select again or take the post-cancellation path.
+						synctest.Wait()
+						if tc.expired {
+							cutoff = time.Now()
+						}
+						if tc.cancelled {
+							cancel()
+						}
+					}, func() bool { return pending }, func() error {
+						tr.incoming <- rpcMessage{window: 1}
+						tr.failRead(tc.exit)
+						return tc.writeErr
+					})
+					cancel()
+					tr.budget.release()
+					if tc.writeErr == nil && !tc.expired && !tc.cancelled {
+						if !written || err != nil {
+							t.Fatalf("confirmed prompt = %t, %v", written, err)
+						}
+					} else if written || !errors.Is(err, tc.exit) || tc.writeErr != nil && !errors.Is(err, tc.writeErr) {
+						t.Fatalf("unconfirmed prompt = %t, %v, want %v and %v", written, err, tc.exit, tc.writeErr)
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestPrematureEOFDrainsAcceptedOutput(t *testing.T) {
+	for _, mode := range []string{"drain", "ancestor", "Close"} {
+		t.Run(mode, func(t *testing.T) {
+			f := approvalScript(t, true, func(fixture) []permissionStep {
+				return []permissionStep{{Frames: []json.RawMessage{
+					assistantOutput("prefix"), assistantOutput(" tail"), readCall("20:read"),
+				}, Gate: "exit", Action: "eof"}}
+			})
+			h := f.open(t, t.Context())
+			entered, release := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			var log eventLog
+			var cutoff atomic.Pointer[time.Time]
+			work := proctree.WithTeardownDeadlineSource(t.Context(), func() time.Time {
+				if by := cutoff.Load(); by != nil {
+					return *by
+				}
+				return time.Time{}
+			})
+			done := runAsync(h, work, turnInput, driver.TurnOptions{Emit: func(event driver.Event) {
+				log.emit(event)
+				if event.Text == "prefix" {
+					close(entered)
+					<-release
+				}
+			}})
+			waitForResult(t, entered)
+			f.releasePermissionGate(t, "exit")
+			waitUntil(t, "tree reclaimed while Emit is blocked", func() bool { return h.ReclaimScope() == proctree.Tree })
+			select {
+			case got := <-done:
+				t.Fatalf("returned with queued output still blocked: %+v", got)
+			default:
+			}
+			by := time.Now().Add(350 * time.Millisecond)
+			switch mode {
+			case "ancestor":
+				cutoff.Store(&by)
+			case "Close":
+				cleanup, stop := context.WithDeadline(context.Background(), by)
+				defer stop()
+				if err := h.Close(cleanup); err != nil {
+					t.Fatal(err)
+				}
+			default:
+				unblock()
+			}
+			got := waitForResult(t, done)
+			requireACPFailure(t, got.err, "process_exit")
+			events := log.snapshot()
+			if mode != "drain" {
+				if got.text != "prefix" || len(events) != 1 || time.Now().After(by.Add(250*time.Millisecond)) {
+					t.Fatalf("blocked result = %+v, events = %+v", got, events)
+				}
+			} else if got.text != "prefix tail" || len(events) != 4 || events[1].Text != " tail" ||
+				events[2].Type != "tool_start" || events[3].Type != "tool_progress" {
+				t.Fatalf("drained result = %+v, events = %+v", got, events)
+			}
+			requireTreeClose(t, h)
+			f.requests(t, "initialize", "session/new", "session/prompt")
+		})
+	}
 }
 
 func TestCancelDoesNotAppendToPartiallyWrittenPrompt(t *testing.T) {

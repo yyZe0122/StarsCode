@@ -301,11 +301,11 @@ func (t *transport) send(ctx context.Context, frame any) (bool, error) {
 }
 
 func (t *transport) write(ctx context.Context, frame any, receive func(rpcMessage)) (bool, error) {
-	return t.writeFrame(ctx, frame, nil, receive)
+	return t.writeFrame(ctx, frame, nil, nil, receive)
 }
 
-func (t *transport) writeFrame(ctx context.Context, frame any, dispatch func() error, receive func(rpcMessage)) (bool, error) {
-	return t.writeWhile(ctx, receive, func() error {
+func (t *transport) writeFrame(ctx context.Context, frame any, dispatch func() error, pendingPrompt func() bool, receive func(rpcMessage)) (bool, error) {
+	return t.writeWhile(ctx, receive, pendingPrompt, func() error {
 		request, prompt := frame.(rpcRequest)
 		prompt = prompt && request.Method == "session/prompt"
 		limit := maxProtocolLine
@@ -369,7 +369,7 @@ func encodeFrame(frame any, limit int) ([]byte, error) {
 
 // An unconfirmed write cannot be followed by any other frame. Control writes
 // keep receiving while in flight: a peer can fill stdout before reading stdin.
-func (t *transport) writeWhile(ctx context.Context, receive func(rpcMessage), write func() error) (bool, error) {
+func (t *transport) writeWhile(ctx context.Context, receive func(rpcMessage), pendingPrompt func() bool, write func() error) (bool, error) {
 	if err := t.checkLive(ctx); err != nil {
 		return false, err
 	}
@@ -385,11 +385,14 @@ func (t *transport) writeWhile(ctx context.Context, receive func(rpcMessage), wr
 	if receive != nil {
 		incoming = t.incoming
 	}
+	var writeErr error
+	var ready bool // A write result, including failure, is available.
 wait:
 	for contextError(ctx) == nil {
 		select {
-		case err := <-done:
-			return err == nil, err
+		case writeErr = <-done:
+			ready = true
+			break wait
 		case m := <-incoming:
 			receive(m)
 		case <-ctx.Done():
@@ -400,16 +403,67 @@ wait:
 			break wait
 		}
 	}
-	// A completed write is safe to follow with a cancellation notification.
-	select {
-	case err := <-done:
-		if err == nil {
-			return true, contextError(ctx)
+	interrupted := !ready
+	if interrupted {
+		ready, writeErr = pollWrite(done)
+	}
+	// EOF and the final LF's Write can both be ready. Check the published
+	// failure after either receive, even when cancellation ended the loop.
+	if pendingPrompt != nil && pendingPrompt() && t.readPeerExit() {
+		if !ready {
+			ready, writeErr = t.awaitPromptWrite(ctx, done)
 		}
-		return false, err
-	default:
+		if writeErr != nil {
+			return false, errors.Join(t.readFailure, writeErr)
+		}
+		if !ready || time.Until(t.budget.protocolDeadline()) <= 0 || contextError(ctx) != nil {
+			return false, t.readFailure
+		}
+		return true, nil
+	}
+	if !ready {
 		return false, t.checkLive(ctx)
 	}
+	// A completed write is safe to follow with a cancellation notification.
+	if interrupted && writeErr == nil {
+		return true, contextError(ctx)
+	}
+	return writeErr == nil, writeErr
+}
+
+func (t *transport) awaitPromptWrite(ctx context.Context, done <-chan error) (bool, error) {
+	limit, cancel := t.budget.protocolContext()
+	defer cancel()
+	select {
+	case err := <-done:
+		return true, err
+	case <-ctx.Done():
+	case <-limit.Done():
+	}
+	// A concurrent write failure still belongs to the original read error.
+	return pollWrite(done)
+}
+
+func pollWrite(done <-chan error) (bool, error) {
+	select {
+	case err := <-done:
+		return true, err
+	default:
+		return false, nil
+	}
+}
+
+func (t *transport) readPeerExit() bool {
+	select {
+	case <-t.failed:
+		return peerExit(t.readFailure)
+	default:
+		return false
+	}
+}
+
+func peerExit(err error) bool {
+	return errors.Is(err, errStdoutEOF) || errors.Is(err, errProcessExit)
 }
 
 func (t *transport) writeStdin(wire []byte) error {

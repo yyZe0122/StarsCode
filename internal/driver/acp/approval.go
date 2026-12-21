@@ -289,7 +289,7 @@ func (h *Handle) deliverApproval(ctx, work context.Context, id int64, turn *prom
 		return end
 	}
 	body, delimiter := wire[:len(wire)-1], wire[len(wire)-1:]
-	complete, err := t.writeWhile(writeCtx, receive, func() error {
+	complete, err := t.writeWhile(writeCtx, receive, nil, func() error {
 		if cause := h.localCancellation(work); cause != nil {
 			return cause
 		}
@@ -318,7 +318,7 @@ func (h *Handle) deliverApproval(ctx, work context.Context, id int64, turn *prom
 	if !complete || err != nil {
 		return promptEnd{err: err, unsafeWrite: !skipped}
 	}
-	complete, err = t.writeWhile(writeCtx, receive, func() error {
+	complete, err = t.writeWhile(writeCtx, receive, nil, func() error {
 		if cause := h.localCancellation(work); cause != nil {
 			return cause
 		}
