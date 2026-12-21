@@ -27,6 +27,8 @@ type runLifetime struct {
 	cleanup  *runCleanup
 	timer    *time.Timer
 	finished bool
+
+	callerLatched bool // Set only when the caller publishes its cause.
 }
 
 // Keep one cleanup context so a tighter deadline also applies to I/O that
@@ -71,8 +73,9 @@ func lifetimeOf(ctx context.Context) *runLifetime {
 func newRunLifetime(ctx context.Context) (context.Context, *runLifetime) {
 	base, cancel := context.WithCancelCause(ctx)
 	run := &runLifetime{ctx: base, callerCtx: ctx, cancel: cancel}
+	// The parent propagates cancellation. Observe its time under the same lock as cleanup readers.
 	run.stopCaller = context.AfterFunc(ctx, func() {
-		run.stop(cancellationTime(ctx), context.Cause(ctx))
+		run.cancellationContext()
 	})
 	return proctree.WithTeardownContextSource(context.WithValue(base, runLifetimeKey{}, run), run.cleanupContext), run
 }
@@ -136,8 +139,12 @@ func (r *runLifetime) stop(trigger time.Time, cause error) {
 // The absolute deadline can be observed before the caller publishes its cause.
 // Record it for cleanup without canceling the run context with a guessed cause.
 func (r *runLifetime) latchCaller() {
+	if r.callerLatched {
+		return
+	}
 	if cause := context.Cause(r.callerCtx); cause != nil {
 		r.latch(cancellationTime(r.callerCtx), cause)
+		r.callerLatched = true
 	} else if deadline, ok := r.callerCtx.Deadline(); ok && !deadline.After(time.Now()) {
 		r.latch(deadline, context.DeadlineExceeded)
 	}
