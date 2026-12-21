@@ -1,11 +1,12 @@
 import { validAmendmentModel } from "./workflow-model-choice";
 import { t } from "./i18n";
-import { supportsShared } from "./shared-wire";
+import { supportsShared, validCatalogContinuity } from "./shared-wire";
+import { continuityDetails, handoffHint } from "./handoff-capabilities";
 import { modelActions, modelClose } from "./choice";
 import type { ModelItem, TurnModel } from "./model-candidates";
 import { modelChoiceDirectory, requestModelCreation, type ModelChoiceOptions, type ModelSelection } from "./model-choice";
 import type { ThreadSession } from "./session";
-import { antigravityProblem, choices, element, requiresPlan, rootRoleError, type Draft } from "./turn";
+import { antigravityProblem, choices, element, requiresPlan, resumeCheckUnavailable, rootRoleError, type Draft } from "./turn";
 import type { CatalogItem, Failure, HandoffSelection, Negotiated } from "./types";
 
 export interface ProviderRepair {
@@ -25,7 +26,8 @@ const reasons = new Map([
   ["acp_profile_required", t("缺少 ACP 配置", "Missing ACP profile")],
   ["invalid_selection", t("模型引用无效", "Invalid model reference")],
   ["unknown_driver", t("后端未注册", "Driver not registered")],
-  ["resume_unsupported", t("不支持续轮", "Resume unsupported")],
+  ["resume_unsupported", t("不支持原绑定续聊", "Cannot continue with the current binding")],
+  ["resume_unavailable", t("无法恢复原会话", "Cannot resume the original session")],
   ["handoff_unsupported", t("不支持交接", "Handoff unsupported")],
   ["empty_rules_required", t("合并后的规则须为空", "Merged rules must be empty")],
   ["verified_rule_free_session", t("须核实原会话未接收过规则", "Verify that the original conversation has never received rules")],
@@ -40,16 +42,24 @@ export function turnAction(source: HandoffSelection | undefined, model: string |
 }
 
 export function admission(item: CatalogItem, source: HandoffSelection | undefined, draft: Draft,
-  ack: Negotiated, profiled: boolean, takeover = false) {
+  ack: Negotiated, profiled: boolean, takeover = false, sameLocked = false) {
   const { edits } = draft;
   const { driver, model, capabilities } = item;
-  const handoff = source && (source.driver !== driver || ((takeover || driver !== "native") && (model ?? source.model) !== source.model));
+  const valid = validCatalogContinuity(capabilities, ack);
+  const replace = valid && !profiled && !takeover && !sameLocked && source?.driver === driver && source.model === model && supportsShared(ack)
+    && capabilities.continuity?.resume.reason === "resume_unavailable";
+  const handoff = source && (replace || source.driver !== driver || ((takeover || driver !== "native") && (model ?? source.model) !== source.model));
   const use = handoff ? "handoff" : source ? "resume" : "root";
   const checks = [capabilities[use]];
   const role = edits.role?.value ?? source?.role;
   if (role === "explore") checks.push(capabilities.explore);
   if (requiresPlan(draft, source, profiled)) checks.push(capabilities.plan);
   const blocks: string[] = [];
+  if (!valid) blocks.push(t("交接能力不一致，请重新连接", "Handoff capabilities disagree. Reconnect."));
+  if (handoff && capabilities.handoff.state === "blocked" && valid && capabilities.root.state === "allowed") {
+    if (capabilities.continuity?.text_context.state === "blocked") blocks.push(t("无法接收文字上下文，请另选模型", "Cannot receive text context. Choose another model."));
+    if (capabilities.continuity?.delivery_receipt.state === "blocked") blocks.push(t("无法确认投递，请另选模型", "Cannot confirm delivery. Choose another model."));
+  }
   const unavailable = driver === "antigravity" && antigravityProblem(ack);
   if (unavailable) blocks.push(unavailable);
   else if (!ack.capabilities.includes("core")) blocks.push(t("本次连接不支持轮次选择", "This connection cannot change turn settings"));
@@ -58,15 +68,15 @@ export function admission(item: CatalogItem, source: HandoffSelection | undefine
   if (takeover && !handoff) blocks.push(t("请换用不同模型接手", "Choose a different model for handoff"));
   if (handoff) {
     if (!ack.capabilities.includes("core")) blocks.push(t("本次连接不支持交接", "This connection does not support handoff"));
-    else if (!source.backend_ref) blocks.push(t("须先核实源绑定", "Verify the source binding first"));
+    else if (!source.backend_ref) blocks.push(t("须先核实原绑定", "Verify the source binding first"));
   }
   const state = blocks.length || checks.some((c) => c.state === "blocked") ? "blocked"
     : checks.some((c) => c.state === "conditional") ? "conditional" : "allowed";
   const codes = new Set(checks.flatMap((c) => [c.reason, ...(c.conditions ?? [])]));
-  const details = [...codes].filter((code) => code !== "supported").map((code) => reasons.get(code) ?? code);
+  const details = [...codes].filter((code) => code !== "supported").map(code => handoff && code === "resume_unsupported" ? resumeCheckUnavailable : reasons.get(code) ?? code);
   const label = { allowed: t("允许", "Allowed"), conditional: t("有条件", "Conditional"), blocked: t("阻断", "Blocked") }[state];
   return {
-    state, label, handoff: !!handoff,
+    state, label, handoff: !!handoff, replace,
     details: [...blocks, ...details].join(t("，", ", ")), codes: [...codes].join(" · "),
   };
 }
@@ -182,7 +192,8 @@ export function createModelPicker(session: ThreadSession, currentDraft: () => Dr
     status.setAttribute("role", "status");
     const actions = modelActions(close);
     shortcuts.replaceChildren(add, manage, state, actions);
-    menu.replaceChildren(header, element("div", trigger.title, "turn-recipient"), status, shortcuts);
+    const hint = element("div", "", "turn-recipient handoff-hint");
+    menu.replaceChildren(header, element("div", trigger.title, "turn-recipient"), hint, status, shortcuts);
     if (connection.status !== "connected" || !connection.negotiated.capabilities.includes("profiles")) {
       status.textContent = readOnly ? t("本次连接不支持模型目录和轮次选择。已保留草稿。",
         "This connection does not support the model catalog or turn settings. Your draft is safe.")
@@ -195,6 +206,7 @@ export function createModelPicker(session: ThreadSession, currentDraft: () => Dr
       return;
     }
     const ack = connection.negotiated;
+    const assess = (item: ModelItem) => admission(item, source, draft, ack, profiled, takeover, !!effortLocked || session.currentAgent === "kimi-code");
     const binding = source ?? (profile?.automatic ? undefined : profile ?? inherited());
     const model = edits.model?.value ?? binding?.model;
     const driver = edits.driver?.value ?? source?.driver ?? (edits.model ? "native" : binding?.driver);
@@ -205,12 +217,18 @@ export function createModelPicker(session: ThreadSession, currentDraft: () => Dr
       manual: validAmendmentModel,
       effortMode: selectedTree && effortLocked !== false ? "inherit" : "turn",
       discover: true, canCreate: true,
-      allow: item => admission(item, source, draft, ack, profiled, takeover).state !== "blocked",
-      describe(item) {
-        const decision = admission(item, source, draft, ack, profiled, takeover);
+      allow: item => assess(item).state !== "blocked",
+      onHighlight(button) { hint.textContent = button.getAttribute("aria-description") ?? ""; },
+      describe(item, button) {
+        const decision = assess(item);
+        if (item.capabilities.continuity) button.title = continuityDetails(item.capabilities.continuity);
+        if (!button.disabled && decision.handoff && !profiled && !effortLocked && supportsShared(ack)) {
+          button.classList.add("handoff-option");
+          button.setAttribute("aria-description", handoffHint(ack, item.capabilities.continuity));
+        }
         const active = source && source.driver === item.driver && source.model === item.model;
         const next = item.model === edits.model?.value && item.driver === driver;
-        const action = decision.state !== "blocked" && turnAction(source, item.model, decision.handoff, !takeover && !profiled && supportsShared(ack));
+        const action = decision.state !== "blocked" && turnAction(source, item.model, decision.handoff, !decision.replace && !takeover && !profiled && supportsShared(ack));
         return [item.driver, active && t("当前", "Current"), next && t("拟用", "Planned"), decision.label, action, decision.details].filter(Boolean).join(" · ");
       },
       onPick(selection, item) {

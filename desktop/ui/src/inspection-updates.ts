@@ -1,6 +1,7 @@
 import { supportsMethod } from "./protocol-helpers";
 import { t, locale } from "./i18n";
-import { failureSlot } from "./failure";
+import { failureInfo, failureSlot, inspectionFailure, inspectionIDs } from "./failure";
+import { inspectionSlot } from "./discovery-cache";
 import { model_metadata_refresh, official_cli_check } from "./bridge";
 import { programCheckScope, programVerification, reselectProgram } from "./cli-verification";
 import { officialProducts } from "./model-presets";
@@ -195,8 +196,9 @@ function createPanel({ ack, current }: Options, target?: Target): Panel {
     for (const control of controls) control.disabled = true;
     try {
       const report = target
-        ? await official_cli_check({ ...call, params: { provider_id: target.provider_id, check_upstream: upstream,
-          ...(target.expected_revision && { expected_revision: target.expected_revision }) } })
+        ? await inspectionSlot(target.provider_id, () => official_cli_check({ ...call,
+          params: { provider_id: target.provider_id, check_upstream: upstream,
+            ...(target.expected_revision && { expected_revision: target.expected_revision }) } }))
         : await model_metadata_refresh({ ...call, params: {} });
       // A confirmed publication can race cancellation. Use the original receipt.
       if (!call.current()) return;
@@ -208,7 +210,7 @@ function createPanel({ ack, current }: Options, target?: Target): Panel {
         status.classList.toggle("warning", failed);
         status.textContent = failed ? t("上游查询失败，已保留本机检查结果。", "Upstream query failed. Local results retained.") : name;
         result.replaceChildren(versionResult(report));
-        problem.show(report.failure);
+        problem.show(inspectionFailure(report));
         target?.version?.(report);
       }
     } catch (error) {
@@ -228,10 +230,12 @@ function createPanel({ ack, current }: Options, target?: Target): Panel {
         target?.version?.();
       }
       status.classList.add("warning");
-      problem.show(failure?.failure);
-      const message = unresolved ? unconfirmed : target && failure?.failure?.code === "version_mismatch" ? reselectProgram
-        : name + " · " + (messages.get(code) ?? t("未能取得检查结果。", "Couldn’t get the check results."));
-      status.textContent = message + (request ? t("\n本机请求 ID  ", "\nLocal request ID  ") + request : "")
+      const detail = inspectionFailure(error);
+      if (target) problem.inspect(error);
+      else problem.show(detail);
+      const message = unresolved ? unconfirmed : target && detail?.code === "version_mismatch" ? reselectProgram
+        : name + " · " + (detail ? failureInfo(detail).summary : messages.get(code) ?? t("未能取得检查结果。", "Couldn’t get the check results."));
+      status.textContent = [message, ...inspectionIDs(error).map(([key, value]) => key + "  " + value)].join("\n")
         + (result.childElementCount ? t("\n以下为上一次的检查结果。", "\nPrevious results are shown below.") : "");
     } finally {
       if (call.current()) {

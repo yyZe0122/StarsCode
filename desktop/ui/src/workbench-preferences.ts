@@ -24,7 +24,7 @@ export const shortcuts = {
   overview: t("打开项目与会话概览", "Open project and session overview"),
   tasks: t("打开任务树", "Open task tree"),
   changes: t("查看项目改动", "Review project changes"),
-  pending: t("跳到下一项待处理", "Jump to next pending item"),
+  pending: t("跳到下一个待处理项", "Jump to next pending item"),
   queue: t("待办与失败清单", "Review queue"),
   usage: t("用量与配额", "Usage & Quotas"),
   settings: t("设置", "Settings"),
@@ -43,7 +43,7 @@ export function shortcutKey(event: KeyboardEvent) {
 
 export const fields = {
   time: t("更新时间", "Updated time"), branch: t("分支", "Branch"),
-  agent: t("助手", "Agent"), workflow: t("工作流", "Workflow"),
+  agent: "Agent", workflow: t("工作流", "Workflow"),
   model: t("模型", "Model"),
 };
 export const tools = {

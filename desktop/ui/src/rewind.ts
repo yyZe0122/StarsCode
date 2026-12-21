@@ -77,8 +77,8 @@ export function rewindProblem(session: ThreadSession, diffOnly = false) {
   const { root } = session;
   if (!root || root.tree_id !== session.selectedTree || !session.subscribed || !session.caughtUp || session.deleteBlocked
     || session.worktreeCleaned || root.state === "running" || !diffOnly && (root.archived_at || root.pending.length || root.handoff_state === "unconfirmed")) {
-    return t("请先打开空闲会话，处理待决交互并核实未知投递。归档会话须先恢复才能回滚。",
-      "Open an idle conversation and resolve pending interactions or unknown delivery. Restore archived conversations before rewinding.");
+    return t("请先打开空闲会话，完成待处理项并核实未确认的投递。归档会话须先恢复才能回滚。",
+      "Open an idle conversation, resolve pending items and verify unconfirmed delivery. Restore archived conversations before rewinding.");
   }
   return session.allows(diffOnly ? "turn_diff" : "rewind_preview") ? "" : t("当前 Core 未提供此功能。", "This Core does not support this action.");
 }

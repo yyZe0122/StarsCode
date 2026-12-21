@@ -1,4 +1,4 @@
-import { credentialFailure, diagnosticBlock, executableFailure, failureCapsule, focusRepairField, type Repair } from "./failure";
+import { credentialFailure, diagnosticBlock, executableFailure, failureCapsule, focusRepairField, inspectionFailure, inspectionFields, type Repair } from "./failure";
 import { locale, t } from "./i18n";
 import { element } from "./turn";
 import type { Failure, ProviderView, ProbeObservation } from "./types";
@@ -154,14 +154,14 @@ export function createProviderConsole(provider: ProviderView, setMain: (ref: str
     acp: t("ACP 程序", "ACP program"), probe: t("实例检查", "Instance check"),
   };
   const problems = new Map<string, { key: string; node: HTMLElement }>();
-  function issue(source: string, error?: Failure | string, verification = false, state = "unverified") {
+  function issue(source: string, error?: Failure | string, verification = false, state = "unverified", fields: ReturnType<typeof inspectionFields> = []) {
     const prior = problems.get(source);
     const f = typeof error === "string" ? undefined : error;
     const cause = verification ? verificationCause(f, state) : undefined;
-    const node = f ? failureCapsule(f, repair(f, verification), cause)
-      : verification ? diagnosticBlock(cause ?? incompatibleVersion, [[t("状态", "State"), state]], repair(undefined, true), true)
+    const node = f ? failureCapsule(f, repair(f, verification), cause, fields)
+      : verification ? diagnosticBlock(cause ?? incompatibleVersion, [[t("状态", "State"), state], ...fields], repair(undefined, true), true)
       : typeof error === "string" ? diagnosticBlock(error, [
-        [t("检查项", "Check"), checks[source]], [t("状态", "State"), failed],
+        [t("检查项", "Check"), checks[source]], [t("状态", "State"), failed], ...fields,
       ], "diagnostics") : undefined;
     const key = node?.textContent ?? "";
     if (prior && prior.key === key) return;
@@ -177,11 +177,14 @@ export function createProviderConsole(provider: ProviderView, setMain: (ref: str
       seen.add(item.key);
     }
   }
+  function inspection(source: string, error: unknown, summary: string, verification = false) {
+    issue(source, inspectionFailure(error) ?? summary, verification, undefined, inspectionFields(error));
+  }
   function observe(key: Metric, observation: ProbeObservation) {
-    const { state, checked_at, failure } = observation;
+    const { state, checked_at } = observation;
     const names = { ok: t("通过", "Passed"), failed, unknown: t("未知", "Unknown"), unsupported };
     status(key, names[state], state === "ok" ? "ok" : state === "failed" ? "error" : "muted", checked_at);
-    issue("probe-" + key, failure);
+    issue("probe-" + key, inspectionFailure(observation));
   }
   function saved() {
     status("config", problem ? failed : t("已读取", "Loaded"), problem ? "error" : "ok");
@@ -206,5 +209,5 @@ export function createProviderConsole(provider: ProviderView, setMain: (ref: str
   status("account", unchecked);
   status("models", offline);
   const makeMain = (id: string) => () => setMain(provider.id + "/" + id);
-  return { root, actions, notice, filters, ...panes, makeMain, select, active: () => active, status, issue, observe, repair, saved, draft };
+  return { root, actions, notice, filters, ...panes, makeMain, select, active: () => active, status, issue, inspection, observe, repair, saved, draft };
 }

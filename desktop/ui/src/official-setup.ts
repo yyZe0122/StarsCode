@@ -1,6 +1,6 @@
 import { supportsMethod } from "./protocol-helpers";
 import { t, locale } from "./i18n";
-import { failureOf, failureSlot, programRepair } from "./failure";
+import { inspectionFailure, failureSlot, programRepair } from "./failure";
 import { official_setup_check } from "./bridge";
 import { programCheckScope, programVerification, reselectProgram } from "./cli-verification";
 import { officialPrograms } from "./model-presets";
@@ -89,14 +89,14 @@ export function officialSetup(root: HTMLElement, connection: () => Negotiated | 
         official_setup_check({ ack, current, signal: controller.signal, params: { product, timeout_ms: 10000 } }));
       if (!current()) return;
       status.textContent = describe(report);
-      problem.show(report.failure);
+      problem.show(inspectionFailure(report));
       status.classList.toggle("warning", report.policy !== "compatible");
     } catch (error) {
       if (!current()) return;
-      const failure = failureOf(error);
-      status.textContent = failure?.code === "version_mismatch" ? reselectProgram
+      const failure = inspectionFailure(error);
+      status.textContent = failure?.code === "version_mismatch" ? inspectionProblem(error, reselectProgram)
         : inspectionProblem(error) + t("。可离线保存。", ". You can save offline.");
-      problem.show(failure);
+      problem.inspect(error);
       status.classList.add("warning");
     } finally {
       if (current()) {

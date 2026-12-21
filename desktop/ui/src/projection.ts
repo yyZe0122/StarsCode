@@ -1,5 +1,6 @@
 import { t } from "./i18n";
 import { followsCandidate } from "./candidate-notice";
+import { ToolCalls } from "./tool-call";
 import type {
   CandidateNotice, Failure, HandoffImport, HandoffSelection, LineageEntry, Pending, RootView, RunState, Sequence, TreeEvent,
 } from "./types";
@@ -27,7 +28,8 @@ interface RecordData extends Pending {
   children: unknown[];
   lineage: LineageEntry[];
   event: Omit<DriverSnapshots, "context_usage"> & {
-    type: string; task_id?: string; state: string; purpose?: string; context_usage?: ContextUsagePayload;
+    tool_call_seq?: Sequence; tool?: string;
+    type: string; task_id?: string; state: string; text?: string; purpose?: string; context_usage?: ContextUsagePayload;
   };
   failure?: Failure;
 }
@@ -48,11 +50,14 @@ export interface ProjectedRoot extends RootView {
   // The private event proves a product exists. Only a matching read supplies its metadata.
   handoffProduct?: true | HandoffImport;
   cancelRequests?: ReadonlySet<string>;
+  // A snapshot's waiting state alone does not identify the reason.
+  waitingForChildren?: ReadonlyMap<string, ReadonlySet<string>>;
   candidates?: ReadonlyMap<string, CandidateNotice>;
   taskDrivers?: ReadonlyMap<string, string>;
   failedBeforeStart?: ReadonlySet<string>;
   taskFailures?: ReadonlyMap<string, Failure>;
   snapshots?: ReadonlyMap<string, DriverSnapshots>;
+  messagePreview?: string;
 }
 
 export class ThreadProjection {
@@ -64,11 +69,13 @@ export class ThreadProjection {
   acpProfile: string | undefined;
   private ahead: RootView | null = null;
   private readonly initialHead: Sequence;
+  private calls: ToolCalls;
   bindingHead: Sequence;
   bindingSeq: Sequence;
 
   constructor(public view: ProjectedRoot) {
     this.initialHead = view.head_seq;
+    this.calls = new ToolCalls(BigInt(view.head_seq) + 1n);
     this.bindingHead = view.head_seq;
     // The view head includes unrelated records. A normal run binds at its
     // start. A handoff binds only at the observed application receipt.
@@ -187,7 +194,7 @@ export class ThreadProjection {
     if (this.ahead?.head_seq === event.seq) {
       const target = this.view.candidates?.get(this.view.tree_id)?.steps.at(-1);
       if (target?.reason === "selected" && (target.driver !== this.ahead.selection.driver
-        || target.model !== this.ahead.selection.model)) throw new Error(t("根任务候选与生效模型不符。", "Root task candidate does not match the active model."));
+        || target.model !== this.ahead.selection.model)) throw new Error(t("主任务的角色候选与生效模型不符。", "Main task candidate does not match the active model."));
       this.view.tree_state = this.ahead.tree_state;
       this.syncEffort(this.ahead);
       this.view.pending = this.ahead.pending;
@@ -225,7 +232,7 @@ export class ThreadProjection {
         || (task !== root.tree_id && seq <= BigInt(root.start_seq))
         || (event.seq !== notice.admission_seq
           && (prior ? !followsCandidate(prior, notice) : seq > BigInt(this.initialHead)))) {
-        throw new Error(t("角色候选与当前调用不符。", "Profile candidate does not match this call."));
+        throw new Error(t("角色候选与本次执行不符。", "Role candidate does not match this execution."));
       }
       next.set(task, notice);
     } else {
@@ -248,6 +255,7 @@ export class ThreadProjection {
         tree_state: [{ task_id: root.tree_id, parent_task_id: "", state: "queued" }],
       };
       this.admission.clear();
+      this.calls = new ToolCalls(BigInt(event.seq));
       this.admission.set(root.tree_id, event.seq);
       this.cancelled.clear();
       this.batches.clear();
@@ -271,7 +279,7 @@ export class ThreadProjection {
       return;
     }
     if (run_id !== root.run_id || root.state !== "running") {
-      if (event.type === "driver.event" && row.event.type === "context_usage") return;
+      if (event.type === "driver.event" && (row.event.type === "context_usage" || row.event.type === "message_preview")) return;
       throw new Error(t("事件与活动轮次不符。", "Event does not match the active turn."));
     }
     if ((event.type === "task.admitted" || event.type === "candidate.switched") && root.snapshots?.has(task_id)) {
@@ -281,9 +289,10 @@ export class ThreadProjection {
     }
     switch (event.type) {
       case "candidate.switched":
-        if (this.node(task_id).state !== "running") throw new Error(t("候选切换与任务状态不符。", "Candidate switch does not match task status."));
+        if (this.node(task_id).state !== "running") throw new Error(t("角色候选切换与任务状态不符。", "Role candidate switch does not match task status."));
         if (task_id === root.tree_id) {
-          if (!this.ahead || root.handoff_state) throw new Error(t("无法核实根任务的模型切换。", "Could not verify the root task's model change."));
+          delete root.messagePreview;
+          if (!this.ahead || root.handoff_state) throw new Error(t("无法核实主任务的模型切换。", "Could not verify the main task's model change."));
           // The public switch payload has no binding. Keep the original run,
           // admission and cursor, even when the view already covers later events.
           root.selection = this.ahead.selection;
@@ -300,6 +309,7 @@ export class ThreadProjection {
       case "run.finished":
         if (!terminal(state)) throw new Error(t("轮次终态无效。", "Invalid final turn status."));
         root.state = state;
+        delete root.messagePreview;
         root.tree_state = root.tree_state.map((node) => terminal(node.state) ? node : { ...node, state });
         root.pending = [];
         if (state === "failed" && row.failure) {
@@ -349,6 +359,7 @@ export class ThreadProjection {
           if (children) {
             const ids = new Set(children.map((child) => child.task_id));
             this.batches.set(task_id, ids);
+            root.waitingForChildren = this.batches;
             root.tree_state = root.tree_state.map((item) => ids.has(item.task_id) ? { ...item, state: "queued" } : item);
           }
         }
@@ -362,6 +373,7 @@ export class ThreadProjection {
         break;
       case "task.cancel_requested":
         this.node(task_id);
+        if (task_id === root.tree_id) delete root.messagePreview;
         this.cancelled.add(task_id);
         root.cancelRequests = this.cancelled;
         root.pending = root.pending.filter((item) => !this.inCancelledScope(item.task_id));
@@ -373,6 +385,17 @@ export class ThreadProjection {
       case "driver.event": {
         const driver = row.event;
         const kind = driver.type;
+        if (driver.tool_call_seq !== undefined) {
+          const task = driver.task_id || root.tree_id;
+          const admission = this.admission.get(task) ?? root.start_seq;
+          this.calls.accept(driver, event.seq, task, admission);
+        }
+        if (kind === "message_preview") {
+          if (driver.task_id !== undefined || root.selection.driver !== "codex" || this.cancelled.has(root.tree_id)) break;
+          if (driver.text) root.messagePreview = Array.from((root.messagePreview ?? "") + driver.text).slice(-256).join("");
+          else delete root.messagePreview;
+          break;
+        }
         // Never turn a command announcement into an action or a window
         // reading into billable usage. Empty lists replace prior lists.
         if (kind === "context_usage") {
@@ -439,7 +462,7 @@ export class ThreadProjection {
     const pending = root.pending.find((p) => p.task_id === task_id);
     if ((kind !== "approval" && kind !== "question") || this.inCancelledScope(task_id)
       || (requested ? pending || id !== root.head_seq : pending?.id !== id || pending.kind !== kind)) {
-      throw new Error(t("人工待项与当前任务不符。", "Pending item does not match the current task."));
+      throw new Error(t("待处理项与当前任务不符。", "Pending item does not match the current task."));
     }
     let parent = "";
     let previous = 0n;
@@ -448,13 +471,13 @@ export class ThreadProjection {
       if (this.node(task).parent_task_id !== parent || typeof admission_seq !== "string"
         || !/^[1-9]\d*$/.test(admission_seq) || BigInt(admission_seq) <= previous
         || BigInt(admission_seq) >= BigInt(id) || (known && admission_seq !== known)) {
-        throw new Error(t("人工待项的任务谱系无效。", "Invalid task lineage for pending item."));
+        throw new Error(t("待处理项的任务谱系无效。", "Invalid task lineage for pending item."));
       }
       this.admission.set(task, admission_seq);
       parent = task;
       previous = BigInt(admission_seq);
     }
-    if (parent !== task_id) throw new Error(t("人工待项的任务谱系不完整。", "Incomplete task lineage for pending item."));
+    if (parent !== task_id) throw new Error(t("待处理项的任务谱系不完整。", "Incomplete task lineage for pending item."));
     root.pending = requested ? [...root.pending, { task_id, kind, id }] : root.pending.filter((p) => p !== pending);
     this.setState(task_id, requested ? "waiting" : "queued");
   }

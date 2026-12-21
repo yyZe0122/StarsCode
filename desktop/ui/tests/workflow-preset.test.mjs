@@ -995,7 +995,7 @@ test("a read-only coordinator and explorer show their usable limits without chan
     assert.match(role.querySelector(".profile-description").textContent, /Shell/);
   }
   const overview = host.querySelector(".preset-overview").textContent;
-  assert.match(overview, /Read-only.*Delegate tasks.*All four denied/);
+  assert.match(overview, /Read-only.*Delegate subtasks.*All four denied/);
   assert.doesNotMatch(overview, /Commands|Shell|[Ww]rite files|File writes|MCP/);
   enter(key);
   button(run).click();

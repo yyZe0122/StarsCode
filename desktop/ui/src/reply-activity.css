@@ -74,6 +74,17 @@ button.quiet.tool-failures, button.quiet.tool-issue {
 .reply-activity [role="timer"] {
   font: 0.75rem/1.5 var(--mono);
 }
+.reply-activity [role="status"]:has(+ .message-preview:not([hidden])) {
+  flex-shrink: 0;
+  max-width: 50%;
+}
+.reply-activity .message-preview:not([hidden]) {
+  display: flex;
+  justify-content: flex-end;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--ink-secondary);
+}
 .reply-activity [role="timer"], .output-end { font-variant-numeric: tabular-nums; }
 
 @media (prefers-reduced-motion: no-preference) {

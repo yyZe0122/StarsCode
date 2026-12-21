@@ -4,6 +4,7 @@ import { closeContextMenu } from "./context-menu";
 import type { createComposer } from "./composer";
 import type { createControlCenter } from "./control-center";
 import { t } from "./i18n";
+import { toolCallLabel } from "./tool-call";
 import type { createInteractions } from "./interactions";
 import { projectName } from "./navigation";
 import { loadedTurns, type RootOutput } from "./output";
@@ -125,8 +126,8 @@ export function createCommandPalette(session: ThreadSession, desk: ReturnType<ty
           && workspace === session.workspace && !document.querySelector("dialog:modal")) run(event);
       });
     }
-    function shortcut(id: string, label: string, detail: string, available: () => boolean, run: () => void) {
-      if (available()) options.push({ id, label, detail, run: work(() => {
+    function shortcut(id: string, label: string, detail: string, available: () => boolean, run: () => void, keywords = "") {
+      if (available()) options.push({ id, label, detail, keywords, run: work(() => {
         if (!available()) return;
         desk.show(desk.workflow ? "workflow" : "agent", true);
         document.querySelectorAll<HTMLElement>(".status-panel:popover-open").forEach(panel => panel.hidePopover());
@@ -148,12 +149,30 @@ export function createCommandPalette(session: ThreadSession, desk: ReturnType<ty
             }) });
           shortcut("overview", shortcuts.overview, project, () => !!session.workspace, go.overview);
           const tree = () => !!session.root && connection.negotiated.capabilities.includes("core");
-          shortcut("tasks", shortcuts.tasks, "Agent", tree, go.tasks);
+          shortcut("tasks", shortcuts.tasks, "Agent", tree, go.tasks,
+            "当前任务 当前任务树 任务树 子任务 任务历史 本次执行 历次执行 主任务 子代理 根任务 本次记录 本次调用 当前调用 历次调用 工具调用 工具进度 工具结果 current task task tree subtasks task history execution history main task subagent root task call history tool call tool progress tool result");
+          const call = /^(?:工具调用|tool calls?)\s*#?\s*([1-9]\d{0,18})$/.exec(query)?.[1];
+          if (call && tree()) {
+            // Only public labels from this on-screen tree. Never index tool text.
+            const fold = document.querySelector<HTMLDetailsElement>(`.output-tools[data-tool-call="${call}"]`);
+            if (fold) direct.push({ label: toolCallLabel(call), detail: fold.querySelector(".tool-action")!.textContent!,
+              run: work(() => {
+                if (!fold.isConnected) return;
+                desk.show(desk.workflow ? "workflow" : "agent", true);
+                const outer = fold.closest<HTMLDetailsElement>(".workflow-turn");
+                if (outer) outer.open = true;
+                fold.open = true;
+                const summary = fold.querySelector("summary")!;
+                summary.focus({ preventScroll: true });
+                summary.scrollIntoView({ block: "center" });
+              }) });
+          }
           shortcut("changes", shortcuts.changes, "Git Diff", () => supportsMethod(connection.negotiated, "workspace_diff"), go.changes);
           shortcut("progress", t("群星进度", "Workflow progress"), t("群星进度", "Workflow progress"),
             () => session.workflowTree && !!selectedTree && !session.isRemoved(selectedTree) && connection.negotiated.capabilities.includes("workflows"), () => go.progress.open());
-          shortcut("failed", t("定位首个失败任务", "Go to first failed task"), t("任务树", "Task tree"),
-            () => tree() && !subtasks.hidden && subtasks.classList.contains("has-failures"), go.failed);
+          shortcut("failed", t("定位首个失败子任务", "Go to first failed subtask"), t("任务树", "Task tree"),
+            () => tree() && !subtasks.hidden && subtasks.classList.contains("has-failures"), go.failed,
+            "定位首个失败任务 失败子任务 go to first failed task failed subtask");
           shortcut("guidance", t("打开运行中引导队列", "Open guidance queue"), "Agent",
             () => !!session.root && session.steeringGranted && !guidance.hidden && !guidance.disabled,
             () => guidance.click());
@@ -171,11 +190,15 @@ export function createCommandPalette(session: ThreadSession, desk: ReturnType<ty
           });
         }
       }
-      for (const [id, label] of [["agent", "Agent"], ["workflow", t("群星首页", "Stars home")],
-        ["usage", shortcuts.usage]] as const) {
-        options.push({ id, label, detail: t("工作台", "Workbench"), run: work(() => desk.show(id)) });
+      for (const [id, label, keywords] of [
+        ["agent", "Agent", "助手"],
+        ["workflow", t("群星首页", "Stars home"), "群星首页 stars home"],
+        ["usage", shortcuts.usage, "usage & quotas 用量与配额 模型用量 模型调用 model usage model calls token"],
+      ] as const) {
+        options.push({ id, label, keywords, detail: t("工作台", "Workbench"), run: work(() => desk.show(id)) });
       }
-      if (session.supports("profiles")) options.push({ id: "profiles", label: t("角色", "Roles"), detail: t("群星", "Stars"), keywords: "星球角色", run: work(() => desk.manageProfiles()) });
+      if (session.supports("profiles")) options.push({ id: "profiles", label: t("角色", "Roles"), detail: t("群星", "Stars"),
+        keywords: "群星 角色 恒星 行星 星球角色 主 Agent 主代理 子代理 stars roles profiles planet lead agent subagent", run: work(() => desk.manageProfiles()) });
       if (session.supports("workflows")) options.push({
         id: "chains", label: t("工作流", "Workflows"),
         keywords: "星链工作流 新建自动化任务 新建任务 Chains New automation",
@@ -183,7 +206,8 @@ export function createCommandPalette(session: ThreadSession, desk: ReturnType<ty
           ? t("群星 · 选择工作流准备新任务", "Stars · Choose a workflow for a new task") : t("群星", "Stars"),
         run: work(() => desk.select("chains")),
       });
-      options.push({ id: "roleUsage", label: t("角色用量", "Role usage"), detail: shortcuts.usage, run: work(desk.roleUsage) });
+      options.push({ id: "roleUsage", label: t("角色用量", "Role usage"), detail: shortcuts.usage,
+        keywords: "角色用量 执行次数 调用次数 role usage executions calls", run: work(desk.roleUsage) });
       options.push({ id: "settings", label: shortcuts.settings, detail: "", run: () => document.getElementById("open-settings")!.click() });
       if (preferences) for (const id of Object.keys(layoutLabels) as Layout[]) {
         options.push({ id, label: shortcuts[id], detail: t("工作台", "Workbench"), run: () => preferences.apply(id) });
@@ -202,7 +226,7 @@ export function createCommandPalette(session: ThreadSession, desk: ReturnType<ty
         options.push({ id: button.id, label, detail: [shortcuts.settings, aliases[button.id]].filter(Boolean).join(" · "), keywords, run: () => settings.show(button) });
       });
       if (connected && session.hasIndex) options.push({ id: "queue", label: review.title, detail: review.scope,
-        keywords: "审阅 待办 失败 清单 review queue failed failures", run: work(review.open) });
+        keywords: "审阅 待办 失败 清单 待办与失败清单 review queue failed failures", run: work(review.open) });
       if (connected && (!wanted || wanted === "pending")) {
         const paths = new Map(Array.from(session.projects?.items ?? [], ([key, row]) => [key, row.workspace]));
         if (workspace) paths.set(session.directoryKey(workspace), workspace);
@@ -231,7 +255,8 @@ export function createCommandPalette(session: ThreadSession, desk: ReturnType<ty
           const chat = chats.get(id);
           const key = session.directoryKey(workspace);
           const { panel, view } = main.dataset;
-          options.splice(1, 0, { id: "pending", label: shortcuts.pending, keywords: "待处理 pending",
+          options.splice(1, 0, { id: "pending", label: shortcuts.pending,
+            keywords: "待处理 待审批 待回答 待决交互 待答 跳到下一项待处理 提问 问题 审批 回答 人工门 pending approval question answer human gate",
             detail, run(event) {
               if (!canNavigate()) return;
               const token = action;

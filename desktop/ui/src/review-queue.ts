@@ -112,7 +112,7 @@ export function createReviewQueue(session: ThreadSession, desk: Desk, go: Go, ca
   }
 
   const reasons = {
-    waiting: t("等待审批或回答", "Approval or reply needed"),
+    waiting: t("待处理", "Pending"),
     needs_decision: t("待决策", "Decision needed"),
     lost_run: t("失租待裁决", "Lost turn"),
     unknown: t("待核实", "Check status"),
@@ -151,8 +151,8 @@ export function createReviewQueue(session: ThreadSession, desk: Desk, go: Go, ca
       if (card) {
         const questions = root.pending.filter(item => item.kind === "question").length;
         const approvals = root.pending.length - questions;
-        const reason = [questions && t(`提问 ${questions}`, `Questions ${questions}`),
-          approvals && t(`审批 ${approvals}`, `Approvals ${approvals}`)].filter(Boolean).join(" · ");
+        const reason = [approvals && t(`待审批 ${approvals}`, `Pending approval ${approvals}`),
+          questions && t(`待回答 ${questions}`, `Pending answer ${questions}`)].filter(Boolean).join(" · ");
         return { ...card, reason };
       }
     }
@@ -214,7 +214,8 @@ export function createReviewQueue(session: ThreadSession, desk: Desk, go: Go, ca
     const tasks = root && root.tree_state.filter(node => node.task_id !== id && node.parent_task_id && node.state === "failed");
     const turn = status.state === "failed";
     if (!turn && !tasks?.length) return;
-    const reason = [turn && t("轮次失败", "Turn failed"), tasks?.length && t("失败子任务 ", "Failed subtasks ") + tasks.length]
+    const reason = [turn && t("轮次失败", "Turn failed"), tasks?.length && t(`${tasks.length} 个子任务失败`,
+      tasks.length === 1 ? "1 failed subtask" : `${tasks.length} failed subtasks`)]
       .filter(Boolean).join(" · ");
     return { key: status.head_seq, reason, open: !here ? () => openLoaded(id, path, "failed") : tasks?.length ? go.failed : go.turn };
   }

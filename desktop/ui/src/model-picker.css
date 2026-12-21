@@ -53,6 +53,9 @@
 .model-header { padding-right: 2.5rem; min-height: 2rem; }
 .model-header .model-close { position: absolute; right: 0; top: 0; }
 .model-picker :is(.model-header, .model-shortcuts) { flex: none; }
+.model-picker:has(.handoff-option[data-highlight]:is(:hover, :focus)) > .turn-recipient:not(.handoff-hint),
+.model-picker:not(:has(.handoff-option[data-highlight]:is(:hover, :focus))) > .handoff-hint { display: none; }
+.model-picker > .handoff-hint { color: var(--accent); }
 .model-picker > .model-directory { flex: 1 1 auto; }
 .model-picker:has(> .model-directory) { overflow: hidden; }
 .model-picker .model-browser { min-height: 0; flex: 1 1 auto; }

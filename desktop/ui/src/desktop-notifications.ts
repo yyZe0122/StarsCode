@@ -311,7 +311,7 @@ export function createDesktopNotifications(session: ThreadSession) {
         && (!active.has(root.tree_id) || known.get(root.tree_id)!.phase === "unknown")) blockers.push({
       location: session.workspace + " · " + root.tree_id,
       target: { kind: session.workflowTree ? "progress" : "conversation", workspace: session.workspace, tree: root.tree_id },
-      reason: t("请处理待项并等待当前轮次结束。", "Resolve pending items and wait for the current turn to finish."),
+      reason: t("请完成待处理项并等待当前轮次结束。", "Resolve pending items and wait for the current turn to finish."),
     });
     for (const id of active) {
       const task = known.get(id)!;
@@ -319,7 +319,7 @@ export function createDesktopNotifications(session: ThreadSession) {
       blockers.push({
         location: [task.kind === "workflow" ? t("群星", "Stars") : "Agent", task.workspace, id].join(" · "),
         target: { kind: task.kind === "workflow" ? "progress" : "conversation", workspace: task.workspace, tree: id },
-        reason: task.phase === "attention" ? t("请打开会话处理待项，或刷新列表核实状态。",
+        reason: task.phase === "attention" ? t("请打开会话完成待处理项，或刷新列表核实状态。",
           "Open the conversation to handle pending items or refresh the list to check its status.")
           : t("请等待任务结束，再打开会话或刷新列表核实。", "Wait for the task to finish, then open the conversation or refresh the list."),
       });

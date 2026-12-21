@@ -2,7 +2,8 @@ import { turn_rules } from "./bridge";
 import { effortLabel } from "./effort";
 import { locale, t } from "./i18n";
 import type { ThreadSession } from "./session";
-import { element } from "./turn";
+import { attemptStart, taskLabel, turnStart } from "./task-labels";
+import { element, handoffBinding } from "./turn";
 import type { RuleRecord } from "./turn-rule-wire";
 import type { CandidateNotice, RootHistoryRecord, RuleLevel } from "./types";
 import { currentContext } from "./workspace-status";
@@ -21,11 +22,12 @@ const states = {
   empty: t("空规则", "Empty rules"), unrecorded: t("未记录", "Not recorded"),
 };
 
-function recordView(record: RuleRecord, tree: string) {
+function recordView(record: RuleRecord, tree: string, first: boolean) {
   const { task_id, start_seq, state, rules } = record;
   const view = element("article");
-  view.append(element("strong", (task_id === tree ? t("根任务", "Root task") : t("子任务", "Subtask"))
-    + " #" + start_seq + " · " + states[state]), element("code", task_id));
+  const start = first ? turnStart : attemptStart;
+  view.append(element("strong", [taskLabel(tree, task_id), start + " #" + start_seq, states[state]].join(" · ")),
+    element("code", task_id));
   if (!rules) return view;
   const { sources, overrides, truncated, bytes, delivery } = rules;
   view.append(element("p", [delivery.method === "driver_input" ? t("驱动输入", "Driver input") : t("原生系统提示词", "Native system prompt"),
@@ -101,7 +103,7 @@ export function ruleReader(session: ThreadSession, run: string, start: string | 
         return;
       }
       if (after === "0" && start && start !== record.start_seq) throw { code: "invalid_result" };
-      records.append(recordView(record, tree));
+      records.append(recordView(record, tree, after === "0"));
       after = record.start_seq;
       next.textContent = t("下一条记录", "Next record");
       status.textContent = t(`已读取到 #${after}`, `Read through #${after}`);
@@ -131,10 +133,9 @@ export function liveFacts(session: ThreadSession) {
   const root = session.root!;
   const { selection, effort, handoff_state } = root;
   const facts = element("dl", "", "fields");
-  const pending = handoff_state === "pending" || handoff_state === "unconfirmed";
   field(facts, t("依据", "Source"), (session.caughtUp ? "" : t("上次同步 · ", "Last sync · "))
-    + (pending ? t("交接未签收 · 原绑定", "Handoff unconfirmed · Source binding") : t("本轮生效绑定", "Active turn binding")));
-  field(facts, t("起始序号", "Start"), "#" + root.start_seq);
+    + (handoff_state ? handoffBinding(handoff_state) : t("本轮生效绑定", "Active turn binding")));
+  field(facts, turnStart, "#" + root.start_seq);
   field(facts, t("职责", "Role"), selection.role);
   field(facts, t("推理强度", "Effort"), (effort ? effortLabel(selection.driver, effort) : unknown)
     + (root.effort_locked ? t(" · 已锁定", " · Locked") : ""));

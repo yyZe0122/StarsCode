@@ -3,7 +3,7 @@ import type { ProfileKind, ProfilePermission, ProfileSummary } from "./types";
 
 export const kindNames = { star: t("恒星", "Star"), planet: t("行星", "Planet") };
 export const permissionNames = {
-  file_write: t("写文件", "Write files"), shell: "Shell", mcp: "MCP", task: t("派发任务", "Delegate tasks"),
+  file_write: t("写文件", "Write files"), shell: "Shell", mcp: "MCP", task: t("分派子任务", "Delegate subtasks"),
 };
 
 export const permissionPlans = {
@@ -12,8 +12,8 @@ export const permissionPlans = {
   official: t("官方 CLI 完整执行（写入 + Shell + MCP）", "Official CLI full execution (write + Shell + MCP)"),
   custom: t("自定义权限", "Custom permissions"),
 };
-export const officialAccessHint = t("官方 CLI 不提供严格只读沙箱。完整执行允许写文件、运行命令和调用 MCP，恒星还可派发任务。",
-  "Official CLIs do not provide a strict read-only sandbox. Full execution allows file writes, commands and MCP. Stars can also delegate tasks.");
+export const officialAccessHint = t("官方 CLI 不提供严格只读沙箱。完整执行允许写文件、运行命令和调用 MCP，恒星还可分派子任务。",
+  "Official CLIs do not provide a strict read-only sandbox. Full execution allows file writes, commands and MCP. Stars can also delegate subtasks.");
 export const permissionCheckHint = t("已按当前权限在本地检查模型绑定，Core 预检以保存后的有效版本为准。",
   "Local permission check updated for the current model bindings. Core preflight uses the saved, effective version.");
 

@@ -535,7 +535,7 @@ function render(event?: TreeEvent) {
       && root.pending === previous.pending && root.effort === previous.effort && root.effort_locked === previous.effort_locked
       && session.currentAgent === previousAgent) {
     const { type } = (event.payload as { event: { type: string } }).event;
-    if (type === "delta" || type === "thinking" || type === "tool_progress") {
+    if (type === "delta" || type === "thinking" || type === "message_preview" || type === "tool_progress") {
       output.render(event, true);
       composer.followOutput();
       previous = root;

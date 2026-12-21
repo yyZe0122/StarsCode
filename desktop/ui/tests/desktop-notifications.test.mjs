@@ -134,7 +134,7 @@ test("independent local opt-ins default off, fail closed and never write appeara
   toggle(1, true);
   assert.match(settings.textContent, /仅本窗口有效/);
   notifications.agent(agent(tree, "waiting", "3"));
-  assert.match(notifications.updateBlockers()[0].reason, /待项/);
+  assert.match(notifications.updateBlockers()[0].reason, /待处理项/);
   assert.deepEqual(notices, [], "first sample after enabling is a baseline");
   notifications.agent(agent(tree, "completed", "4"));
   assert.deepEqual(notifications.updateBlockers(), []);

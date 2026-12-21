@@ -163,9 +163,9 @@ export function openProfileManagement(options: Management) {
         t("Shell 可改写文件。实际权限受祖先、项目覆盖和后端限制，缺项不会自动补齐。", "Shell can modify files. Ancestors, project overrides and drivers can narrow permissions. No permissions are added automatically."),
         readonly && t("只读限制生效，不能写文件、使用 Shell 或 MCP。", "Read-only restrictions block file writes, Shell and MCP."),
         removed.length && t("以下权限已取消，相关操作受限 · ", "Operations limited by removed permissions · ") + limits(removed),
-        profile.kind === "star" && !permissions.includes("task") && t("没有派发权限，不能发起子任务。", "Without delegation permission, this star cannot start subtasks."),
+        profile.kind === "star" && !permissions.includes("task") && t("没有分派子任务的权限。", "This star lacks permission to delegate subtasks."),
         profile.worktree === "isolated" && t("独立检出禁用 Shell 和 MCP。", "Isolated worktrees disable Shell and MCP."),
-        scope === "project" && t("项目角色不能用于普通自动派发。", "Project roles are excluded from automatic dispatch in ordinary chats."),
+        scope === "project" && t("项目角色不能用于普通对话中的自动分派。", "Project roles are excluded from automatic dispatch in ordinary chats."),
       ];
       models.textContent = [
         [kindNames[profile.kind], profile.display_name, profile.role, active ? t("启用", "Enabled") : t("停用 · 归档", "Disabled · Archived")].join(" · "),

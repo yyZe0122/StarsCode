@@ -12,7 +12,7 @@ import { ended, needsAttention } from "./workflow-summaries";
 import "./workflow-session-list.css";
 
 const labels = {
-  waiting: t("等待回应", "Waiting for you"), lost_run: t("失租待裁决", "Lost turn"),
+  waiting: t("待处理", "Pending"), lost_run: t("失租待裁决", "Lost turn"),
   needs_decision: t("待决策", "Decision needed"), unknown: t("待核实", "Unverified"),
   running: t("执行中", "Running"), between_turns: t("等待下一轮", "Between turns"),
   completed: t("已完成", "Completed"), terminated: t("已终止", "Terminated"),
@@ -106,7 +106,7 @@ export function createWorkflowSessionList(session: ThreadSession,
     const pending = tasks.filter(row => needsAttention(row.status)).length;
     badge.hidden = !pending;
     badge.textContent = pending ? count(pending) : "";
-    badge.setAttribute("aria-label", t("待处理 ", "Needs you · ") + count(pending));
+    badge.setAttribute("aria-label", t("待处理 ", "Pending · ") + count(pending));
 
     function item(row: Row, detailed = false) {
       const { tree_id: id, title, status, workflow_name, workflow_ref: ref, workspace } = row;
@@ -216,7 +216,7 @@ export function createWorkflowSessionList(session: ThreadSession,
       for (const attention of [true, false]) {
         const group = visible.filter(row => needsAttention(row.status) === attention);
         if (!group.length) continue;
-        const label = attention ? t("待处理", "Needs you") : t("正在执行", "Running");
+        const label = attention ? t("待处理", "Pending") : t("正在执行", "Running");
         const list = element("ul");
         for (const row of group) list.append(item(row, true));
         home.append(element("h3", label + " · " + count(group.length)), list);
@@ -261,7 +261,7 @@ export function createWorkflowSessionList(session: ThreadSession,
         const waiting = rows.filter(row => needsAttention(row.status)).length;
         if (waiting) {
           const mark = element("span", count(waiting), "run-attention");
-          mark.setAttribute("aria-label", t("待处理 ", "Needs you · ") + count(waiting));
+          mark.setAttribute("aria-label", t("待处理 ", "Pending · ") + count(waiting));
           head.append(mark);
         }
         const list = element("ul");

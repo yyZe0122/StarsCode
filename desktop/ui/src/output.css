@@ -126,6 +126,16 @@
 }
 html:lang(en) #thread:not(:has(#empty:not([hidden]))) #transcript:empty::before { content: "No reply yet"; }
 #transcript > * + * { margin-top: 0.5625rem; }
+#transcript .turn-handoff {
+  border-top: 1px solid var(--line);
+  padding-top: 0.5rem;
+  color: var(--muted);
+  font-size: var(--text-meta);
+  overflow-wrap: anywhere;
+}
+#transcript .turn-handoff summary { margin-inline: auto; color: var(--accent); }
+#transcript .turn-handoff > div { margin-top: 0.375rem; padding: 0.625rem; border-radius: var(--radius-card); background: var(--side); }
+#transcript .turn-handoff p:first-child { color: var(--ink); font-weight: 600; }
 #output-scroll .output-user {
   width: fit-content;
   max-width: min(88%, 100% - 3.75rem);
@@ -393,6 +403,8 @@ button.quiet.process-issue, #output-scroll .output-note button {
 .md-address { color: var(--muted); font-size: 0.85em; }
 .output-tools { min-width: 0; }
 .output-tools summary .tool-icon { flex: none; }
+.output-tools summary { flex-wrap: wrap; }
+.output-tools .tool-identity { white-space: normal; overflow-wrap: anywhere; }
 .output-tools .tool-action { white-space: nowrap; }
 .output-tools .tool-outcome { flex: none; color: var(--muted); font-size: var(--text-meta); }
 .output-tools .tool-outcome:empty { display: none; }

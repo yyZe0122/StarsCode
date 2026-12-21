@@ -60,7 +60,7 @@ export function createTaskOptions(session: ThreadSession, owner: () => Draft, ed
   };
   const planets = element("details");
   const list = element("ul");
-  planets.append(element("summary", t("可用行星助手", "Available planets")), list);
+  planets.append(element("summary", t("可用行星子代理", "Available planet subagents")), list);
   const catalog = element("div");
   let child: { current(): boolean; picker: ReturnType<typeof createModelChoice> } | undefined;
   function clearChild() {
@@ -81,7 +81,7 @@ export function createTaskOptions(session: ThreadSession, owner: () => Draft, ed
       && supportsMethod(connection.negotiated, "config_catalog") && draft === owner() && revision === draft.revision;
     const picker = createModelChoice({
       ack: connection.negotiated, view: "running", effortMode: "inherit", discover: false,
-      label: t("搜索临时子模型", "Find a temporary subagent model"), current,
+      label: t("搜索临时子任务模型", "Find a temporary subtask model"), current,
       value: () => draft.subagent_model ? { model: draft.subagent_model } : {},
       filter: item => item.capabilities.child.state !== "blocked",
       allow: item => item.capabilities.child.state !== "blocked" && validWorkflowModel(item.model),
@@ -96,7 +96,7 @@ export function createTaskOptions(session: ThreadSession, owner: () => Draft, ed
     child = { current, picker };
     catalog.replaceChildren(picker.root);
   }
-  fields.append(...override(t("本次任务临时子模型", "Temporary subagent model"), model, "subagent_model"),
+  fields.append(...override(t("临时子任务模型", "Temporary subtask model"), model, "subagent_model"),
     catalog, element("p", t("可手填完整引用。只用于新建且未指定模型的子任务，清空后沿用共享设置。",
       "You can enter a full reference. This applies to new subtasks without a fixed model. Clear to inherit shared settings."), "hint"),
     error, defaults, planets);

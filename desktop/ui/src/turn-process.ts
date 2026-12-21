@@ -35,15 +35,6 @@ export function processSummary(prefix: TurnProcessSummary | undefined, rows: Roo
   return result;
 }
 
-export function processLabel(summary: TurnProcessSummary, duration?: string) {
-  const thinking = summary.thinking_blocks;
-  const tools = Math.max(summary.tool_calls, summary.tool_results);
-  const progress = summary.tool_progress;
-  return [t("执行过程", "Execution"), thinking && t(`思考 ${thinking} 段`, `Thinking ${thinking}`),
-    tools ? t(`工具 ${tools} 次`, `Tools ${tools}`) : progress && t(`进度 ${progress} 条`, `Progress ${progress}`),
-    duration].filter(Boolean).join(" · ");
-}
-
 export function issueButtons(host: HTMLElement, summary: TurnProcessSummary, locate: (issue: TurnProcessIssue) => void) {
   for (const issue of summary.issues) {
     const label = issueLabel[issue.kind] + " " + issue.count;

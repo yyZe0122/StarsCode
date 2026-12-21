@@ -414,7 +414,6 @@ body:has(#drawer.docked:not([hidden])) :is(#details, .status-panel) { right: cal
 @container (max-width: 40rem) {
   .toolbar .toolbar-action { font-size: 0.75rem; padding-inline: 0.3125rem; }
   .toolbar #run-state { padding-right: 0; }
-  .toolbar #active-agent { max-width: 32%; }
 }
 @container (max-width: 29rem) {
   .toolbar #active-agent { display: none; }
@@ -547,7 +546,7 @@ body:has(#drawer.docked:not([hidden])) :is(#details, .status-panel) { right: cal
   color: var(--muted);
 }
 #inspector:not(.reading-history) { scroll-padding-block-start: 2rem; }
-#task-total { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+#task-total { min-width: 0; text-wrap: balance; font-variant-numeric: tabular-nums; }
 #inspector :focus-visible { scroll-margin-block: 0.375rem; }
 .inspector .line { flex-wrap: wrap; }
 .inspector .line button { margin-left: auto; }

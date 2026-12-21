@@ -744,6 +744,25 @@ test("setup reports the actual program check and discards a late result when the
   check.stop();
 });
 
+test("only logged inspection methods can attach a diagnostic ID to a matched error", async () => {
+  settingsWindow();
+  const { invokeInspectionOnce } = await source("bridge", "export { invokeInspectionOnce };");
+  const ticket = "1".repeat(32), correlation_id = "a".repeat(32);
+  const error = { code: "inspection_busy", request_id: ticket };
+  window.__TAURI_INTERNALS__.invoke = async (_method, args) => {
+    assert.equal(args.__TAURI_TO_IPC_KEY__().ticket, ticket);
+    throw { ...error, correlation_id };
+  };
+  for (const method of ["model_metadata_refresh", "official_cli_update_apply", "official_cli_update_preview", "official_account_read",
+    "official_quota_read", "provider_probe", "acp_inspect"]) {
+    const logged = ["official_quota_read", "provider_probe", "acp_inspect"].includes(method);
+    await assert.rejects(invokeInspectionOnce(method, { ticket, params: {} }), failure => {
+      assert.deepEqual(failure, logged ? { ...error, correlation_id } : error);
+      return true;
+    });
+  }
+});
+
 test("both CLI bridges reject mismatched, missing and untrusted verification markers", async () => {
   const { owner } = settingsWindow();
   const { official_cli_check, official_setup_check } = await source("bridge");
@@ -1006,6 +1025,14 @@ test("the open picker follows only the chosen instance and rejects late A to B t
   field.refresh();
   await tick();
   assert.equal(replies.length, 1);
+  pick("work");
+  await tick();
+  assert.deepEqual(cancelled, []);
+  assert.equal(replies.length, 1);
+  field.menu.querySelector(".model-context").querySelector("button").click();
+  await tick();
+  assert.deepEqual(cancelled, []);
+  assert.equal(replies.length, 1);
   pick("beta");
   await tick();
   assert.deepEqual(cancelled, ["lookup0"]);
@@ -1131,6 +1158,32 @@ test("the first account check after sign-out withdraws cached models and quota, 
     assert.equal(inspectionState(target, "models").status, "idle");
     assert.equal(inspectionState(target, "quota").status, "idle");
   }
+});
+
+test("verified installation changes and program failures evict quota evidence even after a transient failure", async () => {
+  const { inspectSaved, inspectionState } = await source("discovery-cache");
+  const { target, report, quota } = loginWindow();
+  const models = () => inspectSaved(target, "models", true);
+  const state = () => inspectionState(target, "quota");
+  await models();
+  await inspectSaved(target, "quota");
+  quota.failure = { category: "network", code: "timeout", source: "codex", stage: "initialize", retryable: true };
+  await assert.rejects(inspectSaved(target, "quota", true), { code: "command_failed" });
+  assert.equal(state().previousQuota.checked_at, quota.checked_at);
+  delete quota.failure;
+  report.installation_id = report.programs[0].id = "f".repeat(64);
+  await models();
+  assert.equal(state().status, "idle");
+  await inspectSaved(target, "quota");
+  report.programs[0].version = "1.2.4";
+  await models();
+  assert.equal(state().status, "idle");
+  await inspectSaved(target, "quota");
+  report.state = "failed";
+  report.models = [];
+  report.failure = { category: "version", code: "installation_changed", source: "agentenv", stage: "initialize", retryable: false };
+  await models();
+  assert.equal(state().status, "idle");
 });
 
 test("account plan and authentication changes invalidate peers in both directions without confusing API key spellings", async () => {
@@ -1307,6 +1360,226 @@ test("provider details refresh only the current version, upstream and masked loc
   editor.live.stop();
   assert.equal(clock.tasks.size, 0);
   assert.ok(calls.every(method => method === "official_models_discover"));
+});
+
+test("provider check-all joins active checks and ignores another click while a slower provider is pending", async ctx => {
+  const { owner, config, provider, get } = officialWindow("codex");
+  const clock = foregroundClock(ctx);
+  const { createProviderManagement } = await source("provider-management");
+  const directory = { official: () => ["work", "next"], clearVersions() {}, version() {} };
+  const management = createProviderManagement(directory);
+  const queued = Promise.withResolvers(), calls = [], issues = new Map();
+  const ui = { actions: new Element("div"), advanced: new Element("div"), status() {}, saved() {},
+    issue(key, error) { issues.set(key, error); } };
+  const failure = { category: "unclassified", code: "command_failed", source: "core", stage: "command", retryable: false };
+  window.__TAURI_INTERNALS__.invoke = async (method, args) => {
+    if (method === "config_get") return { ...config, provider: { ...provider, id: args.params.provider_id } };
+    const call = args.__TAURI_TO_IPC_KEY__();
+    if (call.prepare) return "detail" + calls.length;
+    if (call.cancel) return;
+    calls.push([method, call.params.provider_id]);
+    if (call.params.provider_id === "next" && method === "official_cli_check") await queued.promise;
+    throw { code: method === "official_cli_check" ? "inspection_busy" : "deadline_exceeded", request_id: call.ticket, failure };
+  };
+  management.show(owner, config.saved_revision, current,
+    { provider, ui, remove: new Element("button"), reset: new Element("button") });
+  const check = get("provider-check-all");
+  check.click();
+  await tick();
+  assert.equal(check.ariaDisabled, "true");
+  assert.match(get("provider-checked").textContent, /1\/2/);
+  assert.match(issues.get("cli"), /并发|同时检查/);
+  assert.match(issues.get("account"), /检查超时/);
+  assert.match(issues.get("account"), /请求 ID/);
+  const single = get("provider-management").querySelectorAll("button").find(node => node.getAttribute("aria-label") === "重新检查版本和账户");
+  assert.equal(single.ariaDisabled, "true");
+  single.click();
+  check.click();
+  await tick();
+  assert.equal(calls.length, 3);
+  queued.resolve();
+  await tick();
+  assert.equal(check.ariaDisabled, "false");
+  assert.equal(single.ariaDisabled, "false");
+  assert.deepEqual(calls.filter(([, id]) => id === "work").map(([command]) => command), ["official_cli_check", "official_account_read"]);
+  assert.equal(calls.length, 4);
+  management.dispose();
+  assert.equal(clock.tasks.size, 0);
+});
+
+test("official discovery and manual ACP checks keep the precise reason instead of an unknown failure", async ctx => {
+  const { owner, config, provider } = officialWindow("codex");
+  const clock = foregroundClock(ctx);
+  const { officialDiscovery, commandModels, createOfficialCLICheck } = await source("official-discovery", [
+    'export { commandModels } from "./acp-models";',
+    'export { createOfficialCLICheck } from "./inspection-updates";',
+  ].join("\n"));
+  const failure = { category: "unclassified", code: "command_failed", source: "core", stage: "command", retryable: false };
+  const calls = [];
+  window.__TAURI_INTERNALS__.invoke = async (method, args) => {
+    if (method === "config_get") return config;
+    const call = args.__TAURI_TO_IPC_KEY__();
+    if (call.prepare) return "task" + calls.length;
+    if (call.cancel) return;
+    calls.push(method);
+    if (method === "acp_inspect") return { state: "failed", reason: "deadline_exceeded", failure,
+      provider_id: "work", expected_revision: config.saved_revision, protocol_version: 0, options: [] };
+    throw { code: "inspection_busy", failure, request_id: call.ticket, correlation_id: "f".repeat(32) };
+  };
+  const saved = officialDiscovery({ connection: () => owner, product: () => "codex", saved: { provider, revision: config.saved_revision } });
+  await saved.update();
+  assert.match(saved.root.querySelector("p").textContent, /同时检查.*\n请求 ID.*\n诊断关联号/);
+  assert.equal(saved.root.querySelector(".failure-capsule"), undefined);
+  saved.stop();
+  const cli = createOfficialCLICheck({ ack: owner, provider_id: "work", expected_revision: config.saved_revision, current });
+  cli.element.querySelector("button").click();
+  await tick();
+  assert.match(cli.element.querySelectorAll("p").find(node => node.getAttribute("role") === "status").textContent,
+    /并发检查.*\n请求 ID.*\n诊断关联号/);
+  assert.equal(cli.element.querySelector(".failure-capsule"), undefined);
+  cli.dispose();
+  Object.assign(provider, { driver: "acp", acp_profile: "local-command", executable: "example", acp_args: [] });
+  const editor = commandModels(provider, config, () => owner, () => "C:\\workspace");
+  editor.live.update();
+  assert.deepEqual(calls, ["official_models_discover", "official_cli_check"]);
+  const check = editor.fields.querySelector(".acp-actions").querySelector("button");
+  check.click();
+  check.click();
+  await tick();
+  assert.deepEqual(calls, ["official_models_discover", "official_cli_check", "acp_inspect"]);
+  assert.ok(editor.fields.querySelectorAll("p").some(node => node.textContent.includes("检查超时")));
+  assert.equal(editor.fields.querySelector(".failure-capsule"), undefined);
+  editor.live.stop();
+  assert.equal(clock.tasks.size, 0);
+});
+
+function inspectionCopies(ctx, env, genericMethods = []) {
+  const writes = [], calls = [];
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { async writeText(text) { writes.push(text); } } });
+  ctx.after(() => { delete navigator.clipboard; });
+  const invoke = window.__TAURI_INTERNALS__.invoke;
+  window.__TAURI_INTERNALS__.invoke = async (method, args) => {
+    if (method === "config_get" && args.params.provider_id === "http") return { ...env.config, provider: env.http };
+    if (method === "config_get" || method === "config_catalog") return invoke(method, args);
+    const call = args.__TAURI_TO_IPC_KEY__();
+    if (call.prepare) return "ticket-" + calls.length;
+    if (call.cancel) return;
+    const correlation_id = (calls.length + 1).toString(16).padStart(32, "a");
+    const generic = genericMethods.includes(method);
+    const code = method === "acp_inspect" ? "response_invalid" : generic ? "inspection_busy"
+      : method === "official_setup_check" ? "command_failed" : "deadline_exceeded";
+    const failure = generic
+      ? { category: "unclassified", code: "command_failed", source: "core", stage: "command", retryable: false }
+      : { category: "network", code: "timeout", source: "http", stage: "response", retryable: true };
+    calls.push({ method, code, request_id: call.ticket, correlation_id });
+    throw { code, request_id: call.ticket, correlation_id, detail: "PRIVATE_DETAIL", token: "PRIVATE_TOKEN",
+      failure: { ...failure, stderr: "PRIVATE_ERROR" } };
+  };
+  return async (root, method) => {
+    const call = calls.at(-1);
+    assert.equal(call?.method, method);
+    const button = root.querySelector(".sc-diag-copy");
+    assert.ok(button, "missing copy button for " + method);
+    const before = writes.length;
+    button.click();
+    await tick();
+    assert.equal(writes.length, before + 1);
+    const copied = writes.at(-1);
+    for (const value of [call.request_id, call.correlation_id]) assert.equal(copied.split(value).length, 2);
+    if (call.code !== "command_failed") assert.equal(copied.split(call.code).length, 2);
+    if (!genericMethods.includes(method)) assert.match(copied, /细码 = timeout|Code = timeout/);
+    assert.doesNotMatch(copied, /PRIVATE|command_failed|原因未确定|unknown reason/);
+  };
+}
+
+test("provider console copies the matched ticket, diagnostic ID and specific code for each read-only check", async ctx => {
+  const env = officialWindow("codex");
+  const { owner, provider, config } = env;
+  const clock = foregroundClock(ctx);
+  const copied = inspectionCopies(ctx, env, ["official_models_discover", "acp_inspect"]);
+  const { officialDiscovery, createProviderConsole, createHttpModels, createProviderInspection, commandModels } =
+    await source("official-discovery", [
+      'export { createProviderConsole } from "./provider-console";',
+      'export { createHttpModels, createProviderInspection } from "./provider-inspection";',
+      'export { commandModels } from "./acp-models";',
+    ].join("\n"));
+  const ui = createProviderConsole(provider, assert.fail);
+  const saved = officialDiscovery({ connection: () => owner, product: () => "codex", ui,
+    saved: { provider, revision: config.saved_revision } });
+  await saved.update();
+  await copied(ui.root, "official_models_discover");
+  assert.match(ui.root.querySelector(".failure-summary").textContent, /同时检查/);
+  saved.stop();
+
+  const acp = { id: "work", driver: "acp", acp_profile: "local-command", executable: "example", acp_args: [] };
+  const program = createProviderConsole(acp, assert.fail);
+  const editor = commandModels(acp, { ...config, provider: acp }, () => owner, () => "C:\\workspace", "", program);
+  editor.live.update();
+  program.actions.querySelector("button").click();
+  await tick();
+  await copied(program.root, "acp_inspect");
+  assert.match(program.root.querySelector(".failure-summary").textContent, /报告无效/);
+  editor.live.stop();
+
+  const http = env.http = { id: "http", protocol: "openai-chat",
+    options: { baseURL: "https://api.openai.com", apiKey: { source: "literal" } } };
+  const options = { ack: owner, provider_id: http.id, expected_revision: config.saved_revision, provider: http, current };
+  const models = createProviderConsole(http, assert.fail);
+  const catalog = createHttpModels({ ...options, ui: models });
+  await tick();
+  await copied(models.root, "provider_models_discover");
+  catalog.dispose();
+  const instance = createProviderConsole(http, assert.fail);
+  const probe = createProviderInspection({ ...options, ui: instance });
+  probe.element.querySelector("button").click();
+  await tick();
+  await copied(instance.root, "provider_probe");
+  probe.dispose();
+  await clock.advance(1500);
+  assert.equal(clock.tasks.size, 0);
+});
+
+test("model candidates, setup checks and CLI checks copy the same sanitized inspection evidence", async ctx => {
+  const env = officialWindow("codex");
+  const { owner, get, config, model } = env;
+  window.__STARSCODE_SYSTEM_LANGUAGE__ = "en";
+  const clock = foregroundClock(ctx);
+  const copied = inspectionCopies(ctx, env);
+  const { createModelDirectory, officialSetup, setupModels, createOfficialCLICheck } = await source("model-candidates", [
+    'export { officialSetup } from "./official-setup";',
+    'export { setupModels } from "./setup-models";',
+    'export { createOfficialCLICheck } from "./inspection-updates";',
+  ].join("\n"));
+  const check = officialSetup(get("setup-check"), () => owner, () => "codex", new Element("input"));
+  await check.update(true);
+  await copied(get("setup-check"), "official_setup_check");
+  check.stop();
+  const form = get("setup-form");
+  form.hidden = false;
+  const setup = setupModels(form, () => owner, () => {}, () => undefined);
+  setup.reset("openai-chat", "openai-chat");
+  setup.password.value = "PRIVATE_CREDENTIAL";
+  setup.password.oninput();
+  get("setup-retry").click();
+  await tick();
+  await copied(form, "preset_models_discover");
+  setup.stop();
+  const cli = createOfficialCLICheck({ ack: owner, provider_id: "work", expected_revision: config.saved_revision, current });
+  cli.element.querySelector("button").click();
+  await tick();
+  await copied(cli.element, "official_cli_check");
+  cli.dispose();
+  for (const selectedModel of [model, undefined]) {
+    const directory = createModelDirectory({ ack: owner, view: "saved", current, selectedModel,
+      row: () => new Element("button"), close: assert.fail });
+    await directory.load();
+    if (!selectedModel) directory.root.querySelector(".model-sidebar").querySelectorAll("button").at(-1).click();
+    await tick();
+    await copied(directory.root, "official_models_discover");
+    directory.close();
+  }
+  await clock.advance(1500);
+  assert.equal(clock.tasks.size, 0);
 });
 
 test("conversation continuation, a selected handoff target and its open picker share fresh choices without sending", async ctx => {
@@ -2245,6 +2518,594 @@ test("composer identifies the full recipient and distinguishes Native switches f
   assert.ok(!calls.some(method => ["start_turn", "prepare_handoff"].includes(method)));
 });
 
+test("handoff suggestions follow hover and focus without fetching or sending, including no-effort favorites and recents", async () => {
+  const { stage, input, session, composer, calls } = await draftWindow();
+  const allowed = { state: "allowed", reason: "supported" };
+  const capabilities = { root: allowed, resume: allowed, plan: allowed, handoff: allowed };
+  const target = { driver: "acp", provider_id: "b", model: "b/other", capabilities };
+  const blocked = { ...target, model: "b/blocked",
+    capabilities: { ...capabilities, handoff: { state: "blocked", reason: "handoff_unsupported" } } };
+  const invoke = window.__TAURI_INTERNALS__.invoke;
+  window.__TAURI_INTERNALS__.invoke = async (method, data) => {
+    if (method !== "config_catalog") return invoke(method, data);
+    calls.push(method);
+    return { view: "running", basis: "running", main: item.model, items: [{ ...item, capabilities }, target, blocked] };
+  };
+  const menu = stage.querySelector(".model-picker");
+  const option = model => menu.querySelectorAll(".choice-model").find(node => node.dataset.model === model);
+  const highlight = node => {
+    const count = calls.length;
+    node.parentElement.onpointerenter({ pointerType: "mouse" });
+    assert.equal(node.dataset.highlight, "true");
+    assert.ok(node.classList.contains("handoff-option"));
+    assert.match(node.getAttribute("aria-description"), /选中不会发送.*无法核实原线程.*本对话的文字.*新线程/);
+    assert.equal(node.getAttribute("aria-description"), menu.querySelector(".handoff-hint").textContent);
+    node.focus();
+    assert.equal(node.dataset.highlight, "true");
+    assert.equal(calls.length, count);
+  };
+  menu.showPopover();
+  await tick();
+  assert.ok(!option(item.model).classList.contains("handoff-option"));
+  assert.ok(option(blocked.model).disabled && !option(blocked.model).classList.contains("handoff-option"));
+  assert.equal(option(target.model).parentElement.querySelector(".model-more"), undefined);
+  highlight(option(target.model));
+  option(item.model).focus();
+  option(target.model).focus();
+  assert.equal(option(target.model).dataset.highlight, "true");
+  option(target.model).parentElement.querySelector(".model-favorite").click();
+  const group = text => menu.querySelector(".model-sidebar").querySelectorAll("button").find(b => b.textContent.includes(text)).click();
+  group("收藏");
+  highlight(option(target.model));
+  option(target.model).click();
+  assert.equal(document.activeElement, input);
+  assert.match(stage.querySelector("#turn-hint").textContent, /选中不会发送.*新线程/);
+  menu.showPopover();
+  await tick();
+  group("最近");
+  highlight(option(target.model));
+  session.root.effort_locked = true;
+  composer.update();
+  assert.doesNotMatch(stage.querySelector("#turn-hint").textContent, /选中不会发送.*新线程/);
+  menu.showPopover();
+  await tick();
+  assert.ok(!option(target.model).classList.contains("handoff-option"));
+  assert.equal(input.value, "original text");
+  assert.ok(!calls.some(method => ["prepare_handoff", "get_turn_handoff", "start_turn"].includes(method)));
+});
+
+function continuityForHandoff() {
+  const yes = { state: "allowed", reason: "supported" };
+  const no = reason => ({ state: "blocked", reason });
+  return { resume: no("resume_unavailable"), progress_proof: no("progress_proof_unsupported"),
+    text_context: yes, delivery_receipt: yes, structured_history: no("structured_history_unsupported"),
+    context_recall: no("context_recall_unsupported") };
+}
+
+test("handoff catalog highlights actual limits without sending, probing or reusing an earlier connection", async () => {
+  const { stage, owner, session, composer, calls } = await draftWindow();
+  owner.handoff_continuity = true;
+  const continuity = continuityForHandoff();
+  const yes = continuity.text_context;
+  const conditional = { state: "conditional", reason: "acp_resume_required", conditions: ["acp_resume_required"] };
+  const capabilities = { root: yes, resume: continuity.resume, plan: yes, handoff: yes, continuity };
+  const simple = { driver: "acp", provider_id: "b", model: "b/local", capabilities };
+  const limited = { ...simple, model: "b/limited", capabilities: { ...capabilities, resume: conditional, handoff: conditional,
+    continuity: { ...continuity, resume: conditional, text_context: conditional, delivery_receipt: conditional } } };
+  const blocked = { ...simple, model: "b/blocked", capabilities: { ...capabilities, handoff: { state: "blocked", reason: "handoff_unsupported" },
+    continuity: { ...continuity, delivery_receipt: { state: "blocked", reason: "delivery_receipt_unsupported" } } } };
+  const invoke = window.__TAURI_INTERNALS__.invoke;
+  window.__TAURI_INTERNALS__.invoke = async (method, data) => method === "config_catalog"
+    ? { view: "running", basis: "running", main: item.model, items: [simple, limited, blocked] } : invoke(method, data);
+  const menu = stage.querySelector(".model-picker");
+  menu.showPopover();
+  await tick();
+  const option = row => menu.querySelectorAll(".choice-model").find(node => node.dataset.model === row.model);
+  const hint = menu.querySelector(".handoff-hint");
+  option(simple).focus();
+  assert.match(hint.textContent, /选中不会发送.*无法恢复原会话.*确认新开线程/);
+  assert.match(option(simple).title, /接收结构化历史 · 不可用/);
+  option(limited).parentElement.onpointerenter({ pointerType: "mouse" });
+  assert.match(hint.textContent, /程序须先声明.*接收文字上下文.*确认投递/);
+  assert.ok(option(blocked).disabled);
+  assert.match(option(blocked).querySelector(".model-info").textContent, /无法确认投递/);
+  option(simple).click();
+  assert.match(stage.querySelector("#turn-hint").textContent, /无法恢复原会话/);
+  session.connection = { status: "connected", negotiated: negotiated() };
+  composer.update();
+  assert.match(stage.querySelector("#turn-hint").textContent, /未协商交接能力/);
+  assert.ok(!calls.some(method => ["prepare_handoff", "get_turn_handoff", "start_turn"].includes(method)));
+});
+
+test("a negotiated target without ordinary resume offers a read-only handoff even when it is already active", async ctx => {
+  const { stage, owner, session, composer, input } = await draftWindow();
+  owner.handoff_continuity = true;
+  session.currentAgent = "local-command";
+  const { selection } = session.root;
+  selection.driver = "acp";
+  const continuity = continuityForHandoff();
+  const yes = continuity.text_context;
+  const row = { ...item, driver: selection.driver, capabilities: { root: yes, resume: continuity.resume, handoff: yes, plan: yes, continuity } };
+  const starts = [], prepares = [];
+  const invoke = window.__TAURI_INTERNALS__.invoke;
+  window.__TAURI_INTERNALS__.invoke = async (method, data) => {
+    if (method === "config_catalog") return { view: "running", basis: "running", main: row.model, items: [row] };
+    if (method === "prepare_handoff") {
+      prepares.push(JSON.parse(data.__TAURI_TO_IPC_KEY__().params));
+      const target = { ...selection };
+      delete target.backend_ref;
+      return { source: { seq: "1", selection }, target, base_seq: "9", body: "text", bytes: 4,
+        sha256: createHash("sha256").update("text").digest("hex"), confirmation_sha256: "b".repeat(64), continuity,
+        plan: { action: "replace", reason: "resume_unavailable", sent: [], skipped: [], omitted_count: 0, import: { mode: "local", refs: [] } } };
+    }
+    if (method === "start_turn") {
+      const call = data.__TAURI_TO_IPC_KEY__();
+      if (call.prepare) return "4".repeat(32);
+      starts.push(JSON.parse(call.params));
+      return { tree_id: session.root.tree_id, run_id: "5".repeat(32) };
+    }
+    return invoke(method, data);
+  };
+  composer.update();
+  const menu = stage.querySelector(".model-picker");
+  menu.showPopover();
+  await tick();
+  const active = menu.querySelector(".choice-model");
+  assert.ok(active && !active.disabled);
+  active.click();
+  assert.equal(input.value, "original text");
+  assert.equal(prepares.length + starts.length, 0);
+  assert.match(stage.querySelector(".send").title, /准备交接/);
+  stage.querySelector(".send").click();
+  const card = document.body.querySelector(".handoff");
+  await ctx.waitFor(() => assert.equal(card?.querySelector(".warning")?.textContent, "继续切换并发送"));
+  assert.equal(prepares.length, 1);
+  assert.equal(starts.length, 0);
+  assert.equal(prepares[0].model, selection.model);
+  assert.ok(!("fresh" in prepares[0].context));
+  card.querySelector(".warning").click();
+  await ctx.waitFor(() => assert.equal(starts.length, 1));
+  assert.equal(starts[0].handoff.confirm_new, true);
+});
+
+test("resume_unavailable prepares the original question once and only explicit confirmation starts a new thread", async ctx => {
+  for (const change of ["confirm", "cold", "cancel", "kimi", "unknown-agent", "unnegotiated", "permission", "head", "draft",
+    "mismatch", "unknown", "failure", "identity", "new-root", "profile-during-prepare", "leave-during-prepare"]) {
+    const { stage, owner, session, composer, input, edit } = await draftWindow();
+    const { root } = session;
+    const { tree_id, selection } = root;
+    if (change !== "unnegotiated") owner.handoff_continuity = true;
+    session.currentAgent = change === "kimi" ? "kimi-code" : change === "unknown-agent" ? "unknown"
+      : change === "cold" || change.endsWith("-during-prepare") ? "acp" : "local-command";
+    selection.driver = "acp";
+    composer.update();
+    document.hasFocus = () => true;
+    input.focus();
+    const prepares = [], starts = [];
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    window.__TAURI_INTERNALS__.invoke = async (method, data) => {
+      if (method === "start_turn") {
+        const call = data.__TAURI_TO_IPC_KEY__();
+        if (call.prepare) return String(starts.length + 4).repeat(32);
+        starts.push(JSON.parse(call.params));
+        if (starts.length > 1) return { tree_id, run_id: "6".repeat(32) };
+        if (change === "permission") owner.capabilities.pop();
+        if (change === "identity") selection.backend_ref = "changed";
+        if (change === "new-root") session.root = { ...root, selection: { ...selection, backend_ref: "changed" } };
+        if (change === "head") root.head_seq = "10";
+        if (change === "draft") edit(input, "new draft");
+        throw { code: change === "unknown" ? "run_unresolved" : "resume_unavailable", request_id: call.ticket,
+          ...(change === "failure" && { failure: {} }) };
+      }
+      if (method === "prepare_handoff") {
+        prepares.push(JSON.parse(data.__TAURI_TO_IPC_KEY__().params));
+        if (change === "profile-during-prepare") session.currentAgent = "kimi-code";
+        if (change === "leave-during-prepare") composer.leaveView();
+        const target = { ...selection };
+        delete target.backend_ref;
+        if (change === "mismatch") target.effective_permission = 7;
+        return { source: { seq: "1", selection }, target, base_seq: "9", body: "text", bytes: 4,
+          sha256: createHash("sha256").update("text").digest("hex"), confirmation_sha256: "b".repeat(64),
+          continuity: continuityForHandoff(), plan: { action: "replace", reason: "resume_unavailable",
+            sent: [], skipped: [], omitted_count: 1, import: { mode: "local", refs: ["2:2:1"] } } };
+      }
+      return invoke(method, data);
+    };
+    const send = stage.querySelector(".send");
+    send.click();
+    await ctx.waitFor(() => assert.equal(starts.length, 1, change));
+    const dialog = () => document.body.querySelector(".handoff");
+    if (!["confirm", "cold", "cancel"].includes(change)) {
+      await ctx.waitFor(() => assert.notEqual(send.getAttribute("aria-label"), "发送中 (Enter)"));
+      assert.equal(prepares.length, change === "mismatch" || change.endsWith("-during-prepare") ? 1 : 0, change);
+      assert.equal(starts.length, 1, change);
+      if (["unknown", "failure", "unnegotiated", "kimi", "unknown-agent", "identity", "new-root", "permission"].includes(change)) {
+        assert.ok(send.disabled && stage.querySelector(".model-trigger").disabled, change);
+      }
+      assert.ok(!dialog()?.open, change);
+      assert.equal(input.value, change === "draft" ? "new draft" : "original text");
+      continue;
+    }
+    await ctx.waitFor(() => assert.ok(dialog()?.open));
+    assert.equal(starts.length, 1);
+    assert.equal(prepares.length, 1);
+    assert.equal(prepares[0].tree_id, tree_id);
+    assert.equal(prepares[0].model, selection.model);
+    assert.equal(prepares[0].driver, "acp");
+    assert.deepEqual(prepares[0].context, { input_bytes: 13, input_sha256: createHash("sha256").update("original text").digest("hex") });
+    const card = dialog();
+    assert.match(card.querySelector(".handoff-reason").textContent, /本轮未发送.*同一模型.*新开后端线程/);
+    assert.match(card.querySelector(".handoff-capabilities").textContent, /查回历史 · 不可用/);
+    assert.ok(card.querySelectorAll("p").some(p => /本轮不能查回.*发送前选入.*明确排除/.test(p.textContent)));
+    const confirm = card.querySelector(".primary");
+    assert.equal(confirm.textContent, "继续切换并发送");
+    if (change === "cancel") {
+      card.querySelectorAll("button").find(b => b.textContent === "取消").click();
+      confirm.click();
+      await tick();
+      assert.equal(input.value, "original text");
+      assert.equal(starts.length, 1);
+    } else {
+      confirm.click();
+      confirm.click();
+      await ctx.waitFor(() => assert.equal(starts.length, 2));
+      assert.equal(starts[1].input, starts[0].input);
+      assert.equal(starts[1].model, selection.model);
+      assert.equal(starts[1].handoff.confirm_new, true);
+      assert.deepEqual(starts[1].handoff.context, prepares[0].context);
+      assert.equal(selection.backend_ref, "source");
+    }
+  }
+});
+
+async function switchWindow({ action = "replace", reason = "resume_unsupported", empty = false, local = false, wait, reserve, refusal } = {}) {
+  const env = await draftWindow();
+  const { stage, edit, session, input } = env;
+  document.hasFocus = () => true;
+  const fields = stage.querySelector(".manual-binding");
+  const model = fields.querySelectorAll("input").find(node => node.placeholder === "provider/model");
+  const { selection, tree_id } = session.root;
+  const driver = reason === "handoff_history_unverified" ? "codex" : "acp";
+  const target = { ...selection, driver, provider: "b", model: "b/other" };
+  if (action !== "resume") delete target.backend_ref;
+  edit(fields.querySelector("select"), target.driver);
+  edit(model, target.model);
+  input.focus();
+  const prepares = [], starts = [];
+  const invoke = window.__TAURI_INTERNALS__.invoke;
+  const refs = empty ? [] : ["2:2:1"];
+  const send = stage.querySelector(".send");
+  const dialog = () => document.body.querySelector(".handoff");
+  const enter = () => input.dispatchEvent(Object.assign(new Event("keydown", { cancelable: true }), { key: "Enter" }));
+  window.__TAURI_INTERNALS__.invoke = async (method, data) => {
+    if (method === "config_get" && data.params.provider_id === target.provider) {
+      return { ...await invoke(method, data), provider: { id: target.provider, driver, auth_mode: "local" } };
+    }
+    if (method === "prepare_handoff") {
+      const params = JSON.parse(data.__TAURI_TO_IPC_KEY__().params);
+      prepares.push(params);
+      if (wait) await wait;
+      if (refusal) throw { code: refusal };
+      const body = params.body ?? "reviewed text";
+      return { source: { seq: "1", selection }, target, base_seq: "9", body, bytes: Buffer.byteLength(body),
+        sha256: createHash("sha256").update(body).digest("hex"), confirmation_sha256: String(prepares.length).repeat(64),
+        plan: { action, sent: action === "replace" ? [] : refs, skipped: ["3:3:1"], omitted_count: 2,
+          ...(action === "replace" && { reason, import: empty ? { mode: "local", reason: "empty", refs }
+            : local ? { mode: "local", refs } : { mode: "model", model: "summary/compact", refs } }) } };
+    }
+    if (method === "start_turn") {
+      const call = data.__TAURI_TO_IPC_KEY__();
+      if (call.prepare) {
+        if (reserve) await reserve();
+        return "4".repeat(32);
+      }
+      starts.push(JSON.parse(call.params));
+      return { tree_id, run_id: "5".repeat(32) };
+    }
+    return invoke(method, data);
+  };
+  return { ...env, model, send, enter, dialog, prepares, starts };
+}
+
+test("an unknown handoff never resubmits, unlocks or changes targets until the matching command and delivery receipts",
+  ctx => checkUnknownHandoff(ctx));
+
+test("the first verified handoff run survives automatic recovery and late manual reads across views", async ctx => {
+  await checkUnknownHandoff(ctx, "automatic");
+  await checkUnknownHandoff(ctx, "manual");
+});
+
+async function checkUnknownHandoff(ctx, first) {
+  const { stage, session, owner, composer, input, send, enter, prepares } = await switchWindow({ action: "open" });
+  const { tree_id, selection } = session.root;
+  const invoke = window.__TAURI_INTERNALS__.invoke;
+  const request_id = "4".repeat(32), run_id = "5".repeat(32);
+  const starts = [], queries = [], lookups = [];
+  const target = { ...selection, driver: "acp", provider: "b", model: "b/other", backend_ref: "assigned" };
+  const body = "reviewed text";
+  const applied = { source: { seq: "1", selection }, target, base_seq: "9", bytes: Buffer.byteLength(body),
+    sha256: createHash("sha256").update(body).digest("hex"), confirmation_sha256: "1".repeat(64),
+    state: "applied", effective_binding: { seq: "11", selection: target } };
+  session.openTree = () => {};
+  let receipt, delivery;
+  window.__TAURI_INTERNALS__.invoke = async (method, data) => {
+    if (method === "start_turn") {
+      const call = data.__TAURI_TO_IPC_KEY__();
+      if (call.prepare) return request_id;
+      starts.push(JSON.parse(call.params));
+      throw { code: "run_unresolved", request_id, ...(first === "automatic" && { accepted_run_id: run_id }) };
+    }
+    if (method === "get_command_receipt") {
+      queries.push(data.params);
+      return { command_receipt: receipt };
+    }
+    if (method === "get_turn_handoff") {
+      lookups.push(JSON.parse(data.__TAURI_TO_IPC_KEY__().params));
+      return delivery;
+    }
+    return invoke(method, data);
+  };
+  enter();
+  const check = () => stage.querySelectorAll("button").find(b => b.textContent === "核实交接回执");
+  await ctx.waitFor(() => assert.ok(check()));
+  const locked = () => {
+    composer.update();
+    assert.ok(send.disabled && stage.querySelector(".model-trigger").disabled);
+    assert.equal(input.value, "original text");
+    enter();
+    assert.equal(starts.length, 1);
+    assert.equal(prepares.length, 1);
+  };
+  locked();
+  session.generation++;
+  session.connection = { status: "connected", negotiated: { ...owner, capabilities: ["core"] } };
+  locked();
+  await check().onclick();
+  assert.equal(queries.length, 0);
+  session.connection = { status: "connected", negotiated: { ...owner } };
+  const done = (value, id = request_id) => ({ state: "done", reply: JSON.stringify({ kind: "result", request_id: id, value }) });
+  if (first) {
+    const { root } = session;
+    receipt = done({ tree_id, run_id });
+    const pending = first === "manual" ? check().onclick() : undefined;
+    composer.leaveView();
+    session.generation++;
+    session.selectedTree = "7".repeat(32);
+    session.root = { ...root, tree_id: session.selectedTree };
+    composer.update();
+    await pending;
+    assert.equal(input.value, "");
+    session.generation++;
+    session.selectedTree = tree_id;
+    session.root = root;
+    locked();
+    delivery = applied;
+    const refusal = { state: "done", reply: JSON.stringify({ kind: "error", request_id, code: "head_conflict" }) };
+    for (receipt of [done({ tree_id, run_id: "6".repeat(32) }), refusal]) {
+      await check().onclick();
+      locked();
+    }
+    assert.equal(queries.length, first === "manual" ? 3 : 2);
+    assert.equal(lookups.length, 0);
+  }
+  const prior = queries.length;
+  for (receipt of [undefined, { state: "pending" }, { state: "unknown" }, done({}), done({ tree_id: run_id, run_id }), done({ tree_id, run_id }, run_id)]) {
+    locked();
+    await check().onclick();
+  }
+  assert.equal(lookups.length, 0);
+  receipt = done({ tree_id, run_id });
+  for (delivery of [null, { ...applied, confirmation_sha256: "d".repeat(64) },
+    { ...applied, state: "pending", effective_binding: applied.source },
+    { ...applied, state: "unconfirmed", effective_binding: applied.source, reason: "handoff_delivery_unconfirmed" }]) {
+    await check().onclick();
+    locked();
+  }
+  delivery = applied;
+  await check().onclick();
+  assert.equal(input.value, "");
+  assert.equal(starts.length, 1);
+  assert.equal(queries.length - prior, 11);
+  assert.equal(lookups.length, 5);
+  for (const query of queries) assert.deepEqual(query, { method: "start_turn", request_id, origin_instance: owner.instance_id });
+  for (const lookup of lookups) assert.deepEqual(lookup, { tree_id, run_id });
+}
+
+test("a live replacement uses the original scope, asks once and submits only on explicit confirmation", async ctx => {
+  const { session, stage, send, enter, dialog, prepares, starts } = await switchWindow();
+  assert.match(stage.querySelector("#turn-hint").textContent, /切回.*新线程/);
+  send.focus();
+  send.click();
+  enter();
+  send.onclick({ detail: 2 });
+  await ctx.waitFor(() => assert.ok(dialog()?.open));
+  assert.equal(prepares.length, 1);
+  assert.equal(starts.length, 0);
+  const card = dialog();
+  assert.ok(card.querySelector("button").autofocus);
+  assert.equal(card.querySelector("button").getAttribute("aria-label"), "关闭");
+  assert.equal(card.querySelector("button").textContent, "");
+  assert.ok(card.querySelector("button").querySelector("svg"));
+  assert.equal(card.querySelector(".handoff-material").open, false);
+  assert.match(card.querySelector("strong").textContent, /acp.*b\/other/);
+  assert.match(card.querySelector(".handoff-reason").textContent, /原线程末轮.*新开后端线程.*StarsCode 对话保留.*保留草稿/);
+  assert.match(card.querySelector(".handoff-scope").textContent, /导入范围 1 片.*排除 1.*省略 2/);
+  assert.ok(card.querySelectorAll("p").some(p => /summary\/compact.*完整编号片段.*另行计费/.test(p.textContent)));
+  const confirm = card.querySelector(".primary");
+  assert.equal(confirm.textContent, "继续切换并发送");
+  confirm.click();
+  confirm.click();
+  await ctx.waitFor(() => assert.equal(starts.length, 1));
+  assert.equal(prepares.length, 1);
+  assert.equal(starts[0].input, "original text");
+  assert.equal(starts[0].model, "b/other");
+  assert.deepEqual(starts[0].handoff, { confirmed: true, action: "replace", confirm_new: true, base_seq: "9",
+    body: "reviewed text", confirmation_sha256: "1".repeat(64), context: prepares[0].context });
+  assert.equal(session.root.selection.model, item.model);
+});
+
+test("withdrawn context with no fragments keeps the warning and cancelling leaves the unsent selection and text", async ctx => {
+  const { input, model, enter, dialog, starts, prepares } = await switchWindow({ reason: "context_withdrawn", empty: true });
+  enter();
+  enter();
+  await ctx.waitFor(() => assert.ok(dialog()?.open));
+  const card = dialog();
+  assert.match(card.querySelector(".handoff-reason").textContent, /撤回.*外部副本/);
+  assert.match(card.querySelector(".handoff-scope").textContent, /导入范围 0 片/);
+  assert.ok(card.querySelectorAll("p").some(p => /未选入历史片段.*不调用压缩模型/.test(p.textContent)));
+  card.querySelectorAll("button").find(b => b.textContent === "取消").click();
+  card.querySelector(".primary").click();
+  await tick();
+  assert.ok(!dialog());
+  assert.equal(input.value, "original text");
+  assert.equal(model.value, "b/other");
+  assert.equal(prepares.length, 1);
+  assert.equal(starts.length, 0);
+  enter();
+  await ctx.waitFor(() => assert.equal(dialog().querySelector(".warning")?.textContent, "继续切换并发送"));
+  assert.equal(dialog().querySelector(".handoff-material").open, true);
+  assert.equal(prepares.length, 2);
+  assert.deepEqual(prepares[1], prepares[0]);
+  assert.equal(starts.length, 0);
+  dialog().querySelector("button").click();
+  assert.ok(!dialog());
+  assert.equal(input.value, "original text");
+  assert.equal(starts.length, 0);
+});
+
+test("manual replacement shows delivered Codex history warnings and local compaction without repeating the preview notice", async ctx => {
+  const { get, dialog, prepares, starts } = await switchWindow({ reason: "handoff_history_unverified", local: true });
+  get("turn-tools").querySelector(".preview-handoff").click();
+  await ctx.waitFor(() => assert.equal(dialog()?.querySelector(".warning")?.textContent, "继续切换并发送"));
+  assert.match(dialog().querySelector(".handoff-reason").textContent, /已送达 Codex.*历史未通过核验.*请勿重发原问题/);
+  const method = dialog().querySelectorAll("p").find(p => p.textContent.includes("本地精简")).textContent;
+  assert.match(method, /不调用压缩模型.*手写文字和新问题只发给接手方/);
+  assert.doesNotMatch(method, /预览不调用模型/);
+  assert.equal(prepares.length, 1);
+  assert.equal(starts.length, 0);
+});
+
+test("a replacement cannot be confirmed once the grant changes or the connection goes away", async ctx => {
+  for (const change of ["permissions", "connection", "access"]) {
+    const { enter, dialog, owner, session, starts } = await switchWindow();
+    enter();
+    await ctx.waitFor(() => assert.ok(dialog()?.open));
+    const confirm = dialog().querySelector(".primary");
+    if (change === "permissions") owner.capabilities = ["core"];
+    if (change === "connection") session.connection = { status: "disconnected" };
+    if (change === "access") session.deleteBlocked = true;
+    confirm.click();
+    await tick();
+    assert.equal(starts.length, 0, change);
+  }
+});
+
+test("editing a replacement invalidates the old confirmation until the reviewed text has been prepared again", async ctx => {
+  const { enter, dialog, edit, prepares, starts } = await switchWindow();
+  enter();
+  await ctx.waitFor(() => assert.ok(dialog()?.open));
+  const card = dialog(), confirm = card.querySelector(".primary");
+  card.querySelector(".handoff-material").open = true;
+  edit(card.querySelector(".handoff-material").querySelector("textarea"), "new material");
+  assert.ok(confirm.disabled);
+  confirm.onclick({ detail: 1 });
+  assert.equal(starts.length, 0);
+  card.querySelectorAll("button").find(b => b.textContent === "重新准备").click();
+  await ctx.waitFor(() => assert.ok(!confirm.disabled));
+  assert.equal(prepares.length, 2);
+  confirm.click();
+  await ctx.waitFor(() => assert.equal(starts.length, 1));
+  assert.equal(starts[0].handoff.body, "new material");
+  assert.equal(starts[0].handoff.confirmation_sha256, "2".repeat(64));
+});
+
+test("late replacements cannot steal focus or authorize another draft, panel, dialog, tree or grant", async ctx => {
+  for (const changed of ["focus", "blur", "draft", "model", "panel", "overlay", "tree", "grants"]) {
+    const wait = Promise.withResolvers();
+    const { stage, get, owner, session, input, edit, model, enter, composer, dialog, prepares, starts } = await switchWindow({ wait: wait.promise });
+    enter();
+    await ctx.waitFor(() => assert.equal(prepares.length, 1));
+    if (changed === "focus") stage.querySelector(".model-trigger").focus();
+    if (changed === "blur") window.dispatchEvent(new Event("blur"));
+    if (changed === "draft") edit(input, "newer");
+    if (changed === "model") edit(model, "b/updated");
+    if (changed === "panel") composer.leaveView();
+    if (changed === "overlay") get("settings-panel").open = true;
+    if (changed === "tree") session.generation++;
+    if (changed === "grants") owner.capabilities = ["core"];
+    const original = document.activeElement;
+    wait.resolve();
+    await ctx.waitFor(() => assert.ok(!stage.querySelector(".send").disabled));
+    assert.ok(!dialog(), changed);
+    assert.equal(document.activeElement, original, changed);
+    assert.equal(input.value, changed === "draft" ? "newer" : "original text");
+    assert.equal(starts.length, 0);
+    if (changed === "focus") {
+      get("turn-tools").querySelector(".preview-handoff").click();
+      await ctx.waitFor(() => assert.equal(prepares.length, 2));
+      assert.ok(dialog()?.open);
+    }
+  }
+});
+
+test("leaving the chat invalidates a handoff before submission, including while reserving its ticket", async ctx => {
+  for (const action of ["open", "resume", "replace"]) {
+    for (const step of ["prepare", "ticket"]) {
+      const wait = Promise.withResolvers();
+      let reserving = false;
+      const { input, model, send, enter, composer, dialog, prepares, starts } = await switchWindow({
+        action, wait: step === "prepare" ? wait.promise : undefined,
+        reserve() { reserving = true; return wait.promise; },
+      });
+      enter();
+      await ctx.waitFor(() => assert.equal(prepares.length, 1));
+      if (step === "ticket") {
+        if (action === "replace") {
+          await ctx.waitFor(() => assert.ok(dialog()?.open));
+          dialog().querySelector(".primary").click();
+        }
+        await ctx.waitFor(() => assert.ok(reserving));
+      }
+      composer.leaveView();
+      wait.resolve();
+      await ctx.waitFor(() => assert.ok(!send.disabled || starts.length));
+      assert.equal(starts.length, 0, action + " " + step);
+      assert.equal(reserving, step === "ticket");
+      assert.ok(!dialog()?.open);
+      assert.equal(input.value, "original text");
+      assert.equal(model.value, "b/other");
+    }
+  }
+});
+
+test("open and resume keep direct delivery while unsupported and unconfirmed handoffs never auto-retry", async ctx => {
+  const blocked = await switchWindow();
+  blocked.owner.capabilities = [];
+  blocked.composer.update();
+  assert.ok(blocked.send.disabled && blocked.get("turn-tools").querySelector(".preview-handoff").hidden);
+  blocked.enter();
+  await tick();
+  assert.ok(!blocked.dialog() && !blocked.prepares.length && !blocked.starts.length);
+  for (const action of ["open", "resume"]) {
+    const { enter, dialog, prepares, starts } = await switchWindow({ action });
+    enter();
+    await ctx.waitFor(() => assert.equal(starts.length, 1));
+    assert.ok(!dialog());
+    assert.equal(prepares.length, 1);
+    assert.equal(starts[0].handoff.action, action);
+    assert.ok(!("confirm_new" in starts[0].handoff));
+  }
+  for (const refusal of ["handoff_unsupported", "handoff_delivery_unconfirmed", "permission_unsupported"]) {
+    const { send, dialog, prepares, starts, input } = await switchWindow({ refusal });
+    send.click();
+    await ctx.waitFor(() => assert.equal(prepares.length, 1));
+    await tick();
+    assert.ok(!dialog());
+    assert.equal(starts.length, 0);
+    assert.equal(input.value, "original text");
+  }
+});
+
 test("a refusal offers the exact credential target, while unknown delivery freezes selection and never retries", async () => {
   for (const code of ["credential_unavailable", "handoff_delivery_unconfirmed"]) {
     const { stage, input, composer, session, edit } = await draftWindow();
@@ -2830,7 +3691,7 @@ test("turn presets reject missing, disabled, changed or locked choices as a unit
   await check(/强度.*锁定/);
   data.view.effort_locked = false;
   assistant.capabilities.child = { state: "blocked", reason: "instance_disabled" };
-  await check(/临时子模型.*a\/vendor\/child/);
+  await check(/临时子任务模型.*a\/vendor\/child/);
   assistant.capabilities.child = original.capabilities.child;
   model.driver = "codex";
   await check(/主模型.*b\/vendor\/m/);
@@ -2856,7 +3717,7 @@ test("turn presets reject missing, disabled, changed or locked choices as a unit
   stage.querySelector(".send").click();
   await tick();
   assert.equal(calls.includes("start_turn"), false);
-  assert.match(stage.querySelector(".feedback").textContent, /临时子模型/);
+  assert.match(stage.querySelector(".feedback").textContent, /临时子任务模型/);
   assert.equal(input.value, "keep the message");
 });
 

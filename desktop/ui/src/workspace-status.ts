@@ -1,6 +1,7 @@
 import { list_external_editors, open_in_external_editor, open_workspace_folder, workspace_git_summary } from "./bridge";
 import { iconButton, iconReason, starIcon } from "./star-icons";
 import { locale, t } from "./i18n";
+import { subtaskProgress } from "./task-labels";
 import { openEdit } from "./edit-queue";
 import { bindContextMenu, controlItem, copyItem, copyPath } from "./context-menu";
 import type { createInspector } from "./inspector";
@@ -239,19 +240,17 @@ export function createWorkspaceStatus(session: ThreadSession, inspector: ReturnT
 
   function updateTasks() {
     const { root } = session;
-    const children = new Map(root?.tree_state.filter(node => node.task_id !== root.tree_id && node.parent_task_id)
-      .map(node => [node.task_id, node.state]));
-    const states = [...children.values()];
-    const running = states.filter(s => s === "running").length;
-    const queued = states.filter(s => s === "waiting" || s === "admitted" || s === "queued").length;
-    const errors = states.filter(s => s === "failed").length;
+    const progress = root && subtaskProgress(root);
+    const errors = progress?.failed;
     const prefix = session.caughtUp ? "" : t("上次 · ", "Last · ");
-    count.textContent = children.size ? prefix + t("子任务 ", "Subtasks ") + children.size : "";
+    count.textContent = progress?.total ? prefix + progress.totalLabel : "";
     failure.textContent = errors ? t("失败 ", "Failed ") + errors : "";
     details.hidden = tasks.hidden = !root;
-    tree.textContent = [count.textContent || prefix + t("任务树", "Task tree"),
-      running && t(`运行中 ${running}`, `Running ${running}`), queued && t(`等待 ${queued}`, `Waiting ${queued}`)]
-      .filter(Boolean).join(" · ") + " ›";
+    tree.textContent = (progress?.total ? count.textContent + " · " + progress.activity : prefix + t("任务树", "Task tree")) + " ›";
+    tree.dataset.visualHint = "";
+    tree.title = [t("打开任务树", "Open task tree"), progress?.total && prefix + progress.summary, progress?.breakdown]
+      .filter(Boolean).join(" · ");
+    tree.setAttribute("aria-label", tree.title);
     if (!errors && document.activeElement === failed) tree.focus({ preventScroll: true });
     failed.textContent = failure.textContent;
     failed.hidden = !errors;
@@ -406,7 +405,7 @@ export function createWorkspaceStatus(session: ThreadSession, inspector: ReturnT
       editorNote.textContent = "";
       void editors(external, session, tree_id, workspace, valid);
     }
-    if (changed || root?.tree_state !== previous?.tree_state || synced !== session.caughtUp) updateTasks();
+    if (changed || root?.tree_state !== previous?.tree_state || root?.pending !== previous?.pending || synced !== session.caughtUp) updateTasks();
     const items = session.caughtUp ? root!.pending.length : 0;
     pending.textContent = items ? t("待处理 ", "Pending ") + items : "";
     if (!items && document.activeElement === waiting) tree.focus({ preventScroll: true });

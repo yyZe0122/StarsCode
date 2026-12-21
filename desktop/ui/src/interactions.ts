@@ -3,6 +3,7 @@ import { checkpointDiff } from "./rewind";
 import type { WorkflowNodeState } from "./types";
 import { checkpointCall, answer_approval, answer_question, checkRunReceipt, get_interaction, type RunReceipt } from "./bridge";
 import { t, locale } from "./i18n";
+import { taskLabel } from "./task-labels";
 import { gateMedia } from "./media-gate";
 import type { createInspector } from "./inspector";
 import { iconButton } from "./star-icons";
@@ -43,7 +44,7 @@ function element<K extends keyof HTMLElementTagNameMap>(tag: K, text = "", class
 
 function describe(error: unknown) {
   const { code, request_id } = (error ?? {}) as BridgeError;
-  if (!code) return t("待项核实失败。", "Could not verify the pending item.");
+  if (!code) return t("待处理项核实失败。", "Could not verify the pending item.");
   return [code, request_id && t(`请求 ID ${request_id}`, `Request ID ${request_id}`)].filter(Boolean).join(" · ");
 }
 
@@ -74,7 +75,7 @@ function matches(root: RootView, item: Pending, detail: InteractionDetail, known
 
 function effects(bits: number) {
   const labels = [t("写入文件", "Write files"), t("执行命令", "Run commands"),
-    t("调用 MCP", "Call MCP tools"), t("启动子任务", "Start subtasks")].filter((_, i) => bits & (1 << i));
+    t("调用 MCP", "Call MCP tools"), t("分派子任务", "Delegate subtasks")].filter((_, i) => bits & (1 << i));
   if (bits & ~15) labels.push(t("未知影响 ", "Unknown effects ") + "0x" + (bits & ~15).toString(16));
   return labels.join(t("、", ", ")) || t("无", "None");
 }
@@ -107,14 +108,18 @@ interface Card {
   error?: string;
 }
 
+function interactionLabel({ kind, id }: Pending) {
+  return (kind === "approval" ? t("审批 #", "Approval #") : t("提问 #", "Question #")) + id;
+}
+
 function showPath(card: Card, detail: InteractionDetail) {
   const trail = element("p");
   for (const { task_id, admission_seq } of detail.lineage) {
     if (trail.childElementCount) trail.append(" → ");
-    trail.append(element("code", task_id), " #" + admission_seq);
+    trail.append(taskLabel(detail.tree_id, task_id, admission_seq) + " · ", element("code", task_id));
   }
-  card.path.append(element("strong", t("任务路径与准入序号", "Task path and admission numbers")),
-    element("p", t("轮次 ID ", "Turn ID ") + detail.run_id + " · #" + detail.id), trail);
+  card.path.append(element("strong", t("任务路径与执行记录", "Task path and executions")),
+    element("p", t("轮次 ID ", "Turn ID ") + detail.run_id + " · " + interactionLabel(detail)), trail);
   if (detail.kind === "approval") card.path.append(element("p", t("权限位 ", "Permission bits ") + detail.effects));
 }
 
@@ -365,8 +370,8 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer, 
     const ack = connection.negotiated;
     const media = valid(card, detail) && gateMedia(detail, session.workspace, ack, workflow);
     if (!media) {
-      invalidate(card, t("待审版本与当前调用或执行图不符，请重新核实。",
-        "This version does not match the current call or workflow. Check again."));
+      invalidate(card, t("待审版本与本次执行或执行图不符，请重新核实。",
+        "This version does not match this execution or workflow. Check again."));
       return;
     }
     if (!media.length) return;
@@ -430,11 +435,11 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer, 
 
   function readOnlyReason() {
     const { connection } = session;
-    if (connection.status !== "connected") return t("连接已断开，待项只读。", "Disconnected. Pending items are read-only.");
-    if (session.deleteBlocked) return t("正在核实会话删除结果，待项只读。", "Checking the deletion result. Pending items are read-only.");
-    if (!connection.negotiated.capabilities.includes("core")) return t("本次连接不支持审批与提问，待项只读。",
+    if (connection.status !== "connected") return t("连接已断开，待处理项只读。", "Disconnected. Pending items are read-only.");
+    if (session.deleteBlocked) return t("正在核实会话删除结果，待处理项只读。", "Checking the deletion result. Pending items are read-only.");
+    if (!connection.negotiated.capabilities.includes("core")) return t("本次连接不支持审批与提问，待处理项只读。",
       "This connection cannot answer questions or approve requests. Pending items are read-only.");
-    return session.caughtUp ? "" : t("正在核实当前轮次，待项只读。", "Syncing the current turn. Pending items are read-only.");
+    return session.caughtUp ? "" : t("正在核实当前轮次，待处理项只读。", "Syncing the current turn. Pending items are read-only.");
   }
 
   function valid(card: Card, detail: InteractionDetail) {
@@ -749,13 +754,13 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer, 
       note.remove();
       delete state.note;
     };
-    const kind = detail.kind === "approval" ? t("审批", "Approval") : t("回答", "Answer");
+    const task = taskLabel(detail.tree_id, detail.task_id, detail.lineage.at(-1)!.admission_seq);
     note.setAttribute("role", "alert");
     note.tabIndex = 0;
-    note.append(element("p", kind + " #" + detail.id + t(" 应答结果未知。请核实待项，切勿重复提交。",
+    note.append(element("p", task + " · " + interactionLabel(detail) + t(" 应答结果未知。请核实待处理项，切勿重复提交。",
       " · Result unknown. Check the pending item. Do not submit again.") + "\n" + describe(error)
-      + t("\n实例 ", "\nInstance ") + core + t(" · 树 ", " · Tree ") + detail.tree_id
-      + t(" · 轮次 ", " · Turn ") + detail.run_id + t(" · 任务 ", " · Task ") + detail.task_id));
+      + t("\n实例 ", "\nInstance ") + core + t(" · 树 ID ", " · Tree ID ") + detail.tree_id
+      + t(" · 轮次 ID ", " · Turn ID ") + detail.run_id + t(" · 任务 ID ", " · Task ID ") + detail.task_id));
     if (state.receipt) {
       const verify = element("button", t("核实原回执", "Check original receipt"));
       const status = element("p");
@@ -783,7 +788,7 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer, 
     if (card.detail !== detail || !current(card) || readOnlyReason()
       || connection !== connectionAtLoad || connection.status !== "connected") return false;
     if (!valid(card, detail) || (detail.kind === "approval" && !gateMedia(detail, workspace, connection.negotiated, workflow))) {
-      invalidate(card, t("任务路径或准入序号已变化，请重新核实。", "The task path or admission has changed. Check again."));
+      invalidate(card, t("任务路径或执行记录已变化，请重新核实。", "The task path or execution has changed. Check again."));
       return false;
     }
     return true;
@@ -822,11 +827,11 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer, 
     delete target.error;
     if (state.retired) expire(target);
     else if (outcome === "write_not_submitted") {
-      target.status.textContent = t("未提交，请核对当前连接和待项。", "Not submitted. Check the connection and pending item.");
+      target.status.textContent = t("未提交，请核对当前连接和待处理项。", "Not submitted. Check the connection and pending item.");
     } else {
       // A definite refusal does not prove that the item is still ours.
       discardDetails(target);
-      target.error = t("应答已被拒绝，请重新核实待项。", "Response rejected. Check the pending item again.") + " · " + outcome;
+      target.error = t("应答已被拒绝，请重新核实待处理项。", "Response rejected. Check the pending item again.") + " · " + outcome;
     }
     render();
   }
@@ -933,7 +938,7 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer, 
       const detail = await get_interaction({ params: { tree_id: session.selectedTree, task_id, kind, id } });
       if (!fresh()) return;
       if (!valid(card, detail)) {
-        invalidate(card, t("待项身份或任务路径不符，请重新核实。", "Item identity or task path mismatch. Check again."));
+        invalidate(card, t("待处理项身份或任务路径不符，请重新核实。", "Item identity or task path mismatch. Check again."));
         return;
       }
       for (const entry of detail.lineage) learned.set(entry.task_id, entry.admission_seq);
@@ -1018,8 +1023,7 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer, 
     const gate = humanGate(card);
     const human = !!gate;
     if (detail?.kind === "approval") showGate(card, detail, gate);
-    const kind = item.kind === "approval" ? human ? t("人工门", "Human gate") : t("审批", "Approval")
-      : t("提问", "Question");
+    const kind = (human ? t("人工门 · ", "Human gate · ") : "") + interactionLabel(item);
     const form = card.form;
     progressLabel.hidden = !form || form.total < 2;
     if (form && form.total > 1) {
@@ -1028,11 +1032,10 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer, 
     }
     close.hidden = item.kind !== "question";
     if (title.textContent !== kind) title.textContent = kind;
-    const root = item.task_id === session.selectedTree;
-    const task = root ? t("根任务", "Root task") : t("子任务", "Subtask");
-    source.hidden = root && !session.workflowTree;
-    source.textContent = task + (root ? "" : " " + item.task_id.slice(0, 8)) + " #" + item.id;
-    summary.title = task + " " + item.task_id + " #" + item.id;
+    const task = taskLabel(session.selectedTree, item.task_id, detail?.lineage.at(-1)?.admission_seq);
+    source.textContent = task;
+    summary.title = [kind, task, item.task_id].join(" · ");
+    summary.setAttribute("aria-label", summary.title);
     panel.classList.toggle("approval", item.kind === "approval");
     more.hidden = !detail;
     more.setAttribute("aria-expanded", String(!card.path.hidden));
@@ -1077,8 +1080,8 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer, 
     }
     for (const card of cards.values()) refresh(card);
     const label = [
-      gates.length && t("审批 ", "Approvals ") + gates.length,
-      asks.length && t("提问 ", "Questions ") + asks.length,
+      gates.length && t("待审批 ", "Pending approval ") + gates.length,
+      asks.length && t("待回答 ", "Pending answer ") + asks.length,
     ].filter(Boolean).join(" · ");
     if (!total && (document.activeElement === trigger || panel.contains(document.activeElement))) {
       (gateOrigin?.getClientRects().length ? gateOrigin : output).focus({ preventScroll: true });

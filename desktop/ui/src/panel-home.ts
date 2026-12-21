@@ -97,7 +97,7 @@ export function panelHome(session: ThreadSession, kind: "profile" | "workflow",
   search.oninput = filter;
   let selected = 0;
   const labels = [t("全部", "All"), ...(roles ? [t("恒星", "Stars"), t("行星", "Planets")]
-    : [t("等你处理", "Needs you"), t("进行中", "In progress"), t("已结束", "Ended")])];
+    : [t("待处理", "Pending"), t("进行中", "In progress"), t("已结束", "Ended")])];
   const buttons = labels.map((label, index) => {
     const button = element("button", label, "quiet");
     button.setAttribute("aria-pressed", String(!index));

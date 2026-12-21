@@ -65,7 +65,7 @@ function nodeView(node: WorkflowNode, graph: WorkflowV1) {
   if (node.kind !== "human_gate") {
     fields.model = field(list, t("节点模型", "Node model"), node.model ?? (node.kind === "star"
       ? t("优先使用模板指定的模型，留空由主模型选择", "Use the template model or let the main model choose")
-      : t("优先使用模板指定的模型，留空由恒星在首次派发时选择", "Use the template model or let the star choose on first dispatch")));
+      : t("优先使用模板指定的模型，留空由恒星在首次分派时选择", "Use the template model or let the star choose on first dispatch")));
   }
   if (required !== undefined) fields.required = field(list, t("必经阶段", "Required stage"), required ? t("是", "Yes") : t("否", "No"));
   if (max_retries !== undefined) fields.max_retries = field(list, t("重试上限", "Retry limit"), String(max_retries));

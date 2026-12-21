@@ -1,6 +1,6 @@
 import { t } from "./i18n";
 import { effortLabel } from "./effort";
-import { element, modelHint } from "./turn";
+import { candidateAdvice, element } from "./turn";
 import type { CandidateNotice, CandidateStep, RootHistoryRecord, Sequence, TaskHistoryRecord } from "./types";
 
 const reasons = {
@@ -52,8 +52,8 @@ export function checkCandidatePages(first: Sequence, rows: ReturnType<typeof can
     if (!notice || seq === notice.admission_seq) continue;
     const prior = rows[i - 1];
     if (prior ? prior.run !== run || !prior.notice || !followsCandidate(prior.notice, notice)
-      : BigInt(notice.admission_seq) >= BigInt(first)) throw new Error(t("历史中的模板候选与调用不符。",
-        "The profile candidate in history does not match this call."));
+      : BigInt(notice.admission_seq) >= BigInt(first)) throw new Error(t("历史中的角色候选与本次执行不符。",
+        "The role candidate in history does not match this execution."));
   }
 }
 
@@ -63,8 +63,8 @@ export function candidateNotice({ steps }: CandidateNotice) {
   const box = element("div", "", "candidate-notice");
   box.setAttribute("role", "note");
   box.classList.toggle("exhausted", exhausted);
-  box.append(element("strong", exhausted ? t("模板候选已耗尽", "No more profile candidates")
-    : rejectedAt < 0 ? t("模板初选", "Initial profile selection") : t("模板候选切换", "Profile candidate changed")));
+  box.append(element("strong", exhausted ? t("角色候选已耗尽", "Role candidates exhausted")
+    : rejectedAt < 0 ? t("角色初选", "Initial role selection") : t("角色候选切换", "Role candidate switch")));
   // Earlier decisions have their own physical records. Show only this transition.
   for (let i = Math.max(rejectedAt, 0); i < steps.length; i++) {
     const step = steps[i];
@@ -77,6 +77,6 @@ export function candidateNotice({ steps }: CandidateNotice) {
     else if (step.reason !== "selected") row.append(" · " + reasons[step.reason]);
     box.append(row);
   }
-  if (exhausted) box.append(element("div", modelHint("profile_candidates_exhausted")));
+  if (exhausted) box.append(element("div", candidateAdvice));
   return box;
 }

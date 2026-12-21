@@ -70,15 +70,15 @@ function describe(params: Control) {
 }
 
 function identity(r: Receipt) {
-  return [r.workspace, t("树 ", "Tree ") + r.tree, t("原轮 ", "Original turn ") + r.run, t("待项 ", "Pending item ") + r.pending, t("图版本 #", "Graph version #") + r.seq].join("\n");
+  return [r.workspace, t("树 ", "Tree ") + r.tree, t("原轮 ", "Original turn ") + r.run, t("待处理项 ", "Pending item ") + r.pending, t("图版本 #", "Graph version #") + r.seq].join("\n");
 }
 
 function message(r: Receipt) {
   if (r.status === "sending") return t("正在等待回执，请勿重复提交。", "Waiting for confirmation. Do not resubmit.");
   if (r.status === "accepted") return t("已收到成功回执，以最新执行图为准。", "Request accepted. Check the latest execution graph for the current state.");
-  if (r.status === "unknown") return t("结果未知。请核实原项目进度或其他端的结果。待项消失不能证明本窗口提交成功。",
+  if (r.status === "unknown") return t("结果未知。请核实原项目进度或其他端的结果。待处理项消失不能证明本窗口提交成功。",
     "Outcome unknown. Check progress in the original project or on another client. A missing item does not prove this window’s submission succeeded.");
-  if (r.status === "conflict") return t("决策冲突。请重新核实待项、额度和可执行的下一步。",
+  if (r.status === "conflict") return t("决策冲突。请重新核实待处理项、额度和可执行的下一步。",
     "Decision conflict. Recheck the pending item, limits and available next steps.");
   return r.error?.code === "write_not_submitted" ? t("未提交。请核对连接、目标及参数后重试。",
     "Nothing was submitted. Check the connection, target and parameters before retrying.")

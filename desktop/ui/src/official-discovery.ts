@@ -1,12 +1,12 @@
 import { t, locale } from "./i18n";
-import { failureOf, failureSlot, programRepair } from "./failure";
+import { inspectionFailure, failureSlot, programRepair } from "./failure";
 import { official_models_discover } from "./bridge";
 import { reselectProgram } from "./cli-verification";
 import { canDiscover, discoveryState, localProduct, officialSlot } from "./discovery-cache";
 import { watchInspection } from "./foreground-inspections";
 import { officialPrograms } from "./model-presets";
 import { checking, failed, offline, rejected, unsupported, verificationCause, verificationFailure, type ProviderConsole } from "./provider-console";
-import { inspectionProblem } from "./provider-inspection";
+import { inspectionProblem, inspectionSummary } from "./provider-inspection";
 import { element } from "./turn";
 import type {
   Negotiated, OfficialModel, OfficialModelsDiscoverReport,
@@ -168,13 +168,13 @@ export function officialDiscovery({ connection, product, saved, program, models,
     if (!browsing && result.state === "signed_out") retry.textContent = t("已完成登录，获取模型", "Signed in, fetch models");
     const blocked = result.state === "unverified" || verificationFailure(result.failure);
     if (ui && !browsing) {
-      ui.issue("discovery", result.failure, blocked, result.state);
+      ui.issue("discovery", inspectionFailure(result), blocked, result.state);
       const returned = result.state === "ok" || result.state === "empty";
       const count = result.models.length.toLocaleString(locale);
       const title = returned ? t(`返回 ${count} 项`, `${count} returned`) : blocked ? rejected
         : result.state === "signed_out" ? t("未登录", "Signed out") : failed;
       ui.status("models", title, returned ? "ok" : blocked ? "warn" : "error", result.checked_at);
-    } else problem.show(result.failure);
+    } else problem.show(inspectionFailure(result));
     status.classList.toggle("warning", !browsing && result.state !== "ok");
     status.textContent = browsing ? programs.some(item => item.state === "verified")
       ? t("请在「安装版本」中选择已校验的 CLI，原路径尚未更改。",
@@ -197,12 +197,12 @@ export function officialDiscovery({ connection, product, saved, program, models,
   function showError(error: unknown, browsing: boolean) {
     status.classList.add("warning");
     status.textContent = inspectionProblem(error) + t("。可离线填写。", ". You can enter a model offline.");
-    const failure = failureOf(error);
+    const failure = inspectionFailure(error);
     if (ui && !browsing) {
       const blocked = verificationFailure(failure);
       ui.status("models", blocked ? rejected : failed, blocked ? "warn" : "error");
-      ui.issue("discovery", failure ?? inspectionProblem(error), blocked);
-    } else problem.show(failure);
+      ui.inspection("discovery", error, inspectionSummary(error), blocked);
+    } else problem.inspect(error);
   }
 
   async function fetchModels(force = false, browsing = false) {
@@ -310,7 +310,10 @@ export function officialDiscovery({ connection, product, saved, program, models,
     void fetchModels(true);
   };
   browse.onclick = event => {
-    if (event.isTrusted && event.detail <= 1 && !pending) void fetchModels(true, true);
+    if (event.isTrusted && event.detail <= 1 && !pending && !checkingSaved) void fetchModels(true, true);
+  };
+  line.onkeydown = event => {
+    if ((event.repeat || event.isComposing) && (event.key === "Enter" || event.key === " ")) event.preventDefault();
   };
   retry.onclick = event => {
     if (!event.isTrusted || event.detail > 1) return;

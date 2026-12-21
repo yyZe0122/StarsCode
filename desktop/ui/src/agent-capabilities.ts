@@ -124,9 +124,9 @@ export function agentCapabilities(provider: ProviderView, connection: () => Nego
       : t("按会话的 promptCapabilities.image 协商，未确认时桌面最多 1 张、5 MiB",
         "Negotiated via promptCapabilities.image. Until confirmed, the desktop allows one image up to 5 MiB."));
     row(t("专用绘图工具", "Drawing tool"), managed && has("media") ? conditional : unavailable);
-    row(t("宿主子任务", "Host subtasks"), managed || command ? conditional : unavailable,
-      command ? t("普通对话可通过 stdio MCP 派发，也可作为无模板子任务。受权限和任务树预算限制。",
-        "Regular chats can delegate via stdio MCP or run as a subtask without a profile, subject to permissions and task limits.") : "");
+    row(t("分派子任务", "Delegate subtasks"), managed || command ? conditional : unavailable,
+      command ? t("普通对话可通过 stdio MCP 分派子任务，也可作为无模板子代理执行子任务。受权限和任务树预算限制。",
+        "In regular chats, the agent can delegate subtasks via stdio MCP or work as a subagent without a profile, subject to permissions and task limits.") : "");
     row(t("群星工作流", "Workflows"), managed && has("workflows") ? conditional : unavailable);
     row(t("隔离首发选模", "Isolated first-turn selection"), managed ? conditional : unavailable,
       command ? t("仅无模板对话", "Chats without templates only") : "");

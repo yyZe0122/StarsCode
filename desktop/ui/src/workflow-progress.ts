@@ -169,7 +169,7 @@ export function createWorkflowProgress(session: ThreadSession,
     if (!n || gate.hidden) return;
     const card = gateCard(n);
     const tip = !allowed("core") ? t("请在有审批权限的客户端处理。", "Use a client with approval permission.")
-      : card ? t("等待人工审批", "Awaiting approval") : t("等待当前轮与待审批卡片核实。", "Waiting for the current turn and approval card to sync.");
+      : card ? t("待审批", "Pending approval") : t("等待当前轮与待审批卡片核实。", "Waiting for the current turn and approval card to sync.");
     setText(gate.querySelector("p")!, n.node_id + " · " + tip);
     approval.hidden = !card;
     approval.onclick = () => {

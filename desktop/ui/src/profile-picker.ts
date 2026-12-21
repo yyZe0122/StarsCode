@@ -258,7 +258,7 @@ export function createProfilePicker(session: ThreadSession, panel: HTMLElement, 
         }
         search.oninput = filter;
         filter();
-        if (!page.profiles.length) detail.textContent = t("本页没有有效模板。可在“群星 → 星球角色”中管理各层模板。",
+        if (!page.profiles.length) detail.textContent = t("本页没有有效模板。可在“群星 → 角色”中管理各层模板。",
           "No active templates on this page. Manage templates by scope under Stars → Roles.");
         next.disabled = !page.truncated;
         next.onclick = () => void load(index + 1);

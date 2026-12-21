@@ -2,7 +2,7 @@ import { agentMark, driverAgent } from "./agent-mark";
 import { iconButton, iconReason, starIcon } from "./star-icons";
 import { clearInspections, permittedInspection, supportsInspection } from "./discovery-cache";
 import { watchInspection } from "./foreground-inspections";
-import { failureOf } from "./failure";
+import { inspectionFailure, inspectionFields, inspectionIDs } from "./failure";
 import { t } from "./i18n";
 import { versionResult } from "./inspection-updates";
 import { inspectionProblem } from "./provider-inspection";
@@ -10,7 +10,11 @@ import { checking, failed, rejected, unchecked, unsupported, verificationFailure
 import { previewUpdates } from "./provider-updates";
 import type { createSettingsDirectory } from "./settings-directory";
 import { element } from "./turn";
-import type { Failure, Negotiated, OfficialAccountReport, OfficialCLICheckReport, OfficialCLIUpdateReport, ProviderView } from "./types";
+import type { Negotiated, OfficialAccountReport, OfficialCLICheckReport, OfficialCLIUpdateReport, ProviderView } from "./types";
+
+function problem(error: unknown, ids = inspectionIDs(error)) {
+  return { cause: inspectionFailure(error) ?? inspectionProblem(error), ids };
+}
 
 type Snapshot = {
   at: number;
@@ -18,8 +22,8 @@ type Snapshot = {
   checkingAccount?: boolean;
   cli?: OfficialCLICheckReport;
   account?: OfficialAccountReport;
-  cliError?: string | Failure;
-  accountError?: string | Failure;
+  cliError?: ReturnType<typeof problem>;
+  accountError?: ReturnType<typeof problem>;
 };
 type Directory = ReturnType<typeof createSettingsDirectory>;
 type Selected = {
@@ -52,6 +56,7 @@ export function createProviderManagement(directory: Directory) {
   const root = document.getElementById("provider-management")!;
   const checked = document.getElementById("provider-checked")!;
   const checkAll = document.getElementById("provider-check-all") as HTMLButtonElement;
+  checked.setAttribute("role", "status");
   const updateAll = document.getElementById("provider-update-all") as HTMLButtonElement;
   checkAll.title = t("强制检查已启用官方程序、上游版本与脱敏账户", "Refresh enabled official programs, upstream versions and masked accounts");
   checkAll.prepend(starIcon("refresh"));
@@ -70,6 +75,7 @@ export function createProviderManagement(directory: Directory) {
   let current: (() => boolean) | undefined;
   let stopPreview: (() => void) | undefined;
   let clock: number | undefined;
+  let batch: { total: number; done: number } | undefined;
   const has = (key: Negotiated["capabilities"][number]) => !!owner?.capabilities.includes(key);
   const accountAllowed = () => has("profiles") && has("inspection");
   const canPreview = () => has("profiles") && has("inspection");
@@ -77,15 +83,27 @@ export function createProviderManagement(directory: Directory) {
   const official = (provider: ProviderView) => !!provider.driver && (provider.driver !== "acp" || provider.acp_profile === "kimi-code");
   const targetVersion = (item?: Snapshot) => canPreview() && item?.cli?.update_available ? version(item.cli.upstream.version) : "";
 
+  function lockRefresh(id: string) {
+    const pending = busy(id);
+    refresh.disabled = !current?.();
+    refresh.ariaDisabled = String(pending || !!batch);
+    refresh.setAttribute("aria-busy", String(pending));
+    iconReason(refresh, pending || batch ? t("正在检查", "Checking") : refresh.disabled ? t("请先核实配置", "Verify settings first") : "");
+  }
+
   function timestamp() {
     window.clearTimeout(clock);
     const ids = directory.official() ?? [];
-    const active = ids.some(busy);
+    if (document.hidden) batch = undefined;
+    if (selected) lockRefresh(selected.provider.id);
+    const active = !!batch || ids.some(busy);
     const at = Math.max(0, ...ids.map(id => snapshots.get(id)?.at ?? 0));
     const minutes = Math.floor((Date.now() - at) / 60_000);
-    checked.textContent = active ? t("检查中…", "Checking…") : !at ? t("立即检查", "Check now")
+    checked.textContent = batch ? t(`检查中… ${batch.done}/${batch.total}`, `Checking… ${batch.done}/${batch.total}`)
+      : active ? t("检查中…", "Checking…") : !at ? t("立即检查", "Check now")
       : minutes < 1 ? t("刚刚检查", "Checked just now") : t(`检查于 ${minutes} 分钟前`, `Checked ${minutes} min ago`);
     checkAll.setAttribute("aria-busy", String(active));
+    checkAll.ariaDisabled = String(!!batch);
     checkAll.disabled = !ids.length || !current?.() || !has("inspection") && !accountAllowed();
     updateAll.hidden = !canPreview() || !ids.length;
     updateAll.disabled = !current?.();
@@ -111,9 +129,7 @@ export function createProviderManagement(directory: Directory) {
     refresh.hidden = !supported || !has("inspection") && !withAccount;
     refresh.title = withAccount ? t("重新检查版本和账户", "Refresh version and account") : t("重新检查版本", "Refresh version");
     refresh.setAttribute("aria-label", refresh.title);
-    refresh.disabled = !current?.() || busy(id);
-    iconReason(refresh, busy(id) ? t("正在检查", "Checking") : refresh.disabled ? t("请先核实配置", "Verify settings first") : "");
-    refresh.setAttribute("aria-busy", String(busy(id)));
+    lockRefresh(id);
     const { ui } = selected;
     ui.actions.hidden = !current?.() || !enabled;
     const identityReport = item?.account;
@@ -148,12 +164,12 @@ export function createProviderManagement(directory: Directory) {
     } else if (item?.accountError) ui.status("account", failed, "error");
     else if (!withAccount) ui.status("account", unsupported);
     else ui.status("account", item?.checkingAccount ? checking : unchecked, item?.checkingAccount ? "running" : "muted");
-    const cliFailure = cli?.failure ?? item?.cliError;
-    const accountFailure = identityReport?.failure ?? item?.accountError;
+    const cliFailure = inspectionFailure(cli) ?? item?.cliError?.cause;
+    const accountFailure = inspectionFailure(identityReport) ?? item?.accountError?.cause;
     const packageOnly = cli?.local.state === "detected" && cli.local.sha256 === "not_applicable";
     ui.issue("cli", cliFailure, blocked || typeof cliFailure === "object" && verificationFailure(cliFailure),
-      cli?.local.sha256 === "mismatch" ? "unverified" : packageOnly ? "package" : "incompatible");
-    ui.issue("account", accountFailure, typeof accountFailure === "object" && verificationFailure(accountFailure));
+      cli?.local.sha256 === "mismatch" ? "unverified" : packageOnly ? "package" : "incompatible", item?.cliError?.ids);
+    ui.issue("account", accountFailure, typeof accountFailure === "object" && verificationFailure(accountFailure), undefined, item?.accountError?.ids);
   }
 
   function observe(ack: Negotiated, id: string, live: () => boolean) {
@@ -171,7 +187,7 @@ export function createProviderManagement(directory: Directory) {
       delete item.cli;
       delete item.cliError;
       if (state.status === "ready") item.cli = state.report;
-      if (state.status === "failed") item.cliError = failureOf(state.error) ?? inspectionProblem(state.error);
+      if (state.status === "failed") item.cliError = problem(state.error, inspectionFields(state.error));
       show("at" in state ? state.at : undefined);
     }, automatic);
     // For an explicit batch the local declaration is checked separately
@@ -182,7 +198,7 @@ export function createProviderManagement(directory: Directory) {
       delete item.account;
       delete item.accountError;
       if (state.status === "ready") item.account = state.report;
-      if (state.status === "failed") item.accountError = failureOf(state.error) ?? inspectionProblem(state.error);
+      if (state.status === "failed") item.accountError = problem(state.error);
       show("at" in state ? state.at : undefined);
     }, automatic);
     return { cli, account };
@@ -190,23 +206,34 @@ export function createProviderManagement(directory: Directory) {
 
   function inspect(force = false, only?: string) {
     timestamp();
-    if (!owner || !current?.() || force && document.hidden || !permittedInspection(owner, "cli")) return;
+    if (!owner || !current?.() || force && (document.hidden || batch) || !permittedInspection(owner, "cli")) return;
     const provider = selected?.provider;
     const active = provider && supportsInspection(provider, "cli") ? [provider.id] : [];
     const ids = force && !only ? directory.official() ?? active : active;
+    const group = force && !only && ids.length ? { total: ids.length, done: 0 } : undefined;
+    if (group) {
+      batch = group;
+      timestamp();
+    }
     for (const id of ids) {
       if (only && only !== id) continue;
       let watch = watches.get(id);
       if (!watch) {
         watch = observe(owner, id, current);
         watches.set(id, watch);
-      } else if (!force || busy(id)) continue;
-      void watch.cli.refresh(force);
-      void watch.account?.refresh(force);
+      } else if (!force) continue;
+      const pending = busy(id) ? [watch.cli.pending, watch.account?.pending]
+        : [watch.cli.refresh(force), watch.account?.refresh(force)];
+      if (group) void Promise.all(pending).then(() => {
+        if (batch !== group) return;
+        if (++group.done === group.total) batch = undefined;
+        timestamp();
+      });
     }
   }
 
   function stop() {
+    batch = undefined;
     for (const { cli, account } of watches.values()) {
       cli.dispose();
       account?.dispose();
@@ -258,7 +285,9 @@ export function createProviderManagement(directory: Directory) {
   }
   checkAll.onclick = event => { if (event.isTrusted && event.detail <= 1) inspect(true); };
   updateAll.onclick = event => { if (event.isTrusted && event.detail <= 1) preview(); };
-  refresh.onclick = event => { if (event.isTrusted && event.detail <= 1 && selected) inspect(true, selected.provider.id); };
+  refresh.onclick = event => {
+    if (event.isTrusted && event.detail <= 1 && selected && !busy(selected.provider.id)) inspect(true, selected.provider.id);
+  };
   upgrade.onclick = event => { if (event.isTrusted && event.detail <= 1 && selected) preview(selected.provider.id); };
 
   function show(ack: Negotiated, expected_revision: string, live: () => boolean, target?: Selected) {

@@ -2,6 +2,7 @@ import { read_shared_context, update_shared_context, type WriteGuard } from "./b
 import { iconButton } from "./star-icons";
 import { choiceButton, createChoice } from "./choice";
 import { t } from "./i18n";
+import { taskLabel } from "./task-labels";
 import { loadedTurns } from "./output";
 import type { ThreadSession } from "./session";
 import { withSkips } from "./shared-wire";
@@ -15,7 +16,7 @@ import "./shared-context.css";
 
 const kinds = {
   input: t("用户要求", "Request"), steer: t("引导", "Guidance"), reply: t("历史发言", "Assistant statement"),
-  tool: t("工具证据", "Tool evidence"), child: t("子任务", "Child result"),
+  tool: t("工具证据", "Tool evidence"), child: t("子任务结果", "Subtask result"),
 };
 type Op = UpdateSharedContextParams["op"];
 const edits: Record<Op, [string, string]> = {
@@ -165,9 +166,8 @@ export function sharedBrowser(session: ThreadSession, root: RootView, guard: Wri
     const actions = element("div", "", "line");
     const label = element("strong");
     const source = element("details");
-    source.append(element("summary", kinds[item.kind] + " · " + item.ref),
-      element("p", t("轮次 ", "Turn ") + item.run_id + "\n" + t("任务 ", "Task ") + item.task_id
-        + " · " + t("准入序号 ", "Admission ") + item.admission_seq));
+    source.append(element("summary", [kinds[item.kind], taskLabel(scope.tree_id, item.task_id, item.admission_seq), item.ref].join(" · ")),
+      element("p", t("轮次 ID ", "Turn ID ") + item.run_id + "\n" + t("任务 ID ", "Task ID ") + item.task_id));
     box.append(label, source);
     if (item.state !== "excluded") {
       if (item.path) box.append(element("code", item.path));

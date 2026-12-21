@@ -169,7 +169,7 @@ function describeGraph(graph: WorkflowV1, canAnswer: boolean, canDraw: boolean) 
     "A new conversation will start in this project. Star and planet permissions and working directories stay the same. The workflow and each node’s template are fixed at launch.")));
   if (gates.length) {
     overview.append(element("p", t("人工门 · ", "Human gates · ") + gates.join(t("、", ", ")) + t("。审批时允许表示放行，拒绝表示要求修改。", ". Choose “Allow once” to proceed or “Deny” to request changes.")));
-    if (!canAnswer) overview.append(element("p", t("本窗口的待项只读，须由有审批权限的其他端处理。",
+    if (!canAnswer) overview.append(element("p", t("本窗口的待处理项只读，须由有审批权限的其他端处理。",
       "Pending items are read-only in this window. Use another client with approval permission."), "workflow-start-warning"));
   } else overview.append(element("p", t("未设置人工门。", "No human gates.")));
   const versions = element("details");

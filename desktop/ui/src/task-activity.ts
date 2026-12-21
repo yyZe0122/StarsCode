@@ -7,13 +7,14 @@ import type { ThreadSession } from "./session";
 import { starIcon } from "./star-icons";
 import { openTaskHistory } from "./task-history";
 import { taskTime } from "./task-history-rows";
+import { allExecutions, cancelExecution, execution, taskLabel, taskStatus, thisExecution } from "./task-labels";
 import { revealTask, showState, taskBranch } from "./tree";
 import { element } from "./turn";
 import type { TreeEvent, TreeNode } from "./types";
 import type { WorkflowSnapshot } from "./workflow-stream";
 
 type Task = {
-  id: string; number: number; button: HTMLButtonElement;
+  id: string; button: HTMLButtonElement;
   admission?: string; started?: string; ended?: string; role?: string; model?: string; node?: string;
 };
 
@@ -83,15 +84,18 @@ export class TaskActivity {
       if (!task || admission && task.admission && task.admission !== admission
         || target === id && event?.type === "task.admitted" && task.admission !== event.seq) {
         tasks.delete(id);
-        task = this.create(run, id, task?.number ?? tasks.size + 1);
+        task = this.create(run, id);
         tasks.set(id, task);
         changed = true;
       }
-      if (admission && task.admission !== admission) {
+      const learned = admission && task.admission !== admission;
+      if (learned) {
         task.admission = admission;
         changed = true;
       }
-      if (task.button.dataset.state === node.state && id !== target && event?.type !== "task.cancel_requested") continue;
+      // A calibration or cancellation can change the reason without changing "waiting".
+      const kind = taskStatus(root, id, node.state);
+      if (!learned && task.button.dataset.state === node.state && task.button.dataset.status === kind && id !== target) continue;
       if (target === id && event) {
         if (event.type === "task.admitted" && admission === event.seq) task.started = event.at;
         if (data?.event?.type === "task_start") task.started ??= event.at;
@@ -110,49 +114,50 @@ export class TaskActivity {
           task.ended = event.at;
         }
       }
-      this.render(task, node.state, root);
+      this.render(task, node.state, root, kind);
     }
     if (tasks.size) this.runs.set(run, tasks);
     return changed;
   }
 
-  private render(task: Task, state: string, root: ProjectedRoot) {
-    const { id, button, number, started, ended } = task;
+  private render(task: Task, state: string, root: ProjectedRoot, kind = taskStatus(root, task.id, state)) {
+    const { id, button, admission, started, ended } = task;
     const driver = root.taskDrivers?.get(id);
     const agent = driver && driverAgent(driver);
     const role = task.role && (roles.get(task.role) ?? task.role);
-    const name = task.node || role || t(`子任务 ${number}`, `Subtask ${number}`);
-    const snippet = [role !== name && role, agent && agentNames[agent], task.model].filter(Boolean).join(" · ");
+    const name = taskLabel(root.tree_id, id);
+    // A verified switch after a cold open can label the row without changing its action target.
+    const displayed = admission ?? root.candidates?.get(id)?.admission_seq;
+    const snippet = [displayed && execution + " #" + displayed, task.node, role !== task.node && role,
+      agent && agentNames[agent], task.model].filter(Boolean).join(" · ");
     const status = element("span", "", "state");
-    showState(status, state, state === "failed" && root.failedBeforeStart?.has(id), true);
-    const terminal = ["completed", "failed", "cancelled"].includes(state);
-    const pending = !terminal && root.pending.find(item => item.task_id === id);
-    if (pending) status.textContent = pending.kind === "approval" ? t("待审批", "Needs approval") : t("待回答", "Needs answer");
-    if (!terminal && root.cancelRequests?.has(id)) status.textContent = t("正在取消", "Cancelling");
-    status.append(starIcon(pending ? "question" : state === "completed" ? "check" : state === "failed" ? "issues"
-      : state === "cancelled" ? "close" : state === "running" ? "activity" : "clock"));
+    showState(status, state, state === "failed" && root.failedBeforeStart?.has(id), true, kind);
+    status.append(starIcon(kind === "approval" || kind === "question" ? "question"
+      : kind === "completed" ? "check" : kind === "failed" ? "issues"
+      : kind === "cancelled" ? "close" : kind === "running" ? "activity" : "clock"));
     const at = ended ?? started;
     const time = at && taskTime(at);
     const duration = started && ended && Date.parse(ended) >= Date.parse(started) ? elapsed(Date.parse(ended) - Date.parse(started)) : "";
     if (time && duration) time.textContent = duration;
-    const action = task.admission ? t("查看本次调用", "View this call") : t("查看历次调用", "View call history");
+    const action = admission ? thisExecution : allExecutions;
     button.title = [action, name, snippet, status.textContent, duration, time && time.title].filter(Boolean).join(" · ");
     button.setAttribute("aria-label", button.title);
     button.dataset.state = state;
+    button.dataset.status = kind;
     button.replaceChildren(agent ? agentMark(agent) : starIcon("agent"), element("strong", name),
       element("bdi", snippet, "task-snippet"));
     if (time) button.append(time);
     button.append(status);
   }
 
-  private create(run: string, id: string, number: number): Task {
+  private create(run: string, id: string): Task {
     const { session } = this;
     const { generation, workspace, selectedTree } = session;
     const button = element("button", "", "quiet task-activity");
     button.type = "button";
     button.dataset.visualHint = "";
     button.dataset.anchor = run + "-" + id;
-    const task: Task = { id, number, button };
+    const task: Task = { id, button };
     const valid = () => button.isConnected && session.generation === generation && session.workspace === workspace
       && session.selectedTree === selectedTree && this.runs.get(run)?.get(id) === task;
     const canRead = () => session.subscribed && !session.deleteBlocked && session.supports("core");
@@ -168,7 +173,7 @@ export class TaskActivity {
       const { admission } = task;
       const current = () => valid() && connection === session.connection && admission === task.admission;
       const items: MenuItem[] = [
-        { label: admission ? t("查看本次调用", "View this call") : t("查看历次调用", "View call history"),
+        { label: admission ? thisExecution : allExecutions,
           disabled: canRead() ? "" : t("当前无法读取任务历史。", "Task history is unavailable."), run: history },
         copyItem(t("复制任务 ID", "Copy task ID"), id),
       ];
@@ -179,7 +184,7 @@ export class TaskActivity {
       const cancel = branch.row.querySelector<HTMLButtonElement>(".task-cancel-open");
       const disabled = cancel?.disabled;
       if (cancel) items.push({
-        label: t("取消当前调用及后代", "Cancel this call and descendants"), danger: true, separator: true,
+        label: cancelExecution, danger: true, separator: true,
         disabled: disabled ? cancel.title : "", run: () => { reveal(); cancel.click(); },
       });
       return { items, current: () => current() && session.root?.run_id === run && session.admission.get(id) === admission

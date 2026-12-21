@@ -80,6 +80,7 @@ export interface SavedDiscoveryIdentity {
 export interface SavedDiscoveryTarget extends SavedDiscoveryIdentity {
   current(): boolean;
   signal: AbortSignal;
+  onQuotaRevision?(revision: string): void;
 }
 
 export type DiscoveryReport = ProviderModelsDiscoverReport | OfficialModelsDiscoverReport;
@@ -92,12 +93,13 @@ export interface InspectionReports {
 export type Operation = keyof InspectionReports;
 type Report = InspectionReports[Operation];
 type Completed<T> = { status: "ready"; at: number; report: T; runtime_revision: string | null }
-  | { status: "failed"; at: number; error: unknown };
+  | { status: "failed"; at: number; error: unknown; previousQuota?: QuotaReport };
 export type InspectionState<T> = { status: "idle" | "pending" } | Completed<T>;
 export type DiscoveryState = InspectionState<DiscoveryReport>;
 type Entry = {
   id: string;
   operation: Operation;
+  revision: string;
   source: string;
   runtime: string | null | undefined;
   state: InspectionState<Report>;
@@ -150,18 +152,24 @@ function invalidate(cache: Connection, match: (entry: Entry) => boolean, event: 
 export function clearInspections(ack: Negotiated, id?: string, operation?: Operation, event: "clear" | "changed" = "clear") {
   const cache = connections.get(ack);
   if (!cache) return;
-  if (!id) cache.identities.clear();
-  else if (!operation) cache.identities.delete(id);
+  if (!id && !operation) cache.identities.clear();
+  else if (id && !operation) cache.identities.delete(id);
   invalidate(cache, entry => (!id || entry.id === id) && (!operation || entry.operation === operation), event);
+}
+
+export function retainQuotas(ack: Negotiated, revision: string, providers?: ReadonlyMap<string, unknown>) {
+  const cache = connections.get(ack);
+  if (cache) invalidate(cache, entry => entry.operation === "quota"
+    && (entry.revision !== revision || !!providers && !providers.has(entry.id)), "clear");
 }
 
 // A quota read can confirm sign-in, but cannot identify the account. A
 // masked account can disprove continuity, never prove it. Keep this local.
 function loginOf(report: Observation): Login | undefined {
   if ("local" in report) return;
-  if (report.state === "signed_out") return { signedIn: false };
+  if (report.state === "signed_out" || "login" in report && report.login === "none") return { signedIn: false };
   if (!("product" in report)) return;
-  if (report.failure?.code === "not_authenticated") return { signedIn: false };
+  if (report.failure?.category === "authentication" || report.failure?.code === "not_authenticated") return { signedIn: false };
   if ("auth_type" in report && report.state === "ok") {
     const method = report.auth_type === "apiKey" ? "api_key" : report.auth_type;
     return { signedIn: true, ...(method !== "unknown" && { method }), account: JSON.stringify([report.masked_email, report.plan]) };
@@ -191,17 +199,22 @@ function observeIdentity(cache: Connection, id: string, operation: Operation, re
       delete seen.version;
       delete seen.login;
       invalidate(cache, item => item.id === id && item.operation !== "cli");
+    } else if (state === "missing" || state === "unsafe" || sha256 === "mismatch") {
+      invalidate(cache, item => item.id === id && item.operation === "quota", "clear");
     }
     return;
   }
   if ("models" in report) {
     const program = report.programs.find(item => item.id === report.installation_id);
+    const replaced = seen.version && program?.state === "verified" && program.version !== seen.version;
     if (program?.state === "verified") seen.version = program.version;
     else delete seen.version;
-    if (changed("installation", report.installation_id ?? "")) {
+    if (changed("installation", report.installation_id ?? "") || replaced) {
       delete seen.program;
       delete seen.login;
       invalidate(cache, item => item.id === id && item.operation !== "models");
+    } else if (report.state === "missing" || report.state === "unverified" || program && program.state !== "verified") {
+      invalidate(cache, item => item.id === id && item.operation === "quota", "clear");
     }
   }
   const next = loginOf(report);
@@ -228,7 +241,8 @@ export function inspectionLifetime(failed: boolean) {
 export function inspectionExpiry(state: Completed<Report>) {
   if (state.status === "failed") {
     const code = (state.error as BridgeError)?.code;
-    if (code === "forbidden" || code === "unsupported" || code === "unsupported_command" || code === "unsupported_driver") return Infinity;
+    if (code === "forbidden" || code === "unsupported" || code === "unsupported_command" || code === "unsupported_driver"
+      || code === "unsupported_profile" || code === "unknown_provider") return Infinity;
     return state.at + inspectionLifetime(true);
   }
   const report = state.report;
@@ -304,6 +318,28 @@ export function discoveryState(target: SavedDiscoveryIdentity): DiscoveryState {
   return inspectionState(target, "models");
 }
 
+// Only a confirmed, transient read failure may carry the old sample. It
+// stays on the failure and cannot satisfy a successful cache lookup.
+function previousQuota(entry: Entry | undefined, origin: string) {
+  if (!entry || entry.source !== origin) return;
+  const { state } = entry;
+  if (state.status === "failed") return state.previousQuota;
+  if (state.status === "ready" && "groups" in state.report && state.report.state === "ok" && !state.report.failure) {
+    return state.report;
+  }
+}
+
+function transientQuotaError({ code, failure }: BridgeError) {
+  const transient = ["inspection_busy", "deadline_exceeded", "remote_unavailable", "rate_limited"].includes(code);
+  if (!failure || failure.code === "command_failed") return transient;
+  return (transient || code === "command_failed") && ["network", "proxy", "rate_limit", "upstream"].includes(failure.category);
+}
+
+function programInvalid({ code, failure }: Pick<BridgeError, "failure"> & { code?: string }) {
+  return failure?.category === "version" || ["executable_missing", "executable_unsafe", "executable_unavailable", "version_mismatch"]
+    .some(reason => reason === code || reason === failure?.code);
+}
+
 export async function inspectSaved<K extends Operation>(target: SavedDiscoveryTarget, operation: K,
   force = false, recheck = false): Promise<InspectionReports[K]> {
   const { ack, provider, saved_revision, runtime_revision, signal, current } = target;
@@ -319,8 +355,16 @@ export async function inspectSaved<K extends Operation>(target: SavedDiscoveryTa
   const cache = connection(ack);
   const { entries } = cache;
   const name = key(provider_id, operation, productFor(provider), saved_revision);
+  if (operation === "quota") {
+    for (const [other, entry] of entries) {
+      if (entry.id !== provider_id || entry.operation !== operation || other === name && entry.source === origin) continue;
+      entries.delete(other);
+      entry.controller.abort();
+    }
+  }
   async function verify() {
     const saved = await config_get({ params: { provider_id } });
+    if (operation === "quota" && saved.saved_revision !== saved_revision) target.onQuotaRevision?.(saved.saved_revision);
     if (saved.provider?.enabled === false || operation === "quota" && saved.provider?.usage_access === false) throw { code: "forbidden" };
     if (saved.state !== "editable" || saved.saved_revision !== saved_revision || saved.provider?.id !== provider_id
       || source(saved.provider) !== origin || !supportsInspection(saved.provider, operation, force)) throw { code: "config_conflict" };
@@ -338,6 +382,7 @@ export async function inspectSaved<K extends Operation>(target: SavedDiscoveryTa
   if (!entry || force && entry.state.status !== "pending") {
     // A new source supersedes old evidence without cancelling the consumer
     // that just verified the new declaration.
+    const previous = operation === "quota" ? previousQuota(entries.get(name), origin) : undefined;
     entries.get(name)?.controller.abort();
     const controller = new AbortController();
     const consumers = new Set<() => boolean>();
@@ -359,26 +404,37 @@ export async function inspectSaved<K extends Operation>(target: SavedDiscoveryTa
       const runtime = await verify();
       if (!valid()) throw { code: "cancelled" };
       if (runtime_revision !== undefined && runtime !== runtime_revision) throw { code: "config_conflict" };
-      // A quota sign-out arrives as an error. Check its source and lifetime
-      // exactly like a report before withdrawing anything.
+      // Recheck the declaration even for a failed quota read. A previous
+      // sample cannot survive an unverified revision or withdrawn access.
       const report = await read().catch((error: unknown) => {
-        if (operation !== "quota" || (error as BridgeError)?.failure?.code !== "not_authenticated") throw error;
-        return { error };
+        const problem = error as BridgeError;
+        const signedOut = problem?.code === "auth_required" || problem?.failure?.code === "not_authenticated"
+          || problem?.failure?.category === "authentication";
+        if (operation !== "quota" && !signedOut && !programInvalid(problem)) throw error;
+        return { error: problem, signedOut };
       });
       if (!valid()) throw { code: "cancelled" };
       if ("product" in report && report.product !== productFor(provider)) throw { code: "protocol_error" };
       const latest = await verify();
       if (!valid()) throw { code: "cancelled" };
       if (runtime_revision !== undefined && runtime_revision !== latest) throw { code: "config_conflict" };
+      if (operation !== "quota" && programInvalid("error" in report ? report.error : report)) {
+        invalidate(cache, item => item.id === provider_id && item.operation === "quota", "clear");
+      }
       if ("error" in report) {
-        observeIdentity(cache, provider_id, operation, { state: "signed_out" }, recheck);
-        throw report.error;
+        const { error, signedOut } = report;
+        if (signedOut) observeIdentity(cache, provider_id, operation, { state: "signed_out" }, recheck);
+        if (!signedOut && previous && transientQuotaError(error)) {
+          return { status: "failed", at: Date.now(), error, previousQuota: previous };
+        }
+        throw error;
       }
       observeIdentity(cache, provider_id, operation, report, recheck);
       return { status: "ready", at: Date.now(), report, runtime_revision: latest };
     }, operation === "models" ? product : undefined)
       .catch((error): Completed<Report> => ({ status: "failed", at: Date.now(), error }));
-    entry = { id: provider_id, operation, source: origin, runtime: runtime_revision, state: { status: "pending" }, controller, consumers, result };
+    entry = { id: provider_id, operation, revision: saved_revision, source: origin, runtime: runtime_revision,
+      state: { status: "pending" }, controller, consumers, result };
     entries.set(name, entry);
     for (const observer of [...cache.observers]) observer(provider_id, operation, "pending");
   }

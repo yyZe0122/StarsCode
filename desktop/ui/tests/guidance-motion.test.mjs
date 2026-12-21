@@ -80,6 +80,7 @@ class Node {
     if (selector === ":disabled") return this.disabled;
     if (selector === "details[data-fold]") return this.tagName === "DETAILS" && !!this.dataset.fold;
     if (selector === "[data-anchor]") return !!this.dataset.anchor;
+    if (selector === ".task-actions[data-task-id]") return this.classList.contains("task-actions") && !!this.dataset.taskId;
     if (selector === "[data-reading]") return !!this.dataset.reading;
     if (selector === "details:not([open])") return this.tagName === "DETAILS" && !this.open;
     return selector.split(", ").some(key => key.startsWith(".") ? this.classList.contains(key.slice(1))
@@ -152,7 +153,7 @@ function setup(ctx, language = "en") {
     } };
   const env = { session, calls, frames, timers, get, turn, reduced: false, read: () => env.turn, write: () => ({ steer_id, queued_seq: "4" }) };
   const globals = {
-    innerWidth: 1280, innerHeight: 720,
+    innerWidth: 1920, innerHeight: 1080,
     document: Object.assign(new EventTarget(), { body: get("body"), getElementById: get, querySelector: key => key === "main" ? get("main") : key.startsWith("#") ? get(key.slice(1)) : null,
       createElement: element, createComment: () => new Node("#comment"),
       createElementNS: (_, tag) => element(tag), hidden: false }),
@@ -169,7 +170,7 @@ function setup(ctx, language = "en") {
         }
         const data = args.__TAURI_TO_IPC_KEY__();
         if (data.prepare) return steer_id;
-        const params = JSON.parse(data.params);
+        const params = method === "cancel_task" ? data.params : JSON.parse(data.params);
         calls.push({ method, params });
         return data.ticket ? env.write(params, method) : env.read(params, method);
       } },
@@ -684,7 +685,7 @@ async function activity(ctx, language, start = rootOutput) {
   ctx.mock.method(Date, "now", () => epoch + env.now * 1000);
   const push = (type, payload = {}, time = env.now) => {
     const root = session.root;
-    root.head_seq = String(Number(root.head_seq) + 1);
+    root.head_seq = String(BigInt(root.head_seq) + 1n);
     output.render({ type, seq: root.head_seq, payload: { run_id: root.run_id, ...payload }, at: at(time) }, true);
   };
   const driver = (type, details) => push("driver.event", { event: { type, ...details } });
@@ -695,6 +696,61 @@ async function activity(ctx, language, start = rootOutput) {
   };
   return { env, session, get, output, viewport, row, label, clock, push, driver, tick, body: get("transcript") };
 }
+
+test("Codex previews stay outside the transcript, process and copied reply", async ctx => {
+  const { ThreadProjection } = await source("projection");
+  const { env, session, row, body, output, label } = await activity(ctx, "zh");
+  const copied = [];
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: text => copied.push(text) } });
+  ctx.after(() => { delete navigator.clipboard; });
+  session.root.selection.driver = "codex";
+  const projection = new ThreadProjection(session.root);
+  const send = (type, payload) => {
+    const frame = { type, payload: { run_id, ...payload }, seq: String(BigInt(session.root.head_seq) + 1n), at: at(1) };
+    projection.apply(frame);
+    session.root = projection.view;
+    output.render(frame, true);
+  };
+  const preview = text => send("driver.event", { event: { type: "message_preview", text } });
+  env.read = params => turnPage(params, [wholeTurn()]);
+  output.render();
+  await settle();
+  const display = row.querySelector(".message-preview");
+  preview("I'll dispatch");
+  preview(" once...");
+  send("driver.event", { run_id: "old", event: { type: "message_preview", text: "stale" } });
+  send("driver.event", { event: { type: "message_preview", task_id: "child", text: "child" } });
+  assert.equal(label.textContent, "临时预览");
+  assert.equal(display.textContent, "I'll dispatch once...");
+  assert.ok(!display.hidden);
+  assert.doesNotMatch(body.textContent, /dispatch/);
+  assert.equal(session.root.root_reply.text, "");
+  preview();
+  send("driver.event", { event: { type: "thinking", text: "I'll dispatch once..." } });
+  preview("🙂".repeat(300) + "VIOLET-");
+  assert.equal(Array.from(display.textContent).length, 256);
+  assert.ok(display.textContent.endsWith("VIOLET-"));
+  preview();
+  send("driver.event", { event: { type: "delta", text: "VIOLET-65" } });
+  env.paint();
+  await settle();
+  assert.ok(display.hidden);
+  assert.equal(display.textContent, "");
+  assert.equal(body.querySelectorAll(".process-thinking").length, 1);
+  assert.equal(body.querySelectorAll(".assistant-message").length, 1);
+  await body.querySelector(".assistant-message").querySelector("button").onclick();
+  assert.deepEqual(copied, ["VIOLET-65"]);
+  preview("cancelled text");
+  send("run.finished", { state: "cancelled" });
+  preview("late");
+  assert.equal(session.root.messagePreview, undefined);
+  assert.equal(display.textContent, "");
+  assert.ok(row.hidden);
+  session.generation++;
+  session.root = null;
+  output.render();
+  assert.doesNotMatch(row.textContent + body.textContent, /cancelled text|late/);
+});
 
 test("one live row spans the first word, tools, questions and cancellation without scrolling on ticks", async ctx => {
   const { env, session, output, viewport, row, label, clock, push, driver, tick, body } = await activity(ctx, "zh");
@@ -734,14 +790,14 @@ test("one live row spans the first word, tools, questions and cancellation witho
   assert.equal(label.textContent, "执行中");
   driver("tool_start", { tool: "read" });
   driver("tool_progress", { tool: "read", text: "partial" });
-  assert.equal(label.textContent, "工具执行中 · read");
+  assert.equal(label.textContent, "工具调用 · 关联不确定 · 进度 · read");
   env.paint();
   await settle();
-  assert.equal(row.querySelector(".tool-count").textContent, "工具 1");
+  assert.equal(row.querySelector(".tool-count").textContent, "工具调用 1");
   assert.equal(row.querySelector(".tool-count").querySelector("svg").getAttribute("aria-hidden"), "true");
   assert.match(row.querySelector("summary").title, /调用 1 · 进度 1 · 结果 0/);
   driver("tool_end", { tool: "read", text: "error: unavailable" });
-  assert.equal(label.textContent, "工具结果 · read");
+  assert.equal(label.textContent, "工具调用 · 关联不确定 · 结果 · read");
   env.paint();
   await settle();
   assert.equal(body.querySelectorAll(".output-tools").length, 1);
@@ -754,7 +810,7 @@ test("one live row spans the first word, tools, questions and cancellation witho
   assert.equal(document.activeElement.scrolled.block, "center");
   session.root.pending = [{ id: "1", task_id: "child", kind: "question" }];
   push("interaction.requested");
-  assert.equal(label.textContent, "等待你处理");
+  assert.equal(label.textContent, "待处理");
   session.root.pending = [];
   push("interaction.answered");
   session.root.cancelRequests = new Set(["child"]);
@@ -781,13 +837,68 @@ test("one live row spans the first word, tools, questions and cancellation witho
   assert.equal(env.calls.length, 0);
 });
 
+test("the transcript discloses only observed handoffs, matches receipts to turns and does not probe a history page", async ctx => {
+  const env = setup(ctx);
+  const { get, calls, session } = env;
+  const { RootOutput, handoffHistory } = await source("output", 'export { handoffHistory } from "./handoff-history";');
+  const old = "a".repeat(32), first = "b".repeat(32);
+  const selection = { ...session.root.selection, provider: "p", backend_ref: "hidden-source" };
+  const target = { ...selection, driver: "codex", provider: "c", model: "c/other", backend_ref: "hidden-target" };
+  const receipt = { source: { seq: "1", selection }, target, base_seq: "7", bytes: 4, sha256: "a".repeat(64),
+    confirmation_sha256: "b".repeat(64), effective_binding: { selection: target, seq: "9" }, state: "applied" };
+  const previous = { ...receipt, base_seq: "3", effective_binding: { selection: target, seq: "5" },
+    import: { mode: "local", result: { mode: "local", attempted: false, bytes: 4, sha256: "c".repeat(64) } } };
+  Object.assign(session.root, { start_seq: "8", head_seq: "10", state: "completed", selection: target, handoff_state: "applied" });
+  const output = new RootOutput(session, { update() {} }, { pinHistory() {}, canHandoff: () => false }, {});
+  const history = handoffHistory.get(session);
+  const turns = [[first, "1", "3"], [old, "4", "7"], [run_id, "8", "10"]].map(([run_id, start_seq, end_seq]) =>
+    wholeTurn({ run_id, start_seq, state: "completed", end_seq, ended_at: at(18) }));
+  env.read = (params, method) => method === "root_turns" ? turnPage(params, turns) : params.run_id === old ? previous : receipt;
+  output.render();
+  await settle();
+  const markers = () => get("transcript").querySelectorAll(".turn-handoff");
+  assert.deepEqual(calls.map(c => c.method), ["root_turns"]);
+  assert.equal(markers().length, 1);
+  const current = markers()[0];
+  assert.match(current.textContent, /Handoff applied/);
+  assert.ok(!current.open);
+  current.open = true;
+  await current.ontoggle();
+  assert.deepEqual(calls.at(-1), { method: "get_turn_handoff", params: { tree_id, run_id } });
+  assert.match(current.textContent, /p\/model → codex · c\/other/);
+  assert.doesNotMatch(current.textContent, /hidden-source|hidden-target|Supplement|New backend/);
+  history.submitted(run_id, receipt.confirmation_sha256, "resume");
+  assert.match(current.textContent, /Supplement original thread/);
+  history.usage({ run_id: old, start_seq: "4", handoff_state: "applied" });
+  assert.equal(markers().length, 2);
+  assert.equal(calls.length, 2);
+  const past = markers()[0];
+  past.open = true;
+  await past.ontoggle();
+  await past.ontoggle();
+  assert.deepEqual(calls.slice(2), [{ method: "get_turn_handoff", params: { tree_id, run_id: old } }]);
+  assert.match(past.textContent, /New backend thread.*Compacted locally/);
+  history.usage({ run_id: first, start_seq: "1", handoff_state: "applied" });
+  const mismatch = markers()[0];
+  mismatch.open = true;
+  await mismatch.ontoggle();
+  assert.match(mismatch.textContent, /Could not verify/);
+  assert.doesNotMatch(mismatch.textContent, /c\/other/);
+  const before = calls.length;
+  session.connection.negotiated.capabilities = [];
+  output.render();
+  assert.equal(markers().length, 0);
+  await mismatch.ontoggle();
+  assert.equal(calls.length, before);
+});
+
 test("takeover prefers the first history page and avoids replacing a newer phase", async ctx => {
   const { env, session, output, row, label, clock, push, driver } = await activity(ctx);
   const page = Promise.withResolvers();
   env.read = () => page.promise;
   session.root.handoff_state = "pending";
   output.render();
-  assert.equal(label.textContent, "Handing off");
+  assert.equal(label.textContent, "Handoff pending");
   assert.equal(clock.textContent, "Observed 00:00");
   session.root.handoff_state = "applied";
   push("handoff.applied");
@@ -1267,7 +1378,7 @@ test("mixed group edits are private, in order and submitted once, apart from a s
     env.paint();
     assert.ok(chat.editor.classList.contains("idle-guidance"));
   }
-  assert.equal(env.get("pending-summary").querySelector("strong").textContent, "Question");
+  assert.equal(env.get("pending-summary").querySelector("strong").textContent, "Question #5");
   const progress = () => panel.querySelector(".question-progress").textContent;
   assert.equal(progress(), "1/3");
   assert.equal(panel.querySelector(".interaction-pager").children[1].textContent, "Request 1 / 2");
@@ -1526,6 +1637,23 @@ test("single choices and multi-select separators preserve the original labels", 
   assert.ok(panel.hidden);
 });
 
+test("approval ID and execution are distinct for tasks sharing a prefix along a path", async ctx => {
+  const item = approval();
+  const { env, publish, row, writes } = await questionCards(ctx, [item], "zh");
+  const parent = "b".repeat(32), task_id = "bbbbbbbb" + "c".repeat(24);
+  env.session.root.head_seq = "29";
+  env.session.root.tree_state.push({ task_id: parent, parent_task_id: tree_id }, { task_id, parent_task_id: parent });
+  Object.assign(item, { id: "29", task_id });
+  item.lineage.push({ task_id: parent, admission_seq: "12" }, { task_id, admission_seq: "18" });
+  publish([item]);
+  await settle();
+  assert.equal(env.get("pending-summary").title, "审批 #29 · 子任务 bbbbbbbb… · 执行 #18 · " + task_id);
+  assert.match(row().textContent, /主任务 · 轮次起始 #1.*子任务 bbbbbbbb… · 执行 #12.*子任务 bbbbbbbb… · 执行 #18/);
+  row().querySelector(".danger-outline").click();
+  await settle();
+  assert.deepEqual(writes(), [{ method: "answer_approval", params: { tree_id, task_id, approval_id: "29", decision: "deny" } }]);
+});
+
 test("revalidating a child lineage prevents restoring an old admission's draft", async ctx => {
   const child = "5".repeat(32), question = ask();
   const { env, cards, type, editor, writes, publish } = await questionCards(ctx, [question]);
@@ -1535,11 +1663,13 @@ test("revalidating a child lineage prevents restoring an old admission's draft",
   question.lineage.push({ task_id: child, admission_seq: "3" });
   publish([question]);
   await settle();
+  assert.match(env.get("pending-summary").title, /Question #7 · Subtask 55555555… · Execution #3/);
   type("original");
   session.generation++;
   question.lineage[1].admission_seq = "4";
   cards.update();
   await settle();
+  assert.match(env.get("pending-summary").title, /Question #7 · Subtask 55555555… · Execution #4/);
   assert.equal(editor().value, "");
   session.admission.set(child, "3");
   type("changed");
@@ -1680,15 +1810,15 @@ test("late process rows interleave with the body and live suffix once at the fix
   await settle();
   const fold = () => body.querySelector(".turn-process");
   assert.equal(fold().open, false);
-  assert.equal(fold().querySelector(".process-title").textContent, "Tools 2");
-  assert.equal(fold().querySelector("summary").title, "Execution · Tools 2\nCalls 2 · Progress 1 · Results 1");
-  assert.equal(fold().querySelector(".activity-breakdown").textContent, "Calls 2 · Progress 1 · Results 1");
+  assert.equal(fold().querySelector(".process-title").textContent, "Tool calls 2 · Progress 1 · Results 1");
+  assert.equal(fold().querySelector("summary").title, "Execution · Tool calls 2 · Progress 1 · Results 1");
+  assert.equal(fold().querySelector(".activity-breakdown"), null);
   assert.equal(env.calls.length, 1);
   output.render({ type: "driver.event", seq: "9", payload: { run_id, event: { type: "tool_start", tool: "web_search" } } }, true);
   driver("tool_end", { tool: "web_search", text: "completed" });
   env.paint();
   assert.equal(body.querySelectorAll(".output-tools").length, 1);
-  assert.equal(row.querySelector(".tool-count").textContent, "Tools 2");
+  assert.equal(row.querySelector(".tool-count").textContent, "Tool calls 2");
   body.querySelector(".output-tools").open = true;
   row.querySelector(".tool-failures").onclick({ preventDefault() {}, stopPropagation() {} });
   await settle();
@@ -1705,7 +1835,7 @@ test("late process rows interleave with the body and live suffix once at the fix
   assert.equal(document.activeElement, body.querySelector(".tool-failed"));
   assert.ok(body.querySelector(".output-tools").open);
   assert.ok(body.querySelectorAll(".output-tools").at(-1).open);
-  assert.equal(row.querySelector(".tool-count").textContent, "Tools 2");
+  assert.equal(row.querySelector(".tool-count").textContent, "Tool calls 2");
   assert.equal(row.querySelector(".tool-failures").textContent, "Failed 1");
   assert.equal(body.querySelectorAll(".tool-completed").length, 1);
   await body.querySelector(".assistant-message").querySelector("button").onclick();
@@ -1715,7 +1845,7 @@ test("late process rows interleave with the body and live suffix once at the fix
     fold().ontoggle();
     assert.equal(body.querySelectorAll(".output-tools").length, open ? 2 : 1);
     assert.ok(body.querySelectorAll(".output-tools").at(-1).open);
-    assert.equal(row.querySelector(".tool-count").textContent, "Tools 2");
+    assert.equal(row.querySelector(".tool-count").textContent, "Tool calls 2");
     assert.equal(env.calls.length, 3);
   }
 });
@@ -1730,25 +1860,26 @@ test("progress-only history and active subtasks never become calls or estimated 
   await settle();
   const fold = body.querySelector(".turn-process");
   assert.equal(fold.querySelector(".process-title").textContent, "进度 3");
-  assert.equal(fold.querySelector("summary").title, "执行过程 · 进度 3 条\n调用 0 · 进度 3 · 结果 0");
+  assert.equal(fold.querySelector("summary").title, "执行过程 · 工具调用 0 · 进度 3 · 结果 0");
   assert.equal(row.querySelector(".tool-count").hidden, true);
-  assert.equal(label.textContent, "执行中 · 子任务 · 活动 1/2");
+  assert.equal(label.textContent, "执行中 · 子任务 · 已完成 1/2 · 活动 1");
   assert.equal(label.querySelector("svg").getAttribute("aria-hidden"), "true");
-  assert.match(row.querySelector("summary").title, /子任务 · 活动 1\/2\n调用 0 · 进度 3 · 结果 0/);
+  assert.match(row.querySelector("summary").title, /子任务 · 已完成 1\/2 · 活动 1\n工具调用 0 · 进度 3 · 结果 0/);
   assert.equal(env.calls.length, 1);
 });
 
 test("the tree shortcut distinguishes totals, active children and failed starts and clears its hint on exit", async ctx => {
   const { get } = setup(ctx);
   const { renderTree } = await source("tree");
-  const base = { tree_id, run_id, tree_state: [
+  const base = { tree_id, run_id, state: "running", pending: [], tree_state: [
     { task_id: tree_id, state: "running" },
     { task_id: "a", parent_task_id: tree_id, state: "completed" },
     { task_id: "b", parent_task_id: tree_id, state: "running" },
   ] };
   renderTree(base, null);
   const summary = get("subtask-summary");
-  assert.equal(summary.title, "Open task tree · 2 subtasks this turn · 1 active");
+  assert.equal(get("task-count").textContent, "2 subtasks");
+  assert.equal(summary.title, "Open task tree · 2 subtasks this turn · 1 completed · 1 active · 1 running");
   assert.equal(summary.getAttribute("aria-label"), summary.title);
   const child = get("tasks").querySelectorAll(".task")[1];
   assert.equal(child.querySelector(".state").querySelector(".visual-label").textContent, "Completed");
@@ -1758,11 +1889,192 @@ test("the tree shortcut distinguishes totals, active children and failed starts 
   renderTree(failure, base);
   assert.equal(child.querySelector(".state").querySelector(".visual-label"), null);
   assert.equal(child.querySelector(".state").textContent, "Failed before start");
-  assert.equal(summary.title, "Go to first failed subtask · 2 subtasks this turn · 1 active · 1 failed before start");
+  assert.equal(summary.title, "Go to first failed subtask · 2 subtasks this turn · 0 completed · 1 active · 1 failed before start · 1 running");
   renderTree(null, failure);
   assert.equal(summary.hidden, true);
   assert.equal(summary.title, "");
   assert.equal(get("task-failed").textContent, "");
+  assert.equal(get("task-total").title, "");
+});
+
+test("nested task progress counts this turn, distinguishes observed waits and replaces a resumed execution", async ctx => {
+  const { get, session } = setup(ctx, "zh");
+  const { renderTree, taskBranch, ThreadProjection } = await source("tree", 'export { ThreadProjection } from "./projection";');
+  const [parent, approval, question, cold, first, second, third] = [..."abcdef0"].map(c => c.repeat(32));
+  const projected = new ThreadProjection({ ...session.root, tree_state: [
+    { task_id: tree_id, parent_task_id: "", state: "waiting" },
+    { task_id: parent, parent_task_id: tree_id, state: "running" },
+    ...[approval, question, cold].map(task_id => ({ task_id, parent_task_id: tree_id, state: "waiting" })),
+  ], pending: [{ task_id: approval, kind: "approval", id: "7", summary: "private approval" },
+    { task_id: question, kind: "question", id: "8", question: "private question" }] });
+  const summary = get("subtask-summary");
+  const apply = (seq, type, fields) => {
+    const previous = projected.view;
+    projected.apply({ type, seq: String(seq), payload: { run_id, ...fields } });
+    renderTree(projected.view, previous, projected.admission);
+  };
+  const admit = (seq, task_id) => apply(seq, "task.admitted", { task_id, parent_task_id: parent, input: "private instruction" });
+  renderTree(projected.view, null, projected.admission);
+  assert.equal(taskBranch(tree_id).state.textContent, "等待中");
+  assert.equal(taskBranch(cold).state.textContent, "等待中");
+  assert.equal(taskBranch(approval).state.textContent, "待审批");
+  assert.equal(taskBranch(question).label.getAttribute("aria-description"), "待回答");
+  assert.doesNotMatch(summary.title, /等待子任务|排队|并行/);
+  admit(10, first);
+  admit(11, second);
+  admit(12, third);
+  assert.match(summary.title, /已准入 3/);
+  assert.doesNotMatch(summary.title, /排队/);
+  apply(13, "task.state", { task_id: parent, state: "waiting", children: [10, 11, 12] });
+  assert.equal(taskBranch(parent).state.textContent, "等待子任务");
+  assert.match(summary.title, /本轮 7 个子任务 · 已完成 0 · 活动 7 · 排队中 3 · 等待子任务 1 · 待审批 1 · 待回答 1 · 等待中 1/);
+  assert.equal(summary.getAttribute("aria-label"), summary.title);
+  assert.doesNotMatch(get("tasks").textContent + summary.title, /private/);
+  apply(14, "driver.event", { event: { type: "task_start", task_id: first } });
+  apply(15, "driver.event", { event: { type: "task_end", task_id: first, state: "completed" } });
+  apply(16, "task.state", { task_id: second, state: "cancelled" });
+  apply(17, "task.state", { task_id: third, state: "failed" });
+  assert.match(summary.title, /定位首个失败子任务 · 本轮 7 个子任务 · 已完成 1 · 活动 4 · 启动前失败 1 · 已取消 1 · 排队中 1/);
+  assert.equal(taskBranch(parent).state.textContent, "排队中");
+  assert.equal(taskBranch(third).state.getAttribute("aria-label"), "子任务 00000000… · 执行 #12 · 启动前失败");
+  apply(18, "task.state", { task_id: parent, state: "running" });
+  admit(19, first);
+  assert.match(summary.title, /本轮 7 个子任务 · 已完成 0 · 活动 5/);
+  assert.equal(taskBranch(first).executionNumber.textContent, "执行 #19");
+  apply(20, "run.finished", { state: "cancelled" });
+  assert.match(summary.title, /本轮 7 个子任务 · 已完成 0 · 活动 0 · 启动前失败 1 · 已取消 6$/);
+  apply(21, "run.started", { run_id: "9".repeat(32), selection: session.root.selection });
+  assert.ok(summary.hidden);
+  assert.equal(taskBranch(first), undefined);
+  assert.equal(get("task-total").textContent, "");
+});
+
+test("cold task cancellation pins history, discards a stale lookup and never resends an uncertain write", async ctx => {
+  const env = setup(ctx);
+  const { session, get, calls } = env;
+  const { renderTree, createTaskCancel } = await source("tree", 'export { createTaskCancel } from "./task-cancel";');
+  const task_id = "b".repeat(32), target = { workspace: session.workspace, tree_id, task_id };
+  const refresh = createTaskCancel(session);
+  get("task-card").open = true;
+  const show = head_seq => {
+    const previous = session.root;
+    session.root = { ...previous, head_seq, tree_state: [{ task_id: tree_id, parent_task_id: "", state: "waiting" },
+      { task_id, parent_task_id: tree_id, state: "running" }] };
+    renderTree(session.root, previous, session.admission);
+    refresh();
+    return get("tasks").querySelector(".task-cancel-open");
+  };
+  const pending = Promise.withResolvers();
+  env.read = () => pending.promise;
+  show("21").click();
+  assert.deepEqual(calls, [{ method: "task_history", params: { ...target, head_seq: "21" } }]);
+  session.admission.set(task_id, "28");
+  show("29");
+  pending.resolve({ ...target, head_seq: "21", records: [{ type: "task.admitted", run_id, seq: "18", admission_seq: "18" }] });
+  await settle();
+  assert.equal(calls.length, 1);
+
+  session.generation++;
+  session.admission.clear();
+  env.read = query => query.before_seq
+    ? { ...query, records: [{ type: "task.admitted", run_id, seq: "28", admission_seq: "28" }] }
+    : { ...query, records: [], has_more: true, next_before_seq: "29" };
+  env.write = () => { throw { code: "run_unresolved", request_id: steer_id }; };
+  const cold = show("30");
+  cold.click();
+  await settle();
+  assert.deepEqual(calls.slice(1), [
+    { method: "task_history", params: { ...target, head_seq: "30" } },
+    { method: "task_history", params: { ...target, head_seq: "30", before_seq: "29" } },
+    { method: "cancel_task", params: { ...target, run_id, admission_seq: "28" } },
+  ]);
+  assert.ok(cold.disabled);
+  assert.equal(refresh.updateBlockers().length, 1);
+  session.generation++;
+  show("31").click();
+  await settle();
+  assert.equal(calls.filter(c => c.method !== "task_history").length, 1);
+  assert.ok(cold.disabled);
+  assert.match(get("interaction-receipts").textContent, /Execution #28/);
+  assert.equal(refresh.updateBlockers().length, 1);
+});
+
+test("subtree confirmation expires on readmission and cannot become a whole-turn stop", async ctx => {
+  const { session, get, calls } = setup(ctx);
+  const { renderTree, createTaskCancel } = await source("tree", 'export { createTaskCancel } from "./task-cancel";');
+  const parent = "c".repeat(32), child = "d".repeat(32);
+  const refresh = createTaskCancel(session);
+  const tasks = get("tasks");
+  get("task-card").open = true;
+  const show = (head_seq, first, second) => {
+    const previous = session.root;
+    session.root = { ...previous, head_seq, tree_state: [
+      { task_id: tree_id, parent_task_id: "", state: "waiting" },
+      { task_id: parent, parent_task_id: tree_id, state: "waiting" },
+      { task_id: child, parent_task_id: parent, state: "running" },
+    ] };
+    session.admission.set(parent, first).set(child, second);
+    renderTree(session.root, previous, session.admission);
+    refresh();
+  };
+  show("20", "12", "18");
+  tasks.querySelector(".task-cancel-open").click();
+  const card = tasks.querySelector(".task-cancel-card");
+  assert.match(card.textContent, /Execution #12/);
+  assert.equal(calls.length, 0);
+  show("39", "32", "35");
+  assert.ok(!card.isConnected);
+  card.querySelector(".danger").click();
+  await settle();
+  assert.equal(calls.length, 0);
+  tasks.querySelector(".task-cancel-open").click();
+  assert.match(card.textContent, /Execution #32/);
+  card.querySelector(".danger").click();
+  await settle();
+  assert.deepEqual(calls, [{ method: "cancel_task", params: {
+    workspace: session.workspace, tree_id, run_id, task_id: parent, admission_seq: "32",
+  } }]);
+});
+
+test("a late cancellation receipt stays on the original execution after a same-prefix child resumes", async ctx => {
+  const env = setup(ctx);
+  const { session, get, calls } = env;
+  const { renderTree, createTaskCancel } = await source("tree", 'export { createTaskCancel } from "./task-cancel";');
+  const parent = "b".repeat(32), task_id = "bbbbbbbb" + "c".repeat(24);
+  const root = session.root;
+  root.head_seq = "29";
+  root.tree_state = [{ task_id: tree_id, parent_task_id: "", state: "running" },
+    { task_id: parent, parent_task_id: tree_id, state: "waiting" }, { task_id, parent_task_id: parent, state: "running" }];
+  session.admission.set(parent, "12").set(task_id, "18");
+  get("task-card").open = true;
+  const cancel = createTaskCancel(session);
+  renderTree(root, null, session.admission);
+  cancel();
+  const [ancestor, button] = get("tasks").querySelectorAll(".task-cancel-open");
+  assert.equal(ancestor.title, "Cancel this execution · Subtask bbbbbbbb… · Execution #12 · " + parent);
+  assert.equal(button.title, "Cancel this execution · Subtask bbbbbbbb… · Execution #18 · " + task_id);
+  const late = Promise.withResolvers();
+  env.write = () => late.promise;
+  button.click();
+  await settle();
+  const params = { workspace: session.workspace, tree_id, task_id, admission_seq: "18" };
+  assert.deepEqual(calls, [{ method: "cancel_task", params: { ...params, run_id } }]);
+  const next = session.root = { ...root, head_seq: "34", tree_state: [...root.tree_state] };
+  session.admission.set(task_id, "32");
+  renderTree(next, root, session.admission);
+  cancel();
+  late.reject({ code: "run_unresolved", request_id: steer_id });
+  await settle();
+  const note = get("interaction-receipts").querySelector(".task-cancel-notice");
+  assert.equal(note.querySelector("summary").textContent, "Subtask bbbbbbbb… · Execution #18");
+  assert.ok(note.textContent.includes(task_id));
+  assert.equal(button.disabled, false);
+  assert.match(button.title, /Execution #32/);
+  env.read = query => ({ ...query, records: [{ type: "task_end", run_id, admission_seq: "18", seq: "30" }] });
+  note.querySelector("button").click();
+  await settle();
+  assert.deepEqual(calls.at(-1), { method: "task_history", params: { ...params, head_seq: "34" } });
+  assert.match(note.textContent, /As of #34 · Ended/);
 });
 
 test("retired process reads cannot publish into a new visit to the same session", async ctx => {
@@ -1820,25 +2132,26 @@ test("inline subtasks use the public admission, current status and original call
   const first = child();
   assert.deepEqual(body.querySelectorAll(".output-tools, .task-activity").map(item => item === first ? "task" : "tool"),
     ["tool", "task", "tool"]);
-  assert.equal(first.querySelector("strong").textContent, "Reviewer");
-  assert.equal(first.querySelector(".task-snippet").textContent, "Codex · provider/model");
+  assert.equal(first.querySelector("strong").textContent, "Subtask bbbbbbbb…");
+  assert.equal(first.querySelector(".task-snippet").textContent, "Execution #11 · Reviewer · Codex · provider/model");
   const graph = (fields = {}, target = {}) => ({ instance_id: tree_id, tree_id, workspace: session.workspace, ...target,
     nodes: new Map([["review", { node_id: "review", run_id, task_id, admission_seq: "11", ...fields }]]) });
   output.workflowTasks(graph());
-  assert.equal(first.querySelector("strong").textContent, "review");
-  assert.equal(first.querySelector(".task-snippet").textContent, "Reviewer · Codex · provider/model");
+  assert.equal(first.querySelector("strong").textContent, "Subtask bbbbbbbb…");
+  assert.equal(first.querySelector(".task-snippet").textContent, "Execution #11 · review · Reviewer · Codex · provider/model");
   for (const stale of [graph({ admission_seq: "8" }), graph({ run_id: tree_id }), graph({}, { workspace: "other" }),
     graph({}, { tree_id: run_id }), graph({}, { instance_id: run_id }), undefined]) {
     output.workflowTasks(graph());
     output.workflowTasks(stale);
-    assert.equal(first.querySelector("strong").textContent, "Reviewer");
+    assert.equal(first.querySelector("strong").textContent, "Subtask bbbbbbbb…");
+    assert.equal(first.querySelector(".task-snippet").textContent, "Execution #11 · Reviewer · Codex · provider/model");
   }
-  assert.ok(!(first.textContent + first.title).includes(task_id.slice(0, 8)));
+  assert.ok(!(first.textContent + first.title).includes(task_id));
   assert.equal(first.querySelector("time").dateTime, at(100));
   state("waiting");
   session.root.pending = [{ task_id, id: "14", kind: "approval" }];
   push("interaction.requested", { task_id });
-  assert.equal(first.querySelector(".state").textContent, "Needs approval");
+  assert.equal(first.querySelector(".state").textContent, "Pending approval");
   session.root.pending = [];
   state("completed");
   push("driver.event", { event: { type: "task_end", task_id, state: "completed", text: "private result" } }, 473);
@@ -1866,8 +2179,9 @@ test("inline subtasks use the public admission, current status and original call
   env.paint();
   assert.equal(body.querySelectorAll(".task-activity").length, 1);
   assert.notEqual(child(), first);
-  assert.equal(child().querySelector("strong").textContent, "Explore");
-  assert.equal(child().querySelector(".task-snippet").textContent, "");
+  assert.equal(child().querySelector("strong").textContent, "Subtask bbbbbbbb…");
+  assert.equal(child().querySelector(".task-snippet").textContent, "Execution #16 · Explore");
+  assert.match(get("inspector").textContent, /Subtask bbbbbbbb… · Execution #11 · As of #15/);
   assert.equal(child().querySelector(".state").textContent, "Failed before start");
   assert.equal(child().querySelector(".state").querySelector(".visual-label"), null);
   assert.equal(child().querySelector("time").textContent, "00:01");
@@ -1893,12 +2207,12 @@ test("a subtask admitted between coalesced text updates stays between them throu
   env.paint();
   const order = () => body.querySelectorAll(".output-body, .task-activity")
     .map(node => node.querySelector("strong")?.textContent ?? node.textContent);
-  assert.deepEqual(order(), ["first", "Subtask 1", "second"]);
+  assert.deepEqual(order(), ["first", "Subtask cccccccc…", "second"]);
   session.root.state = "cancelled";
   session.root.tree_state = [{ task_id, parent_task_id: tree_id, state: "cancelled" }];
   push("run.finished", { state: "cancelled" });
   env.paint();
-  assert.deepEqual(order(), ["first", "Subtask 1", "second"]);
+  assert.deepEqual(order(), ["first", "Subtask cccccccc…", "second"]);
   assert.equal(body.querySelector(".task-activity").querySelector(".state").textContent, "Cancelled");
 });
 
@@ -1945,7 +2259,7 @@ test("a backward selection survives a redraw only while the same visible text is
 });
 
 test("cold subtask snapshots and child links omit unconfirmed clocks, results and instructions", async ctx => {
-  const { env, output, session, body } = await activity(ctx, "zh");
+  const { env, output, session, body, push } = await activity(ctx, "zh");
   const task_id = "a".repeat(32);
   session.root.tree_state = [{ task_id, parent_task_id: tree_id, state: "running" }];
   env.read = params => turnPage(params, [wholeTurn()]);
@@ -1953,11 +2267,33 @@ test("cold subtask snapshots and child links omit unconfirmed clocks, results an
   await settle();
   const task = body.querySelector(".task-activity");
   assert.equal(task.querySelector("time"), null);
-  assert.equal(task.querySelector("strong").textContent, "子任务 1");
+  assert.equal(task.querySelector("strong").textContent, "子任务 aaaaaaaa…");
   assert.equal(task.querySelector(".task-snippet").textContent, "");
-  assert.ok(!(task.textContent + task.title).includes(task_id.slice(0, 8)));
+  assert.ok(!(task.textContent + task.title).includes(task_id));
+  assert.match(task.title, /历次执行/);
+  assert.doesNotMatch(task.title, /执行 #/);
   assert.equal(task.querySelector(".state").textContent, "运行中");
   assert.equal(env.calls.length, 1);
+  const notice = { admission_seq: "8", source: "profile", steps: [
+    { driver: "native", model: "a/first", effort: "", reason: "rate_limited" },
+    { driver: "native", model: "a/second", effort: "", reason: "selected" },
+  ] };
+  session.root.candidates = new Map([[task_id, notice]]);
+  push("candidate.switched", { task_id });
+  env.paint();
+  assert.match(task.title, /历次执行 · 子任务 aaaaaaaa… · 执行 #8/);
+  assert.equal(session.admission.has(task_id), false);
+  const { renderTree, taskBranch } = await source("tree");
+  renderTree({ ...session.root, tree_state: [{ task_id: tree_id, state: "waiting" }, ...session.root.tree_state] }, null, session.admission);
+  assert.equal(taskBranch(task_id).executionNumber.textContent, "执行 #8");
+  assert.equal(taskBranch(task_id).history.dataset.admission, "");
+  const nested = "a".repeat(8) + "b".repeat(24);
+  session.root.tree_state = [...session.root.tree_state, { task_id: nested, parent_task_id: task_id, state: "waiting" }];
+  session.admission.set(task_id, "8").set(nested, "9");
+  push("interaction.requested", { task_id: nested });
+  env.paint();
+  assert.match(task.title, /本次执行 · 子任务 aaaaaaaa… · 执行 #8/);
+  assert.match(body.querySelectorAll(".task-activity")[1].title, /本次执行 · 子任务 aaaaaaaa… · 执行 #9/);
   const { taskRows } = await source("task-history-rows");
   const visit = ctx.mock.fn();
   const child = { task_id, admission_seq: "8" };
@@ -1966,12 +2302,163 @@ test("cold subtask snapshots and child links omit unconfirmed clocks, results an
   () => true, assert.fail, visit);
   const link = rows.querySelector(".task-child");
   assert.equal(link.querySelector("time").dateTime, at(20));
-  assert.equal(link.querySelector("strong").textContent, "子任务");
-  assert.ok(!(link.textContent + link.title).includes(task_id.slice(0, 8)));
+  assert.equal(link.querySelector("strong").textContent, "子任务 aaaaaaaa… · 执行 #8");
+  assert.ok(!(link.textContent + link.title).includes(task_id));
+  assert.doesNotMatch(link.title, /执行 #1/);
   assert.equal(link.querySelector(".state"), null);
   link.click();
   assert.deepEqual(visit.mock.calls[0].arguments[0], { ...child, run_id });
 });
+
+test("numbered calls keep reverse results and every event anchor in order when folding the same tool", async ctx => {
+  const { env, output, body, row, driver, label } = await activity(ctx, "zh");
+  env.session.connection.negotiated.tool_call_sequences = true;
+  env.read = params => turnPage(params, [wholeTurn()]);
+  output.render();
+  await settle();
+  const event = (type, tool_call_seq, text) => driver(type, { tool: "read", tool_call_seq, text });
+  event("tool_start", "10", "private input");
+  event("tool_start", "11", "private input");
+  event("tool_progress", "10", "读取中");
+  event("tool_end", "11", "completed");
+  event("tool_end", "10", "failed");
+  event("tool_start", "15", "private input");
+  env.paint();
+  await settle();
+  const groups = body.querySelectorAll(".output-tools");
+  assert.deepEqual(groups.map(group => group.dataset.toolCall), ["10", "11", "10", "11", "10", "15"]);
+  assert.deepEqual(groups.map(group => group.querySelector("li").dataset.anchor),
+    ["10-event", "11-event", "12-event", "13-event", "14-event", "15-event"]);
+  assert.equal(groups[0].querySelector(".tool-outcome").textContent, "");
+  assert.equal(groups.at(-1).querySelector(".tool-outcome").textContent, "未见结果");
+  assert.equal(row.querySelector(".tool-count").textContent, "工具调用 3");
+  assert.match(label.textContent, /工具调用 #15/);
+  assert.doesNotMatch(body.textContent + row.textContent, /private input/);
+  groups[2].open = true;
+  groups[2].ontoggle();
+  assert.deepEqual(groups.map(group => group.open), [true, false, true, false, true, false]);
+  row.querySelector(".tool-failures").onclick({ preventDefault() {}, stopPropagation() {} });
+  assert.equal(document.activeElement.dataset.seq, "14");
+});
+
+test("numbered progress uses singular English and only supplements missing counts in the process heading", async ctx => {
+  const { env, output, body } = await activity(ctx);
+  const current = wholeTurn();
+  current.process.item_count = current.process.tool_progress = 1;
+  env.read = params => turnPage(params, [current]);
+  output.render();
+  await settle();
+  const fold = body.querySelector(".turn-process");
+  const totals = "Tool calls 0 · Progress 1 · Results 0";
+  assert.equal(fold.querySelector("summary").title, "Execution · " + totals);
+  assert.equal(fold.querySelector("summary").getAttribute("aria-description"), totals);
+  assert.equal(fold.querySelector(".activity-breakdown").textContent, totals);
+  const { ToolActivity } = await source("tool-activity");
+  const group = new ToolActivity();
+  for (const seq of ["5", "6"]) {
+    group.append({ run_id, seq, type: "tool_progress", tool: "read", tool_call_seq: "4" });
+    assert.equal(group.fold.querySelector(".tool-action").textContent,
+      seq === "5" ? "Read file · 1 progress update" : "Read file · 2 progress updates");
+  }
+});
+
+for (const language of ["zh", "en"]) {
+  test("recall calls hide private text without inferring an outcome in " + language, async ctx => {
+    setup(ctx, language);
+    const { ToolActivity, toolIssues } = await source("tool-activity");
+    for (const tool of ["recall_context", "mcp__starscode__recall_context"]) {
+      for (const text of ["", "failed: private query or answer"]) {
+        const group = new ToolActivity();
+        for (const [index, type] of ["tool_start", "tool_progress", "tool_end"].entries()) {
+          const item = { run_id, seq: String(318 + index), type, tool, tool_call_seq: "318", text };
+          assert.deepEqual(toolIssues(item), []);
+          assert.ok(group.append(item));
+        }
+        const { fold } = group;
+        const hidden = language === "zh" ? "内容已隐藏" : "Content hidden";
+        assert.equal(fold.querySelector(".tool-identity").textContent, language === "zh" ? "工具调用 #318" : "Tool call #318");
+        assert.equal(fold.querySelector(".tool-outcome").textContent, hidden);
+        assert.ok(fold.querySelector(".tool-result").textContent.includes(hidden));
+        assert.ok(fold.querySelector(".tool-issue").hidden);
+        assert.doesNotMatch(fold.textContent, /private|failed|completed|结果未知|已完成|失败|unknown/i);
+        assert.equal(fold.querySelector("pre"), null);
+      }
+    }
+  });
+}
+
+test("numbered calls reject noncanonical IDs, duplicate results and cross-execution reuse after reconnect", async ctx => {
+  setup(ctx);
+  const { ToolCalls } = await source("tool-call");
+  const live = new ToolCalls(10n);
+  const accept = (type, call, seq, owner = tree_id, admission = "1", tool = "read") =>
+    live.accept({ type, tool, tool_call_seq: call }, seq, owner, admission);
+  for (const call of [0, 10, "", "0", "+10", "010", "10.0", "9223372036854775808", "9", "11"])
+    assert.throws(() => accept("tool_start", call, "10"));
+  accept("tool_start", "10", "10");
+  accept("tool_start", "11", "11");
+  accept("tool_progress", "5", "12");
+  assert.throws(() => accept("tool_progress", "5", "13", run_id));
+  assert.throws(() => accept("tool_end", "5", "13", tree_id, "6"));
+  assert.throws(() => accept("tool_end", "10", "13", tree_id, "1", "write"));
+  assert.throws(() => accept("tool_end", "12", "13"));
+  accept("tool_end", "11", "13");
+  accept("tool_end", "10", "14");
+  accept("tool_end", "5", "15");
+  for (const call of ["5", "10", "11"]) assert.throws(() => accept("tool_end", call, "16"));
+});
+
+test("numbered process fragments preserve the call across an issue jump and UTF-8 page boundaries", async ctx => {
+  const env = setup(ctx);
+  const { readTurnItems } = await source("turn-items");
+  const turn = wholeTurn({ process: { item_count: 2, issues: [{ kind: "failed", first_seq: "5", first_item_index: "1" }] } });
+  const start = { ...turnItem("tool_start", "", "3"), tool: "read", tool_call_seq: "3" };
+  const result = { ...turnItem("tool_end", "失败", "5"), item_index: "1", tool: "read", tool_call_seq: "3", issues: ["failed"] };
+  let tailCall = "3";
+  env.read = params => {
+    const page = { ...params, start_seq: "1", eof: false };
+    if (params.item_index === "0") return { ...page, items: [start], next: { item_index: "1", offset: "0" } };
+    if (params.offset === "0") return { ...page, items: [{ ...result, text: "失" }], next: { item_index: "1", offset: "3" } };
+    return { ...page, items: [{ ...result, offset: "3", text: "败", tool_call_seq: tailCall }], eof: true };
+  };
+  const read = () => readTurnItems({ workspace: "project", tree_id, head_seq: "9" }, turn, "process", false, () => true, "1");
+  assert.deepEqual(await read(), [start, result]);
+  tailCall = "4";
+  await assert.rejects(read(), /fragments/);
+});
+
+for (const [language, action] of [["zh", "批量分派子任务"], ["en", "Delegate subtasks in a batch"]]) {
+  test("batch delegation tool keeps its keyword and call number in " + language, async ctx => {
+    setup(ctx, language);
+    const { ToolActivity, liveToolLabel } = await source("tool-activity");
+    for (const tool of ["task_batch", "mcp__starscode__task_batch"]) {
+      const group = new ToolActivity();
+      const event = { run_id, tool, tool_call_seq: "23" };
+      const row = group.append({ ...event, seq: "23", type: "tool_start", text: "private input" });
+      assert.equal(group.fold.querySelectorAll("li").length, 1);
+      assert.equal(row.querySelector("bdi").textContent, "task_batch");
+      assert.equal(liveToolLabel(tool), action + " (task_batch)");
+      assert.match(group.fold.querySelector(".tool-identity").textContent, /#23$/);
+      assert.doesNotMatch(group.fold.textContent, /private input/);
+      group.append({ ...event, seq: "24", type: "tool_end", text: "completed" });
+      assert.equal(group.fold.querySelectorAll("li").length, 2);
+      assert.ok(group.fold.querySelector(".tool-action").textContent.startsWith(action));
+    }
+    assert.equal(liveToolLabel("mcp__other__task_batch"), "mcp__other__task_batch");
+    for (const tool of ["mcp__starscode__task", "mcp__starscode__task_batch", "task_batch", "mcp__other__task_batch", "task"]) {
+      const end = { run_id, seq: "24", type: "tool_end", tool, tool_call_seq: "23" };
+      const group = new ToolActivity();
+      group.append(end);
+      const separate = tool !== "mcp__other__task_batch" && tool !== "task";
+      assert.equal(group.fold.querySelector(".tool-issue").hidden, separate);
+      const note = language === "zh" ? "未附分派明细" : "No delegation details attached";
+      assert.equal(group.fold.querySelector(".tool-outcome").textContent, separate ? note : "");
+      const uncertain = new ToolActivity();
+      uncertain.append({ ...end, text: "outcome_unknown" });
+      assert.equal(uncertain.fold.querySelector(".tool-issue").hidden, false);
+    }
+  });
+}
 
 test("tools count adjacent actions without guessing outcomes or crossing a call, run, task or gap", async ctx => {
   setup(ctx, "zh");
@@ -1991,7 +2478,8 @@ test("tools count adjacent actions without guessing outcomes or crossing a call,
   assert.equal(group.fold.querySelector(".tool-action").textContent, "运行命令 2 次、搜索网页 1 次");
   assert.equal(group.fold.querySelector(".tool-outcome").textContent, "已完成 1");
   assert.equal(group.fold.querySelector(".tool-failures").textContent, "失败 1");
-  assert.equal(group.fold.querySelectorAll("li").length, 6);
+  assert.equal(group.fold.querySelectorAll("li").length, 7);
+  assert.equal(group.fold.querySelector(".tool-identity").textContent, "关联不确定");
   assert.doesNotMatch(group.fold.textContent, /private input/);
   for (const fields of [{ run_id: "different" }, { task_id: "other" }, { admission_seq: "8" }, { seq: String(first + 8n) }]) {
     assert.equal(append(7, "tool_end", "web_search", "completed", fields), undefined);

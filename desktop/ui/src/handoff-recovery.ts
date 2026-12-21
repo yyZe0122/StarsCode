@@ -1,7 +1,7 @@
 import { overrides, type HandoffRequest } from "./turn";
 import type { ProjectedRoot } from "./projection";
-import type { HandoffConfirmation, HandoffContext, PreparedHandoff, RootView, StartTurnParams, TurnHandoff } from "./types";
-import { sameSelection, withSkips } from "./shared-wire";
+import type { HandoffConfirmation, HandoffContext, Negotiated, PreparedHandoff, RootView, StartTurnParams, TurnHandoff } from "./types";
+import { sameSelection, supportsContinuity, supportsShared, withSkips } from "./shared-wire";
 
 export type PreparedTransfer = { record: PreparedHandoff; context?: HandoffContext };
 
@@ -13,8 +13,8 @@ export function confirmation({ record, context }: PreparedTransfer, newThread = 
 }
 
 export function nextPreparation(request: HandoffRequest, { record, context }: PreparedTransfer, custom = false): HandoffRequest {
-  if (!record.plan || !context) return request;
-  const { plan, body, ...metadata } = record;
+  const { plan, body, continuity, ...metadata } = record;
+  if (!plan || !context) return { ...request, reviewed: metadata };
   const route = plan.import;
   return { input: request.input, prepare: request.prepare, context: withSkips(context, plan),
     ...(request.expected && { expected: request.expected }), ...(custom && { editedBody: body }),
@@ -22,14 +22,20 @@ export function nextPreparation(request: HandoffRequest, { record, context }: Pr
       ...(route.model && { model: route.model }), ...(route.reason && { reason: route.reason }) } }) } };
 }
 
-export function afterRefusal(code: string, root: RootView, params: StartTurnParams, request?: HandoffRequest): HandoffRequest | undefined {
+export function afterRefusal(code: string, root: RootView, params: StartTurnParams, request?: HandoffRequest,
+  ack?: Negotiated, agent?: string): HandoffRequest | undefined {
   if (params.session_id !== root.tree_id || root.effort_locked === true) return;
   if (code === "handoff_context_overflow" && params.handoff && request?.context) return request;
   if (code === "handoff_resume_unverified" && params.handoff?.action === "resume" && request?.context) {
     return { ...request, context: { ...request.context, fresh: true }, expected: code };
   }
   const { driver, model } = root.selection;
-  if ((code === "context_withdrawn" || code === "handoff_history_unverified" && driver === "codex")
+  // A cold root can lack a profile. Only the negotiated refusal permits a read-only probe.
+  const unavailable = code === "resume_unavailable" && driver === "acp" && (agent === "local-command" || agent === "acp")
+    && ack?.mode === "persistent" && supportsContinuity(ack) && supportsShared(ack) && !!root.selection.backend_ref
+    && !request && !params.profile_ref && (!params.mode || params.mode === root.selection.requested_mode)
+    && (!params.permission_tier || params.permission_tier === root.selection.permission_tier);
+  if ((unavailable || code === "context_withdrawn" || code === "handoff_history_unverified" && driver === "codex")
       && !params.handoff && !params.attachments
       && (!params.role || params.role === root.selection.role)
       && (!params.driver || params.driver === driver) && (!params.model || params.model === model)
@@ -64,9 +70,16 @@ export function matchesReceipt(root: ProjectedRoot, receipt: TurnHandoff, attemp
     || (receipt.state === "applied" ? BigInt(receipt.effective_binding.seq) <= BigInt(root.start_seq)
       || BigInt(receipt.effective_binding.seq) > BigInt(root.head_seq) || !sameSelection(receipt.target, root.selection)
       : receipt.source.seq !== receipt.effective_binding.seq || !sameSelection(receipt.source.selection, root.selection))) return false;
-  if (!attempt) return true;
-  const { prepare, reviewed } = attempt.request;
-  if (!reviewed || attempt.run !== root.run_id || prepare.tree_id !== root.tree_id) return false;
+  return !attempt || attempt.run === root.run_id && attempt.request.prepare.tree_id === root.tree_id && matchesAttempt(receipt, attempt);
+}
+
+export function matchesAttempt(receipt: TurnHandoff, attempt: Omit<Attempt, "run">) {
+  const { reviewed } = attempt.request;
+  if (!reviewed) return false;
+  const source = receipt.source.selection;
+  if (source.driver === receipt.target.driver && source.model === receipt.target.model
+    && source.backend_ref === receipt.target.backend_ref) return false;
+  const result = receipt.import?.result;
   // Opening a target assigns its backend reference after confirmation.
   const target = { ...receipt.target };
   if (!reviewed.target.backend_ref) delete target.backend_ref;

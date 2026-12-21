@@ -26,7 +26,7 @@ const modes: Record<ProfileMode, string> = { plan: t("只读 (plan)", "Read-only
 const modalities = { text: t("文本", "Text"), image: t("图片", "Image"), video: t("视频", "Video") };
 // Bit order follows driver.Permission, not the canonical JSON sort order.
 const permissions: [ProfilePermission, string][] = [
-  ["file_write", t("写文件", "Write files")], ["shell", "Shell"], ["mcp", "MCP"], ["task", t("子任务", "Subtasks")],
+  ["file_write", t("写文件", "Write files")], ["shell", "Shell"], ["mcp", "MCP"], ["task", t("分派子任务", "Delegate subtasks")],
 ];
 
 function permissionMask(profile: ProfileV1) {
@@ -45,7 +45,7 @@ function matchesDeclaration(profile: ProfileV1, result: ProfilePreflightResult) 
 
 const reasons: Record<ProfilePreflightResult["reason"], string> = {
   supported: t("支持文本输入和输出", "Supports text input and output"),
-  parent_required: t("行星需要活动的父调用才能完成预检", "Planets need an active parent call to complete preflight"),
+  parent_required: t("行星需要正在执行的父任务才能完成预检", "Planets need an active parent task to complete preflight"),
   worktree_checkout_required: t("还需检出独立工作目录", "An isolated worktree must still be checked out"),
   invalid_selection: t("模板或模型选择无效", "Invalid template or model selection"),
   unknown_driver: t("后端未注册", "Driver not registered"),
@@ -62,7 +62,7 @@ const reasons: Record<ProfilePreflightResult["reason"], string> = {
   approval_unavailable: t("审批通道不可用", "Approval channel unavailable"),
   resume_unsupported: t("不支持续轮", "Further turns are unsupported"),
   modality_unsupported: t("模板或模型不支持本次文本输入和输出", "The template or model does not support this text input and output"),
-  task_parent_mismatch: t("父调用不匹配", "Parent call mismatch"),
+  task_parent_mismatch: t("父任务执行记录不匹配", "Parent execution mismatch"),
   tree_depth_limit: t("已达任务深度上限", "Task depth limit reached"),
   tree_node_limit: t("已达任务节点上限", "Task node limit reached"),
   task_budget_exceeded: t("超出任务预算", "Task budget exceeded"),
@@ -283,7 +283,7 @@ function technicalDetails(...pairs: Parameters<typeof fields>) {
 
 export function profileDescription({ ref, profile }: ProfileDetail) {
   const binding = profile.binding.slot === "default"
-    ? profile.kind === "star" ? t("自动分配 · 主模型在首发时选择", "Automatic · Chosen by the main model at launch") : t("自动分配 · 上级模型在首次派发时选择", "Automatic · Chosen by the parent on first dispatch")
+    ? profile.kind === "star" ? t("自动分配 · 主模型在首发时选择", "Automatic · Chosen by the main model at launch") : t("自动分配 · 上级模型在首次分派时选择", "Automatic · Chosen by the parent on first dispatch")
     : element("div", profileModelLabels(profile).join("\n"), "profile-models");
   const revision = element("code", ref.revision);
   revision.tabIndex = 0;

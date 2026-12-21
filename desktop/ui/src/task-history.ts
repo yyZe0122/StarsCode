@@ -5,6 +5,8 @@ import { bindContextMenu, controlItem, copyItem, disclosureItem } from "./contex
 import type { Direction } from "./history";
 import type { ThreadSession } from "./session";
 import { taskRows, type Invocation } from "./task-history-rows";
+import { allExecutions, taskLabel } from "./task-labels";
+import { ToolCalls } from "./tool-call";
 import { element } from "./turn";
 import type { ConnectionState, Sequence, TaskHistoryPage, TaskHistoryParams } from "./types";
 import "./task-history.css";
@@ -139,10 +141,9 @@ export function createTaskHistory(session: ThreadSession) {
     const root = next.task_id === tree_id;
     parent.hidden = !parents.length;
     all.hidden = !next.call;
-    all.textContent = root ? t("全部轮次", "All turns") : t("历次调用", "Call history");
-    const label = root ? t("根任务", "Root task") : t("子任务", "Subtask");
-    const selected = next.call ? `${root ? t("轮次", "Turn") : t("调用", "Call")} #${next.call.admission_seq}` : all.textContent;
-    summary.textContent = t(`${label} · ${selected} · 截至 #${head_seq}`, `${label} · ${selected} · As of #${head_seq}`);
+    all.textContent = root ? t("全部轮次", "All turns") : allExecutions;
+    const label = taskLabel(tree_id, next.task_id, next.call?.admission_seq);
+    summary.textContent = [label, !next.call && all.textContent, t("截至 #", "As of #") + head_seq].filter(Boolean).join(" · ");
     ids.replaceChildren(t("任务 ID", "Task ID"), element("code", next.task_id));
     if (next.call) ids.append(t("轮次 ID", "Turn ID"), element("code", next.call.run_id));
     scope.open = false;
@@ -214,6 +215,13 @@ export function createTaskHistory(session: ThreadSession) {
       const prior = pages.flatMap(p => p.candidates);
       checkCandidatePages(prepend ? first : pages[0].first, prepend ? candidates.concat(prior) : prior.concat(candidates));
     }
+    const calls = new ToolCalls(BigInt(prepend || !pages.length ? first : pages[0].first));
+    const loaded = pages.map(entry => entry.page);
+    for (const part of prepend ? [page, ...loaded] : [...loaded, page]) {
+      for (const row of part.records) {
+        if ("tool_call_seq" in row) calls.accept(row, row.seq, row.run_id + "/" + row.admission_seq, row.admission_seq);
+      }
+    }
     const rows = element("div", "", "task-pages");
     // Returning to a parent can start from a previously read interior page.
     if (direction === "first") {
@@ -232,6 +240,7 @@ export function createTaskHistory(session: ThreadSession) {
       });
       viewport.querySelectorAll<HTMLDetailsElement>("details[data-seq]").forEach(fold => {
         const remember = (id: string) => fold.open ? open.add(id) : open.delete(id);
+        if (fold.dataset.toolCall) return remember("tool-" + fold.dataset.toolCall);
         remember(fold.dataset.seq!);
         fold.querySelectorAll<HTMLElement>("[data-seq]").forEach(item => remember(item.dataset.seq!));
       });
@@ -252,7 +261,8 @@ export function createTaskHistory(session: ThreadSession) {
       rows.append(taskRows(snapshot!.base.workspace, joined, current, resize, visit, inputs));
       viewport.replaceChildren(rows);
       rows.querySelectorAll<HTMLDetailsElement>("details[data-seq]").forEach(fold => {
-        fold.open = open.has(fold.dataset.seq!) || Array.from(fold.querySelectorAll<HTMLElement>("[data-seq]"))
+        fold.open = fold.dataset.toolCall ? open.has("tool-" + fold.dataset.toolCall)
+          : open.has(fold.dataset.seq!) || Array.from(fold.querySelectorAll<HTMLElement>("[data-seq]"))
           .some(item => open.has(item.dataset.seq!));
       });
       let restore: HTMLElement | undefined;

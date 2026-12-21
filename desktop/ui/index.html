@@ -211,7 +211,7 @@
                 <p></p>
                 <button class="quiet" data-en="Go to approval card">前往审批卡片</button>
               </div>
-              <button id="workflow-action-status" hidden aria-controls="pending-view" data-en="Approval or reply needed · Open pending items">等待审批或回答 · 查看待处理</button>
+              <button id="workflow-action-status" hidden aria-controls="pending-view" data-en="Pending · Review approvals or questions">待处理 · 查看审批或提问</button>
               <button id="workflow-repeat" hidden data-en="New task with this chain →">新建同类任务 →</button>
             </footer>
           </section>
@@ -246,7 +246,7 @@
             <button id="history-dismiss" class="quiet icon" hidden></button>
           </div>
           <button id="output-latest" class="icon" hidden></button>
-          <p id="history-scope" hidden><span data-en="Read-only turn">只读轮次</span> <code id="history-id"></code><br><span data-en="Only output committed when you opened this conversation is shown. Tasks, pending items and actions still refer to the current turn.">仅显示打开会话时已提交的输出。任务、待项和操作仍对应当前轮次。</span></p>
+          <p id="history-scope" hidden><span data-en="Read-only turn">只读轮次</span> <code id="history-id"></code><br><span data-en="Only output committed when you opened this conversation is shown. Tasks, pending items and actions still refer to the current turn.">仅显示打开会话时已提交的输出。任务、待处理项和操作仍对应当前轮次。</span></p>
           <div id="output-scroll" tabindex="0" role="region" aria-labelledby="output-title"
                aria-description="向上滚动加载更早轮次，在底部按 Page Down 加载更新轮次。按 Ctrl+K 可按轮次 ID 阅读。" data-en-aria-description="Scroll up for earlier turns. Press Page Down at the bottom for newer turns. Use Ctrl+K to read by turn ID.">
             <div id="transcript"></div>
@@ -261,7 +261,7 @@
           <ul id="items"></ul>
         </section>
         <div id="turn-tools">
-          <section id="pending" aria-label="当前轮待处理" data-en-aria-label="Pending items for this turn" hidden>
+          <section id="pending" aria-label="本轮待处理项" data-en-aria-label="Pending items for this turn" hidden>
             <button id="inspect-pending" class="capsule" aria-expanded="false" aria-controls="pending-view">
               <span id="pending-count" aria-live="polite"></span>
               <svg aria-hidden="true" viewBox="0 0 20 20"><path d="m7 4 6 6-6 6"/></svg>
@@ -458,7 +458,7 @@
           <button id="settings-agent-access" data-en="Open Providers">前往提供方</button>
           <h3 data-en="Permission limits">权限上限</h3>
           <p data-en="Limit these tools in each star or planet profile. Leave all four unchecked to deny them all.">可在恒星和行星模板中分别限制这四项权限。全部留空表示全部禁用。</p>
-          <button id="settings-ceiling" data-en="Manage roles in Stars">管理星球角色</button>
+          <button id="settings-ceiling" data-en="Manage roles in Stars">管理群星角色</button>
           <p id="settings-profile-state"></p>
           <div id="settings-mcp-root"></div>
         </section>

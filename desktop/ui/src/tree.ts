@@ -5,6 +5,7 @@ import { bindContextMenu, type MenuItem } from "./context-menu";
 import { failureCapsule } from "./failure";
 import type { DriverSnapshots, ProjectedRoot } from "./projection";
 import { starIcon } from "./star-icons";
+import { allExecutions, cancelExecution, execution, subtaskProgress, taskLabel, taskStatus, thisExecution } from "./task-labels";
 import { element } from "./turn";
 import type { TreeNode } from "./types";
 
@@ -13,13 +14,18 @@ const states: Record<string, string> = {
   queued: t("排队中", "Queued"),
   running: t("运行中", "Running"),
   waiting: t("等待中", "Waiting"),
+  children: t("等待子任务", "Waiting for subtasks"),
+  approval: t("待审批", "Pending approval"),
+  question: t("待回答", "Pending answer"),
+  cancelling: t("正在取消", "Cancelling"),
+  unknown: t("未知", "Unknown"),
   completed: t("已完成", "Completed"),
   failed: t("失败", "Failed"),
   cancelled: t("已取消", "Cancelled"),
 };
 
-export function showState(target: HTMLElement, state: string, failedBeforeStart = false, compact = false) {
-  const label = failedBeforeStart ? t("启动前失败", "Failed before start") : states[state] ?? state;
+export function showState(target: HTMLElement, state: string, failedBeforeStart = false, compact = false, status = state) {
+  const label = failedBeforeStart ? t("启动前失败", "Failed before start") : states[status] ?? status;
   if (target.dataset.state === state && target.textContent === label) return;
   target.dataset.state = state;
   if (compact && state === "completed") target.replaceChildren(element("span", label, "visual-label"));
@@ -31,7 +37,7 @@ const summary = document.getElementById("subtask-summary")!;
 const taskCount = document.querySelector("#task-count")!;
 const taskActive = document.querySelector("#task-active")!;
 const taskFailed = document.getElementById("task-failed")!;
-const taskTotal = document.querySelector("#task-total")!;
+const taskTotal = document.getElementById("task-total")!;
 const branches = new Map<string, ReturnType<typeof addTask>>();
 
 export function taskBranch(id: string) {
@@ -67,7 +73,7 @@ function renderSnapshots(panel: HTMLDetailsElement, snapshots?: DriverSnapshots)
   panel.lastElementChild!.textContent = lines.join("\n");
 }
 
-function addTask(node: TreeNode) {
+function addTask(node: TreeNode, tree: string) {
   const item = document.createElement("li");
   const row = document.createElement("div");
   const toggle = document.createElement("button");
@@ -81,8 +87,9 @@ function addTask(node: TreeNode) {
   const children = document.createElement("ul");
 
   row.className = "task";
-  const name = node.parent_task_id ? t("子任务 ", "Subtask ") + branches.size : t("根任务", "Root task");
-  label.append(starIcon("agent"), element("strong", name), agent);
+  const name = taskLabel(tree, node.task_id);
+  const executionNumber = element("span", "", "task-execution");
+  label.append(starIcon("agent"), element("strong", name), agent, executionNumber);
   label.dataset.visualHint = "";
   id.textContent = node.task_id;
   id.tabIndex = 0;
@@ -107,7 +114,7 @@ function addTask(node: TreeNode) {
     const cancel = actions.querySelector<HTMLButtonElement>(".task-cancel-open");
     const disabled = cancel?.disabled;
     const items: MenuItem[] = [
-      { label: node.parent_task_id ? t("查看调用与历史", "View call and history") : history.textContent!, run: () => history.click(),
+      { label: history.textContent!, run: () => history.click(),
         disabled: tasks.classList.contains("history-enabled") ? "" : t("当前无法读取任务历史。", "Task history is unavailable.") },
       { label: t("复制任务 ID", "Copy task ID"), run: async () => {
         try {
@@ -121,7 +128,7 @@ function addTask(node: TreeNode) {
       } },
     ];
     if (node.parent_task_id && cancel) items.push({
-      label: t("取消当前调用及后代", "Cancel this call and descendants"), separator: true, danger: true,
+      label: cancelExecution, separator: true, danger: true,
       disabled: cancel.disabled ? cancel.title : "", run: () => cancel.click(),
     });
     const enabled = tasks.classList.contains("history-enabled");
@@ -133,7 +140,7 @@ function addTask(node: TreeNode) {
   snapshots.append(element("summary", t("程序动态", "Agent updates")), element("div"));
   row.append(toggle, identity, state, actions, snapshots);
   item.append(row, children);
-  return { item, row, children, state, label, history, agent, snapshots };
+  return { item, row, children, state, label, history, agent, executionNumber, snapshots };
 }
 
 export function renderTree(root: ProjectedRoot | null, previous: ProjectedRoot | null,
@@ -146,50 +153,53 @@ export function renderTree(root: ProjectedRoot | null, previous: ProjectedRoot |
       summary.hidden = true;
       summary.title = "";
       summary.removeAttribute("aria-label");
+      taskTotal.title = "";
       taskTotal.textContent = taskCount.textContent = taskActive.textContent = taskFailed.textContent = "";
       return;
     }
   }
-  if (root.tree_state === previous?.tree_state && root.candidates === previous?.candidates
+  if (root.tree_state === previous?.tree_state && root.pending === previous?.pending && root.candidates === previous?.candidates
     && root.snapshots === previous?.snapshots
     && root.taskDrivers === previous?.taskDrivers && root.taskFailures === previous?.taskFailures
     && branches.get(root.tree_id)?.agent.dataset.agent === currentAgent) return;
 
-  let active = 0;
-  let failed = 0;
-  let beforeStart = 0;
-  let completed = 0;
-  // A resumed node replaces its prior call in the current tree. Count each
-  // child once, and leave the earlier calls in the read-only history.
   for (const node of root.tree_state) {
     let branch = branches.get(node.task_id);
     if (!branch) {
-      branch = addTask(node);
+      branch = addTask(node, root.tree_id);
       branches.set(node.task_id, branch);
       const parent = node.parent_task_id ? branches.get(node.parent_task_id)!.children : tasks;
       parent.append(branch.item);
     }
     const early = node.state === "failed" && root.failedBeforeStart?.has(node.task_id) === true;
     const child = !!node.parent_task_id;
-    showState(branch.state, node.state, early, child);
-    branch.label.title = [branch.state.textContent, t("查看完整任务 ID", "Show full task ID")].join(" · ");
-    branch.state.title = branch.state.textContent!;
+    showState(branch.state, node.state, early, child, taskStatus(root, node.task_id, node.state));
+    const notice = root.candidates?.get(node.task_id);
+    const admission = child ? admissions?.get(node.task_id) : undefined;
+    const displayed = child ? admission ?? notice?.admission_seq : undefined;
+    const name = taskLabel(root.tree_id, node.task_id, displayed);
+    branch.label.title = [name, branch.state.textContent, t("查看完整任务 ID", "Show full task ID")].join(" · ");
+    branch.label.setAttribute("aria-description", branch.state.textContent!);
+    branch.state.title = name + " · " + branch.state.textContent;
+    branch.state.setAttribute("aria-label", branch.state.title);
     const driver = root.taskDrivers?.get(node.task_id);
     showAgent(branch.agent, !child ? currentAgent : driver ? driverAgent(driver) : undefined);
-    if (child) {
-      branch.history.dataset.admission = admissions?.get(node.task_id) ?? "";
-      if (["admitted", "queued", "running", "waiting"].includes(node.state)) active++;
-      if (node.state === "failed") failed++;
-      if (node.state === "completed") completed++;
-      if (early) beforeStart++;
+    if (!branch.agent.hidden) {
+      const actor = child ? t("子代理", "Subagent") : t("主 Agent", "Lead agent");
+      branch.agent.title = actor + " · " + branch.agent.textContent;
+      branch.agent.setAttribute("aria-label", branch.agent.title);
     }
-    const action = !child ? t("历轮记录", "Turn history") : admissions?.has(node.task_id)
-      ? t("本次记录", "This call") : t("历次调用", "Call history");
-    if (branch.history.textContent !== action) {
+    if (child) {
+      branch.history.dataset.admission = admission ?? "";
+      const seq = displayed ? execution + " #" + displayed : "";
+      if (branch.executionNumber.textContent !== seq) branch.executionNumber.textContent = seq;
+    }
+    const action = !child ? t("历轮记录", "Turn history") : admission ? thisExecution : allExecutions;
+    if (branch.history.textContent !== action || branch.history.title !== name) {
+      branch.history.title = name;
       branch.history.textContent = action;
       branch.history.setAttribute("aria-label", branch.history.title + " · " + action);
     }
-    const notice = root.candidates?.get(node.task_id);
     const snapshots = root.snapshots?.get(node.task_id);
     if (snapshots !== previous?.snapshots?.get(node.task_id)) renderSnapshots(branch.snapshots, snapshots);
     const failure = root.taskFailures?.get(node.task_id);
@@ -203,20 +213,18 @@ export function renderTree(root: ProjectedRoot | null, previous: ProjectedRoot |
     }
   }
 
-  const total = branches.size - 1;
+  const { total, completed, failed, totalLabel, activity, failure, summary: progress, breakdown } = subtaskProgress(root);
   if (!total && document.activeElement === summary) document.getElementById("output-scroll")!.focus({ preventScroll: true });
   summary.hidden = !total;
   summary.dataset.visualHint = "";
   summary.classList.toggle("all-completed", !!total && completed === total);
-  const count = t(`本轮子任务 ${total}`, total === 1 ? "1 subtask this turn" : `${total} subtasks this turn`);
-  taskCount.replaceChildren(element("span", t("子任务 ", "Subtasks "), "task-unit"), String(total));
-  taskActive.textContent = active ? t(`活动 ${active}`, `${active} active`) : "";
-  const failure = !failed ? "" : beforeStart === failed ? t(`启动前失败 ${failed}`, `${failed} failed before start`)
-    : t(`失败 ${failed}`, `${failed} failed`);
+  taskCount.textContent = totalLabel;
+  taskActive.textContent = activity;
   if (taskFailed.textContent !== failure) taskFailed.textContent = failure;
   const open = failed ? t("定位首个失败子任务", "Go to first failed subtask") : t("打开任务树", "Open task tree");
-  summary.title = total ? [open, count, taskActive.textContent, failure].filter(Boolean).join(" · ") : "";
+  taskTotal.textContent = total ? " · " + progress : "";
+  taskTotal.title = total ? [progress, breakdown].filter(Boolean).join(" · ") : "";
+  summary.title = total ? open + " · " + taskTotal.title : "";
   summary.setAttribute("aria-label", summary.title);
   summary.classList.toggle("has-failures", !!failed);
-  taskTotal.textContent = total ? " · " + (failed ? failure : count) : "";
 }

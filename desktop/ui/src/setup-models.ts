@@ -1,6 +1,7 @@
 import { supportsMethod } from "./protocol-helpers";
 import { t, locale } from "./i18n";
-import { credentialFailure, failureOf, failureSlot, focusRepairField } from "./failure";
+import { credentialFailure, inspectionFailure, failureSlot, focusRepairField } from "./failure";
+import { inspectionSlot } from "./discovery-cache";
 import { createChoice, type ChoiceItem } from "./choice";
 import { loadChoices, type SavedSource } from "./settings-choices";
 import { preset_models_discover } from "./bridge";
@@ -213,17 +214,18 @@ export function setupModels(
     const url = presets[preset].baseURL;
     status.textContent = locale === "zh-CN" ? `正在从 ${url} 获取账号模型…` : `Fetching account models from ${url}…`;
     try {
-      const report = await preset_models_discover({ ack, current, signal: controller.signal,
-        params: { preset_id: preset, api_key: password.value, timeout_ms: 10000 } });
+      const preset_id = preset;
+      const report = await inspectionSlot("preset/" + preset_id, () => preset_models_discover({ ack, current, signal: controller.signal,
+        params: { preset_id, api_key: password.value, timeout_ms: 10000 } }));
       if (!current()) return;
       status.textContent = t("远端账号 · ", "Remote account · ") + discoverySummary(report);
-      problem.show(report.failure);
+      problem.show(inspectionFailure(report));
       populate(report.ids);
     } catch (error) {
       if (!current()) return;
       status.classList.add("warning");
       status.textContent = inspectionProblem(error) + t("。可选离线建议。", ". You can choose an offline suggestion.");
-      problem.show(failureOf(error));
+      problem.inspect(error);
     } finally {
       if (current()) {
         pending = undefined;

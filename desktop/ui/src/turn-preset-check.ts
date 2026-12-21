@@ -17,8 +17,8 @@ type Choices = Omit<TurnPreset, "id" | "name">;
 type PresetDraft = Draft & { preset?: Pick<TurnPreset, "star"> };
 const noAccess = t("无法核对模型目录或轮次权限，请重连后重试。", "Can’t check the catalog or turn permissions. Reconnect and try again.");
 const mainLabel = t("主模型", "Main model");
-const childLabel = t("临时子模型", "Temporary subagent model");
-const roleLabel = t("根任务职责", "Root role");
+const childLabel = t("临时子任务模型", "Temporary subtask model");
+const roleLabel = t("主任务职责", "Main task role");
 
 function missing(label: string, model: string) {
   return [label, model, t("模型不可用或后端已变化，请重新选择。", "Model unavailable or driver changed. Choose again.")].join(" · ");

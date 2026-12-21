@@ -2,7 +2,7 @@ import { supportsMethod } from "./protocol-helpers";
 import { iconButton, iconReason } from "./star-icons";
 import { bindContextMenu, controlItem, copyModel } from "./context-menu";
 import { t, locale } from "./i18n";
-import { credentialFailure, failureCapsule, failureOf } from "./failure";
+import { appendInspectionFailure, credentialFailure, failureCapsule, failureInfo, inspectionFailure, inspectionIDs } from "./failure";
 import { config_get, provider_models_discover, provider_probe } from "./bridge";
 import { choiceButton } from "./choice";
 import { createBindingEditor } from "./binding-editor";
@@ -60,6 +60,9 @@ const reasons: Record<InspectionReason, string> = {
 };
 const errors = new Map(Object.entries({
   ...reasons,
+  auth_required: t("请核对登录状态和当前账号", "Check the current account and sign-in status"),
+  forbidden: t("无权执行这项检查，请核对实例和访问权限", "Check the provider and access permissions"),
+  version_mismatch: t("本机程序版本不兼容", "Incompatible local program version"),
   inspection_busy: t("此实例正在检查，或同时检查的项目已达上限，请稍后再试",
     "A check is in progress or the concurrency limit has been reached. Try again later"),
   unknown_provider: t("未找到已保存的实例，请核对实例 ID", "Saved instance not found. Check the instance ID"),
@@ -82,12 +85,15 @@ const errors = new Map(Object.entries({
   invalid_result: t("检查回执无效", "Invalid check response"),
 }));
 
-export function inspectionProblem(error: unknown) {
-  const failure = error as BridgeError | null;
-  const message = failure?.failure ? t("检查失败，请查看详情", "Check failed. See details")
-    : errors.get(failure?.code ?? "") ?? t("未能取得检查结果", "Couldn’t get the check results");
-  const id = failure?.request_id;
-  return message + (id && /^[A-Za-z0-9_.:-]{1,64}$/.test(id) ? t("\n请求 ID  ", "\nRequest ID  ") + id : "");
+export function inspectionSummary(error: unknown, specific?: string) {
+  const failure = inspectionFailure(error);
+  const code = (error as BridgeError | null)?.code;
+  return specific ?? (failure && failure.code !== "command_failed" ? failureInfo(failure).summary : errors.get(code ?? ""))
+    ?? t("未能取得检查结果", "Couldn’t get the check results");
+}
+
+export function inspectionProblem(error: unknown, specific?: string) {
+  return [inspectionSummary(error, specific), ...inspectionIDs(error).map(([name, id]) => name + "  " + id)].join("\n");
 }
 
 function localTime(at: string) {
@@ -103,16 +109,20 @@ function observations(report: ProviderProbeReport, ui?: ProviderConsole) {
   ] as const) {
     const row = element("dd");
     row.append(element("strong", states[item.state], item.state));
-    if (item.failure && !ui) row.append(failureCapsule(item.failure, "diagnostics"));
-    else if (!item.failure && item.reason) row.append(element("span", reasons[item.reason]));
+    const failure = inspectionFailure(item);
+    if (failure && !ui) row.append(failureCapsule(failure, "diagnostics"));
+    else if (!failure && item.reason) row.append(element("span", reasons[item.reason]));
     row.append(item.checked_at === null ? element("span", t("未执行", "Not run")) : element("time", localTime(item.checked_at)));
     list.append(element("dt", label), row);
   }
   return list;
 }
 
-export function discoverySummary({ state, ids, reason, failure }: ProviderModelsDiscoverReport | PresetModelsDiscoverReport) {
-  if (failure && state !== "unsupported" && !ids.length) return t("未能获取模型列表", "Couldn’t fetch the model list");
+export function discoverySummary(report: ProviderModelsDiscoverReport | PresetModelsDiscoverReport) {
+  const { state, ids, reason } = report;
+  if (report.failure && state !== "unsupported" && !ids.length) {
+    return reason && !inspectionFailure(report) ? reasons[reason] : t("未能获取模型列表", "Couldn’t fetch the model list");
+  }
   const count = ids.length.toLocaleString(locale);
   const summary = state === "unsupported" ? t("此实例不支持模型发现", "This instance doesn’t support model discovery")
     : state === "truncated" ? (locale === "zh-CN"
@@ -120,7 +130,7 @@ export function discoverySummary({ state, ids, reason, failure }: ProviderModels
       : `List truncated · ${count} returned`)
     : ids.length ? (locale === "zh-CN" ? `列表完整，共 ${count} 个候选` : `Complete list · ${count} returned`)
     : t("列表完整，没有候选模型", "Complete list · No candidates");
-  return reason && !failure ? summary + " · " + reasons[reason] : summary;
+  return reason && !inspectionFailure(report) ? summary + " · " + reasons[reason] : summary;
 }
 
 type ModelTable = Awaited<ReturnType<typeof httpModelTable>>;
@@ -312,18 +322,19 @@ export function createHttpModels({
 
   function unavailable(reason: string, error?: unknown) {
     if (refresh.disabled) iconReason(refresh, reason);
-    status.textContent = reason + t("。仍可手填模型 ID。", ". You can still enter a model ID.");
-    const failure = failureOf(error);
+    status.textContent = inspectionProblem(error, reason) + t("。仍可手填模型 ID。", ". You can still enter a model ID.");
+    const failure = inspectionFailure(error);
     if (ui) {
       if (failure && credentialFailure(failure)) ui.status("account", t("凭据不可用", "Credentials unavailable"), "error");
       else if (failure?.category === "network" || failure?.category === "proxy") ui.status("program", failed, "error");
-      if (error && error !== view) ui.issue("discovery", failure ?? reason);
-    } else if (failure) status.append(failureCapsule(failure, "diagnostics"));
+      if (error && error !== view) ui.inspection("discovery", error, reason);
+    } else appendInspectionFailure(status, error);
   }
 
   function showDiscovery(state: DiscoveryState) {
     const busy = state.status === "pending";
-    refresh.disabled = busy;
+    refresh.disabled = false;
+    refresh.ariaDisabled = String(busy);
     refresh.setAttribute("aria-busy", String(busy));
     iconReason(refresh, busy ? checking : "");
     ui?.issue("discovery");
@@ -344,7 +355,7 @@ export function createHttpModels({
       else status.textContent = summary;
     } else if (state.status === "failed") {
       ui?.status("models", failed, "error");
-      unavailable(inspectionProblem(state.error), state.error);
+      unavailable(inspectionSummary(state.error), state.error);
     } else {
       ui?.status("models", busy ? checking : t("未查询", "Not checked"), busy ? "running" : "muted");
       status.textContent = busy ? t("正在获取账号模型…", "Fetching account models…")
@@ -353,7 +364,7 @@ export function createHttpModels({
     render();
   }
   refresh.onclick = event => {
-    if (event.isTrusted && event.detail <= 1 && !refresh.disabled) void inspection?.refresh(true);
+    if (event.isTrusted && event.detail <= 1 && !refresh.disabled && refresh.ariaDisabled !== "true") void inspection?.refresh(true);
   };
 
   async function start() {
@@ -480,7 +491,8 @@ export function createProviderInspection({
       if ("ids" in report) {
         if (expected_revision && report.saved_revision !== expected_revision) throw { code: "config_conflict" };
         status.textContent += " · " + discoverySummary(report);
-        if (report.failure) result.append(failureCapsule(report.failure, "diagnostics"));
+        const failure = inspectionFailure(report);
+        if (failure) result.append(failureCapsule(failure, "diagnostics"));
         if (report.ids.length) {
           const list = element("ul");
           list.tabIndex = 0;
@@ -502,8 +514,8 @@ export function createProviderInspection({
           ui?.observe("account", report.auth);
         } else if (provider?.driver) {
           // A path probe cannot establish CLI version compatibility.
-          ui?.issue("path", report.executable.failure);
-        } else ui?.issue("credential", report.auth.failure);
+          ui?.issue("path", inspectionFailure(report.executable));
+        } else ui?.issue("credential", inspectionFailure(report.auth));
         ui?.issue("probe");
         result.append(observations(report, ui));
         if (action === "remote") result.append(element("p", t("网络可达不代表认证通过。", "Network access doesn’t confirm authentication."), "setup-hint"));
@@ -512,9 +524,8 @@ export function createProviderInspection({
       if (!call.current() || controller.signal.aborted) return;
       status.classList.add("warning");
       status.textContent = name + " · " + inspectionProblem(error);
-      const failure = failureOf(error);
-      if (ui) ui.issue("probe", failure ?? inspectionProblem(error));
-      else if (failure) result.append(failureCapsule(failure, "diagnostics"));
+      if (ui) ui.inspection("probe", error, inspectionSummary(error));
+      else appendInspectionFailure(result, error);
     } finally {
       pending = undefined;
       if (controller.signal.aborted) status.textContent = t("已取消本次检查。", "Check canceled.");

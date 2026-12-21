@@ -117,8 +117,8 @@ export function bindingFields(root: HTMLElement, view: ConfigView, catalog?: Sav
     });
     if (field.required) mainChoice = picker;
     if (slot === "compact" && (pending || removed)) {
-      target.append(element("p", t("留空时，Native 日常摘要沿用本段对话的首轮模型，交接资料在本地精简。指定模型并启用自动压缩后，点击「压缩并新开会话」会将选定资料交给它，可能另行计费。",
-        "If blank, Native uses this session’s first model for routine summaries and compacts handoffs locally. With a model selected and automatic compaction enabled, confirming a replacement sends the selected material to that model and may cost extra."), "setup-hint"));
+      target.append(element("p", t("留空时，Native 日常摘要沿用本段对话的首轮模型，交接资料在本地精简。指定模型并启用自动压缩后，点击「继续切换并发送」会将选定资料交给它，可能另行计费。",
+        "If blank, Native uses this session’s first model for routine summaries and compacts handoffs locally. With a model selected and automatic compaction enabled, clicking “Switch and send” sends the selected material to that model and may cost extra."), "setup-hint"));
     }
     if (slot === "image" && (pending || removed)) {
       target.append(element("p", t("专用模型须为已开启图片输出（imageOutput）的 Native Responses 模型。",

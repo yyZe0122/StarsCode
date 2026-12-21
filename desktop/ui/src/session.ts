@@ -194,6 +194,7 @@ export class ThreadSession {
   private effortAccess = false;
   private steeringAccess = false;
   private candidateAccess = false;
+  private toolCallAccess = false;
   private historyAccess = "";
   private statusAccess = false;
   private archiveAccess = false;
@@ -624,6 +625,7 @@ export class ThreadSession {
     const changed = this.instance !== instance_id;
     this.instance = instance_id;
     const candidates = capabilities.includes("profiles");
+    const toolCalls = state.negotiated.tool_call_sequences === true;
     const history = (["core","media"] as const).filter(name => capabilities.includes(name)).join(",");
     // A different projection cannot resume the old live tail or accept its
     // outstanding history reads, even when the Core instance has not changed.
@@ -635,12 +637,14 @@ export class ThreadSession {
     const statusChanged = status !== this.statusAccess || pin !== this.pinAccess;
     this.statusAccess = status;
     const projectionChanged = candidates !== this.candidateAccess || history !== this.historyAccess
+      || toolCalls !== this.toolCallAccess
       || effort !== this.effortAccess || steering !== this.steeringAccess || archive !== this.archiveAccess || pin !== this.pinAccess;
     this.archiveAccess = archive;
     this.pinAccess = pin;
     this.steeringAccess = steering;
     this.effortAccess = effort;
     this.candidateAccess = candidates;
+    this.toolCallAccess = toolCalls;
     this.historyAccess = history;
     if (changed || statusChanged || !this.hasIndex) this.clearIndex();
     if (changed || projectionChanged || (!this.stream && !this.opening)) {
@@ -965,7 +969,7 @@ export class ThreadSession {
         let expected = wire.received;
         for (const event of events) {
           if (BigInt(event.seq) !== ++expected) throw new Error(t("订阅事件序号不连续。", "Gap in subscription event sequence."));
-          if (event.candidate && !this.candidateAccess) throw new Error(t("模板候选的查看权限已变化。", "Permission to view profile candidates changed."));
+          if (event.candidate && !this.candidateAccess) throw new Error(t("角色候选的查看权限已变化。", "Permission to view role candidates changed."));
         }
         seq = events[events.length - 1].seq;
       }

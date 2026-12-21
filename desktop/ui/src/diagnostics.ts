@@ -73,6 +73,7 @@ function logRow(row: DiagnosticsRow) {
     fields.append(element("dt", label), element("dd", String(value)));
   }
   field(t("UTC 时间", "Time (UTC)"), row.at);
+  field(t("诊断关联号", "Diagnostic ID"), row.correlation_id);
   field(t("Core 实例", "Core instance"), row.instance_id);
   field(t("树 ID", "Tree ID"), row.tree_id);
   field(t("轮次 ID", "Turn ID"), row.run_id);

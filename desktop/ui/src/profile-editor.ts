@@ -172,7 +172,7 @@ export function createProfileEditor(scope: ProfileScope, saved: ProfileV1 | unde
     "Create and bind a separate active role to this node. The original role stays unchanged.")));
   else if (saved) stateRow.append(element("p", restoring ? t("确认后恢复原版本，可先调整权限。", "Review permissions before reactivating this version.")
     : t("右键侧栏角色可归档或恢复。", "Right-click a role in the sidebar to archive or restore it.")));
-  else stateRow.append(element("p", t("创建后才可使用。停用时保留归档，不参与派发。", "Create the role to use it. Disabled roles stay archived and are excluded from dispatch.")));
+  else stateRow.append(element("p", t("创建后才可使用。停用时保留归档，不参与分派。", "Create the role to use it. Disabled roles stay archived and are excluded from dispatch.")));
   access.append(ceiling.group, restrictions);
   const media = element("details");
   media.append(element("summary", t("输入与输出", "Inputs and outputs")), row(inputs.group, outputs.group),

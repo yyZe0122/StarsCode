@@ -1,6 +1,7 @@
 import { root_turn_items } from "./bridge";
 import { checkCandidatePages } from "./candidate-notice";
 import { t } from "./i18n";
+import { ToolCalls } from "./tool-call";
 import type { ConversationTurn, RootTurnItemsParams, RootViewParams, Sequence, TurnItem } from "./types";
 
 type Section = RootTurnItemsParams["section"];
@@ -19,6 +20,7 @@ function bytes(item: TurnItem) {
 
 function checkOrder(items: TurnItem[], turn: ConversationTurn, section: Section, head: Sequence, includeInput: boolean) {
   let previous = BigInt(turn.start_seq) - 1n;
+  const calls = new ToolCalls(BigInt(turn.start_seq));
   const end = BigInt(turn.end_seq ?? head);
   for (const [index, item] of items.entries()) {
     const process = item.type === "thinking" || item.type === "tool_start" || item.type === "tool_progress" || item.type === "tool_end";
@@ -30,6 +32,7 @@ function checkOrder(items: TurnItem[], turn: ConversationTurn, section: Section,
       || item.type === "model_fallback" && item.text !== "session" && item.text !== "local"
       || item.type === "steer.applied" && (!item.steer_id || (includeInput && item.input?.kind !== "user"))
       || item.input && (!includeInput || item.type !== "steer.applied" || item.input.kind !== "user")) invalid();
+    calls.accept(item, item.first_seq, turn.run_id, turn.start_seq);
     previous = BigInt(item.last_seq);
   }
   if (section === "body") {
@@ -83,7 +86,7 @@ export async function readTurnItems({ workspace, tree_id, head_seq }: Snapshot, 
         if (!offset) items[index] = item;
         const start = items[index];
         if (start.first_seq !== item.first_seq || start.last_seq !== item.last_seq || start.text_bytes !== item.text_bytes
-          || start.type !== item.type || start.at !== item.at || start.tool !== item.tool
+          || start.type !== item.type || start.at !== item.at || start.tool !== item.tool || start.tool_call_seq !== item.tool_call_seq
           || start.issues?.join() !== item.issues?.join()) invalid();
         const size = bytes(item);
         offset += size;

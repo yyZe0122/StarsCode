@@ -2,6 +2,7 @@ import { t } from "./i18n";
 import { root_history, root_turns } from "./bridge";
 import { element } from "./turn";
 import { inlineBody } from "./turn-items";
+import { hiddenToolText } from "./tool-call";
 import type {
   ConnectionState, ConversationTurn, Failure, ModelFallback, RootHistoryRecord, RootTurnsPage, RootTurnsParams,
   RootView, RootViewParams, Sequence, TreeEvent, TurnItem,
@@ -177,7 +178,7 @@ export function rootRecord({ seq, at, type, payload, candidate }: TreeEvent, roo
     task_id?: string;
     error?: string;
     failure?: Failure;
-    event: { task_id?: string; type: string; tool?: string; text?: string };
+    event: { task_id?: string; type: string; tool?: string; tool_call_seq?: Sequence; text?: string };
   };
   if (run_id !== root.run_id) return;
   const base = { seq, at, run_id };
@@ -207,7 +208,8 @@ export function rootRecord({ seq, at, type, payload, candidate }: TreeEvent, roo
     case "tool_start":
     case "tool_progress":
     case "tool_end":
-      return { ...base, type: event.type, tool, text: tool === "ask_user" ? "" : text };
+      return { ...base, type: event.type, tool, text: hiddenToolText(event.type, tool) ? "" : text,
+        ...(event.tool_call_seq && { tool_call_seq: event.tool_call_seq }) };
   }
 }
 

@@ -10,12 +10,14 @@ const reasons: Record<ImportReason, string> = {
 };
 
 export function importPreview(plan: HandoffImportPlan) {
+  if (!plan.refs.length) return t("未选入历史片段。本地保留空标记，不调用压缩模型。手写文字和新问题只发给接手方。",
+    "No history fragments selected. An empty marker is kept locally without a model call. Only the target receives your edits and new question.");
   const method = plan.mode === "model"
-    ? t(`压缩模型 ${plan.model} 将接收纳入范围的完整编号片段，调用可能另行计费。失败或超出窗口时自动改用本地精简。`,
-      `Compression model ${plan.model} will receive the selected intact numbered fragments. The call may cost extra. Failure or overflow falls back to local compaction.`)
+    ? t(`预览不调用模型。确认后，压缩模型 ${plan.model} 将收到选中的完整编号片段，可能另行计费。失败或超窗时改用本地精简。`,
+      `Preview makes no model calls. On confirmation, compression model ${plan.model} receives the selected intact numbered fragments and may cost extra. Failure or overflow falls back to local compaction.`)
     : t("本地精简，不调用压缩模型。", "Local compaction without a model call.") + (plan.reason ? " " + reasons[plan.reason] : "");
-  return method + t(" 预览不会调用模型。手写文字和新问题只交给最终目标。目标收到的是精简后的引文。",
-    " Preview makes no model calls. Only the final target receives your own text and new question, along with the compacted quotation.");
+  return method + t(" 精简后的引文、手写文字和新问题只发给接手方。",
+    " Only the target receives the compacted text, your edits and the new question.");
 }
 
 export function importStatus(receipt: TurnHandoff) {
@@ -34,8 +36,8 @@ export function importStatus(receipt: TurnHandoff) {
     : t("未调用压缩模型。", "The compression model was not called."));
   const size = r.bytes.toLocaleString(locale);
   const delivery = receipt.state === "applied" ? t("目标已签收成品。", "The target received the final content.")
-    : receipt.state === "pending" ? t("等待目标签收。", "Awaiting the target's receipt.")
+    : receipt.state === "pending" ? t("等待交接回执。", "Handoff pending.")
     : receipt.reason === "handoff_context_overflow" ? t("目标窗口不足，本轮未投递。", "The target window was too small. Nothing was delivered.")
-    : t("目标签收未确认。", "Target delivery is unconfirmed.");
+    : t("交接投递未确认。", "Handoff unconfirmed.");
   return [method, r.reason && reasons[r.reason], attempt, t(`成品 ${size} 字节。`, `Final content is ${size} bytes.`), delivery].filter(Boolean).join(" ");
 }

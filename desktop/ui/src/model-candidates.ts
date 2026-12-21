@@ -1,11 +1,12 @@
 import { supportsMethod } from "./protocol-helpers";
+import { validCatalogContinuity } from "./shared-wire";
 import { iconButton, iconReason } from "./star-icons";
 import { bindContextMenu, controlItem, copyItem, copyModel } from "./context-menu";
 import { t } from "./i18n";
-import { failureCapsule, failureOf } from "./failure";
+import { appendInspectionFailure, failureCapsule, failureOf } from "./failure";
 import { agentNames, driverAgent, markModel } from "./agent-mark";
 import { config_catalog, config_get } from "./bridge";
-import { cachedOfficial, canDiscover, httpCredentialsReady, localProduct, permittedInspection } from "./discovery-cache";
+import { cachedOfficial, canDiscover, httpCredentialsReady, localProduct, permittedInspection, type DiscoveryState } from "./discovery-cache";
 import { watchInspection } from "./foreground-inspections";
 import { officialEffortDriver, offlineEffort } from "./effort";
 import type { EffortSource } from "./official-effort";
@@ -31,7 +32,7 @@ export async function catalog(view: CatalogView, cursor?: string) {
 
 // Cursors bind a view, source and revision. Never publish a partial batch.
 export async function readCatalog(view: CatalogView, current: () => boolean, progress?: (pages: number) => void,
-  restart = true): Promise<CatalogPage | undefined> {
+  restart = true, ack?: Negotiated): Promise<CatalogPage | undefined> {
   const items = new Map<string, CatalogItem>();
   let first: CatalogPage | undefined;
   let cursor: string | undefined;
@@ -43,7 +44,10 @@ export async function readCatalog(view: CatalogView, current: () => boolean, pro
       if (!current()) return;
       first ??= page;
       if (first.basis !== page.basis || first.main !== page.main) throw { code: "config_conflict" };
-      for (const item of page.items) items.set(identity(item), item);
+      for (const item of page.items) {
+        if (ack && !validCatalogContinuity(item.capabilities, ack)) throw { code: "protocol_error" };
+        items.set(identity(item), item);
+      }
       cursor = page.next_cursor;
       if (cursor) progress?.(++pages);
     } while (cursor);
@@ -51,7 +55,7 @@ export async function readCatalog(view: CatalogView, current: () => boolean, pro
     first.items = Array.from(items.values());
     return first;
   } catch (error) {
-    if (restart && current() && (error as BridgeError)?.code === "config_conflict") return readCatalog(view, current, progress, false);
+    if (restart && current() && (error as BridgeError)?.code === "config_conflict") return readCatalog(view, current, progress, false, ack);
     throw error;
   }
 }
@@ -74,8 +78,8 @@ export function resolveCatalogItem(page: CatalogPage, model: string): ModelItem 
   if (instance && instance.enabled !== false) return { driver: instance.driver, provider_id, model, capabilities: instance.capabilities, manual: true, configured: false };
 }
 
-export async function catalogModel(view: CatalogView, current: () => boolean, ref?: string, restart = true): Promise<TurnModel | undefined> {
-  const page = await readCatalog(view, current, undefined, restart);
+export async function catalogModel(view: CatalogView, current: () => boolean, ref?: string, restart = true, ack?: Negotiated): Promise<TurnModel | undefined> {
+  const page = await readCatalog(view, current, undefined, restart, ack);
   if (!page) return;
   const item = resolveCatalogItem(page, ref ?? page.main);
   if (item) return { item, model: item.model, driver: item.driver, provider: item.provider_id, basis: page.basis,
@@ -193,6 +197,7 @@ interface Directory {
   close(): void;
   current(): boolean;
   row(item: Candidate, main: string): HTMLButtonElement;
+  onHighlight?(button: HTMLButtonElement): void;
   allowDriver?(driver: string): boolean;
   include?(item: CatalogItem): boolean;
   readOnly?: boolean;
@@ -208,7 +213,7 @@ interface Directory {
   editPrompt?(item: Candidate, revision: string): void;
 }
 
-export function createModelDirectory({ ack, view, close: dismiss, current, row, allowDriver, include, readOnly, continuation, manual,
+export function createModelDirectory({ ack, view, close: dismiss, current, row, onHighlight, allowDriver, include, readOnly, continuation, manual,
   discover = true, selectedModel, selected: matchesSelection, inspect, details, create, allowManual, editPrompt }: Directory) {
   const root = element("section", "", "model-directory");
   const body = element("div", "", "model-browser");
@@ -265,6 +270,7 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
   let promptRequest = 0;
   let pending: AbortController | undefined;
   let inspection: ReturnType<typeof watchInspection> | undefined;
+  let renderDiscovery: ((state: DiscoveryState) => void) | undefined;
   let loading = false;
   let section: "all" | "favorites" | "recent" = "all";
   let highlighted: HTMLButtonElement | undefined;
@@ -275,10 +281,14 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
     && canRead() && supportsMethod(ack, "config_apply");
   const canEditPrompt = () => !!editPrompt && !readOnly && supportsMethod(ack, "model_rule_save");
 
-  function reset() {
+  function reset(next?: CatalogItem) {
     request++;
-    inspection?.dispose();
-    inspection = undefined;
+    const prior = instance ?? selection();
+    renderDiscovery = undefined;
+    if (!inspection?.pending || !inspection.automatic || !next || next.provider_id !== prior?.provider_id || next.driver !== prior.driver) {
+      inspection?.dispose();
+      inspection = undefined;
+    }
     pending?.abort();
     pending = undefined;
     instance = undefined;
@@ -292,6 +302,20 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
     existing.disabled = true;
     existing.title = t("请先选择实例", "Select an instance first");
     clearDetails();
+  }
+
+  // The selected model and its instance tab can be observing the very same
+  // lookup. Hand the in-flight result to the new view without cancelling it.
+  function observe(item: CatalogItem, render: (state: DiscoveryState) => void, automatic = true) {
+    renderDiscovery = render;
+    if (inspection?.pending && automatic) {
+      render({ status: "pending" });
+      return inspection;
+    }
+    inspection?.dispose();
+    inspection = watchInspection({ ack, id: item.provider_id, driver: item.driver, revision, basis: page!.basis, main: page!.main,
+      current: () => live() && !!manage() }, "models", state => renderDiscovery?.(state), automatic);
+    return inspection;
   }
 
   function clearDetails() {
@@ -419,7 +443,7 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
           const valid = () => id === promptRequest && currentRow() && !pick.disabled && canEditPrompt();
           // Running and saved catalogs may differ. Require the original revision
           // and the complete saved identity before opening either entry point.
-          const saved = await readCatalog("saved", valid, undefined, false).catch(() => undefined);
+          const saved = await readCatalog("saved", valid, undefined, false, ack).catch(() => undefined);
           if (!valid()) return;
           const exact = saved && resolveCatalogItem(saved, item.model);
           const config = await config_get({ params: {} }).catch(() => undefined);
@@ -450,6 +474,7 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
         clearDetails();
         highlighted = pick;
         pick.dataset.highlight = "true";
+        onHighlight?.(pick);
         if (!detail) return;
         side.append(detail(setCustomAction));
         side.hidden = false;
@@ -537,7 +562,7 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
     for (const [key, name] of [["all", t("全部", "All")], ["favorites", t("★ 收藏", "★ Favorites")],
       ["recent", t("最近选用", "Recent")]] as const) {
       tab(name, !instance && section === key, () => {
-        reset();
+        reset(selection());
         section = key;
         search.value = "";
         showPage();
@@ -583,22 +608,23 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
     filter();
     const item = selection();
     if (!item || !discover || !manage() || !revision || !permittedInspection(ack, "models", item.driver)) return;
-    const token = request;
-    inspection = watchInspection({ ack, id: item.provider_id, driver: item.driver, revision, basis: page.basis, main: page.main,
-      current: () => token === request && live() && !!manage() }, "models", state => {
+    void observe(item, state => {
       const message = state.status === "pending" ? t("正在获取模型…", "Fetching models…")
         : state.status === "failed" ? inspectionProblem(state.error)
         : state.status === "ready" ? "ids" in state.report ? discoverySummary(state.report) : officialSummary(state.report) : "";
       status.textContent = message ? item.provider_id + " · " + message + " · " + summary : summary;
+      if (state.status === "failed" || state.status === "ready") {
+        appendInspectionFailure(status, state.status === "failed" ? state.error : state.report);
+      }
       refreshOptions();
-    });
-    void inspection.refresh();
+    }).refresh();
   }
 
   async function enter(item: CatalogItem, force = false) {
     if (!page || !live() || document.hidden) return;
     const again = instance === item;
-    reset();
+    if (again && (pending || inspection?.pending)) return;
+    reset(item);
     const { provider_id, driver } = item;
     const id = request;
     const valid = () => request === id && live() && !context.hidden && !!manage();
@@ -614,8 +640,7 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
     const note = item.manual ? t("支持透传", "Pass-through supported") : t("只可选已配置的键，新增请到设置创建", "Only configured keys can be selected. Create new ones in Settings");
     const tell = (message: string, source?: unknown) => {
       status.textContent = note + " · " + message;
-      const failure = failureOf(source);
-      if (failure) status.append(failureCapsule(failure, "diagnostics"));
+      appendInspectionFailure(status, source);
     };
     // Catalog entries carry a driver but no login mode. Only seed the
     // offline list here. Inspect the saved declaration before discovery.
@@ -700,8 +725,7 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
       }
       canRetry = true;
       pending = undefined;
-      inspection = watchInspection({ ack, id: provider_id, driver, revision: expected_revision, basis: page.basis, main: page.main,
-        current: valid }, "models", state => {
+      await observe(item, state => {
         const querying = state.status === "pending";
         cancel.hidden = !querying;
         retry.hidden = querying;
@@ -722,8 +746,7 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
         } else tell(querying ? t("正在获取模型…", "Fetching models…")
           : t("仅显示本地候选", "Local candidates only"));
         filter();
-      }, automatic);
-      await inspection.refresh(force);
+      }, automatic).refresh(force);
     } catch (error) {
       if (valid() && (error as BridgeError)?.code === "config_conflict") return void load(0, true);
       if (valid()) {
@@ -732,6 +755,8 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
       }
     } finally {
       if (valid() && pending === controller) {
+        inspection?.dispose();
+        inspection = undefined;
         pending = undefined;
         if (document.activeElement === cancel) search.focus();
         cancel.hidden = true;
@@ -759,7 +784,7 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
   retry.onclick = event => {
     if (event.isTrusted && event.detail <= 1 && instance && !retry.hidden) void enter(instance, true);
   };
-  back.onclick = () => { reset(); search.value = ""; showPage(); search.focus(); };
+  back.onclick = () => { reset(selection()); search.value = ""; showPage(); search.focus(); };
   search.oninput = event => { event.stopPropagation(); filter(); };
   apply.onclick = () => {
     if (!live() || apply.disabled || !manual?.valid(search.value)) return;
@@ -846,7 +871,7 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
       }
       const result = await readCatalog(view, valid, n => {
         status.textContent = t(`已读取 ${n} 页，目录仍在加载…`, `Read ${n} pages. Still loading the catalog…`);
-      }, false);
+      }, false, ack);
       if (!valid() || !result) return;
       if (revision && (manage() || canEditPrompt())) {
         const saved = await config_get({ params: {} }).catch(() => undefined);

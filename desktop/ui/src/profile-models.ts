@@ -15,7 +15,7 @@ interface Draft extends ModelEvidence {
 }
 
 export function automaticHint(kind: ProfileV1["kind"]) {
-  return kind === "star" ? automaticStarHint : t("上级模型在首次派发时选定，续接沿用原模型，不另发选模请求。",
+  return kind === "star" ? automaticStarHint : t("上级模型在首次分派时选定，续接沿用原模型，不另发选模请求。",
     "The parent chooses on first dispatch. Resumes keep that model. No separate selection request is made.");
 }
 

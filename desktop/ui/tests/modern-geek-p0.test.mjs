@@ -117,6 +117,30 @@ test("copy uses only receipt fields and remains usable after clipboard denial", 
   assert.deepEqual(write.calls.map(call => call.arguments), [[expected], [expected]]);
 });
 
+test("duplicate inspection receipts keep focus, separate tickets stay distinct and unknown fields never reach copy", async ctx => {
+  const { createProviderConsole } = await setup(ctx);
+  const ui = createProviderConsole({ id: "work", driver: "codex" }, assert.fail);
+  document.body.append(ui.root);
+  const error = { code: "deadline_exceeded", failure: unknown, request_id: "first", correlation_id: "a".repeat(32) };
+  ui.inspection("discovery", error, "ignored");
+  const group = ui.root.querySelector(".provider-errors");
+  const first = group.firstChild;
+  const copy = first.querySelector(".sc-diag-copy");
+  copy.focus();
+  ui.inspection("discovery", { ...error }, "ignored");
+  ui.inspection("probe", error, "ignored");
+  ui.inspection("cli", { ...error, request_id: "second" }, "ignored");
+  assert.equal(document.activeElement, copy);
+  assert.equal(first, group.firstChild);
+  assert.deepEqual(group.children.map(node => node.hidden), [false, true, false]);
+  ui.inspection("acp", { code: "PRIVATE_CODE", request_id: "private\nvalue", correlation_id: "a".repeat(32),
+    detail: "PRIVATE_DETAIL", token: "PRIVATE_TOKEN" }, "Check failed");
+  const last = group.children.at(-1);
+  assert.doesNotMatch(last.textContent, /private|诊断关联号|请求 ID|检查错误码/i);
+  await last.querySelector(".sc-diag-copy").click();
+  assert.deepEqual(navigator.clipboard.writeText.mock.calls[0].arguments, ["检查项 = ACP 程序\n状态 = 检查失败"]);
+});
+
 test("adding a model blocks both navigation and copying inside the inert settings pane", async ctx => {
   const { failureCapsule } = await setup(ctx);
   const pane = new Element("section");

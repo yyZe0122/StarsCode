@@ -12,13 +12,14 @@ import {
   type Direction, type HistoryTurn, type RunFinish, type RunStart,
 } from "./history";
 import { InputMessages } from "./history-input";
+import { HandoffHistory } from "./handoff-history";
 import { MarkdownReply } from "./markdown";
 import { ReplyActivity, toolTotals } from "./reply-activity";
 import { TaskActivity } from "./task-activity";
 import type { WorkflowSnapshot } from "./workflow-stream";
-import { issueLabel, ToolActivity } from "./tool-activity";
+import { issueLabel, ToolActivity, type ToolFolds } from "./tool-activity";
 import { readTurnItems } from "./turn-items";
-import { issueButtons, processLabel, processSummary } from "./turn-process";
+import { issueButtons, processSummary } from "./turn-process";
 import type { MediaViewer } from "./media-view";
 import type { ThreadSession } from "./session";
 import { showState } from "./tree";
@@ -224,9 +225,11 @@ class OutputList {
   private reply?: MarkdownReply;
   private replyText: { text?: string }[] = [];
   private activity?: ToolActivity;
+  private toolFolds: ToolFolds = new Map();
 
   constructor(private readonly viewer: MediaViewer, private readonly session: ThreadSession,
     private readonly composer: ReturnType<typeof createComposer>,
+    readonly handoffs: HandoffHistory,
     private readonly request: (turn: HistoryTurn, section: "process" | "body", index?: Sequence) => void,
     private readonly inspect: (run: string, origin: HTMLElement) => void,
     showTree: (origin: HTMLElement) => void) {
@@ -267,6 +270,7 @@ class OutputList {
     else this.opened.clear();
     this.replyActivity.clear();
     this.tasks.clear();
+    this.handoffs.clear();
     this.inputs = undefined;
     this.bindMedia(undefined);
     delete this.locate;
@@ -278,6 +282,7 @@ class OutputList {
     this.replyActivity.setPrefix();
     transcript.replaceChildren();
     this.sources.clear();
+    this.toolFolds.clear();
     this.delivered.clear();
     this.run = "";
     this.replyText = [];
@@ -340,12 +345,12 @@ class OutputList {
 
   private remember() {
     viewport.querySelectorAll<HTMLDetailsElement>("details[data-fold]").forEach(fold => {
-      const key = fold.dataset.fold!;
+      const key = fold.dataset.toolCall ? fold.dataset.toolCall + "-call" : fold.dataset.fold!;
       if (fold.open !== fold.matches(".workflow-turn") || fold.matches(".turn-process")) this.opened.set(key, fold.open);
       else this.opened.delete(key);
       // Loading or hiding a prefix can move a live result into a group
       // with a different first sequence. Keep its explicit disclosure.
-      if (fold.matches(".output-tools")) fold.querySelectorAll<HTMLElement>("li").forEach(row => {
+      if (!fold.dataset.toolCall && fold.matches(".output-tools")) fold.querySelectorAll<HTMLElement>("li").forEach(row => {
         if (fold.open) this.opened.set(row.dataset.seq + "-tools", true);
         else this.opened.delete(row.dataset.seq + "-tools");
       });
@@ -355,7 +360,7 @@ class OutputList {
   private fold(fold: HTMLDetailsElement, key: string, expanded = false) {
     fold.dataset.fold = key;
     fold.querySelector("summary")!.dataset.anchor = key;
-    fold.open = this.opened.get(key) ?? expanded;
+    fold.open = this.opened.get(fold.dataset.toolCall ? fold.dataset.toolCall + "-call" : key) ?? expanded;
     return fold;
   }
 
@@ -444,6 +449,7 @@ class OutputList {
   private renderTurn(run: string, turn: HistoryTurn | undefined, rows: RootHistoryRecord[], initial: Excerpt | undefined,
     head: Sequence, live: LiveTail, gap: boolean, tail: boolean) {
     this.run = run;
+    this.toolFolds = new Map();
     this.last = undefined;
     this.previous = "";
     this.replyText = [];
@@ -476,6 +482,8 @@ class OutputList {
       transcript.append(outer);
       if (seq) this.source(seq, title);
     } else {
+      const handoff = seq && this.handoffs.row(run, seq);
+      if (handoff) transcript.append(this.fold(handoff, run + "-handoff"));
       const input = start && source === "user" && this.inputs && this.inputMessage(start);
       if (input) {
         input.title = time ?? "";
@@ -515,14 +523,17 @@ class OutputList {
       const fold = historyFold = element("details", "", "turn-process");
       const label = element("summary");
       const { thinking_blocks: thinking, tool_calls, tool_progress: progress, tool_results } = turn.process;
-      const tools = Math.max(tool_calls, tool_results);
       const counts = [thinking && t(`思考 ${thinking}`, `Thinking ${thinking}`),
-        tools ? t(`工具 ${tools}`, `Tools ${tools}`) : progress && t(`进度 ${progress}`, `Progress ${progress}`)];
-      const title = processLabel(turn.process);
-      const totals = tools || progress ? toolTotals(turn.process) : "";
-      label.title = [title, totals].filter(Boolean).join("\n");
+        tool_calls && t(`工具调用 ${tool_calls}`, `Tool calls ${tool_calls}`),
+        progress && t(`进度 ${progress}`, `Progress ${progress}`),
+        tool_results && t(`结果 ${tool_results}`, `Results ${tool_results}`)];
+      const totals = tool_calls || tool_results || progress ? toolTotals(turn.process) : "";
+      const omitted = totals && (!tool_calls || !progress || !tool_results);
+      const title = t("执行过程", "Execution");
+      label.title = [title, counts[0], totals].filter(Boolean).join(" · ");
+      if (omitted) label.setAttribute("aria-description", totals);
       label.dataset.visualHint = "";
-      label.append(starIcon("activity"), element("span", t("执行过程", "Execution"), "process-kind"),
+      label.append(starIcon("activity"), element("span", title, "process-kind"),
         element("span", counts.filter(Boolean).join(" · "), "process-title"));
       label.dataset.turn = run;
       label.dataset.reading = turn.start_seq;
@@ -533,7 +544,7 @@ class OutputList {
         label: t("定位首条", "Locate first ") + issueLabel[issue.kind], run: () => locate(issue),
       }))] }));
       fold.append(label);
-      if (totals) fold.append(element("div", totals, "activity-breakdown"));
+      if (omitted) fold.append(element("div", totals, "activity-breakdown"));
       this.host.append(this.fold(fold, run + "-process", !!turn.processItems));
       const expanded = fold.open;
       const request = () => {
@@ -644,7 +655,8 @@ class OutputList {
     else if (type === "steer.applied") this.append({ ...base, type, steer_id: item.steer_id!,
       ...(item.input?.kind === "user" && { input: { ...item.input, kind: "user" } }) });
     else if (type === "model_fallback") this.append({ ...base, type, text: text as "session" | "local" });
-    else this.append({ ...base, type, ...(text && { text }), ...(item.tool && { tool: item.tool }) }, item);
+    else this.append({ ...base, type, ...(text && { text }), ...(item.tool && { tool: item.tool }),
+      ...(item.tool_call_seq && { tool_call_seq: item.tool_call_seq }) }, item);
   }
 
   renderedAfter(seq: Sequence) {
@@ -712,11 +724,11 @@ class OutputList {
     const tool = item?.issues ? { ...record, issues: item.issues } : record;
     let row = this.activity?.append(tool);
     if (!row) {
-      this.activity = new ToolActivity();
+      this.activity = new ToolActivity(this.toolFolds);
       row = this.activity.append(tool)!;
-      this.host.append(this.fold(this.activity.fold, seq + "-tools"));
+      this.host.append(this.fold(this.activity.fold, seq + "-tools", this.activity.fold.open));
     }
-    if (this.opened.get(seq + "-tools")) this.activity!.fold.open = true;
+    if (!tool.tool_call_seq && this.opened.get(seq + "-tools")) this.activity!.fold.open = true;
     this.source(seq, row);
     if (this.activity!.isolated) delete this.activity;
   }
@@ -736,6 +748,9 @@ class OutputList {
   private turnMenu(run: string, origin: HTMLElement, assistant: boolean, copy?: MenuItem) {
     const items: MenuItem[] = copy ? [copy] : [];
     items.push({ label: t("轮次详情", "Turn details"), run: () => this.inspect(run, origin) });
+    if (assistant && run !== this.session.root?.run_id && !this.session.workflowTree && !this.session.deleteBlocked && this.session.allows("get_turn_handoff")) {
+      items.push({ label: t("查询本轮交接记录", "Look up this turn’s handoff"), run: () => this.composer.lookupHandoff(run) });
+    }
     if (assistant && this.composer.canHandoff(run)) {
       items.push({ label: t("交接到其他模型…", "Hand off to another model…"), run: () => {
         if (this.composer.canHandoff(run)) this.composer.chooseModel();
@@ -815,7 +830,10 @@ export class RootOutput {
   constructor(private readonly session: ThreadSession, viewer: MediaViewer, composer: ReturnType<typeof createComposer>,
     inspector: ReturnType<typeof createInspector>) {
     this.pin = composer.pinHistory;
-    this.list = new OutputList(viewer, session, composer, (turn, section, index) => {
+    const handoffs = new HandoffHistory(session, () => {
+      if (this.history && this.generation === session.generation && session.root) this.rebuild(following());
+    });
+    this.list = new OutputList(viewer, session, composer, handoffs, (turn, section, index) => {
       if (!this.history?.turns.includes(turn)) return;
       if (section === "process" && turn.processItems) return this.rebuild(false);
       const retry = section === "body" ? turn.bodyError : turn.processError;
@@ -1037,6 +1055,7 @@ export class RootOutput {
 
   render(event?: TreeEvent, fresh = false) {
     if (event?.type === "turn.rewound") {
+      this.list.handoffs.clear();
       this.bookmark = undefined;
       this.history = undefined;
       this.pin("");
@@ -1059,6 +1078,7 @@ export class RootOutput {
       latest.classList.remove("return-live", "info-dot");
     }
     if (!root) return;
+    const handoffChanged = this.list.handoffs.track(root, event?.type);
     if (!this.history) {
       if (this.bookmark?.position && BigInt(this.bookmark.position.seq) > BigInt(root.head_seq)) {
         this.bookmark = undefined;
@@ -1087,7 +1107,7 @@ export class RootOutput {
           ? new InputMessages(connection, this.history.base, change => this.list.resize(change)) : undefined;
         this.list.bindMedia(ack);
         this.rebuild(following());
-      } else if (active !== this.list.replyActivity.active(root.run_id)) {
+      } else if (handoffChanged || active !== this.list.replyActivity.active(root.run_id)) {
         this.rebuild(following());
       }
       return this.controls();
@@ -1102,7 +1122,7 @@ export class RootOutput {
     // The last catch-up frame can be an event with no visible output.
     if (this.list.replyActivity.update(this.history, record, event.type)) queueMicrotask(() => this.controls());
     const active = this.list.replyActivity.active(root.run_id);
-    if (wasActive !== active) this.paint();
+    if (wasActive !== active || handoffChanged) this.paint();
     if (event.type === "steer.state" && root.state === "running"
         && (event.payload as { run_id: string }).run_id === root.run_id
         && this.session.steeringGranted) {

@@ -182,7 +182,7 @@ test("a different instance's favorite and recent row load just that prompt witho
     assert.ok(ui.panel.open && ui.nav.inert && !ui.page.hidden && !menu.open);
     assert.equal(ui.body.value, "global " + b);
     assert.equal(ui.page.querySelector(".choice-trigger").getAttribute("aria-label"),
-      "Choose configured model · StarsCode Native · " + b);
+      "Choose configured model · StarsCode native agent · " + b);
     assert.deepEqual(ui.calls.findLast(call => call.method === "model_rule_get").params,
       { model: b, scope: "global", workspace: ui.session.workspace });
     ui.close();

@@ -3,8 +3,10 @@ import { closeContextMenu, contextMenuInside } from "./context-menu";
 import { t } from "./i18n";
 import type { ThreadSession } from "./session";
 import { starIcon } from "./star-icons";
-import { toolBadge } from "./tool-activity";
-import { element } from "./turn";
+import { subtaskProgress } from "./task-labels";
+import { liveToolLabel, toolBadge } from "./tool-activity";
+import { toolCallLabel, toolResultNote } from "./tool-call";
+import { element, handoffStatus } from "./turn";
 import { processSummary } from "./turn-process";
 import type { RootHistoryRecord, Sequence, TreeNode, TurnProcessIssue, TurnProcessSummary } from "./types";
 import "./reply-activity.css";
@@ -17,8 +19,8 @@ export function elapsed(ms: number) {
 }
 
 export function toolTotals({ tool_calls: calls, tool_progress: progress, tool_results: results }: TurnProcessSummary) {
-  return t(`调用 ${calls} · 进度 ${progress} · 结果 ${results}`,
-    `Calls ${calls} · Progress ${progress} · Results ${results}`);
+  return t(`工具调用 ${calls} · 进度 ${progress} · 结果 ${results}`,
+    `Tool calls ${calls} · Progress ${progress} · Results ${results}`);
 }
 
 type Turn = {
@@ -34,7 +36,7 @@ export class ReplyActivity {
   readonly row = element("details", "", "reply-activity");
   private readonly heading = element("summary");
   private readonly tool = starIcon("tool");
-  private readonly toolLabel = element("span", t("工具 ", "Tools "), "visual-label");
+  private readonly toolLabel = element("span", t("工具调用 ", "Tool calls "), "visual-label");
   private readonly totals = element("span");
   private readonly breakdown = element("div", "", "activity-breakdown");
   private readonly badge = toolBadge(this.row, () => {
@@ -47,6 +49,7 @@ export class ReplyActivity {
   private tree?: TreeNode[];
   private taskLabel = "";
   private readonly label = element("span");
+  private readonly preview = element("span", "", "message-preview");
   private readonly clock = element("span");
   private interval?: number;
   private turn?: Turn;
@@ -57,12 +60,14 @@ export class ReplyActivity {
     inspect: (run: string, trigger: HTMLElement) => void) {
     this.row.hidden = true;
     this.label.setAttribute("role", "status");
+    this.preview.hidden = true;
+    this.preview.setAttribute("aria-live", "off");
     this.clock.setAttribute("role", "timer");
     this.clock.setAttribute("aria-live", "off");
     const summary = this.heading;
     summary.dataset.visualHint = "";
     const badge = this.badge;
-    summary.append(badge.count, badge.failures, this.label, this.clock, starIcon("chevron"));
+    summary.append(badge.count, badge.failures, this.label, this.preview, this.clock, starIcon("chevron"));
     const details = element("button", t("轮次详情", "Turn details"), "quiet");
     details.type = "button";
     details.onclick = () => inspect(this.turn!.run_id, details);
@@ -89,10 +94,10 @@ export class ReplyActivity {
   }
 
   private updateBadge() {
-    const { issues, tool_calls: calls, tool_results: results } = this.summary;
+    const { issues, tool_calls: calls } = this.summary;
     this.row.classList.toggle("has-warning", !!issues.length);
-    this.badge.update(calls, results, issues.find(issue => issue.kind === "failed")?.count ?? 0);
-    if (!this.badge.count.hidden) this.badge.count.replaceChildren(this.tool, this.toolLabel, String(Math.max(calls, results)));
+    this.badge.update(calls, issues.find(issue => issue.kind === "failed")?.count ?? 0);
+    if (!this.badge.count.hidden) this.badge.count.replaceChildren(this.tool, this.toolLabel, String(calls));
     this.totals.textContent = toolTotals(this.summary);
     this.updateTitle();
   }
@@ -122,6 +127,8 @@ export class ReplyActivity {
       this.row.open = false;
     });
     this.label.textContent = this.clock.textContent = "";
+    this.preview.hidden = true;
+    this.preview.textContent = "";
     this.heading.title = "";
   }
 
@@ -146,9 +153,11 @@ export class ReplyActivity {
     if (row.seq !== this.session.root!.head_seq) return;
     this.phase = row.type === "delta" ? t("正在回复", "Replying")
       : row.type === "thinking" ? t("思考中", "Thinking")
-      : row.type === "tool_start" || row.type === "tool_progress"
-        ? [t("工具执行中", "Running tool"), row.tool].filter(Boolean).join(" · ")
-      : row.type === "tool_end" ? [t("工具结果", "Tool result"), row.tool].filter(Boolean).join(" · ") : "";
+      : row.type === "tool_start" || row.type === "tool_progress" || row.type === "tool_end"
+        ? [toolCallLabel(row.tool_call_seq), row.type === "tool_end" ? t("结果", "Result")
+          : row.type === "tool_progress" ? t("进度", "Progress") : t("执行中", "Running"), liveToolLabel(row.tool),
+          toolResultNote(row.type, row.tool, row.text)].filter(Boolean).join(" · ")
+      : "";
   }
 
   // A page may arrive after a newer event. Only the exact current head can
@@ -159,7 +168,8 @@ export class ReplyActivity {
     const head = this.session.root!.head_seq;
     for (const item of [turn.body?.at(-1), turn.processItems?.at(-1)]) {
       if (item?.last_seq !== head || item.type === "candidate" || item.type === "steer.applied" || item.type === "model_fallback") continue;
-      this.accept({ run_id: turn.run_id, seq: head, at: item.at, type: item.type, ...(item.tool && { tool: item.tool }) });
+      this.accept({ run_id: turn.run_id, seq: head, at: item.at, type: item.type,
+        ...(item.tool && { tool: item.tool }), ...(item.tool_call_seq && { tool_call_seq: item.tool_call_seq }) });
     }
   }
 
@@ -177,14 +187,19 @@ export class ReplyActivity {
 
     if (this.tree !== root.tree_state) {
       this.tree = root.tree_state;
-      const children = new Map(root.tree_state.filter(task => task.task_id !== root.tree_id && task.parent_task_id)
-        .map(task => [task.task_id, task.state]));
-      const active = [...children.values()].filter(state => ["admitted", "running", "waiting", "queued"].includes(state)).length;
-      this.taskLabel = children.size ? t(`活动 ${active}/${children.size}`, `${active}/${children.size} active`) : "";
+      const { total, active, completed, failure } = subtaskProgress(root);
+      this.taskLabel = total ? [t(`已完成 ${completed}/${total} · 活动 ${active}`, `${completed}/${total} completed · ${active} active`),
+        failure].filter(Boolean).join(" · ") : "";
+    }
+    const preview = root.messagePreview ?? "";
+    if (this.preview.textContent !== preview) {
+      this.preview.textContent = preview;
+      this.preview.hidden = !preview;
     }
     const label = root.cancelRequests?.has(root.tree_id) ? t("正在取消", "Cancelling")
-      : root.pending.length ? t("等待你处理", "Waiting for you")
-      : root.handoff_state === "pending" ? t("交接中", "Handing off")
+      : root.pending.length ? t("待处理", "Pending")
+      : root.handoff_state === "pending" ? handoffStatus.pending
+      : preview ? t("临时预览", "Preview")
       : this.phase || t("执行中", "Working");
     const unit = this.taskLabel && t(" · 子任务 · ", " · Subtasks · ");
     if (this.label.textContent !== label + unit + this.taskLabel) {

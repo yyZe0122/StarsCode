@@ -1,5 +1,6 @@
 import { t, locale } from "./i18n";
 import { element } from "./turn";
+import { taskLabel } from "./task-labels";
 import type { WorkflowResolveRunParams } from "./types";
 import type { WorkflowSnapshot } from "./workflow-stream";
 
@@ -24,15 +25,13 @@ export function resolutionEditor(view: WorkflowSnapshot) {
   const results = element("ul");
   for (const node of view.nodes.values()) {
     if (node.status === "running" || node.status === "waiting") {
-      const status = node.status === "waiting" ? t("待审批 #", "Awaiting approval #") + node.interaction_id : t("执行中", "Running");
-      const row = element("li", (locale === "zh-CN"
-        ? `${node.node_id} · ${status} · 准入 #${node.admission_seq}`
-        : `${node.node_id} · ${status} · Admission #${node.admission_seq}`));
+      const status = node.status === "waiting" ? t("待审批 #", "Pending approval #") + node.interaction_id : t("执行中", "Running");
+      const row = element("li", [node.node_id, taskLabel(view.tree_id, node.task_id!, node.admission_seq), status].join(" · "));
       row.append(element("code", node.task_id));
       running.append(row);
     }
     if (node.valid && (node.status !== "running" || node.outputs?.length)) {
-      const result = node.status === "approved" ? t("已放行", "Approved") : t("有效结果 · 尝试 #", "Valid result · Attempt #") + (node.output_attempt_no ?? node.attempt_no);
+      const result = node.status === "approved" ? t("已放行", "Approved") : t("有效结果 · 节点尝试 #", "Valid result · Node attempt #") + (node.output_attempt_no ?? node.attempt_no);
       results.append(element("li", node.node_id + " · " + result));
     } else if (node.status === "changes_requested") {
       results.append(element("li", (locale === "zh-CN"
@@ -40,10 +39,10 @@ export function resolutionEditor(view: WorkflowSnapshot) {
         : `${node.node_id} · Review #${node.review_seq} requested changes`)));
     }
   }
-  body.append(element("strong", t("在途调用", "Calls in progress")), running,
+  body.append(element("strong", t("正在执行的任务", "Tasks in progress")), running,
     element("strong", results.childElementCount ? t("已确认的结果与审阅", "Confirmed results and reviews") : t("暂无已确认结果", "No confirmed results yet")), results,
-    element("p", t("裁决会收束在途调用、撤销旧审批，保留已确认结果和已扣额度。默认进入新的人工决策。",
-      "Resolving the turn closes active calls and revokes old approvals. Confirmed results and attempts already used are kept. By default, another human decision follows.")));
+    element("p", t("裁决会结束进行中的任务执行并撤销旧审批，保留已确认结果和已扣额度。默认进入新的人工决策。",
+      "Resolving the turn ends active executions and revokes old approvals. Confirmed results and attempts already used are kept. By default, another human decision follows.")));
 
   const label = element("label", t("原轮结局", "Original turn outcome"));
   const state = element("select");

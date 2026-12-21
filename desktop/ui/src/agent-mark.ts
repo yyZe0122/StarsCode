@@ -8,13 +8,15 @@ export type Agent = SessionAgent | "acp";
 export function driverAgent(driver: string, profile?: string): Agent {
   switch (driver) {
     case "native": case "codex": case "claude": case "antigravity": return driver;
-    case "acp": return profile === "kimi-code" || profile === "local-command" ? profile : "acp";
+    case "acp":
+      if (profile === undefined) return "acp";
+      return profile === "kimi-code" || profile === "local-command" ? profile : "unknown";
     default: return "unknown";
   }
 }
 
 export const agentNames: Record<Agent, string> = {
-  native: t("StarsCode 原生", "StarsCode Native"),
+  native: t("StarsCode 原生 Agent", "StarsCode native agent"),
   codex: "Codex",
   claude: "Claude Code",
   antigravity: "Antigravity",
@@ -26,7 +28,7 @@ export const agentNames: Record<Agent, string> = {
 
 export const statusNames: Record<SessionState, string> = {
   running: t("运行中", "Running"),
-  waiting: t("待处理", "Needs input"),
+  waiting: t("待处理", "Pending"),
   completed: t("已完成", "Completed"),
   failed: t("失败", "Failed"),
   cancelled: t("已取消", "Cancelled"),

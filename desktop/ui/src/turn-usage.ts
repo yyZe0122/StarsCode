@@ -1,9 +1,11 @@
 import { statusNames } from "./agent-mark";
 import { turn_usage } from "./bridge";
+import { handoffHistory } from "./handoff-history";
 import { effortLabel } from "./effort";
 import { locale, t } from "./i18n";
 import type { ThreadSession } from "./session";
-import { element } from "./turn";
+import { attemptStart, taskLabel, turnStart } from "./task-labels";
+import { element, handoffBinding, handoffStatus } from "./turn";
 import { continuesUsage } from "./turn-usage-wire";
 import { tokens, type BridgeError, type TurnUsagePage, type TurnUsageRow,
   type TurnUsageSelection, type TurnUsageSummary } from "./types";
@@ -11,11 +13,6 @@ import { percent, purposeLabels, tokenLabels, usageChart, usageRates } from "./u
 
 const unknown = t("未知", "Unknown");
 const number = (value: string) => BigInt(value).toLocaleString(locale);
-const handoff = {
-  pending: t("交接待签收 · 仍用原绑定", "Handoff pending · Source binding"),
-  unconfirmed: t("交接未确认 · 仍用原绑定", "Handoff unconfirmed · Source binding"),
-  applied: t("已签收交接", "Handoff applied"),
-};
 
 function field(list: HTMLElement, label: string, value: string) {
   const pair = element("div");
@@ -71,8 +68,8 @@ function overview(page: TurnUsagePage) {
   const list = element("dl", "", "fields");
   const { start_seq, head_seq, handoff_state, state, selection, summary } = page;
   field(list, t("轮次状态", "Turn status"), statusNames[state]);
-  field(list, t("根任务起始", "Root start"), "#" + start_seq);
-  if (handoff_state) field(list, t("交接", "Handoff"), handoff[handoff_state]);
+  field(list, turnStart, "#" + start_seq);
+  if (handoff_state) field(list, t("交接", "Handoff"), handoffBinding(handoff_state));
   describeSelection(list, selection);
   const totals = element("div", "", "turn-usage-totals");
   totals.append(element("span", t("调用 ", "Calls ") + number(summary.calls)),
@@ -80,9 +77,9 @@ function overview(page: TurnUsagePage) {
   const detail = metrics(summary);
   detail.append(element("p", t("小计只含有值的调用。未知不计作零，仅上报费用也可能没有 Token。",
       "Subtotals include only reported values. Missing counts stay unknown, even if costs were reported.")),
-    element("p", t("按任务与起始序号核对规则。实例指提供方 ID，调用记录不能证明实际账号、底层模型、交接签收或执行成功。",
-      "Match rule sources by task and start sequence. Instance means provider ID. Calls cannot verify the account, underlying model, handoff or success.")));
-  view.append(element("strong", t("生效根绑定 · 截至 #", "Active root binding · Through #") + head_seq),
+    element("p", t("按任务 ID 和尝试起始序号核对规则。实例指提供方 ID，调用记录不能证明实际账号、底层模型、交接签收或执行成功。",
+      "Match rule sources by task ID and attempt start. Instance means provider ID. Calls cannot verify the account, underlying model, handoff or success.")));
+  view.append(element("strong", t("主任务生效绑定 · 截至 #", "Active main task binding · As of #") + head_seq),
     list, element("strong", t("整轮用量（含子任务与辅助调用）", "Turn usage including subtasks and auxiliary calls")),
     totals, usageChart(usageRates(summary), detail), detail);
   return view;
@@ -93,36 +90,35 @@ function attempt(row: TurnUsageRow, page: TurnUsagePage, previous: TurnUsageRow 
   const root = task_id === page.tree_id;
   const auxiliary = row.scope === "auxiliary";
   const view = element("details");
-  const scope = auxiliary ? t("辅助调用", "Auxiliary") : row.scope === "official"
-    ? t("官方程序 · 内部调用不可拆分", "Official program · Internal calls inseparable") : t("原生主调用", "Native primary");
-  const source = root ? t("根任务", "Root task") : t("子任务", "Subtask");
+  const scope = auxiliary ? t("辅助调用", "Auxiliary call") : row.scope === "official"
+    ? t("官方 Agent · 内部调用不可拆分", "Official agent · Internal calls inseparable") : t("原生 Agent · 模型调用", "Native agent · Model calls");
+  const source = taskLabel(page.tree_id, task_id, admission_seq);
   const switched = previous?.admission_seq === admission_seq && previous.start_seq !== start_seq;
   const title = element("summary");
   const stage = !start_seq ? t("已准入，未启动", "Admitted, no start")
     : !call ? t("已启动，无调用记录", "Started, no recorded calls")
       : t("调用 ", "Calls ") + number(summary.calls);
-  title.append(element("strong", [source + " #" + (start_seq ?? admission_seq),
-    switched && t("候选切换", "Candidate switch"), auxiliary && t("辅助", "Auxiliary"),
+  title.append(element("strong", [source,
+    switched && t("角色候选切换", "Role candidate switch"), auxiliary && scope,
     call && (root || call.purpose !== "subtask") && purposeLabels[call.purpose]].filter(Boolean).join(" · ")),
     element("bdi", selection?.model_ref ?? call!.model_ref),
     element("span", stage + (call ? " · " + t("总 Token ", "Total tokens ") + reportedTotal(summary) : "")));
   const list = element("dl", "", "fields");
   field(list, t("计量范围", "Scope"), scope);
   field(list, t("任务 ID", "Task ID"), task_id);
-  field(list, t("准入序号", "Admission"), "#" + admission_seq);
   if (parent_task_id) {
-    field(list, t("父任务 ID", "Parent task"), parent_task_id);
-    field(list, t("父任务准入", "Parent admission"), "#" + parent_admission_seq);
+    field(list, t("父任务", "Parent task"), taskLabel(page.tree_id, parent_task_id, parent_admission_seq));
+    field(list, t("父任务 ID", "Parent task ID"), parent_task_id);
   }
-  if (start_seq) field(list, t("尝试起始", "Attempt start"), "#" + start_seq);
+  if (start_seq && (!root || start_seq !== admission_seq)) field(list, attemptStart, "#" + start_seq);
   if (selection) {
     if (root && (page.handoff_state === "pending" || page.handoff_state === "unconfirmed")) {
-      field(list, t("交接目标", "Handoff target"), t("尚未签收", "Not acknowledged"));
+      field(list, t("接手方", "Handoff target"), handoffStatus[page.handoff_state]);
     }
     describeSelection(list, selection);
   }
   if (call) {
-    field(list, t("首次调用", "First call"), "#" + row.first_call_seq);
+    field(list, t("首次模型调用", "First model call"), "#" + row.first_call_seq);
     if (auxiliary) field(list, t("调用实例", "Call instance"), call.provider_id);
     field(list, t("调用引用", "Call reference"), call.model_ref);
     field(list, t("记录的模型 ID", "Recorded model ID"), call.model_id);
@@ -181,6 +177,7 @@ export function usageReader(session: ThreadSession, run: string, start: string |
         head.replaceChildren(overview(page));
         records.replaceChildren();
         history?.loaded();
+        if (history) handoffHistory.get(session)?.usage(page);
         refresh.textContent = t("重新核对用量", "Refresh usage");
       }
       records.append(...added);

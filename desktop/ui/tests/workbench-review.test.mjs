@@ -70,6 +70,10 @@ test("on-demand rule lookup preserves decimal starts, separate invocations and t
   }
   assert.equal(calls.length, 5);
   assert.equal(host.querySelectorAll("article").length, 4);
+  const headings = host.querySelectorAll("article").map(row => row.querySelector("strong").textContent);
+  assert.equal(headings[0], "Main task · Turn start #" + start + " · Applied");
+  assert.equal(headings[1], "Subtask 33333333… · Attempt start #" + seq(1) + " · Prepared");
+  assert.doesNotMatch(headings.join(" "), /Execution #|Subtask #/);
   assert.match(host.textContent, /Applied.*Turn prompt.*system_prompt.*Merged 2 characters · Kept 2.*Cleared.*Prepared.*Empty rules.*Not recorded/);
   assert.ok(next.hidden);
   responses.push([]);
@@ -150,9 +154,11 @@ test("binding details distinguish source and target, match context by run and bi
   session.projection = { view: root, bindingSeq: "8" };
   session.following = true;
   session.stream = { snapshot: false, wire: { boundary: { head_seq: "9" } } };
-  assert.match(liveFacts(session).textContent, /Source binding.*reviewer.*high.*Unknown/);
+  assert.match(liveFacts(session).textContent, /Handoff pending · Source binding.*reviewer.*high.*Unknown/);
+  root.handoff_state = "unconfirmed";
+  assert.match(liveFacts(session).textContent, /Handoff unconfirmed · Source binding.*Unknown/);
   root.handoff_state = "applied";
-  assert.match(liveFacts(session).textContent, /100 \/ 400 tokens/);
+  assert.match(liveFacts(session).textContent, /Handoff applied · Target binding.*100 \/ 400 tokens/);
   usage.binding_seq = "7";
   assert.doesNotMatch(liveFacts(session).textContent, /100 \/ 400/);
   usage.binding_seq = "8";
@@ -307,8 +313,8 @@ test("the review queue uses only loaded projects, deduplicates by tree and check
   assert.match(list.textContent, /Loaded projects and chats only/);
   assert.equal(list.querySelectorAll("section").length, 2);
   assert.equal(list.querySelectorAll(".review-item").length, 3);
-  assert.match(list.textContent, /Questions 1 · Approvals 1/);
-  assert.match(list.textContent, /Failed subtasks 1/);
+  assert.match(list.textContent, /Pending approval 1 · Pending answer 1/);
+  assert.match(list.textContent, /1 failed subtask/);
   assert.match(list.textContent, /Decision needed/);
   assert.equal(calls.length, 0);
   const turn = list.querySelectorAll("button").find(button => button.textContent.includes("Turn failed"));

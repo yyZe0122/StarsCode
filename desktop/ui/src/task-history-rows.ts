@@ -7,7 +7,8 @@ import { readText } from "./history-input";
 import { markGuidance, recordedSteer, steerText } from "./steer-card";
 import { MarkdownReply } from "./markdown";
 import { starIcon } from "./star-icons";
-import { ToolActivity } from "./tool-activity";
+import { execution, taskLabel, thisExecution, turnStart } from "./task-labels";
+import { ToolActivity, type ToolFolds } from "./tool-activity";
 import { showState } from "./tree";
 import { element, modelHint } from "./turn";
 import { workflowBlockedReasons } from "./workflow-types";
@@ -124,6 +125,7 @@ export function taskRows(
   const delivered = new Set<string>();
   let previous: TaskHistoryRecord | undefined;
   let activity: ToolActivity | undefined;
+  const calls: ToolFolds = new Map();
   let reply: MarkdownReply | undefined;
   for (const row of page.records) {
     const { run_id, admission_seq, seq } = row;
@@ -136,12 +138,13 @@ export function taskRows(
       heading.dataset.seq = seq;
       const root = task_id === tree_id;
       const time = taskTime(row.at);
-      const only = element("button", root ? t("只看这轮", "This turn only") : t("只看这次", "This call only"), "quiet");
+      const only = element("button", root ? t("只看这轮", "This turn only") : thisExecution, "quiet");
+      only.setAttribute("aria-label", only.textContent + " · " + taskLabel(tree_id, task_id, admission_seq));
       only.dataset.link = "only-" + admission_seq;
       only.onclick = () => visit({ task_id, run_id, admission_seq }, only);
       const identity = element("details");
       identity.dataset.seq = "call-" + admission_seq;
-      identity.append(element("summary", `${root ? t("轮次", "Turn") : t("调用", "Call")} #${admission_seq}`), element("code", run_id));
+      identity.append(element("summary", (root ? turnStart : execution) + " #" + admission_seq), t("轮次 ID", "Turn ID"), element("code", run_id));
       bindContextMenu(heading, () => ({ current, items: [
         controlItem(only), disclosureItem(identity), copyItem(t("复制轮次 ID", "Copy turn ID"), run_id),
         copyItem(t("复制任务 ID", "Copy task ID"), task_id),
@@ -151,7 +154,7 @@ export function taskRows(
     }
     if (row.type === "tool_start" || row.type === "tool_progress" || row.type === "tool_end") {
       if (!activity?.append(row)) {
-        activity = new ToolActivity();
+        activity = new ToolActivity(calls);
         activity.fold.dataset.seq = seq;
         activity.append(row);
         rows.append(activity.fold);
@@ -177,12 +180,14 @@ export function taskRows(
     if (row.type === "child.admitted") {
       const child = element("button", "", "quiet task-child");
       child.dataset.link = "child-" + seq;
-      child.title = t("进入子任务", "Open subtask");
-      child.append(starIcon("agent"), element("strong", t("子任务", "Subtask")), taskTime(row.at), starIcon("chevron"));
+      const label = taskLabel(tree_id, row.child.task_id, row.child.admission_seq);
+      child.title = t("进入子任务", "Open subtask") + " · " + label;
+      child.setAttribute("aria-label", child.title);
+      child.append(starIcon("agent"), element("strong", label), taskTime(row.at), starIcon("chevron"));
       // The outer admission belongs to this page's task, not its child.
       child.onclick = () => visit({ run_id, ...row.child }, child);
       bindContextMenu(child, () => ({ current, items: [
-        controlItem(child, t("进入子任务", "Open subtask")), copyItem(t("复制任务 ID", "Copy task ID"), row.child.task_id),
+        controlItem(child, child.title), copyItem(t("复制任务 ID", "Copy task ID"), row.child.task_id),
       ] }));
       node = child;
     } else if (row.type === "steer.applied") {

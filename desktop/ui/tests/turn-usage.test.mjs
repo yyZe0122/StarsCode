@@ -154,10 +154,11 @@ test("one snapshot spans pages, rejects changed totals and preserves the cursor 
   assert.ok(detail.hidden);
   const titles = host.querySelectorAll("summary");
   assert.equal(document.activeElement, titles[1]);
-  assert.match(titles[1].textContent, /#7 · Candidate switch/);
-  assert.match(titles[2].textContent, /Subtask #14/);
-  assert.doesNotMatch(titles[2].textContent, /#14 · Subtask/);
-  assert.match(host.textContent, /Parent admission#1/);
+  assert.match(titles[1].textContent, /Main task · Turn start #1 · Role candidate switch/);
+  assert.match(titles[1].parentElement.textContent, /Attempt start#7/);
+  assert.match(titles[2].textContent, /Subtask 33333333… · Execution #13/);
+  assert.doesNotMatch(titles[2].textContent, /#14|#15|Subtask #/);
+  assert.match(titles[2].parentElement.textContent, /Parent taskMain task · Turn start #1.*Attempt start#14.*First model call#15/);
   assert.ok(more.hidden);
   assert.deepEqual(calls.map(c => c.params), ["0", "1", "1"].map(offset => ({ ...params, offset })));
   replies.push(page({ head_seq: session.root.head_seq }));
@@ -183,7 +184,7 @@ test("historical selection, official increments, explicit zero and unreported AC
       rows: [{ ...root, scope: "official", selection, call: callInfo, summary }] }));
     read.click();
     await tick();
-    assert.match(host.textContent, /官方程序 · 内部调用不可拆分/);
+    assert.match(host.textContent, /官方 Agent · 内部调用不可拆分/);
     assert.doesNotMatch(host.textContent, /new\/live/);
     if (driver === "codex") {
       assert.equal(host.querySelector(".usage-chart").querySelectorAll(".usage-meter")[2].getAttribute("aria-valuenow"), "0");
@@ -231,25 +232,31 @@ test("unacknowledged source, target, auxiliary recipients, unstarted and resumed
   const unsplit = { ...missing, usage_reported_calls: "1", unsplit_prompt_calls: "1", cache_write_tokens: "6",
     cache_write_tokens_calls: "1" };
   const rows = [auxiliary("routing", "1"), { ...root, summary: unsplit }, auxiliary("drawing", "5"),
-    auxiliary("handoff", "6"), auxiliary("compact", "7"), empty, { ...empty, admission_seq: "10", start_seq: "12" }];
+    auxiliary("handoff", "6"), auxiliary("compact", "7"), empty, { ...empty, admission_seq: "18", start_seq: "19" },
+    { ...empty, admission_seq: "18", start_seq: "23" }, { ...empty, admission_seq: head }];
   replies.push(page({ rows, state: "failed", handoff_state: "unconfirmed", selection: source, summary: { ...unsplit, calls: "5" } }));
   read.click();
   await tick();
   assert.match(host.textContent, /Handoff unconfirmed · Source binding.*old\/vendor\/main/);
   const attempts = host.querySelectorAll("details");
-  assert.match(attempts[1].textContent, /Handoff targetNot acknowledged.*test\/vendor\/main/);
+  assert.match(attempts[1].textContent, /Handoff targetHandoff unconfirmed.*test\/vendor\/main/);
   assert.match(attempts[1].textContent, /Cache write61 \/ 1.*without a breakdown/);
   for (const i of [0, 2, 3, 4]) {
     assert.match(attempts[i].textContent, /Auxiliary.*Call instanceother/);
     assert.doesNotMatch(attempts[i].textContent, /general|Effort/);
   }
-  assert.match(attempts[5].textContent, /Admitted, no start/);
-  assert.match(attempts[6].textContent, /Started, no recorded calls/);
+  assert.match(attempts[5].textContent, /Subtask 33333333… · Execution #9.*Admitted, no start/);
+  assert.doesNotMatch(attempts[5].textContent, /Attempt start/);
+  assert.match(attempts[6].textContent, /Subtask 33333333… · Execution #18.*Started, no recorded calls.*Attempt start#19/);
+  assert.doesNotMatch(attempts[6].textContent, /Role candidate switch/);
+  assert.match(attempts[7].textContent, /Subtask 33333333… · Execution #18 · Role candidate switch.*Attempt start#23/);
+  assert.match(attempts[8].textContent, /Subtask 33333333… · Execution #9007199254740993.*Admitted, no start/);
+  assert.doesNotMatch(attempts[8].textContent, /Attempt start|Role candidate switch/);
   replies.push(page({ handoff_state: "applied" }));
   read.click();
   await tick();
   assert.match(host.textContent, /Handoff applied/);
-  assert.doesNotMatch(host.textContent, /old\/vendor|Not acknowledged/);
+  assert.doesNotMatch(host.textContent, /old\/vendor|Handoff unconfirmed/);
 });
 
 test("interrupted official reports stay grouped and drawing stays separate even after a retry", async () => {
@@ -273,8 +280,8 @@ test("interrupted official reports stay grouped and drawing stays separate even 
     await tick();
     const groups = host.querySelectorAll("details");
     assert.equal(groups.length, 2);
-    assert.match(groups[0].textContent, /Calls 2 · Total tokens 11 \(partial\).*Official program.*EffortHigh/);
-    assert.match(groups[1].textContent, /Auxiliary · Drawing.*image\/vendor\/main/);
+    assert.match(groups[0].textContent, /Calls 2 · Total tokens 11 \(partial\).*Official agent.*EffortHigh/);
+    assert.match(groups[1].textContent, /Auxiliary call · Drawing.*image\/vendor\/main/);
     assert.doesNotMatch(groups[1].textContent, /Effort|general/);
     assert.match(host.querySelector(".turn-usage-summary").textContent, /Total tokens111 \/ 3/);
   }

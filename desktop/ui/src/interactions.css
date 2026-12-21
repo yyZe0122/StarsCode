@@ -67,7 +67,13 @@
   gap: 0.125rem;
 }
 #pending-summary { flex: 1 1 6.5rem; min-width: 0; gap: 0.5rem; padding-inline-start: 0.25rem; }
-#pending-summary strong { color: var(--mark); font-size: 0.875rem; }
+#pending-summary strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--mark);
+  font-size: 0.875rem;
+}
 #pending-summary span, .interaction-caption, .interaction-recap button > * {
   min-width: 0;
   overflow: hidden;
@@ -145,6 +151,7 @@
   border-radius: 0.375rem;
 }
 #items .interaction-path {
+  overflow-wrap: anywhere;
   padding: 0.5rem 0.75rem;
   color: var(--muted);
   background: var(--side);

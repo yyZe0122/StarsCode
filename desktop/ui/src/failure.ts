@@ -1,6 +1,7 @@
 import { t } from "./i18n";
 import { iconButton } from "./star-icons";
 import { bindContextMenu, controlItem, disclosureItem } from "./context-menu";
+import { inspectionErrorCodes } from "./inspection-types";
 import { element } from "./turn";
 import type { BridgeError, Failure, FailureCategory } from "./types";
 import "./failure.css";
@@ -100,6 +101,39 @@ const groups: Record<FailureCategory, { label: string; action: Action; messages:
 
 export function failureOf(error: unknown) {
   return (error as BridgeError | null)?.failure;
+}
+
+// A generic command failure adds no evidence to a more specific inspection
+// result (including ACP's deadline_exceeded report).
+export function inspectionFailure(error: unknown) {
+  const failure = failureOf(error);
+  if (failure?.code !== "command_failed") return failure;
+  const outer = error as BridgeError & { reason?: string; state?: string; local?: { state: string }; upstream?: { reason?: string } };
+  const code = outer.code ?? outer.reason ?? outer.upstream?.reason;
+  const state = outer.local?.state ?? outer.state ?? "";
+  if (code && code !== "command_failed" || ["missing", "unsafe", "unsupported", "signed_out", "unverified", "blocked"].includes(state)) return;
+  return failure;
+}
+
+export function inspectionIDs(error: unknown): Receipt {
+  const { request_id, correlation_id } = (error ?? {}) as BridgeError;
+  if (typeof request_id !== "string" || !/^[A-Za-z0-9_.:-]{1,64}$/.test(request_id)) return [];
+  const rows: Receipt = [[t("请求 ID", "Request ID"), request_id]];
+  if (typeof correlation_id === "string" && /^[0-9a-f]{32}$/.test(correlation_id)) {
+    rows.push([t("诊断关联号", "Diagnostic ID"), correlation_id]);
+  }
+  return rows;
+}
+
+// Derive the copyable evidence from the same error as the status text.
+// A generic wrapper or a repeated failure code adds no information.
+export function inspectionFields(error: unknown): Receipt {
+  const rows = inspectionIDs(error);
+  const code = (error as BridgeError)?.code;
+  if (code !== "command_failed" && code !== failureOf(error)?.code && inspectionErrorCodes.some(allowed => allowed === code)) {
+    rows.push([t("检查错误码", "Check error"), code]);
+  }
+  return rows;
 }
 
 export function failureOrigin(f: Failure) {
@@ -250,9 +284,14 @@ export function diagnosticBlock(summary: string, rows: Receipt, target: Destinat
   return block;
 }
 
-export function failureCapsule(f: Failure, destination?: Destination, cause?: string) {
+export function failureCapsule(f: Failure, destination?: Destination, cause?: string, fields: Receipt = []) {
   const { summary, action } = failureInfo(f);
-  return diagnosticBlock(cause ?? summary, receipt(f), destination ?? action, !!cause || f.category === "rate_limit");
+  return diagnosticBlock(cause ?? summary, [...receipt(f), ...fields], destination ?? action, !!cause || f.category === "rate_limit");
+}
+
+export function appendInspectionFailure(host: HTMLElement, error: unknown) {
+  const failure = inspectionFailure(error);
+  if (failure) host.append(failureCapsule(failure, "diagnostics", undefined, inspectionFields(error)));
 }
 
 // Keep the same controls (and focus) while unrelated stream updates arrive.
@@ -260,12 +299,15 @@ export function failureSlot(destination?: Destination | ((f: Failure) => Destina
   const host = element("div");
   host.hidden = true;
   let shown: Failure | undefined;
-  function show(failure?: Failure) {
-    if (shown === failure) return;
+  let evidence: string | undefined;
+  function show(failure?: Failure, fields?: Receipt) {
+    const key = fields?.length ? JSON.stringify(fields) : undefined;
+    if (shown === failure && evidence === key) return;
     shown = failure;
+    evidence = key;
     host.hidden = !failure;
     const target = typeof destination === "function" ? failure && destination(failure) : destination;
-    host.replaceChildren(...(failure ? [failureCapsule(failure, target)] : []));
+    host.replaceChildren(...(failure ? [failureCapsule(failure, target, undefined, fields)] : []));
   }
-  return { host, show };
+  return { host, show, inspect: (error: unknown) => show(inspectionFailure(error), inspectionFields(error)) };
 }

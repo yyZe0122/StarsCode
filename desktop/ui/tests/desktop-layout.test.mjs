@@ -92,7 +92,9 @@ test("narrow and compact transcript rows yield snippet width before status or fa
   assert.match(rule("#tasks .task > details[open] + .state .visual-label"), /clip-path:\s*none/);
   assert.match(rule(".editor .model-trigger > .turn-recipient"), /white-space:\s*normal/);
   assert.match(rule(".turn-recipient"), /overflow-wrap:\s*anywhere/);
-  assert.ok(sheets.some(css => /@container \(max-width: 43rem\)\s*\{\s*#task-count \.task-unit \{ display: inline;/.test(css)));
+  assert.doesNotMatch(sheets.join("\n"), /^\s*#task-count\s*\{[^}]*display:\s*none/m);
+  assert.match(rule("#tasks .task > details:first-of-type > summary"), /flex-wrap:\s*wrap/);
+  assert.match(rule(".task-activity > strong, .task-child > strong"), /overflow-wrap:\s*anywhere/);
   assert.ok(sheets.some(css => /@media \(hover: hover\) and \(pointer: fine\)\s*\{\s*\.turn-process:not\(\[open\]\) > summary \.process-kind/.test(css)));
   const palettes = rules.filter(row => row.selectors.includes("[data-palette=") && row.declarations.includes("--surface:"));
   assert.equal(palettes.length, 6);

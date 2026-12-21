@@ -2,7 +2,8 @@ import { supportsMethod } from "./protocol-helpers";
 import { t } from "./i18n";
 import { draftSection } from "./settings-draft";
 import { providerMetadata } from "./provider-metadata";
-import { failureOf, failureSlot } from "./failure";
+import { inspectionFailure, failureSlot } from "./failure";
+import { inspectionSlot } from "./discovery-cache";
 import { acp_inspect, canConfigureACP, config_get, observeACPImages } from "./bridge";
 import { commandFields, commandPreview, commandUnavailable } from "./acp-command";
 import { agentCapabilities, currentLevels, option } from "./agent-capabilities";
@@ -11,7 +12,7 @@ import { checking, failed, offline, unchecked, unsupported, type ProviderConsole
 import { modelBindings, slotNames } from "./settings-choices";
 import { catalogRow, catalogTable, modelCatalog, officialRows } from "./official-list";
 import { editorForm, input, label } from "./provider-editor";
-import { inspectionProblem } from "./provider-inspection";
+import { inspectionProblem, inspectionSummary } from "./provider-inspection";
 import { element } from "./turn";
 import type { ACPCapabilities, ACPInspectReport, ConfigOperation, ConfigView, Negotiated, OfficialProviderFields, ProviderView } from "./types";
 
@@ -273,7 +274,7 @@ export function commandModels(provider: ProviderView, view: ConfigView, connecti
     status.textContent = t("正在检查已保存的程序…", "Checking the saved program…");
     const params = { workspace: path, provider_id: provider.id, expected_revision: view.saved_revision };
     try {
-      const result = await acp_inspect({ ack, params, signal: controller.signal, current });
+      const result = await inspectionSlot(provider.id, () => acp_inspect({ ack, params, signal: controller.signal, current }));
       if (!current()) return;
       const latest = await config_get({ params: { provider_id: provider.id } });
       if (!current()) return;
@@ -285,8 +286,8 @@ export function commandModels(provider: ProviderView, view: ConfigView, connecti
         ui.status("program", result.state === "ok" ? t("通过", "Passed") : failed, result.state === "ok" ? "ok" : "error");
         const declared = option(result, "model");
         if (declared && result.state === "ok") ui.status("models", t("程序报告", "Reported"), "ok");
-        ui.issue("acp", result.failure);
-      } else problem.show(result.failure);
+        ui.issue("acp", inspectionFailure(result));
+      } else problem.show(inspectionFailure(result));
       status.classList.toggle("warning", result.state !== "ok");
       const outcome = result.state === "ok" ? "" : result.reason === "deadline_exceeded" ? t("检查超时", "Check timed out")
         : result.reason === "rpc_authentication" ? t("需要登录，请按程序要求完成认证后重新检查。", "Sign in with the program and check again.")
@@ -299,14 +300,15 @@ export function commandModels(provider: ProviderView, view: ConfigView, connecti
       if (!current()) return;
       status.classList.add("warning");
       const code = (error as { code?: string })?.code;
-      if (ui) {
-        ui.status("program", failed, "error");
-        ui.issue("acp", failureOf(error) ?? inspectionProblem(error));
-      } else problem.show(failureOf(error));
-      status.textContent = code === "unsupported" ? t("仅可检查已保存的通用 ACP 连接。", "Only saved local ACP commands can be checked.")
+      const specific = code === "unsupported" ? t("仅可检查已保存的通用 ACP 连接。", "Only saved local ACP commands can be checked.")
         : code === "response_invalid" ? t("程序报告无效或含敏感信息。", "The report is invalid or contains sensitive information.")
         : code === "response_too_large" ? t("程序报告超过大小限制。", "The report exceeds the size limit.")
-        : inspectionProblem(error);
+        : undefined;
+      status.textContent = inspectionProblem(error, specific);
+      if (ui) {
+        ui.status("program", failed, "error");
+        ui.inspection("acp", error, inspectionSummary(error, specific));
+      } else problem.inspect(error);
     } finally {
       if (pending === controller) {
         const refocus = document.activeElement === cancel;

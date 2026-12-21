@@ -121,7 +121,7 @@ export function createWorkflowModelPicker(session: ThreadSession, options: Optio
       } else {
         lock = allowed() ? undefined : t("缺少 workflows 权限", "Missing workflows permission");
         if (node.kind === "planet") {
-          inherited = t("自动分配 · 恒星在首次派发时选择", "Automatic · Chosen by the star on first dispatch");
+          inherited = t("自动分配 · 恒星在首次分派时选择", "Automatic · Chosen by the star on first dispatch");
         } else if (!running || !node.model) {
           inherited = t("自动分配 · 主模型在启动时选择", "Automatic · Chosen by the main model at launch");
           if (ack.capabilities.includes("profiles")) {

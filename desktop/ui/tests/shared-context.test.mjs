@@ -8,6 +8,7 @@ const { language: prompt_language } = await source("i18n");
 const { confirmation, nextPreparation, afterRefusal, confirmedFailure, matchesReceipt, observeReceipt } = await source("handoff-recovery");
 const { importPreview, importStatus } = await source("handoff-import");
 const { ThreadProjection } = await source("projection");
+const { driverAgent } = await source("agent-mark");
 const { maxHandoffBytes, maxInputBytes } = await source("types");
 
 const tree_id = "1".repeat(32);
@@ -36,6 +37,129 @@ delete replacement.target.backend_ref;
 const product = { mode: "model", attempted: true, bytes: 11, sha256: "c".repeat(64) };
 const imported = { ...metadata, state: "applied", effective_binding: { seq: "12", selection: target },
   import: { ...route, result: product } };
+
+test("handoff continuity is negotiated per connection and rejects missing, inconsistent or mixed capabilities", () => {
+  const grant = { ...ack, handoff_continuity: true };
+  const yes = { state: "allowed", reason: "supported" };
+  const no = reason => ({ state: "blocked", reason });
+  const condition = reason => ({ state: "conditional", reason, conditions: [reason] });
+  const conditional = condition("acp_resume_required");
+  const continuity = { resume: conditional, progress_proof: no("progress_proof_unsupported"),
+    text_context: conditional, delivery_receipt: conditional, structured_history: no("structured_history_unsupported"),
+    context_recall: condition("recall_registration_required") };
+  const catalog = { root: yes, resume: conditional, handoff: conditional, continuity };
+  const valid = (change, connection = grant) => wire.validCatalogContinuity({ ...catalog, ...change }, connection);
+  assert.equal(valid({}), true);
+  assert.equal(valid({}, ack), false);
+  const old = { resume: { ...yes, conditions: ["other"] }, handoff: yes };
+  assert.equal(wire.validCatalogContinuity(old, ack), true);
+  assert.equal(wire.validCatalogContinuity(old, grant), false);
+  for (const k of Object.keys(continuity)) {
+    const partial = { ...continuity };
+    delete partial[k];
+    assert.equal(valid({ continuity: partial }), false, k);
+  }
+  for (const change of [{ extra: yes }, { structured_history: null }, { progress_proof: no("supported") },
+    { delivery_receipt: { ...yes, reason: "delivery_receipt_unsupported" } }, { text_context: { ...conditional, conditions: [] } },
+    { resume: { ...conditional, conditions: ["other"] } }, { context_recall: yes }]) {
+    assert.equal(valid({ continuity: { ...continuity, ...change } }), false);
+  }
+  for (const change of [{ root: no("instance_disabled") }, { resume: yes }, { handoff: yes }]) assert.equal(valid(change), false);
+  const blocked = no("instance_disabled");
+  assert.equal(valid({ root: blocked, handoff: blocked, resume: blocked,
+    continuity: Object.fromEntries(Object.keys(continuity).map(k => [k, blocked])) }), true);
+  const restricted = { ...continuity, delivery_receipt: no("delivery_receipt_unsupported") };
+  assert.equal(valid({ continuity: restricted }), false);
+  assert.equal(valid({ continuity: restricted, handoff: no("handoff_unsupported") }), true);
+  const actual = { ...continuity, text_context: yes, delivery_receipt: yes,
+    resume: no("resume_unavailable"), context_recall: no("recall_registration_required") };
+  const source = { ...selection, driver: "acp" };
+  const same = { ...replacement, source: { seq: "1", selection: source }, target: { ...source }, continuity: actual,
+    plan: { ...replacement.plan, reason: "resume_unavailable" } };
+  delete same.target.backend_ref;
+  const request = { ...prepare, driver: "acp", model: source.model, context: digest };
+  assert.ok(wire.validPreview(same, request, grant));
+  assert.equal(wire.validPreview(same, request, ack), false);
+  for (const bad of [false, 0, null, ""]) {
+    assert.equal(wire.validPreview({ ...record, continuity: bad }, { ...prepare, context: digest }, ack), false);
+  }
+  assert.equal(wire.validPreview(record, { ...prepare, context: digest }, grant), false);
+  for (const change of [{ resume: yes }, { text_context: no("text_context_unsupported") }, { context_recall: continuity.context_recall }]) {
+    assert.equal(wire.validPreview({ ...same, continuity: { ...actual, ...change } }, request, grant), false);
+  }
+  assert.equal(wire.validPreview({ ...same, plan: { ...same.plan, reason: "resume_unsupported" } }, request, grant), false);
+  assert.equal(wire.validPreview({ ...same, plan: { ...same.plan, reason: "resume_unavailable" } },
+    { ...request, context: { ...digest, fresh: true } }, grant), false);
+  const open = { ...record, target: replacement.target, plan: { ...plan, action: "open" }, continuity: actual };
+  assert.ok(wire.validPreview(open, { ...prepare, context: digest }, grant));
+  assert.equal(wire.validPreview({ ...record, continuity: actual }, { ...prepare, context: digest }, grant), false);
+  const verified = { ...actual, resume: yes, progress_proof: condition("progress_verification_required"), context_recall: yes };
+  assert.ok(wire.validPreview({ ...record, continuity: verified }, { ...prepare, context: digest }, grant));
+});
+
+test("only a negotiated, explicitly unsent generic ACP turn can prepare the same target", () => {
+  const grant = { ...ack, handoff_continuity: true };
+  const active = { ...root, selection: { ...selection, driver: "acp" } };
+  const params = { session_id: tree_id, workspace: scope.workspace, input };
+  const refusal = (p, a = grant, profile = "local-command", r = active, reason = "resume_unavailable") =>
+    afterRefusal(reason, r, { ...params, ...p }, undefined, a, profile);
+  assert.deepEqual(refusal({}), { input, expected: "resume_unavailable",
+    prepare: { ...scope, driver: "acp", model: selection.model } });
+  for (const change of [{ model: "p/new" }, { role: "other" }, { driver: "native" }, { permission_tier: "full" },
+    { provider: "other" }, { attachments: [] }, { profile_ref: {} }, { handoff: {} }]) assert.equal(refusal(change), undefined);
+  const cold = driverAgent("acp", new ThreadProjection(active).acpProfile);
+  assert.equal(cold, "acp");
+  assert.deepEqual(refusal({}, grant, cold), refusal({}));
+  for (const profile of ["kimi-code", "unknown"]) assert.equal(refusal({}, grant, driverAgent("acp", profile)), undefined);
+  for (const a of [ack, { ...grant, mode: "ephemeral" }, { ...grant, capabilities: [] }]) {
+    assert.equal(refusal({}, a), undefined);
+    assert.equal(refusal({}, a, cold), undefined);
+  }
+  assert.equal(refusal({}, grant, "local-command", { ...active, effort_locked: true }), undefined);
+  for (const reason of ["resume_unsupported", "permission_unsupported", "handoff_delivery_unconfirmed", "run_unresolved"]) {
+    assert.equal(refusal({}, grant, "local-command", active, reason), undefined);
+  }
+});
+
+test("applied receipts must follow run.started even at the sequence limit", () => {
+  const max = 9223372036854775807n;
+  for (const [base, effective, valid] of [
+    [9n, 10n, false], [9n, 11n, true], [max - 2n, max, true], [max - 1n, max, false], [max, max, false],
+  ]) {
+    const value = { ...metadata, state: "applied", base_seq: String(base), effective_binding: { seq: String(effective), selection: target } };
+    assert.equal(wire.validReceipt(value, ack), valid);
+  }
+});
+
+test("only a closed unresolved reply for the original handoff ticket can pin a run", async () => {
+  const ticket = "3".repeat(32);
+  const params = { workspace: scope.workspace, session_id: tree_id, input, driver: target.driver, model: target.model };
+  const handoff = confirmation(prepared);
+  const pinned = [];
+  const guard = { ack, current: () => true, rememberHandoffRun: run => pinned.push(run) };
+  let error;
+  globalThis.window = { __TAURI_INTERNALS__: { invoke(method, args) {
+    assert.equal(method, "start_turn");
+    const call = args.__TAURI_TO_IPC_KEY__();
+    if (call.prepare) return ticket;
+    throw error;
+  } } };
+  try {
+    const unresolved = { code: "run_unresolved", request_id: ticket };
+    const valid = { ...unresolved, accepted_run_id: run_id };
+    for (error of [{ ...valid, request_id: tree_id }, { ...valid, accepted_run_id: "invalid" },
+      { ...valid, code: "head_conflict" }, { ...valid, failure: {} }]) {
+      await assert.rejects(bridge.start_turn({ ...guard, params: { ...params, handoff } }), unresolved);
+    }
+    error = valid;
+    await assert.rejects(bridge.start_turn({ ...guard, params }), unresolved);
+    assert.deepEqual(pinned, []);
+    await assert.rejects(bridge.start_turn({ ...guard, params: { ...params, handoff } }), unresolved);
+    assert.deepEqual(pinned, [run_id]);
+  } finally {
+    delete globalThis.window;
+  }
+});
 
 test("delivered Codex history failures keep the receipt and require an explicit new thread", async () => {
   const reason = "handoff_history_unverified";
@@ -361,8 +485,11 @@ test("receipt reports the actual result and fallback without implying delivery",
     assert.match(status, /received|已签收/);
     const pending = { ...imported, import: value, state: "pending", effective_binding: metadata.source };
     assert.ok(wire.validReceipt(pending, ack));
-    assert.match(importStatus(pending), /Awaiting|等待/);
+    assert.match(importStatus(pending), /Handoff pending|等待交接回执/);
     assert.doesNotMatch(importStatus(pending), /received|已签收/);
+    const unconfirmed = importStatus({ ...pending, state: "unconfirmed" });
+    assert.match(unconfirmed, /Handoff unconfirmed|交接投递未确认/);
+    assert.doesNotMatch(unconfirmed, /received|已签收/);
   }
 });
 
@@ -565,7 +692,7 @@ test("only one explicit click on a live, unedited replacement preview can submit
       const card = elements.find(e => e.tag === "dialog" && e.className === "handoff");
       assert.ok(card.open);
       const button = elements.find(e => e.tag === "button" && e.className === "warning");
-      assert.match(button.textContent, /Compact and start a new session|压缩并新开会话/);
+      assert.match(button.textContent, /^(Switch and send|继续切换并发送)$/);
       assert.ok(elements.some(e => e.textContent?.includes(route.model)));
       assert.ok(elements.some(e => e.tag === "code" && e.textContent.includes(plan.sent[0])));
       return { card, button, editor: elements.find(e => e.tag === "textarea") };

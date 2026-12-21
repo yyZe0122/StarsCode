@@ -21,7 +21,7 @@ function describe({ main, effort, child, role, star }: TurnPreset) {
   const model = main ? main.driver + " · " + main.model : star ? t("沿用恒星选模", "Follow star routing") : inherit;
   const actor = star ? [layers[star.ref.scope], star.ref.profile_id, star.ref.revision].join(" · ") : role ?? inherit;
   return [t("主模型", "Main model") + " · " + model, t("强度", "Effort") + " · " + (effort ?? inherit),
-    t("临时子模型", "Temporary subagent model") + " · " + (child?.model ?? inherit),
+    t("临时子任务模型", "Temporary subtask model") + " · " + (child?.model ?? inherit),
     t("恒星或职责", "Star or role") + " · " + actor].join("\n");
 }
 
@@ -61,8 +61,8 @@ export function createTurnPresetMenu(session: ThreadSession, actions: PresetActi
   status.setAttribute("role", "status");
   storage.setAttribute("role", "status");
   fields.append(select, summary, controls, form, status, storage, element("p",
-    t("先选好模型、强度、子模型和恒星或职责，再新建或编辑。切换会替换本轮选择，继承项沿用原绑定。项目默认仅预填新空白对话。",
-      "Choose a model, effort, subagent model and star or role before saving. Applying replaces this turn’s choices. Inherited fields use the original binding. Project defaults only fill new blank chats."), "hint"));
+    t("先选好模型、强度、临时子任务模型和恒星或职责，再新建或编辑。切换会替换本轮选择，继承项沿用原绑定。项目默认仅预填新空白对话。",
+      "Choose a model, effort, temporary subtask model and star or role before saving. Applying replaces this turn’s choices. Inherited fields use the original binding. Project defaults only fill new blank chats."), "hint"));
   root.append(title, fields);
 
   let store: ReturnType<typeof openTurnPresets> | undefined;

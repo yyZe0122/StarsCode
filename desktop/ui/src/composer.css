@@ -257,6 +257,15 @@
 .handoff > * + * { margin-top: 0.75rem; }
 .handoff > .line:first-child { justify-content: space-between; }
 .handoff > .line:last-child { justify-content: end; }
+.handoff-actions {
+  position: sticky;
+  bottom: -1.125rem;
+  padding-block: 0.625rem;
+  background: var(--raised);
+  border-top: 1px solid var(--line);
+}
+.handoff-scope { font-weight: 600; }
+.handoff-material label { margin-top: 0.375rem; }
 .handoff form input { flex-basis: 12rem; }
 .handoff-route { overflow-wrap: anywhere; }
 .handoff-route strong { color: var(--accent); unicode-bidi: isolate; }

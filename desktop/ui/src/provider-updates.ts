@@ -1,6 +1,6 @@
 import { supportsMethod } from "./protocol-helpers";
 import { official_cli_update_apply, official_cli_update_preview } from "./bridge";
-import { failureCapsule, failureOf } from "./failure";
+import { failureCapsule, inspectionFailure } from "./failure";
 import { t } from "./i18n";
 import { officialProducts } from "./model-presets";
 import { rememberOperation } from "./operation-receipts";
@@ -109,7 +109,7 @@ export function previewUpdates(ack: Negotiated, expected_revision: string, provi
     else confirm.hidden = false;
   }
   function failed(error: unknown, unresolved = false) {
-    const failure = failureOf(error);
+    const failure = inspectionFailure(error);
     message.textContent = unresolved ? t("更新结果未知。请重新检查已安装版本，切勿重复执行。不会自动重试。",
       "Update outcome unknown. Check the installed version again before taking further action. No automatic retry.")
       : inspectionProblem(error);

@@ -3,6 +3,7 @@ import { showAgent } from "./agent-mark";
 import type { ThreadSession } from "./session";
 import { task_history } from "./bridge";
 import { taskRows, type Invocation } from "./task-history-rows";
+import { taskLabel, thisExecution } from "./task-labels";
 import { element } from "./turn";
 import type {
   ExecutionEdge, ExecutionGraph, ExecutionNode, TaskHistoryParams, WorkflowInput, WorkflowNodeState,
@@ -14,7 +15,7 @@ import { workflowResumeRejections } from "./workflow-view-types";
 const kinds = { star: t("恒星", "Star"), planet: t("行星", "Planet"), human_gate: t("人工门", "Human gate") };
 const modalities = { text: t("文本", "Text"), image: t("图片", "Image"), video: t("视频", "Video") };
 const states: Record<WorkflowStatus, string> = {
-  pending: t("未开始", "Not started"), running: t("执行中", "Running"), waiting: t("待审批", "Awaiting approval"), completed: t("已完成", "Completed"), failed: t("失败", "Failed"),
+  pending: t("未开始", "Not started"), running: t("执行中", "Running"), waiting: t("待审批", "Pending approval"), completed: t("已完成", "Completed"), failed: t("失败", "Failed"),
   cancelled: t("已取消", "Canceled"), invalidated: t("已失效", "Invalidated"), approved: t("已放行", "Approved"), changes_requested: t("要求修改", "Changes requested"),
 };
 const reasons = {
@@ -40,7 +41,7 @@ export function pendingSummary(pending: WorkflowPending, shortcuts: HTMLElement,
   const block = element("section", "", "progress-pending");
   const reason = pendingReason(pending);
   const location = [pending.node_id && t("节点 ", "Node ") + pending.node_id, pending.edge_id && t("边 ", "Edge ") + pending.edge_id,
-    pending.attempt_no && t("尝试 #", "Attempt #") + pending.attempt_no, pending.review_seq && t("审阅 #", "Review #") + pending.review_seq];
+    pending.attempt_no && t("节点尝试 #", "Node attempt #") + pending.attempt_no, pending.review_seq && t("审阅 #", "Review #") + pending.review_seq];
   block.append(element("strong", reason));
   if (pending.kind === "needs_decision" && Object.hasOwn(workflowResumeRejections, pending.reason)) {
     block.append(line(t("自动续轮未启动，未扣次数。请恢复原配置后手动继续或终止实例。系统不会自动重发。",
@@ -49,9 +50,9 @@ export function pendingSummary(pending: WorkflowPending, shortcuts: HTMLElement,
   block.append(shortcuts);
   if (failure) block.append(failure);
   const details = element("details");
-  details.append(element("summary", t("待项详情", "Pending item details")));
+  details.append(element("summary", t("待处理项详情", "Pending item details")));
   if (location.some(Boolean)) details.append(element("p", location.filter(Boolean).join(" · ")));
-  details.append(element("p", t("原轮 ", "Original turn ")), element("code", pending.run_id), element("p", t("待项 ", "Pending item ")), element("code", pending.pending_id),
+  details.append(element("p", t("原轮次 ID ", "Original turn ID ")), element("code", pending.run_id), element("p", t("待处理项 ID ", "Pending item ID ")), element("code", pending.pending_id),
     element("p", t("允许操作 · ", "Available actions · ") + pending.actions.map(a => actions[a]).join(t("、", ", "))));
   block.append(details);
   return block;
@@ -73,7 +74,7 @@ function declaration(node: ExecutionNode, graph: ExecutionGraph) {
       && p.ref.revision === ref.revision)!;
     const scope = { global: t("全局", "Global"), workspace: t("工作区", "Workspace"), project: t("项目", "Project") }[ref.scope];
     const binding = node.model ? t("图中指定 ", "Set in workflow · ") + node.model + (node.kind === "star" ? t("（启动时可另选）", " (can be changed at launch)") : "") : profile.default_slot
-      ? node.kind === "star" ? t("自动分配 · 主模型在启动时选择", "Automatic · Chosen by the main model at launch") : t("自动分配 · 恒星在首次派发时选择", "Automatic · Chosen by the star on first dispatch") : t("模板固定模型", "Model fixed by template");
+      ? node.kind === "star" ? t("自动分配 · 主模型在启动时选择", "Automatic · Chosen by the main model at launch") : t("自动分配 · 恒星在首次分派时选择", "Automatic · Chosen by the star on first dispatch") : t("模板固定模型", "Model fixed by template");
     const directory = profile.worktree === "inherit" ? t("继承工作目录", "Inherit working directory") : t("独立工作树", "Isolated worktree");
     body.append(line(`${scope} · ${node.kind === "star" ? t("恒星", "Star") : t("行星", "Planet")} · ${ref.profile_id} · ${profile.role}`), element("code", ref.revision),
       line((locale === "zh-CN"
@@ -124,22 +125,23 @@ function attempt(n: WorkflowNodeState, node: ExecutionNode, view: WorkflowSnapsh
   if (n.review) body.append(line((locale === "zh-CN" ? `审阅 · ${states[n.review]}` : `Review · ${states[n.review]}`) + (n.review_seq ? ` #${n.review_seq}` : "")));
   if (n.interaction_id) body.append(line((locale === "zh-CN" ? `审批 #${n.interaction_id}` : `Approval #${n.interaction_id}`)));
   if (n.admission_seq) {
-    body.append(line(t("轮次 ID", "Turn ID")), element("code", n.run_id), line((locale === "zh-CN" ? `任务 ID · 准入 #${n.admission_seq}` : `Task ID · Admission #${n.admission_seq}`)), element("code", n.task_id));
+    body.append(line(taskLabel(view.tree_id, n.task_id!, n.admission_seq)),
+      line(t("轮次 ID", "Turn ID")), element("code", n.run_id), line(t("任务 ID", "Task ID")), element("code", n.task_id));
   }
   for (const input of n.inputs ?? []) {
     const source = view.nodes.get(input.node_id)!;
     const current = source.valid && source.output_attempt_no === input.attempt_no;
     const version = (locale === "zh-CN"
-      ? `${input.node_id} · 尝试 #${input.attempt_no} · ${input.output_port}`
-      : `${input.node_id} · Attempt #${input.attempt_no} · ${input.output_port}`);
+      ? `${input.node_id} · 节点尝试 #${input.attempt_no} · ${input.output_port}`
+      : `${input.node_id} · Node attempt #${input.attempt_no} · ${input.output_port}`);
     body.append(artifact((locale === "zh-CN"
       ? `输入 ${input.input_port} ← ${version} · ${current ? "来源有效" : "来源版本已失效"}`
       : `Input ${input.input_port} ← ${version} · ${current ? "Source valid" : "Source version invalidated"}`), input));
   }
   for (const output of n.outputs ?? []) {
     const version = (locale === "zh-CN"
-      ? `${node.node_id} · 尝试 #${n.output_attempt_no} · ${output.port_id}`
-      : `${node.node_id} · Attempt #${n.output_attempt_no} · ${output.port_id}`);
+      ? `${node.node_id} · 节点尝试 #${n.output_attempt_no} · ${output.port_id}`
+      : `${node.node_id} · Node attempt #${n.output_attempt_no} · ${output.port_id}`);
     body.append(artifact((locale === "zh-CN"
       ? `输出 ${version} · ${n.valid ? "有效" : "不可用"}`
       : `Output ${version} · ${n.valid ? "Valid" : "Unavailable"}`), output));
@@ -163,7 +165,7 @@ export function createProgressRows(graph: ExecutionGraph, visit: (n: WorkflowNod
     heading.append(element("strong", node.node_id), status, agent);
     const metadata = element("div", "", "progress-note");
     metadata.append(element("p", meta.filter(Boolean).join(" · ")), note);
-    const history = element("button", node.kind === "planet" ? t("查看本次调用", "View this call") : t("查看本轮记录", "View turn history"), "quiet");
+    const history = element("button", node.kind === "planet" ? thisExecution : t("查看本轮记录", "View turn history"), "quiet");
     const body = element("div");
     const incoming = graph.edges.filter(e => e.to === node.node_id);
     const sources = new Set(incoming.filter(e => e.kind === "artifact" || e.kind === "precedes").map(e => e.from));
@@ -242,9 +244,8 @@ export function invocationHistory(view: WorkflowSnapshot, node: WorkflowNodeStat
     const current = () => section.isConnected && request === id;
     parent.hidden = !trail.length;
     previous.disabled = next.disabled = true;
-    identity.replaceChildren(element("summary", (locale === "zh-CN"
-      ? `只读 · 准入 #${admission_seq} · 截至 #${head_seq}`
-      : `Read-only · Admission #${admission_seq} · Through #${head_seq}`)),
+    identity.replaceChildren(element("summary", [t("只读", "Read-only"), taskLabel(tree_id, task_id, admission_seq),
+      t("截至 #", "As of #") + head_seq].join(" · ")),
       line(t("轮次 ID", "Turn ID")), element("code", run_id), line(t("任务 ID", "Task ID")), element("code", task_id));
     status.textContent = t("正在读取…", "Loading…");
     page.replaceChildren();
@@ -255,8 +256,8 @@ export function invocationHistory(view: WorkflowSnapshot, node: WorkflowNodeStat
       const { next_before_seq: first, next_after_seq: last } = result;
       if (!first || !last || tree_id !== result.tree_id || task_id !== result.task_id || head_seq !== result.head_seq
         || admission_seq !== result.admission_seq || result.records.some(r => r.run_id !== run_id || r.admission_seq !== admission_seq)) {
-        status.textContent = t("记录与本次调用不符，请返回进度重新核实。",
-          "The records do not match this call. Return to progress and check again.");
+        status.textContent = t("记录与本次执行不符，请返回进度重新核实。",
+          "The records do not match this execution. Return to progress and check again.");
         return;
       }
       const rows = taskRows(workspace, result, current, change => change(), child => {
