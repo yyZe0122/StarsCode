@@ -23,7 +23,7 @@ func (t *transport) observeRateLimits(raw json.RawMessage) {
 	var notice struct {
 		RateLimits *RateLimitSnapshot `json:"rateLimits"`
 	}
-	if json.Unmarshal(raw, &notice) == nil && notice.RateLimits != nil {
+	if decodeRateLimits(raw, &notice, "rateLimits") && notice.RateLimits != nil {
 		t.rateLimits.Merge(*notice.RateLimits)
 	}
 }
@@ -100,6 +100,9 @@ func (p *turnProjection) project(message rpcMessage) (bool, error) {
 	if owner.ThreadID != p.threadID || id != p.turnID {
 		return false, nil
 	}
+	if message.Method == "thread/tokenUsage/updated" {
+		return false, p.usage(readTokenUsage(message.Params))
+	}
 	var n turnNotice
 	if json.Unmarshal(message.Params, &n) != nil {
 		return false, providerapi.WithFailure(errors.New("invalid Codex notification payload"), providerapi.OfficialFailure(ID, "protocol_invalid"))
@@ -144,8 +147,6 @@ func (p *turnProjection) project(message rpcMessage) (bool, error) {
 		return false, p.progress(n.ItemID, "fileChange")
 	case "item/mcpToolCall/progress":
 		return false, p.progress(n.ItemID, "mcpToolCall")
-	case "thread/tokenUsage/updated":
-		return false, p.usage(n.TokenUsage)
 	}
 	return false, nil
 }
@@ -499,6 +500,40 @@ type tokenUsage struct {
 	ModelContextWindow providerapi.TokenCount `json:"modelContextWindow"`
 }
 
+// Ordinary turns and resume use the window only for display. Isolated
+// routing decodes turnNotice directly and retains its strict window type.
+func readTokenUsage(raw json.RawMessage) *tokenUsage {
+	var fields providerconfig.Fields
+	if fields.UnmarshalJSON(raw) != nil || hasConfigAlias(fields, "threadId", "turnId", "tokenUsage") {
+		return nil
+	}
+	usage, _ := fields["tokenUsage"].(providerconfig.Fields)
+	if hasConfigAlias(usage, "total", "last", "modelContextWindow") {
+		return nil
+	}
+	for _, key := range []string{"total", "last"} {
+		counts, _ := usage[key].(providerconfig.Fields)
+		if hasConfigAlias(counts, "totalTokens", "inputTokens", "cachedInputTokens", "cacheWriteInputTokens", "outputTokens", "reasoningOutputTokens") {
+			return nil
+		}
+	}
+	var notice struct {
+		TokenUsage struct {
+			Total *tokenBreakdown `json:"total"`
+			Last  *tokenBreakdown `json:"last"`
+		} `json:"tokenUsage"`
+	}
+	if json.Unmarshal(raw, &notice) != nil {
+		return nil
+	}
+	u := &tokenUsage{Total: notice.TokenUsage.Total, Last: notice.TokenUsage.Last}
+	window, _ := usage["modelContextWindow"].(json.Number)
+	if n, err := window.Int64(); err == nil && n > 0 {
+		u.ModelContextWindow = providerapi.TokenCount(n)
+	}
+	return u
+}
+
 // Omitted counters retain their baseline without becoming reported zeroes.
 func (b tokenBreakdown) counts(base tokenCounts) (tokenCounts, providerapi.UsageFields) {
 	var fields providerapi.UsageFields
@@ -604,11 +639,10 @@ func (h *Handle) observeResumeUsage(message rpcMessage) error {
 	if owner.ThreadID != h.ref {
 		return nil
 	}
-	var notice turnNotice
-	if !validItemID(owner.TurnID) || json.Unmarshal(message.Params, &notice) != nil {
+	if !validItemID(owner.TurnID) {
 		return invalidUsage()
 	}
-	delta, _, err := h.usageBase.advance(notice.TokenUsage)
+	delta, _, err := h.usageBase.advance(readTokenUsage(message.Params))
 	if delta != nil && h.commitBaseline != nil {
 		return h.commitBaseline(h.ref, h.usageBase.usage(0))
 	}

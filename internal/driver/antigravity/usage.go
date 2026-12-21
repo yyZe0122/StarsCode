@@ -1,11 +1,13 @@
 package antigravity
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"regexp"
 	"time"
 
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 )
@@ -38,9 +40,8 @@ func ReadUsage(ctx context.Context, launch agentenv.Launch) (QuotaReport, error)
 }
 
 var (
-	quotaKey   = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
-	quotaLabel = regexp.MustCompile(`^[\pL\pN][\pL\pN ._()&+/-]{0,127}$`)
-	quotaTime  = regexp.MustCompile(`^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]([01]\d|2[0-3]):[0-5]\d)$`)
+	quotaKey  = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+	quotaTime = regexp.MustCompile(`^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]([01]\d|2[0-3]):[0-5]\d)$`)
 )
 
 func parseUsage(raw []byte) (QuotaReport, error) {
@@ -60,9 +61,9 @@ func parseUsage(raw []byte) (QuotaReport, error) {
 	report := QuotaReport{Groups: make([]QuotaGroup, 0, len(rows))}
 	for _, row := range rows {
 		fields, _ := row.(providerconfig.Fields)
-		name, _ := fields["name"].(string)
+		name := driver.QuotaLabel(fields["name"])
 		buckets, ok := fields["buckets"].([]any)
-		if !ok || !quotaLabel.MatchString(name) {
+		if !ok || name == "" {
 			return QuotaReport{}, errStream
 		}
 		group := QuotaGroup{Name: name, Buckets: make([]QuotaBucket, 0, len(buckets))}
@@ -70,11 +71,11 @@ func parseUsage(raw []byte) (QuotaReport, error) {
 			b, _ := item.(providerconfig.Fields)
 			var bucket QuotaBucket
 			bucket.ID, _ = b["id"].(string)
-			bucket.Name, _ = b["name"].(string)
 			bucket.Window, _ = b["window"].(string)
-			if !quotaKey.MatchString(bucket.ID) || !quotaLabel.MatchString(bucket.Name) || !quotaKey.MatchString(bucket.Window) {
+			if !quotaKey.MatchString(bucket.ID) || !quotaKey.MatchString(bucket.Window) {
 				return QuotaReport{}, errStream
 			}
+			bucket.Name = cmp.Or(driver.QuotaLabel(b["name"]), bucket.ID)
 			// Preserve precision for near-empty windows. Never clamp malformed
 			// fractions to a plausible-looking zero or full allowance.
 			fraction, _ := b["remaining_fraction"].(json.Number)

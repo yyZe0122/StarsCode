@@ -8,27 +8,24 @@ import (
 	"errors"
 	"strings"
 
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
-// AccountRateLimits contains only quota data. A reset credit's expiry is
-// unrelated to the subscription and is deliberately not part of this view.
+// AccountRateLimits keeps only the groups and windows used by the host.
 type AccountRateLimits struct {
 	RateLimits          *RateLimitSnapshot           `json:"rateLimits"`
 	RateLimitsByLimitID map[string]RateLimitSnapshot `json:"rateLimitsByLimitId"`
 }
 
 type RateLimitSnapshot struct {
-	LimitID         string                     `json:"limitId"`
-	LimitName       string                     `json:"limitName"`
-	PlanType        string                     `json:"planType"`
-	Primary         *RateLimitWindow           `json:"primary"`
-	Secondary       *RateLimitWindow           `json:"secondary"`
-	Credits         *CreditsSnapshot           `json:"credits"`
-	IndividualLimit *SpendControlLimitSnapshot `json:"individualLimit"`
+	LimitID   string           `json:"limitId"`
+	LimitName string           `json:"-"`
+	Primary   *RateLimitWindow `json:"primary"`
+	Secondary *RateLimitWindow `json:"secondary"`
 }
 
 // Nil means unknown. ResetsAt is Unix seconds, not a duration.
@@ -39,18 +36,30 @@ type RateLimitWindow struct {
 	ResetsAt           *int64   `json:"resetsAt"`
 }
 
-type CreditsSnapshot struct {
-	HasCredits *bool  `json:"hasCredits"`
-	Unlimited  *bool  `json:"unlimited"`
-	Balance    string `json:"balance"`
+// Check only the keys consumed by this message before the typed decoder
+// can fold or merge them. Notifications have no categorized view.
+func decodeRateLimits(raw json.RawMessage, dst any, keys ...string) bool {
+	var fields providerconfig.Fields
+	return fields.UnmarshalJSON(raw) == nil && !hasConfigAlias(fields, keys...) &&
+		json.Unmarshal(raw, dst) == nil
 }
 
-type SpendControlLimitSnapshot struct {
-	Unit             string `json:"unit"`
-	Limit            string `json:"limit"` // Decimal amount or "unlimited".
-	Used             string `json:"used"`
-	RemainingPercent *int64 `json:"remainingPercent"`
-	ResetsAt         *int64 `json:"resetsAt"` // Unix seconds.
+func (s *RateLimitSnapshot) UnmarshalJSON(raw []byte) error {
+	var fields providerconfig.Fields
+	if fields.UnmarshalJSON(raw) != nil || hasConfigAlias(fields, "limitId", "limitName", "primary", "secondary") {
+		return errors.New("invalid Codex rate limit group")
+	}
+	for _, name := range []string{"primary", "secondary"} {
+		window, _ := fields[name].(providerconfig.Fields)
+		if hasConfigAlias(window, "usedPercent", "windowDurationMins", "resetsAt") {
+			return errors.New("invalid Codex rate limit window")
+		}
+	}
+	// An unusable label is an omitted update. Only fall back to the group
+	// ID for display once all sparse observations have been merged.
+	type snapshot RateLimitSnapshot
+	s.LimitName = driver.QuotaLabel(fields["limitName"])
+	return json.Unmarshal(raw, (*snapshot)(s))
 }
 
 var ErrAccountChanged = errors.New("account changed")
@@ -124,7 +133,7 @@ func ReadRateLimits(ctx context.Context, launch agentenv.Launch, reuse func([32]
 		return AccountRateLimits{}, err
 	}
 	var reply AccountRateLimits
-	if json.Unmarshal(raw, &reply) != nil || reply.RateLimits == nil {
+	if !decodeRateLimits(raw, &reply, "rateLimits", "rateLimitsByLimitId") || reply.RateLimits == nil {
 		return AccountRateLimits{}, discoveryError(errors.New("invalid Codex rate limits response"))
 	}
 	// Notifications received before the reply fill only omitted fields.
@@ -178,23 +187,8 @@ func (r *AccountRateLimits) Merge(update RateLimitSnapshot) {
 func (s RateLimitSnapshot) merged(update RateLimitSnapshot) RateLimitSnapshot {
 	s.LimitID = cmp.Or(update.LimitID, s.LimitID)
 	s.LimitName = cmp.Or(update.LimitName, s.LimitName)
-	s.PlanType = cmp.Or(update.PlanType, s.PlanType)
 	s.Primary = mergeWindow(s.Primary, update.Primary)
 	s.Secondary = mergeWindow(s.Secondary, update.Secondary)
-	if c := update.Credits; c != nil {
-		prev := cmp.Or(s.Credits, &CreditsSnapshot{})
-		s.Credits = &CreditsSnapshot{
-			HasCredits: cmp.Or(c.HasCredits, prev.HasCredits), Unlimited: cmp.Or(c.Unlimited, prev.Unlimited),
-			Balance: cmp.Or(c.Balance, prev.Balance),
-		}
-	}
-	if l := update.IndividualLimit; l != nil {
-		prev := cmp.Or(s.IndividualLimit, &SpendControlLimitSnapshot{})
-		s.IndividualLimit = &SpendControlLimitSnapshot{
-			Unit: cmp.Or(l.Unit, prev.Unit), Limit: cmp.Or(l.Limit, prev.Limit), Used: cmp.Or(l.Used, prev.Used),
-			RemainingPercent: cmp.Or(l.RemainingPercent, prev.RemainingPercent), ResetsAt: cmp.Or(l.ResetsAt, prev.ResetsAt),
-		}
-	}
 	return s
 }
 
