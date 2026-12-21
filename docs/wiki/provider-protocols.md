@@ -22,7 +22,7 @@ protocol 推荐使用上表规范名，与 JSON Schema 一致。运行时 protoc
 | Anthropic | `anthropic`、`anthropic-compatible`、`claude` |
 | Gemini | `gemini`、`google`、`google-generative-ai` |
 
-这里的 Gemini 是 Native 通过 HTTP 调用的 Gemini API。[Gemini CLI 的 ACP 预设](configuration.md#通用-acp-程序)使用自行安装的程序和该程序的登录。也可以单独配置 [Antigravity CLI](configuration.md#antigravity-cli-实例)（`driver: "antigravity"`）。它通过本机官方程序处理普通文本对话，选模时可通过 `agy` [获取模型与强度](configuration.md#官方-cli-版本检查)，也可使用已保存的引用、离线建议或手填名称。桌面“已安装的助手”中的 Gemini CLI (ACP) 只提供 `--acp` 参数预设，按 `local-command` 核对程序与参数。它不获得内置程序的版本验证、账户查询或安装更新权限。
+这里的 Gemini 是 Native 通过 HTTP 调用的 Gemini API。[Gemini CLI 的 ACP 预设](configuration.md#通用-acp-程序)使用自行安装的程序和该程序的登录。也可以单独配置 [Antigravity CLI](configuration.md#antigravity-cli-实例)（`driver: "antigravity"`）。它通过本机官方程序处理普通文本对话，选模时可通过 `agy` [获取模型与强度](configuration.md#官方-cli-版本检查)，也可使用已保存的引用、离线建议或手填名称。桌面“其他 ACP”中的 Gemini CLI (ACP) 只提供 `--acp` 参数预设，按 `local-command` 核对程序与参数。它不获得内置程序的版本验证、账户查询或安装更新权限。
 
 ## 图片与短视频
 

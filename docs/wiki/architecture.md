@@ -115,7 +115,7 @@ Core 在实际执行操作时记录结果。`result` 使用 `ok`、`failed`、`c
 
 | `component` | `operation` | 如何解读 |
 | --- | --- | --- |
-| `core` | `start`、`stop`、`workspace_open`、`snapshot_load`、`turn_start`、`turn_finish`、`tree_commit`、`interaction_request`、`interaction_answer` | 记录启停、实际装配与加载、轮次起止、树提交和人工交互的结果。重放旧树不会重复记录这些操作。 |
+| `core` | `start`、`stop`、`workspace_open`、`snapshot_load`、`model_route`、`turn_start`、`turn_finish`、`tree_commit`、`interaction_request`、`interaction_answer` | 记录启停、实际装配与加载、选模失败、轮次起止、树提交和人工交互的结果。选模失败后仍可从通过预检的候选中启动，两个结果分别记录。重放旧树不会重复记录这些操作。 |
 | `config` | `config_catalog`、`config_get`、`config_init`、`config_apply`、`credential_set`、`credential_delete` | [配置与凭据命令](#配置目录与管理命令)只记结果和可确认的实例摘要。同代重取写回执不重复记录。 |
 | `inspection` | `provider_probe`、`provider_models_discover`、`preset_models_discover`、`official_cli_check`、`official_setup_check`、`official_models_discover`、`official_quota_read` | 记录[实例检查](#实例检查与元数据刷新)的结果或原因码。模型发现可带候选数量。[配额查询](#官方配额查询)记录检查耗时，可用脱敏的诊断关联号核对报错。 |
 | `modelcatalog` | `init`、`model_metadata_refresh` | 分别记录本地缓存读取和 Core 发起的公共目录刷新。 |
@@ -231,21 +231,25 @@ Core 支持以 `codex` 执行持久化 `agent` 根轮和子任务。完整模型
 
 Codex 本机登录按[系统和用户配置的加载顺序](https://github.com/openai/codex/blob/rust-v0.171.0/codex-rs/config/src/loader/mod.rs#L260-L291)核对[凭据存储方式](https://github.com/openai/codex/blob/rust-v0.171.0/codex-rs/config/src/types.rs#L128-L138)。机器配置目录在 Windows 上位于系统 ProgramData 下的 `OpenAI/Codex`，在 Linux 和 macOS 上为 `/etc/codex`。`RequirementsPath` 只改变要求文件的位置。由于 Codex [独立加载各配置层的执行规则](https://github.com/openai/codex/blob/rust-v0.171.0/codex-rs/core/src/exec_policy.rs#L715-L740)，本机模式也会检查机器配置目录下的 `rules/*.rules`。
 
-`StartInteractive` 托管 `app-server --listen stdio:// --strict-config`，stdio 每行一个省略 `jsonrpc` 的 JSON-RPC 消息。`initialize` 携带 StarsCode 版本及 `experimentalApi=true`，让 Driver 收到 `additionalPermissions` 等审批字段以核验授权范围。版本探测、握手和线程绑定共用 10 秒启动等待，受 Core 关停打断。[启动与握手](../../internal/driver/codex/driver.go) · [stdio 传输](../../internal/driver/codex/rpc.go)
+`StartInteractive` 托管 `app-server --listen stdio://`，stdio 每行一个省略 `jsonrpc` 的 JSON-RPC 消息。本机登录、隔离登录和自动选模都由官方程序按常规方式解析配置。程序忽略的旧键或新增的展示字段可保留。StarsCode 不改写用户文件，也不重启进程尝试另一套参数。`initialize` 携带 StarsCode 版本及 `experimentalApi=true`，让 Driver 收到 `additionalPermissions` 等审批字段以核验授权范围。版本探测、握手和线程绑定共用 10 秒启动等待，受 Core 关停打断。[启动与握手](../../internal/driver/codex/driver.go) · [stdio 传输](../../internal/driver/codex/rpc.go)
 
 新建、续接、隔离路由及模型、账户和配额查询共用握手校验。`initialize` 的结果须为对象，拒绝重复键及 `userAgent`、`codexHome` 的大小写别名，忽略无关扩展字段。Driver 在 `userAgent` 的首个 `/` 处分隔产品名和版本。产品名非空，只允许在内部使用普通空格，不能含括号、控制字符或其他空白。版本从 `/` 后紧接的字符读到首个 ASCII 空格或结尾，不从后面的说明中找版本。版本须非空，与所选 CLI 的完整版本精确一致且满足兼容要求。`codexHome` 须为与本次启动的认证目录相同的绝对路径。全部通过后才发送无 ID 的 `initialized`。
 
-新建与续接均通过 `config/read` 核验 `cli_auth_credentials_store` 与装配时的选择一致。隔离登录固定为 `file`，本机登录支持 `file`、`keyring` 或 `auto`。另核验 `mcp_oauth_credentials_store` 固定为 `file`，以及 `project_doc_max_bytes=0`、`agents.enabled=false`、`features.multi_agent_v2=false`。MCP 审批与普通 `agent` 提问分别要求 `features.tool_call_mcp_elicitation=true` 和 `features.default_mode_request_user_input=true`。`configRequirements/read` 复核托管的凭据、审批、沙箱和功能约束。[有效配置核验](../../internal/driver/codex/driver.go)
+各入口均通过 `config/read` 核验 `cli_auth_credentials_store` 与装配时的选择一致。隔离登录固定为 `file`，本机登录支持 `file`、`keyring` 或 `auto`。另核验 `mcp_oauth_credentials_store` 固定为 `file`，以及 `project_doc_max_bytes=0`、`agents.enabled=false`、`features.multi_agent_v2=false`。自动选模关闭交互开关，其他入口的 MCP 审批与普通 `agent` 提问分别要求 `features.tool_call_mcp_elicitation=true` 和 `features.default_mode_request_user_input=true`。`configRequirements/read` 复核托管的凭据、审批、沙箱和功能约束。[有效配置核验](../../internal/driver/codex/driver.go)
+
+Driver 用 `experimentalFeature/list` 核对所需功能的实际开关。新建或恢复线程后，在注入规则和发送问题前按 `threadId` 复核。仅在配置中回显命令行参数不足以证明功能生效。自动选模还要求关闭工具、使用空执行环境和临时线程。如果配置摘要省略工具开关，须由开关的生效来源和对应的会话配置层共同确认禁用。`config_tools` 由支持它的版本报告，选模时须关闭。[功能核验](../../internal/driver/codex/config_features.go) · [隔离选模](../../internal/driver/codex/route.go)
+
+[配置诊断](../../internal/driver/codex/config_warning.go)区分显式回退到默认设置、生效值冲突和缺少核验依据。检测到默认配置回退即停止。自动选模允许无指定线程或属于当前线程的普通 `warning` 通知。它们不能替代上述校验，也不能证明投递或完成。官方引导阶段不一定上报所有回退，未收到警告也不能证明配置已生效。诊断不保留配置层正文、警告原文或标准错误输出。
 
 本机登录使用 Codex 实际生效的服务商，自定义服务商须沿用官方认证。用户的插件与应用声明可保留，受管进程关闭钩子以及插件、应用自动接入。对话时已有的 MCP 和通知集成可能联网或执行本机程序，目录查询还会关闭 MCP、通知和分析。检测到本地钩子或执行规则入口时，宿主记录警告。Driver 核对有效配置、[托管要求](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server-protocol/schema/typescript/v2/ConfigRequirements.ts#L18-L35)和线程返回的服务商。0.177.4 还核对 `allowLocal` 与 `allowedModelProviders`。Windows 本机登录使用 `workspace-write` 时，还须由 `windowsSandbox/readiness` 确认沙箱就绪。
 
-`thread/start` 和 `thread/resume` 按本次权限请求审批与沙箱，审批人指定为 `user`。完全授权请求 `never` 和 `danger-full-access`，回包须为 `dangerFullAccess`。按需审批请求 `untrusted` 和 `workspace-write`，核对 `workspaceWrite`、`networkAccess=false` 和两项临时目录排除开关均为 `true`，可写根只允许已核验的工作区。Driver 同时核验托管策略、线程回包与当轮设置变更。模式不符时停止，不改写用户配置。[策略选择](../../internal/platform/agentenv/codex_policy.go) · [线程与沙箱核验](../../internal/driver/codex/driver.go)
+`thread/start` 和 `thread/resume` 按本次权限请求审批与沙箱，审批人指定为 `user`。完全授权请求 `never` 和 `danger-full-access`，回包须为 `dangerFullAccess`。按需审批请求 `untrusted` 和 `workspace-write`，核对 `workspaceWrite`、`networkAccess=false` 和两项临时目录排除开关均为 `true`，可写根只允许已核验的工作区。Driver 同时核验托管策略、线程回包与当轮设置变更。当前线程明确报告的模型、服务商或权限与绑定不符时停止，不改写用户配置。[策略选择](../../internal/platform/agentenv/codex_policy.go) · [线程与沙箱核验](../../internal/driver/codex/driver.go)
 
 每个 Codex 节点绑定独立的官方线程，要求线程空闲、持久化、`parentThreadId` 为空且工作区和模型匹配。Core 单独分配树 ID，在 `run.started.selection.backend_ref` 保存根线程 UUID。续轮使用原 UUID 调用 `thread/resume` 并设置 `excludeTurns=true`。[核心运行记录](../../internal/core/turn.go)
 
 本机登录下，`thread/start` 和 `thread/resume` 都显式提交已核验的 `modelProvider` 与完整的原始 `model`。Codex 会将单独指定服务商视为覆盖模型设置，可能选用本机默认值。将两者一起提交可在同一线程恢复 StarsCode 的原绑定，即使此前恢复失败或其他客户端改过线程模型。续接不指定工作区和工具列表，仍核验返回的模型、服务商、线程版本和工作区。已选择的推理强度随 `turn/start` 发送。隔离登录续接沿用官方持久化的模型并核验回包。
 
-普通根线程首次注册时，动态工具定义与校验摘要使用同一语言和有序 JSON。手动切换语言或切回原会话时，[续接校验](../../internal/driver/codex/resume.go)沿用首次注册的语言和摘要，只刷新当轮可注入的说明，不重新注册工具或另开线程。
+普通根线程首次注册时，动态工具定义与校验摘要使用同一语言和有序 JSON。手动切换语言或切回原会话时，[续接校验](../../internal/driver/codex/resume.go)沿用首次注册的语言和摘要，只刷新当轮可注入的说明，不重新注册工具或另开线程。交接切回时，若收到当前线程的 `thread/reverted` 等历史变更通知，原末轮证明失效。已签收的交接保留签收记录，历史另记为未核实。已开始投递但尚未签收的尝试仍按投递证据结算，不自动重发。
 
 起始事件提交且调用持槽运行后，Driver 先在空闲线程上调用 `thread/inject_items`。非空规则包以 `driver_input/prepared` 开始，注入的 `developer` 消息声明规则只适用于紧随的一轮并取代此前 StarsCode 规则，正文逐字节使用当前规则文本。收到成功结果 `{}` 后，Core 核对运行、任务、起始序号和 SHA-256 并提交 `rules.applied`，确认后才调用 `turn/start`。`start_seq` 指向该节点当次的 `run.started` 或 `task_start`。空包注入清空声明并记录 `driver_input/empty`，收到 `{}` 后启动推理。注入结果或必要回执无法确认时结束本轮。官方线程保存已注入正文，Core 记录规则摘要和回执。[规则注入](../../internal/driver/codex/turn.go) · [规则回执](database.md#v2-树事件日志)
 
@@ -299,6 +303,8 @@ Driver 通过 `StartInteractive` 启动 `-p --input-format stream-json --output-
 
 Driver 按会话和当前用户消息归属处理 `stream_event`、`assistant`、`user` 和 `result`。续接与交接须先收到本轮的用户消息回显。正文片段投影为 `delta`，完整消息校验已输出的前缀并补发剩余正文。归属明确的工具调用和结果投影为 `tool_start` 与 `tool_end`。用量取自 `result.usage`，按已绑定的官方会话累计。上下文读数与限流通知分别投影为 `context_usage` 和 `notification`。`result` 须显式提供 `is_error`。有效的官方中断结果由 Core 结算为 `cancelled`，并记录 `backend_interrupted=true`。[帧归属](../../internal/driver/claude/process.go) · [事件投影](../../internal/driver/claude/projection.go) · [终态与用量记录](database.md#任务树准入与重放)
 
+[Claude Code 状态通知](../../internal/driver/claude/notices.go)只作相应的状态处理。`auth_status` 不能证明登录成功，也不能确认用户消息、审批或终态。当前会话发生 `conversation_reset` 时停止使用原绑定，不自动接到新会话。`tool_deferred` 或有效的 `deferred_tool_use` 表示工具调用已推迟，普通轮次与自动选模均不据此确认成功。
+
 Claude Code 仅为[已授权的图片输入](../../internal/driver/claude/images.go)扩展用户消息行预算。图文回显按会话、消息 UUID、正文和有序图片元数据核对。回显中的图片只保留 MIME、长度和摘要用于比对。历史消息不能替代本轮回显。[回显校验](../../internal/driver/claude/replay.go)
 
 Claude Code 报告 `system/model_refusal_fallback` 时，驱动按当前轮次和会话核对归属，忽略历史回放与其他会话的通知。同一轮每个作用范围至多投影一次 `model_fallback`。`session` 表示官方主会话发生过回退，`local` 表示局部回复发生过回退。StarsCode 保留[官方回退策略](https://code.claude.com/docs/en/model-config#automatic-model-fallback)，不额外发起请求。续轮仍以原 UUID、原模型及已选强度启动。回退提示不会进入回复正文、用量或工作流产物。[Claude 驱动](../../internal/driver/claude/driver.go)
@@ -344,7 +350,7 @@ Core 按实例收窄能力。Kimi Code 只支持根轮。`local-command` 可承�
 
 协议基线为稳定 ACP v1（`schema-v1.30.0`）。Driver 经受管 stdio 交换双向 JSON-RPC 2.0 消息，`initialize` 核验 `protocolVersion=1`。Kimi Code 要求原生续接能力。通用程序可只支持新会话，未声明恢复能力时拒绝原生续轮，不自动另开会话重发。用户输入在调用获槽并通过核验后才用 `session/prompt` 发送。续接优先使用 `session/resume`，后端只提供 `session/load` 时排空历史重放，历史更新不投影为本轮输出。`BackendRef` 是 Agent 给出的 opaque 会话 ID，按原样保存，要求 1–4096 字节、有效 UTF-8 且无控制字符。普通续轮沿用同一实例、模型和会话。[协议协商](../../internal/driver/acp/protocol.go) · [绑定与标识校验](../../internal/driver/acp/driver.go) · [会话记录](database.md#v2-树事件日志)
 
-轮内将助手正文、思考和当轮工具状态投影为通用事件。`usage_update` 提供上下文窗口快照，不能精确表示的窗口读数及可选的会话累计费用通过通知显示。计划、可用命令和通知按任务更新。ACP 不产生逐轮计费 `usage` 事件。后端独立返回 `stopReason: "cancelled"` 时，Core 将轮次记为 `cancelled` 并写入 `backend_interrupted=true`。若 stdout 在终态前关闭，且本轮已收到更新，Driver 会在原收尾时限内等待 `session/prompt` 行末换行符的写入结果。普通更新不能证明写入成功。确认写入后，Driver 按原序核验已收消息，在回收进程的同时按剩余时限排空已准入的输出队列。提前关闭且缺少终态仍报 `process_exit`，不会重发。Core 在 `Close` 后将实际 `ReclaimScope` 写入 `run.finished.reclaim_scope`。[事件投影](../../internal/driver/acp/projection.go) · [轮次终态](../../internal/driver/acp/turn.go) · [Core 收尾](../../internal/core/scheduler_turn.go)
+轮内将助手正文、思考和当轮工具状态投影为通用事件。`usage_update` 提供上下文窗口快照，不能精确表示的窗口读数及可选的会话累计费用通过通知显示。计划、可用命令和通知按任务更新。合法的命令列表超过 128 项时清空旧展示，不截取前缀，也不中断轮次。帧大小、内容和累计字节限制仍生效。交接签收须有可归属的非空回答、工具或交互证据，或有效成功终态。仅收到思考、空白或未知内容的占位提示不能签收。ACP 不产生逐轮计费 `usage` 事件。后端独立返回 `stopReason: "cancelled"` 时，Core 将轮次记为 `cancelled` 并写入 `backend_interrupted=true`。若 stdout 在终态前关闭，且本轮已收到更新，Driver 会在原收尾时限内等待 `session/prompt` 行末换行符的写入结果。普通更新不能证明写入成功。确认写入后，Driver 按原序核验已收消息，在回收进程的同时按剩余时限排空已准入的输出队列。提前关闭且缺少终态仍报 `process_exit`，不会重发。Core 在 `Close` 后将实际 `ReclaimScope` 写入 `run.finished.reclaim_scope`。[事件投影](../../internal/driver/acp/projection.go) · [轮次终态](../../internal/driver/acp/turn.go) · [Core 收尾](../../internal/core/scheduler_turn.go)
 
 每条 ACP 消息按编码后的完整 JSON 行计算，包含行末换行符，普通消息双向上限为 1 MiB。[交接用户消息及特定回放](#交接大小与并发)使用独立编码上限。声明 `promptCapabilities.image` 时，[含图的 `session/prompt`](../../internal/driver/acp/images.go) 单独按 32 MiB 限制。会话 ID 和转义字符都占用空间。超限时在写入前拒绝整条消息，不会截断后发送。[读写边界](../../internal/driver/acp/process.go)
 
@@ -352,7 +358,7 @@ Core 按实例收窄能力。Kimi Code 只支持根轮。`local-command` 可承�
 
 Kimi Code 从稳定的 `configOptions` 识别唯一的模型选择项并验证目标值。当前模型不同则调用 `session/set_config_option`，并核验返回的同一选择项和目标值。实时更新若显示模型漂移，本轮终止。`kimi-code` 还须从唯一的 `mode` 选项确认 `yolo`（完全授权）或 `default`（按需审批）可用。必要时先切模型再切模式，逐次核验回包。缺少证据、官方拒绝所选模式或运行中模式变化都会阻止轮次继续。[模型与模式核验](../../internal/driver/acp/model.go) · [提示词准入](../../internal/driver/acp/turn.go)
 
-`local-command` 使用程序报告的 `configOptions`。按模型、`mode`、`thought_level` 顺序处理，`@default` 跳过模型设置。仅采用匹配类别的唯一选项，未声明类别时可按同名选项 ID 匹配。选择项和布尔项用 `session/set_config_option`，布尔值按 JSON 布尔量提交。只在相应类别缺失时才采用旧式模型或模式列表，对应 `session/set_model` 和 `session/set_mode`。每次设置后按最新选项核对已指定的值，选项缺失、歧义或漂移时停止。[选项绑定](../../internal/driver/acp/local.go)
+`local-command` 使用程序报告的 `configOptions`。按模型、`mode`、`thought_level` 顺序处理，`@default` 跳过模型设置。仅采用匹配类别的唯一选项，未声明类别时可按同名选项 ID 匹配。选择项和布尔项用 `session/set_config_option`，布尔值按 JSON 布尔量提交。只在相应类别缺失时才采用旧式模型或模式列表，对应 `session/set_model` 和 `session/set_mode`。显示名不可用时沿用原始标识。显式换模可同时更新 `thought_level` 的可选项、标识或默认值，设置回复和选项通知都须与目标模型一致。随后按新快照核对指定档位。缺少显式选择、出现歧义或模式漂移时，在发送前停止。[选项绑定](../../internal/driver/acp/local.go)
 
 `kimi-code@2.9.1` 和 `local-command` 可接收非空的 StarsCode 规则包。当前适配器将规则和用户内容分段放入 `session/prompt`，保留当轮规则摘要及投递回执。空包记录 `driver_input/empty`。续接核对已提交的 `acp_profile` 名称和版本，通用程序还可能自行加载项目规则。[输入装配](../../internal/driver/acp/turn.go) · [续接核验](../../internal/core/turn.go) · [冷重放规则](database.md#轮次绑定与规则记录)
 
@@ -368,11 +374,13 @@ StarsCode 对 Kimi Code 实际发出的、能核验归属的权限请求逐项�
 
 `antigravity` 使用官方 [Antigravity CLI 无界面模式](https://antigravity.google/docs/cli/headless/)，与 Kimi ACP 和 Native Gemini API 分开。最低兼容版本 `1.5.30`（已知摘要或 Windows 官方 Authenticode 签名通道），只使用本机登录，禁用自动更新。仅列模型时无需设置对话模式。完全授权传 `--dangerously-skip-permissions` 并核验 `always-proceed`。按需审批要求在 `/config` 选择 Default，显式保存空 `agentMode`，运行时核验 `request-review`。两种模式都核对工作区限制和产物审核。项目规则文件、`.gemini` 等常见入口只触发警告。[实例配置](configuration.md#antigravity-cli-实例) · [本机与项目策略](../../internal/platform/agentenv/local_policy.go)
 
+[模型和用量查询](../../internal/driver/antigravity/discovery.go)优先采用结构化的登录或权限错误。若标准输出为空、程序以状态码 `1` 退出，且标准错误完整匹配对应命令的官方未登录提示，诊断为 `not_authenticated`。提示被截断、夹有其他内容或无法识别时保留退出码，不显示原文。
+
 只支持持久 Core 的普通文本 `agent` 根轮。有效权限须为 `FileWrite | Shell | MCP`。非空规则由 Driver 随本轮文字输入送达。支持双向文字交接，拒绝严格只读、媒体、子任务和工作流，不接入宿主审批。需要现场批准的操作由官方程序默认拒绝，既有官方策略仍生效。[准入](../../internal/core/selection.go) · [工具边界](tools.md#antigravity-cli-工具与审批)
 
 每轮启动一个受管进程执行模型请求，固定使用 `stream-json` 输入和输出，显式指定模型。根节点获槽并进入运行状态后，通过 stdin 写入一条用户消息并关闭输入，单独排空 stderr。宿主先分配自己的后端引用。驱动核对唯一的初始化和结果、工作目录、权限、模型及官方会话 UUID，限制帧和输出大小。普通轮次经过敏感内容过滤后投影 `agent_response` 的增量和匿名工具进度，不带工具名、参数或结果。收到 `SUCCESS` 和非空正文、读到 EOF 且进程正常退出后校验已发前缀，只补发剩余正文。交接继续等回执确认后再显示。[流式投影](../../internal/driver/antigravity/projection.go) 只统计可明确归属本轮、已完成的回答步骤，跳过会话累计计数。缓存读取单列并计入总量，已包含在输出中的推理量不再另加。退出码不能证明工具执行成功。[进程与输入](../../internal/driver/antigravity/driver.go) · [输出核验](../../internal/driver/antigravity/stream.go)
 
-仅在交接切回、已有可核实的进度记录时，驱动在发送前用同一安装、认证范围和工作区启动[官方 ACP 接口](https://antigravity.google/docs/ide/extensions/acp/)，以 `session/load` 读取原会话，再关闭回放。回放不附带新问题、不调用工具、不批准操作。按原会话、末轮消息顺序、完成步骤编号及实际发送内容与回答的摘要核对。进度记录不另存回放正文。回放失败、超限、出现更新的输入或核对不符时，不向原线程发送新问题。外部程序在核对后仍可能修改会话。
+仅在交接切回、已有可核实的进度记录时，驱动在发送前用同一安装、认证范围和工作区启动[官方 ACP 接口](https://antigravity.google/docs/ide/extensions/acp/)，以 `session/load` 读取原会话，再关闭回放。回放不附带新问题、不调用工具、不批准操作。按原会话、末轮消息顺序、完成步骤编号及实际发送内容与回答的摘要核对。允许用户消息携带有效标识、文本带有优先级或时间注解，以及已识别的标量展示和追踪元数据。涉及其他会话、工具或身份不明的内容不能充当回放证据。进度记录不另存回放正文。回放失败、超限、出现更新的输入或核对不符时，不向原线程发送新问题。外部程序在核对后仍可能修改会话。
 
 普通首轮在成功终态记录私有会话映射，交接时先随 `handoff.applied` 提交。续轮只用该映射指定 `--conversation`，不选择最近的官方会话。无法确认时拒绝续接，不自动补发用户消息。官方会话 UUID 和本机认证范围摘要不进入普通订阅。[轮次收尾](../../internal/core/scheduler_turn.go) · [会话核验](../../internal/core/tree_driver_rules.go)
 
@@ -594,7 +602,7 @@ Go 客户端可用 `HelloAck.Supports(localipc.GroupMedia)` 检查视频能力�
 
 **写入时**须指定物理层、ID 和 `expected_revision`，仅创建时传 `"absent"`。Core 对目标文件加跨进程锁，重读并核对版本。版本过期返回 `profile_conflict` 或 `workflow_conflict`。保存和归档在同目录原子发布，回执只含目标、版本与适用状态，删除返回 `revision="absent"`。归档与删除只影响指定层，角色引用失效的图仍可按图自身版本撤下。下层重新可见时须显式重选，旧引用不会自动改绑。[文件发布](../../internal/templatestore/store.go) · [工作流写入](../../internal/workflow/edit.go)
 
-**预检结果**用 `basis` 标明配置来源。无父调用时按新会话选用配置，当前修订已加载且凭据引用仍匹配时为 `running`，否则只读求值并标 `prospective`。带父调用的角色预检使用父轮持有的快照。预检不固定快照，不启动 Engine 或进程，也不创建 worktree 或任务树。结果区分 `allowed`、`blocked` 和 `conditional`，已知拒绝优先。[自动分配](configuration.md#自动分配模型)的预检只示范可行选择。仅首次启动有多个合规恒星候选时，Core 在核实附件后向主模型发起一次独立选模，答复须精确命中候选。失败不启动，不自动重试。[首次启动](../../internal/core/turn.go) · [Codex](../../internal/driver/codex/route.go) · [Claude Code](../../internal/driver/claude/route.go)
+**预检结果**用 `basis` 标明配置来源。无父调用时按新会话选用配置，当前修订已加载且凭据引用仍匹配时为 `running`，否则只读求值并标 `prospective`。带父调用的角色预检使用父轮持有的快照。预检不固定快照，不启动 Engine 或进程，也不创建 worktree 或任务树。结果区分 `allowed`、`blocked` 和 `conditional`，已知拒绝优先。[自动分配](configuration.md#自动分配模型)的预检只示范可行选择。仅首次启动有多个合规恒星候选时，Core 在核实附件后向主模型发起一次独立选模，答复须精确命中候选。选模失败且请求未取消时，保留 `core/model_route` 诊断，按首个通过预检的候选启动一次任务，不重试选模。[首次启动](../../internal/core/turn.go) · [Codex](../../internal/driver/codex/route.go) · [Claude Code](../../internal/driver/claude/route.go)
 
 - `profile_preflight(workspace, ref, parent?, prompt_language?)` 的 `ref` 为 `{scope,profile_id,revision}`。按文本输入和文本输出预检，返回权限上限、可解析的选择及状态和原因。引用过期或被遮蔽返回 `profile_conflict`。行星缺父调用时为 `parent_required`，可传 `parent={tree_id,run_id,task_id,admission_seq}` 核验活动父调用，此时沿用父轮语言，序号用十进制字符串。等待独立检出时为 `worktree_checkout_required`。[角色预检](../../internal/core/profile_preflight.go)
 - `workflow_preflight(workspace, workflow_ref, main_model?, prompt_language?)` 的引用为 `{scope,workflow_id,revision}`。图本身过期或被遮蔽返回 `workflow_conflict`。全图共用一次快照，先核恒星，再按其有效权限、审批要求、委派能力和子节点准入规则检查每颗行星。结果按 `node_id` 列出可解析的 `driver`、`state` 和 `reason`。角色失效只在对应节点报 `blocked/profile_conflict`。ACP 和 Antigravity CLI 行星报 `permission_unsupported`，Codex 或 Claude 严格只读报 `strict_plan_unsupported`。预检和执行按[实际端口](configuration.md#媒体端口示例)核验角色和模型，未声明端口的方向按文本检查。恒星最多一个媒体输出，行星最多一个媒体输入和一个媒体输出。超出限制或模型不能处理所需模态时返回 `modality_unsupported`。人工门不受模型输入数量限制。[工作流预检](../../internal/core/workflows_preflight.go)
@@ -1223,7 +1231,9 @@ Core 通过[首屏查询](#根线程首屏查询)核实工作区归属。在概�
 
 [工作台](../../desktop/ui/src/workbench.ts)有 Agent 和群星两个主面板，共用工作区。群星默认汇总已登记项目的[工作流会话](../../desktop/ui/src/workflow-runs.ts)，另有角色和工作流目录。底部公共工具区提供用量与配额、诊断日志和设置。[角色用量](../../desktop/ui/src/profile-usage.ts)也可从角色目录打开。[全窗口设置](../../desktop/ui/src/control-center.ts)用分类导航管理模型、提示词、工具权限、编辑草稿、外观、工作台偏好、诊断与关于页。[外观偏好](../../desktop/ui/src/appearance.ts)保存配色、系统深浅偏好、强调色、密度和排版，默认使用石墨紫（`obsidian`）。[工作台偏好](../../desktop/ui/src/workbench-preferences.ts)单独保存布局、快捷键、固定命令、侧栏字段和输入区操作。[界面语言](../../desktop/ui/src/i18n.ts)单独保存。开窗时优先使用手动选择，其次是 Windows 用户首选界面语言，再回退到 WebView 的第一语言。当前窗口的语言保持不变，切换偏好不会刷新页面或重发请求。
 
-[设置面板](../../desktop/ui/src/settings.ts)连接后按 `profiles` 查询 `config_get`，仅 `missing` 提示[首次设置](../../desktop/ui/src/first-setup.ts)。首次设置与添加提供方共用可搜索的接入方式列表。浏览列表本身不探测程序或服务。[设置目录](../../desktop/ui/src/settings-directory.ts)无目录权限时可手填实例 ID 或模型引用。每次配置写入都携带所读的保存版本。保存引用后，[凭据表单](../../desktop/ui/src/credential-editor.ts)用回执版本核对实例、字段和键名，再单独提交本地值。配置和凭据分步生效。窗口在保存后刷新新会话模型，即使第二步凭据写入失败也保留第一步结果。
+[设置面板](../../desktop/ui/src/settings.ts)连接后按 `profiles` 查询 `config_get`，仅 `missing` 提示[首次设置](../../desktop/ui/src/first-setup.ts)。首次设置和添加提供方在左侧列出产品，右侧复用[提供方页签](../../desktop/ui/src/provider-console.ts)和[官方模型表格](../../desktop/ui/src/official-list.ts)。浏览和搜索不探测程序或服务。点选支持查询的本机官方助手时，[模型发现](../../desktop/ui/src/official-discovery.ts)请求一次模型列表，唯一已校验的安装需与本次查询返回的 `installation_id` 一致才能自动选中。[新建目录](../../desktop/ui/src/setup-models.ts)独立记录选择顺序、选用目标和推理强度。首次创建用 `config_init` 同时保存连接和主模型，新增用 `config_apply`，均需明确提交。
+
+[设置目录](../../desktop/ui/src/settings-directory.ts)无目录权限时可手填实例 ID 或模型引用。每次配置写入都携带所读的保存版本。保存引用后，[凭据表单](../../desktop/ui/src/credential-editor.ts)用回执版本核对实例、字段和键名，再单独提交本地值。配置和凭据分步生效。窗口在保存后刷新新会话模型，即使第二步凭据写入失败也保留第一步结果。
 
 [提供方中心](../../desktop/ui/src/settings-directory.ts)按实例 ID 聚合已保存目录，按保存修订读取本机 ACP 声明区分内置产品和通用程序。Gemini CLI 入口只预填通用 ACP 参数。列表和详情各自滚动，窄窗逐级返回。
 
