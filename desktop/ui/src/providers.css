@@ -247,7 +247,7 @@ button.provider-upgrade { width: 24px; height: 24px; background: var(--tint); bo
 @container provider (max-width: 39rem) {
   #settings-body .provider-basics label:not(.provider-toggle),
   #settings-editor .provider-fields label:not(.provider-replace, .provider-toggle, .official-choice, .acp-trust),
-  #settings-body .setup-row, .source-list {
+  #settings-body .setup-row {
     grid-template-columns: minmax(0, 1fr);
   }
   #settings-editor label > :is(.choice-field, input:not([type=checkbox]), select, .setup-hint) { grid-column: 1; }

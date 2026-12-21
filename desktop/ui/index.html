@@ -567,15 +567,21 @@
             <p id="settings-result" hidden></p>
             <p id="settings-status" hidden></p>
           </div>
-          <form id="setup-form" autocomplete="off" spellcheck="false" hidden>
-            <fieldset id="setup-fields">
-              <legend id="setup-title" data-en="Choose a connection method">选择接入方式</legend>
-              <div id="setup-sources"></div>
-              <div class="line" id="setup-chosen" hidden>
-                <strong id="setup-provider-name"></strong>
-                <button type="button" id="setup-change" class="quiet" data-en="Change source">更换来源</button>
-              </div>
-              <p class="setup-hint" id="setup-reuse" hidden data-en="Reuse an account under Providers. A connection can have multiple models for different stars and planets.">已有账号可从「提供方」复用。同一连接可添加多个模型，供不同恒星和行星使用。</p>
+          <form id="setup-form" autocomplete="off" spellcheck="false" novalidate hidden>
+            <fieldset id="setup-fields" aria-labelledby="settings-title">
+              <aside id="setup-directory" aria-label="选择提供方" data-en-aria-label="Choose a provider">
+                <input id="setup-search" type="search" placeholder="搜索产品或协议" data-en-placeholder="Search products or protocols" aria-label="搜索产品或协议" data-en-aria-label="Search products or protocols" />
+                <p id="setup-network" class="setup-hint" data-en="Selecting Codex, Claude Code or Antigravity CLI starts the local program to fetch models. It may go online. No chat messages are sent.">点选 Codex、Claude Code 或 Antigravity CLI 会启动本机程序获取模型，可能联网，不发送对话。</p>
+                <div id="setup-sources"></div>
+              </aside>
+              <section id="setup-detail" aria-labelledby="setup-provider-name">
+                <div class="line provider-heading">
+                  <bdi id="setup-provider-name"></bdi>
+                  <span id="setup-kind" class="sc-badge sc-data"></span>
+                  <span id="setup-identity" class="provider-identity"></span>
+                  <span id="setup-scope"></span>
+                </div>
+              </section>
               <p class="setup-hint" id="setup-endpoint"></p>
               <fieldset id="setup-http" hidden disabled>
                 <div class="setup-row" id="setup-custom">
@@ -600,9 +606,11 @@
                 </div>
               </fieldset>
               <fieldset id="setup-official" hidden disabled>
-                <details id="setup-program">
-                  <summary data-en="Program path">程序路径</summary>
-                  <label><span data-en="Local executable">本机可执行程序</span><input id="setup-executable" aria-describedby="setup-program-hint" required /></label>
+                <div id="setup-versions"></div>
+                <details id="setup-program" open>
+                  <summary hidden data-en="Specify a different program">手动指定其他程序</summary>
+                  <label><span data-en="Local executable">本机可执行程序</span><input id="setup-executable" class="provider-executable sc-data" aria-describedby="setup-program-hint" required /></label>
+                  <button type="button" class="quiet" id="setup-default" data-en="Use default program">使用默认程序</button>
                   <p class="setup-hint" id="setup-program-hint"></p>
                 </details>
                 <div class="line setup-discovery" id="setup-check" hidden>
@@ -616,18 +624,19 @@
                   <label><span id="setup-model-title" data-en="Main model">主模型</span><select id="setup-models"></select></label>
                   <label id="setup-manual" hidden><span id="setup-manual-title" data-en="Enter model name">手填模型名</span><input id="setup-model" placeholder="可包含 /，如 vendor/model" data-en-placeholder="Slashes allowed, e.g. vendor/model" /></label>
                   <p class="setup-hint" id="setup-source"></p>
-                  <div class="official-models" id="setup-live-models" hidden></div>
+                  <div id="setup-live-models" hidden></div>
                 </div>
+                <p class="setup-hint" id="setup-command-model" data-en="The program default (@default) is used initially. Check the program after saving to see its models, modes and reasoning levels.">首次使用程序默认模型（@default）。保存后可手动检查程序，查看可选模型、模式和强度。</p>
                 <label class="provider-replace" id="setup-main-label"><span data-en="Also use as the default main model for new conversations">同时设为新对话的默认主模型</span><input id="setup-main" type="checkbox" /></label>
                 <p class="setup-hint" id="setup-reference" aria-live="polite"></p>
-                <details id="setup-advanced">
-                  <summary data-en="Advanced settings">高级设置</summary>
+              </fieldset>
+              <fieldset id="setup-advanced">
                   <label><span data-en="Instance ID">实例 ID</span><input id="setup-id" placeholder="自定义提供方标识" data-en-placeholder="Custom provider ID" required /></label>
                   <fieldset id="setup-options">
                     <label><span data-en="API key environment variable (optional)">API 密钥的环境变量名（可选）</span>
                       <input id="setup-key" placeholder="只填变量名" data-en-placeholder="Variable name only" />
                     </label>
-                    <p class="setup-hint" data-en="Enter only the variable name here. Put the key in the password field above, or just bind the reference.">只填变量名，密钥请填在上方密码框。也可只绑定引用。</p>
+                    <p class="setup-hint" data-en="Enter only the variable name here. Put the key under Connection &amp; permissions, or just bind the reference.">只填变量名，密钥请填在「连接与权限」中。也可只绑定引用。</p>
                     <div id="setup-headers"></div>
                     <div class="setup-row">
                       <label><span data-en="Request path">请求路径</span><input id="setup-path" /></label>
@@ -648,7 +657,6 @@
                     </div>
                     <p class="setup-hint" data-en="Language settings accept only literal values or references with the same name, e.g. {env:LANG}.">语言项只接受字面量或同名引用，如 {env:LANG}。</p>
                   </fieldset>
-                </details>
               </fieldset>
             </fieldset>
           </form>

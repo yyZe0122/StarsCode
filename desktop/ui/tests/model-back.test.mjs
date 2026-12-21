@@ -56,6 +56,8 @@ class Element extends EventTarget {
   matches(selector) {
     if (selector.startsWith("#")) return selector.slice(1) === this.id;
     if (selector === "[hidden]") return this.hidden;
+    if (selector.endsWith(":not([hidden])") && this.hidden) return false;
+    if (selector === "label span") return this.tag === "span" && this.parentElement?.tag === "label";
     if (selector === ":popover-open") return this.open;
     if (selector === ":disabled") return this.disabled;
     const [type] = selector.split(":");
@@ -81,7 +83,8 @@ class Element extends EventTarget {
   getClientRects() { return [{}]; }
 }
 function resetWindow() {
-  globalThis.document = Object.assign(new EventTarget(), { createElement: tag => tag === "select" ? new HTMLSelectElement(tag) : new Element(tag),
+  globalThis.document = Object.assign(new EventTarget(), { createElement: tag => tag === "select" ? new HTMLSelectElement(tag)
+    : tag === "details" ? new HTMLDetailsElement(tag) : new Element(tag),
     createElementNS: (_, tag) => new Element(tag) });
   globalThis.window = Object.assign(new EventTarget(), { __STARSCODE_SYSTEM_LANGUAGE__: "zh", setTimeout, clearTimeout });
 }
@@ -95,10 +98,14 @@ globalThis.MutationObserver = class {
   }
 };
 globalThis.InputEvent = class extends Event {};
-globalThis.HTMLSelectElement = class extends Element {};
+globalThis.HTMLDetailsElement = class extends Element {};
+globalThis.HTMLSelectElement = class extends Element {
+  get selectedOptions() { return this.options.filter(option => option.value === this.value); }
+};
 globalThis.HTMLTextAreaElement = class extends Element {};
 globalThis.Option = class extends Element {
   constructor(label, value) { super("option"); this.textContent = label; this.value = value; }
+  get text() { return this.textContent; }
 };
 globalThis.matchMedia = () => ({ matches: false, addEventListener() {} });
 // The settings panel also initializes the accent picker in this DOM.
@@ -339,19 +346,28 @@ function settingsWindow(state = "editable", storage = new Map(), saved_revision 
   document.documentElement = { dataset: {}, style: { setProperty() {}, removeProperty() {} } };
   for (const [id, node] of nodes) {
     if (node === panel) continue;
-    const owner = id.startsWith("setup-") && node !== form ? form
+    const owner = ["setup-search", "setup-network", "setup-sources"].includes(id) ? get("setup-directory")
+      : id === "setup-provider-name" ? get("setup-detail")
+      : ["setup-protocol", "setup-password"].includes(id) ? get("setup-http")
+      : id === "setup-program" ? get("setup-official")
+      : id === "setup-executable" ? get("setup-program")
+      : id.startsWith("setup-") && node !== form ? form
       : ["settings-manage", "settings-edit-bindings"].includes(id) ? get("settings-home")
       : id === "provider-add" ? get("settings-directory")
       : ["about-apache", "about-runtime", "about-tabler"].includes(id) ? get("about-notices")
       : id.startsWith("about-") && id !== "about-page" ? get("about-page") : panel;
-    if (["input", "select"].includes(node.tag)) {
+    if (id === "setup-main") {
+      node.type = "checkbox";
+      get("setup-main-label").append(node);
+    } else if (["input", "select"].includes(node.tag)) {
       const label = new Element("label");
+      if (id === "setup-executable") label.append(new Element("span"));
       label.append(node);
       owner.append(label);
     } else owner.append(node);
   }
-  get("setup-advanced").append(new Element("summary"));
   get("details").append(new Element("h2"));
+  get("setup-program").prepend(Object.assign(new Element("summary"), { hidden: true }));
   get("setup-check").append(new Element("p"), new Element("button"));
   function input(target) {
     const event = new InputEvent("input");
@@ -359,13 +375,12 @@ function settingsWindow(state = "editable", storage = new Map(), saved_revision 
     form.oninput(event);
     form.dispatchEvent(event);
   }
-  get("setup-sources").addEventListener("input", event => input(event.target));
   const select = name => {
     const directory = get("setup-sources");
-    const search = directory.querySelector("input");
+    const search = get("setup-search");
     search.value = name;
     search.oninput(new InputEvent("input"));
-    const option = directory.querySelectorAll("button").find(b => b.textContent.includes(name) && !b.closest("[hidden]"));
+    const option = directory.querySelectorAll(".provider-row").find(b => b.textContent.includes(name) && !b.closest("[hidden]"));
     assert.ok(option, "visible setup option " + name);
     option.click();
   };
@@ -374,13 +389,20 @@ function settingsWindow(state = "editable", storage = new Map(), saved_revision 
     assert.equal(get("setup-password").value, "");
   }
   const owner = negotiated();
-  const calls = [];
+  const calls = [], discoveries = [];
   const writes = Promise.withResolvers();
   let provider, model, mainRef = state === "missing" ? "" : item.model;
   window.__TAURI_INTERNALS__ = { async invoke(method, data) {
     calls.push(method);
     if (method === "config_get") return { state, saved_revision, provider: data.params.provider_id ? provider : undefined, model: model && data.params.model_key === model ? {} : undefined, runtime_revision: null, main: mainRef };
     if (method === "config_catalog") return data.params.view === "running" ? { view: "running", basis: "running", items: [] } : page();
+    if (method === "official_models_discover") {
+      const call = data.__TAURI_TO_IPC_KEY__();
+      if (call.prepare) return "c".repeat(32);
+      if (call.cancel) return;
+      discoveries.push(call.params);
+      return { product: call.params.product, programs: [], models: [], state: "missing", checked_at: "2026-12-01T00:00:00Z" };
+    }
     if (method === "config_apply") {
       const command = data.__TAURI_TO_IPC_KEY__();
       if (command.prepare) return "b".repeat(32);
@@ -394,7 +416,7 @@ function settingsWindow(state = "editable", storage = new Map(), saved_revision 
     }
     throw new Error(method);
   } };
-  return { panel, get, owner, select, left, input, writes, calls, storage };
+  return { panel, get, owner, select, left, input, writes, calls, discoveries, storage };
 }
 
 const officialLevels = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent", "Future.v2-A_b"];
@@ -800,9 +822,9 @@ test("both CLI bridges reject mismatched, missing and untrusted verification mar
 });
 
 test("an unverified default installation leaves the path untouched even when a verified alternative exists", async () => {
-  const { owner, report, queries, calls } = officialWindow("codex");
+  const { owner, report, queries, calls, get } = officialWindow("codex");
   const { officialDiscovery } = await source("official-discovery");
-  const path = new Element("input");
+  const path = get("setup-executable"), versions = get("setup-versions");
   path.value = "codex";
   delete report.provider_id;
   delete report.expected_revision;
@@ -812,14 +834,15 @@ test("an unverified default installation leaves the path untouched even when a v
   report.failure = { source: "agentenv", stage: "initialize", category: "version", code: "digest_mismatch", retryable: false };
   report.programs[0].executable = "C:\\verified\\codex.exe";
   report.programs.unshift({ id: "c".repeat(64), state: "unverified", source: "path" });
-  const live = officialDiscovery({ connection: () => owner, program: path, product: () => "codex" });
+  const live = officialDiscovery({ connection: () => owner, program: path, product: () => "codex", setup: { versions, status() {} } });
   await live.update(true);
   assert.equal(path.value, "codex");
-  const select = live.root.querySelector("select");
+  assert.equal(live.automaticProgram(), undefined);
+  const select = versions.querySelector("select");
   assert.ok(select.options[1].disabled && !select.options[2].disabled);
   assert.match(live.root.querySelector("p").textContent, /未能核实程序来源.*安装版本.*重选已校验/);
   select.value = report.programs[1].id;
-  select.oninput({ isTrusted: false });
+  select.oninput(new InputEvent("input"));
   assert.equal(path.value, "codex");
   assert.equal(queries.length, 1);
   assert.ok(calls.every(method => method === "official_models_discover"));
@@ -1556,7 +1579,7 @@ test("model candidates, setup checks and CLI checks copy the same sanitized insp
   check.stop();
   const form = get("setup-form");
   form.hidden = false;
-  const setup = setupModels(form, () => owner, () => {}, () => undefined);
+  const setup = setupModels(form, () => owner, () => {}, () => undefined, () => false, () => {});
   setup.reset("openai-chat", "openai-chat");
   setup.password.value = "PRIVATE_CREDENTIAL";
   setup.password.oninput();
@@ -1641,22 +1664,23 @@ test("conversation continuation, a selected handoff target and its open picker s
 test("official setup preserves a draft when the rechecked program withdraws its level", async () => {
   const { owner, get, report } = officialWindow("codex");
   const { setupModels } = await source("setup-models");
-  const models = setupModels(get("setup-form"), () => owner, () => {}, () => undefined);
-  models.reset("codex");
+  const models = setupModels(get("setup-form"), () => owner, () => {}, () => undefined, () => false, () => {});
+  models.reset("codex", undefined, "codex");
   models.official(report.models);
   const list = get("setup-live-models");
-  const field = list.querySelector("select");
+  const level = () => list.querySelectorAll(".catalog-effort").find(node => node.getAttribute("aria-label")?.startsWith("vendor/m "));
+  const field = level();
   field.value = "Future.v2-A_b";
   field.oninput();
-  models.official([], true);
+  models.official([]);
   assert.equal(models.model(), "vendor/m");
-  assert.equal(models.effort(), "Future.v2-A_b");
-  const pending = list.querySelector("select");
+  assert.equal(models.efforts.get("vendor/m"), "Future.v2-A_b");
+  const pending = level();
   assert.equal(pending.value, field.value);
   assert.ok(pending.options.at(-1).disabled);
   assert.match(pending.options.at(-1).textContent, /未核实/);
-  models.reset("claude");
-  assert.equal(models.effort(), undefined);
+  models.reset("claude", undefined, "claude");
+  assert.equal(models.efforts.size, 0);
 });
 
 test("official roles, workflow starts and handoff preparation verify only their own target", async () => {
@@ -1892,49 +1916,60 @@ async function settings(state, storage, revision) {
   return { ui, ...env, refreshes: () => refreshes };
 }
 
-test("both setup routes offer 7 assistants, 5 APIs and 2 custom connections with local search and Back", async () => {
-  const ids = ["codex", "claude", "antigravity", "kimi-code", "opencode", "github-copilot", "gemini-cli",
-    "openai-responses", "openai-chat", "anthropic", "gemini", "deepseek", "custom", "local-command"];
+test("both setup routes list all 14 sources directly with local search and Back", async () => {
+  const groups = {
+    "官方 Agent": ["codex", "claude", "antigravity", "kimi-code"],
+    "直连 API": ["openai-responses", "openai-chat", "anthropic", "gemini", "deepseek", "custom"],
+    "其他 ACP": ["opencode", "github-copilot", "gemini-cli", "local-command"],
+  };
+  const ids = Object.values(groups).flat();
   for (const state of ["missing", "editable"]) {
-    const { get, ui, calls } = await settings(state);
-    const directory = get("setup-sources"), filter = directory.querySelector("input");
-    const categories = directory.querySelector(".setup-categories").querySelectorAll("button");
-    const groups = directory.querySelectorAll("section");
-    assert.equal(categories.length, 3);
-    for (const category of categories) assert.equal(category.querySelector("svg").getAttribute("aria-hidden"), "true");
-    assert.equal(groups.length, 3);
-    const visible = () => groups.flatMap(group => group.querySelectorAll("button")).filter(button => !button.closest("[hidden]"));
-    const search = text => { filter.value = text; filter.oninput(new InputEvent("input")); };
-    assert.deepEqual(visible(), []);
-    const entries = [];
-    for (const [i, category] of categories.entries()) {
-      category.click();
-      assert.equal(visible().length, [7, 5, 2][i]);
-      entries.push(...visible());
-      assert.equal(ui.goBack(true), true);
-      assert.equal(document.activeElement, category);
-    }
+    const { get, ui, calls, discoveries } = await settings(state);
+    const directory = get("setup-sources"), filter = get("setup-search");
+    const sections = directory.querySelectorAll("section");
+    assert.deepEqual(sections.map(section => section.querySelector("h3").textContent), Object.keys(groups));
+    assert.deepEqual(sections.map(section => section.querySelectorAll(".provider-row").length), Object.values(groups).map(group => group.length));
+    const visible = () => directory.querySelectorAll(".provider-row").filter(button => !button.closest("[hidden]"));
+    const search = text => { filter.focus(); filter.value = text; filter.oninput(new InputEvent("input")); };
+    const entries = visible();
+    assert.equal(entries.length, ids.length);
+    assert.equal(get("setup-provider-name").textContent, "Codex");
+    const inspections = () => calls.filter(method => !["config_get", "config_catalog"].includes(method));
+    assert.deepEqual(inspections(), []);
+    const expected = [];
     for (const [i, entry] of entries.entries()) {
+      assert.equal(entry.querySelector("svg").getAttribute("aria-hidden"), "true");
       search(entry.textContent.toUpperCase());
       assert.ok(visible().includes(entry), entry.textContent);
+      assert.equal(inspections().length, 2 * expected.length);
+      assert.deepEqual(discoveries, expected);
       entry.click();
-      assert.equal(directory.hidden, true);
+      await tick();
+      if (["codex", "claude", "antigravity"].includes(ids[i])) expected.push({ product: ids[i], timeout_ms: 10000 });
+      assert.deepEqual(discoveries, expected);
+      assert.equal(directory.hidden, false);
+      assert.equal(entry.getAttribute("aria-pressed"), "true");
+      assert.equal(get("setup-provider-name").textContent, entry.textContent);
+      assert.ok(get("setup-detail").contains(document.activeElement));
       const base = ids[i] === "custom" ? "http" : ids[i];
       assert.ok(state === "missing" ? get("setup-id").value === base : get("setup-id").value.startsWith(base + "-"), base);
       assert.equal(get("setup-main-label").hidden, state === "missing");
       assert.equal(get("setup-main").checked, false);
-      get("setup-change").click();
-      assert.equal(document.activeElement, entry);
+      entry.focus();
+      assert.equal(ui.goBack(true), true);
+      assert.equal(document.activeElement, filter);
+      assert.equal(filter.value, "");
       assert.ok(visible().includes(entry));
     }
     search("Gemini");
-    assert.deepEqual(visible().map(button => button.textContent), ["Antigravity CLI · Gemini", "Gemini CLI (ACP)", "Google Gemini API"]);
+    assert.deepEqual(visible().map(button => button.textContent), ["Antigravity CLI · Gemini", "Google Gemini API", "Gemini CLI"]);
     search("no-such-method");
     assert.deepEqual(visible(), []);
     assert.equal(ui.goBack(true), true);
     assert.equal(document.activeElement, filter);
     await tick();
-    assert.ok(calls.every(method => ["config_get", "config_catalog"].includes(method)));
+    assert.deepEqual(discoveries, expected);
+    assert.deepEqual(inspections(), Array(2 * expected.length).fill("official_models_discover")); // reserve, then submit
   }
 });
 
@@ -1977,20 +2012,20 @@ test("first setup and add-provider drafts can keep a new baseline without creati
     assert.equal(next.get("setup-fields").disabled, false);
     assert.equal(next.get("setup-id").value, "my-provider");
     assert.equal(next.get("setup-password").value, "");
-    assert.match(next.get("settings-draft").textContent, /password/);
+    assert.match(next.get("settings-draft").textContent, /API 密钥/);
     next.get("setup-models").children.at(-1).selected = true;
     next.get("setup-model").value = "deepseek-v4-flash";
     next.input(next.get("setup-model"));
     next.get("settings-save").click();
     await tick();
     assert.ok(next.calls.every(method => ["config_get", "config_catalog"].includes(method)));
-    assert.match(next.get("settings-status").textContent, /password/);
+    assert.equal(document.activeElement, next.get("setup-password"));
   }
 });
 
 test("setup retains the key only for the original source and permits the next nested addition", async () => {
   for (const state of ["missing", "editable"]) {
-    const { ui, get, select, left, input, calls, owner } = await settings(state);
+    const { ui, get, select, left, input, calls, discoveries, owner } = await settings(state);
     select("DeepSeek");
     get("setup-password").value = "discard";
     input(get("setup-password"));
@@ -2002,14 +2037,14 @@ test("setup retains the key only for the original source and permits the next ne
     input(get("setup-id"));
     assert.equal(get("setup-password").value, "discard");
     assert.equal(get("setup-key").value, key);
-    get("setup-change").click();
+    select("OpenCode");
     left();
     select("DeepSeek");
     assert.equal(get("setup-password").value, "discard");
     assert.equal(get("setup-key").value, key);
-    get("setup-change").click();
     assert.equal(get("setup-sources").hidden, false);
     select("Codex");
+    await tick();
     get("setup-model").value = "discard";
     if (state === "missing") {
       assert.equal(get("settings-dismiss").textContent, "稍后配置");
@@ -2029,7 +2064,9 @@ test("setup retains the key only for the original source and permits the next ne
       left();
       assert.equal(canceled, i + 1);
     }
-    assert.ok(calls.every(method => ["config_get", "config_catalog"].includes(method)));
+    assert.deepEqual(discoveries, [{ product: "codex", timeout_ms: 10000 }]);
+    assert.deepEqual(calls.filter(method => !["config_get", "config_catalog"].includes(method)),
+      ["official_models_discover", "official_models_discover"]);
   }
 });
 

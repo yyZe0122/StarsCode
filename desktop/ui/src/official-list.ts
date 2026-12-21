@@ -301,11 +301,3 @@ export function officialRows({ driver, models, row, efforts, change }: OfficialL
   }
   return visible;
 }
-
-export function modelLabel(model: OfficialModel, toggle: HTMLInputElement, source: string) {
-  const label = element("label", "", "official-choice");
-  const name = element("bdi", model.id);
-  if (model.name && model.name !== model.id) name.append(element("small", model.name));
-  label.append(toggle, name, element("span", source));
-  return label;
-}

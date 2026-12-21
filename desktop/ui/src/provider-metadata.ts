@@ -42,7 +42,7 @@ export function providerMetadata(saved: ProviderMetadata & { id?: string; driver
     if (usage && (!saved.id || usage.checked !== usage.defaultChecked)) patch.usage_access = usage.checked;
     return patch;
   }
-  return { root, read, stage(patch = read()) {
+  return { root, read, enabled, stage(patch = read()) {
     if (patch.display_name !== undefined) name.defaultValue = patch.display_name;
     if (patch.enabled !== undefined) enabled.defaultChecked = patch.enabled;
     if (usage && patch.usage_access !== undefined) usage.defaultChecked = patch.usage_access;

@@ -4,8 +4,9 @@ import { official_models_discover } from "./bridge";
 import { reselectProgram } from "./cli-verification";
 import { canDiscover, discoveryState, localProduct, officialSlot } from "./discovery-cache";
 import { watchInspection } from "./foreground-inspections";
-import { officialPrograms } from "./model-presets";
-import { checking, failed, offline, rejected, unsupported, verificationCause, verificationFailure, type ProviderConsole } from "./provider-console";
+import { officialProducts, officialPrograms } from "./model-presets";
+import { checking, failed, offline, rejected, unchecked, unsupported, verificationCause, verificationFailure, type ProviderConsole } from "./provider-console";
+import { suppliesField } from "./settings-draft";
 import { inspectionProblem, inspectionSummary } from "./provider-inspection";
 import { element } from "./turn";
 import type {
@@ -68,31 +69,37 @@ interface Options {
   saved?: { provider: ProviderView; revision: string };
   program?: HTMLInputElement;
   ui?: ProviderConsole;
+  setup?: { versions: HTMLElement; status: ProviderConsole["status"] };
   models?(models: OfficialModel[], switched: boolean): void;
   check?: { stop(): void; update(selected?: boolean): Promise<void> };
 }
 
-export function officialDiscovery({ connection, product, saved, program, models, check, ui }: Options) {
+export function officialDiscovery({ connection, product, saved, program, models, check, ui, setup }: Options) {
   const root = element("div", "", "official-discovery");
   const label = element("label", t("安装版本", "Installed version"));
   const choices = element("select");
+  if (program) suppliesField(choices, program);
   label.append(choices);
   const line = element("div", "", "line");
   const status = element("p", "", "setup-hint");
   status.setAttribute("role", "status");
   const retry = element("button", t("获取模型", "Fetch models"), "quiet");
-  const browse = element("button", t("查询默认程序及其他版本", "Check default and other versions"), "quiet");
+  const browseLabel = t("查询默认程序及其他版本", "Check default and other versions");
+  const browse = element("button", browseLabel, "quiet");
   browse.title = t("列出本机安装并通过默认程序查询模型，可能联网。选择版本后才会改变草稿中的路径。",
     "Lists local installations and queries models through the default program. This may use the network. The draft path changes only after you select a version.");
   retry.type = browse.type = "button";
   line.append(status, retry, browse);
   const problem = failureSlot(program && !ui ? programRepair(program) : "diagnostics");
   root.append(label, line, problem.host);
+  const automatic = element("p", "", "sc-data");
+  if (setup) setup.versions.append(automatic, label, browse);
   root.hidden = label.hidden = browse.hidden = true;
   let pending: AbortController | undefined;
   let inspection: ReturnType<typeof watchInspection> | undefined;
   let checkingSaved = false;
   let report: OfficialModelsDiscoverReport | undefined;
+  let preview: OfficialModelsDiscoverReport | undefined;
   let selected: string | undefined;
   let programs: OfficialProgram[] = [];
   let attempted: Negotiated | undefined;
@@ -119,7 +126,9 @@ export function officialDiscovery({ connection, product, saved, program, models,
     pending?.abort();
     pending = undefined;
     const hadReport = !!report;
-    report = undefined;
+    report = preview = undefined;
+    automatic.textContent = "";
+    browse.textContent = browseLabel;
     if (hadReport || switched) models?.([], switched);
     ui?.issue("discovery");
     ui?.status("models", offline);
@@ -128,12 +137,14 @@ export function officialDiscovery({ connection, product, saved, program, models,
     problem.show();
     retry.textContent = t("获取模型", "Fetch models");
     browse.disabled = false;
+    setup?.status("program", unchecked);
+    setup?.status("models", offline);
     check?.stop();
   }
   function stop(switched = false) {
     clear(switched);
     attempted = undefined;
-    root.hidden = label.hidden = true;
+    root.hidden = label.hidden = browse.hidden = true;
     programs = [];
     choices.replaceChildren();
   }
@@ -142,11 +153,25 @@ export function officialDiscovery({ connection, product, saved, program, models,
     if (!keepExplicit) selected = undefined;
   }
 
+  // A default install is resolved only while this report is current. The
+  // editable path remains the default and never enters a private draft.
+  function automaticProgram() {
+    if (!setup || selected || !isDefault()) return;
+    const current = result();
+    if (!current || current.state === "missing" || current.state === "unverified" || verificationFailure(current.failure)
+      || current.failure?.code === "executable_unsafe" || current.failure?.code === "verification_unknown") return;
+    const verified = current.programs.filter(p => p.state === "verified");
+    if (verified.length === 1 && verified[0].id === current.installation_id) return verified[0];
+  }
+
   function showPrograms() {
-    label.hidden = !program || !programs.length || programs.length === 1 && programs[0].source === "configured";
+    const resolved = automaticProgram();
+    automatic.textContent = resolved ? t("已自动选用 · ", "Automatically selected · ") + version(resolved) : "";
+    label.hidden = !!resolved || !program || !programs.length || programs.length === 1 && programs[0].source === "configured";
     if (label.hidden) return;
     const placeholder = new Option(saved && program?.value === saved.provider.executable
-      ? t("沿用已保存的程序", "Keep saved program") : t("请选择已校验的 CLI", "Choose a verified CLI"), "");
+      ? t("沿用已保存的程序", "Keep saved program") : setup && isDefault() && report?.state === "ok"
+        ? t("默认程序", "Default program") : t("请选择已校验的 CLI", "Choose a verified CLI"), "");
     placeholder.disabled = true;
     choices.replaceChildren(placeholder);
     for (const item of programs) {
@@ -160,21 +185,28 @@ export function officialDiscovery({ connection, product, saved, program, models,
   }
 
   function show(result: OfficialModelsDiscoverReport, browsing: boolean) {
-    // A verified installation is evidence, not a choice. Only a trusted
-    // selection below may change the executable in the draft.
     if (!browsing) report = result;
+    else if (setup) {
+      preview = result;
+      setup.status("program", unchecked);
+    }
     programs = result.programs;
     showPrograms();
     if (!browsing && result.state === "signed_out") retry.textContent = t("已完成登录，获取模型", "Signed in, fetch models");
     const blocked = result.state === "unverified" || verificationFailure(result.failure);
-    if (ui && !browsing) {
-      ui.issue("discovery", inspectionFailure(result), blocked, result.state, inspectionFields(result));
+    if ((ui || setup) && !browsing) {
       const returned = result.state === "ok" || result.state === "empty";
       const count = result.models.length.toLocaleString(locale);
       const title = returned ? t(`返回 ${count} 项`, `${count} returned`) : blocked ? rejected
         : result.state === "signed_out" ? t("未登录", "Signed out") : failed;
-      ui.status("models", title, returned ? "ok" : blocked ? "warn" : "error", result.checked_at);
-    } else problem.inspect(result);
+      (ui ?? setup)!.status("models", title, returned ? "ok" : blocked ? "warn" : "error", result.checked_at);
+      const install = programs.find(p => p.id === result.installation_id);
+      if (install?.state === "verified" && !blocked && result.state !== "missing") {
+        setup?.status("program", "CLI " + install.version + t(" · 已校验", " · Verified"), "ok");
+      } else setup?.status("program", blocked ? rejected : unchecked, "warn");
+    }
+    if (ui && !browsing) ui.issue("discovery", inspectionFailure(result), blocked, result.state, inspectionFields(result));
+    else problem.inspect(result);
     status.classList.toggle("warning", !browsing && result.state !== "ok");
     status.textContent = browsing ? programs.some(item => item.state === "verified")
       ? t("请在「安装版本」中选择已校验的 CLI，原路径尚未更改。",
@@ -182,7 +214,7 @@ export function officialDiscovery({ connection, product, saved, program, models,
         "No verified CLI found. The original path hasn’t changed.")
       : blocked ? ui ? "" : (verificationCause(result.failure, result.state)
         ?? officialSummary(result, !selected) + t("。可离线填写。", ". You can enter a model offline."))
-      : officialSummary(result, !selected) + (result.state === "ok" ? t("。", ".") : t("。可离线填写。", ". You can enter a model offline."));
+      : officialSummary(result, !selected && !setup) + (result.state === "ok" ? t("。", ".") : t("。可离线填写。", ". You can enter a model offline."));
     if (!browsing && (blocked || result.state === "missing" || result.failure?.code === "executable_unsafe")) {
       if (!label.hidden && programs.some(item => item.state === "verified")) {
         status.textContent += t(" 可在「安装版本」中重选已校验的 CLI，程序不会自动切换。",
@@ -195,6 +227,8 @@ export function officialDiscovery({ connection, product, saved, program, models,
   }
 
   function showError(error: unknown, browsing: boolean) {
+    setup?.status("program", unchecked);
+    setup?.status("models", failed, "error");
     status.classList.add("warning");
     status.textContent = inspectionProblem(error) + t("。可离线填写。", ". You can enter a model offline.");
     const failure = inspectionFailure(error);
@@ -217,20 +251,27 @@ export function officialDiscovery({ connection, product, saved, program, models,
       && (!program || program.value === saved.provider.executable);
     const manual = !selected && !original && program && program.value !== officialPrograms[driver];
     retry.hidden = !available || !!manual;
-    browse.hidden = !available || !program || !saved || !manual && (!original || program.value === officialPrograms[driver]);
+    browse.hidden = !available || !program || !manual && (!original || program.value === officialPrograms[driver]);
     if (!available) {
       if (pending || inspection || report || programs.length) stop();
       root.hidden = false;
       ui?.status("models", unsupported);
+      setup?.status("models", unsupported);
       status.textContent = t("本次连接不支持查询官方模型或保存强度，可离线填写模型名。",
         "This connection can’t query official models or save reasoning effort. You can enter a model name offline.");
       return;
     }
     if (manual && !browsing) {
-      if (label.hidden) status.textContent = t("自定义路径生效后可查询模型。", "Models can be queried once the custom path takes effect.");
+      if (label.hidden) status.textContent = !program.value && setup
+        ? t("请在「连接与权限」中指定程序或选择「使用默认程序」。", "Specify a program or choose Use default program under Connection & permissions.")
+        : t("自定义路径生效后可查询模型。", "Models can be queried once the custom path takes effect.");
       return;
     }
     if (!force && attempted === ack && !paused) return;
+    if (setup && !force) {
+      const name = officialProducts[driver];
+      status.textContent = t(`获取本机 ${name} 模型（可能联网，不发送对话）`, `Fetch models from local ${name} (may use the network, no chat messages sent)`);
+    }
     // Drafts and installation previews require an explicit request.
     if (!force && (!original || selected)) return;
     attempted = ack;
@@ -272,11 +313,14 @@ export function officialDiscovery({ connection, product, saved, program, models,
     };
     document.addEventListener("visibilitychange", hide, { signal: controller.signal });
     if (!browsing) ui?.status("models", checking, "running");
+    setup?.status("program", checking, "running");
+    if (!browsing) setup?.status("models", checking, "running");
     const current = () => pending === controller && !controller.signal.aborted && sameTarget() && !document.hidden;
     const installation_id = browsing ? undefined : selected;
     retry.hidden = false;
     retry.textContent = t("取消查询", "Cancel query");
-    browse.disabled = true;
+    browse.disabled = !setup || !browsing;
+    if (setup && browsing) browse.textContent = retry.textContent;
     problem.show();
     status.textContent = browsing ? t("正在查找版本并查询默认程序…", "Finding versions and querying the default program…") : t("正在查询本机程序，可能联网，不发送对话…",
       "Querying the local program. This may use the network. No chat messages will be sent…");
@@ -293,6 +337,7 @@ export function officialDiscovery({ connection, product, saved, program, models,
     if (!current()) return;
     pending = undefined;
     browse.disabled = false;
+    browse.textContent = browseLabel;
     retry.hidden = !!manual;
     retry.textContent = t("重新获取", "Fetch again");
     if (result) show(result, browsing);
@@ -300,17 +345,26 @@ export function officialDiscovery({ connection, product, saved, program, models,
   }
 
   choices.oninput = event => {
-    if (!event.isTrusted || !program || !canDiscover(connection())) return;
+    if (!event.isTrusted || !program || !canDiscover(connection())) return event.stopPropagation();
     const item = programs.find(p => p.id === choices.value);
-    if (item?.state !== "verified") return;
-    clear(true);
+    if (item?.state !== "verified") return event.stopPropagation();
+    const current = setup && attempted === connection() && (result() ?? preview);
+    const same = current && current.installation_id === item.id;
+    if (!same) clear(true);
     selected = item.id;
     program.value = item.executable;
     program.setCustomValidity("");
-    void fetchModels(true);
+    if (same && preview) {
+      retry.hidden = false;
+      browse.hidden = true;
+      show(preview, false);
+      preview = undefined;
+    } else if (!same) void fetchModels(true);
   };
   browse.onclick = event => {
-    if (event.isTrusted && event.detail <= 1 && !pending && !checkingSaved) void fetchModels(true, true);
+    if (!event.isTrusted || event.detail > 1 || checkingSaved) return;
+    if (setup && pending) cancel();
+    else if (!pending) void fetchModels(true, true);
   };
   line.onkeydown = event => {
     if ((event.repeat || event.isComposing) && (event.key === "Enter" || event.key === " ")) event.preventDefault();
@@ -318,9 +372,13 @@ export function officialDiscovery({ connection, product, saved, program, models,
   retry.onclick = event => {
     if (!event.isTrusted || event.detail > 1) return;
     if (!pending && !checkingSaved) return void fetchModels(true);
-    clear();
-    status.textContent = t("已取消，仍可离线填写。", "Canceled. You can still enter a model offline.");
+    cancel();
   };
+  function cancel() {
+    clear();
+    if (setup && !browse.hidden) retry.hidden = true;
+    status.textContent = t("已取消，仍可离线填写。", "Canceled. You can still enter a model offline.");
+  }
   function result() {
     if (!report || !attempted || attempted !== connection() || report.product !== product() || !canDiscover(attempted)) return;
     if (saved && report.provider_id) {
@@ -329,5 +387,8 @@ export function officialDiscovery({ connection, product, saved, program, models,
     }
     return report;
   }
-  return { root, update: (force = false) => fetchModels(force), stop, pause, reset, isDefault, result };
+  function activate() {
+    if (setup && !attempted && isDefault() && canDiscover(connection())) void fetchModels(true);
+  }
+  return { root, update: (force = false) => fetchModels(force), activate, stop, pause, reset, isDefault, result, automaticProgram };
 }

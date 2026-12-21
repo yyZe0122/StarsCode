@@ -246,6 +246,8 @@ export function credentialFailure(f: Failure) {
 
 export function focusRepairField(field: HTMLElement) {
   if (!field.isConnected || field.matches(":disabled") || field.closest("[inert]")) return;
+  const panel = field.closest<HTMLElement>("#setup-form .provider-panel[hidden]");
+  if (panel) document.getElementById(panel.getAttribute("aria-labelledby")!)!.click();
   for (let node = field.closest("details"); node; node = node.parentElement?.closest("details") ?? null) node.open = true;
   field.focus({ preventScroll: true });
   field.scrollIntoView({ block: "nearest" });

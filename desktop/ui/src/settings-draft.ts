@@ -6,6 +6,7 @@ import type { ConfigView, Negotiated } from "./types";
 export type RawFields = Record<string, string | boolean>;
 type Field = HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
 const controls = new WeakMap<Field, { key: string; private: boolean }>();
+const suppliers = new WeakMap<HTMLElement, Field>();
 const sections = new WeakMap<HTMLElement, { key: string; capture(): string; restore(data: string): void; private: boolean }>();
 const originals = new WeakMap<HTMLElement, string>();
 
@@ -19,6 +20,12 @@ export function draftSection(root: HTMLElement, key: string, capture: () => stri
 export function draftFields(fields: Record<string, Field>, privateFields: Record<string, Field> = {}) {
   for (const [key, field] of Object.entries(fields)) controls.set(field, { key, private: false });
   for (const [key, field] of Object.entries(privateFields)) controls.set(field, { key, private: true });
+}
+
+// A verified version picker supplies a path without registering its own
+// installation ID as a second draft value.
+export function suppliesField(control: HTMLElement, field: Field) {
+  suppliers.set(control, field);
 }
 
 function each(root: HTMLElement, visit: (field: Field, key: string, sensitive: boolean) => void) {
@@ -42,8 +49,9 @@ export function originalFields(root: HTMLElement) {
 // an omitted destination, secret, command line or credential reference.
 export function suppliedField(target: EventTarget | null, missing: Set<string>) {
   if (!(target instanceof HTMLElement) || !missing.size) return;
-  const field = controls.get(target as Field);
-  if (field && (target as Field).value) missing.delete(field.key);
+  const input = suppliers.get(target) ?? target as Field;
+  const field = controls.get(input);
+  if (field && input.value) missing.delete(field.key);
   const section = target.closest<HTMLElement>(".draft-section");
   if (section) {
     const part = sections.get(section)!;

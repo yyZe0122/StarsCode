@@ -5,11 +5,14 @@ import { inspectionSlot } from "./discovery-cache";
 import { createChoice, type ChoiceItem } from "./choice";
 import { loadChoices, type SavedSource } from "./settings-choices";
 import { preset_models_discover } from "./bridge";
+import { invalid, officialModelError } from "./first-setup";
 import { localModels, officialProducts, presets, type OfficialProduct } from "./model-presets";
-import { modelLabel, officialRows } from "./official-list";
+import { catalogRole, catalogRow, catalogTable, officialRows } from "./official-list";
+import { checking, failed, offline, type ProviderConsole } from "./provider-console";
 import { discoverySummary, inspectionProblem } from "./provider-inspection";
+import { draftSection } from "./settings-draft";
 import { element } from "./turn";
-import type { Negotiated, OfficialModel, PresetId } from "./types";
+import type { Negotiated, OfficialDriver, OfficialModel, PresetId } from "./types";
 
 export function validSecret(value: string) {
   return value !== "" && value.trim() === value && !/[\p{Cc}\u2028\u2029]/u.test(value)
@@ -18,13 +21,30 @@ export function validSecret(value: string) {
 
 export function setupModels(
   form: HTMLFormElement, connection: () => Negotiated | undefined, changed: () => void, sourceOf: SavedSource,
+  selecting: () => boolean, statusCell: ProviderConsole["status"],
 ) {
   const password = form.querySelector<HTMLInputElement>("#setup-password")!;
   const choices = form.querySelector<HTMLSelectElement>("#setup-models")!;
   const manual = new Option(t("手填模型名…", "Enter a model name…"), "");
   const field = form.querySelector<HTMLInputElement>("#setup-model")!;
   const list = form.querySelector<HTMLElement>("#setup-live-models")!;
+  const provider = form.querySelector<HTMLInputElement>("#setup-id")!;
+  const main = form.querySelector<HTMLInputElement>("#setup-main")!;
+  const mainLabel = main.closest("label")!;
+  const fields = form.querySelector<HTMLElement>("#setup-model-fields")!;
+  const table = catalogTable();
+  list.append(table.root);
+  const add = element("button", t("加入目录", "Include model"), "quiet");
+  add.type = "button";
+  const manualRow = element("div", "", "line setup-manual-row");
+  field.closest("label")!.before(manualRow);
+  manualRow.append(field.closest("label")!, add);
   const title = form.querySelector<HTMLElement>("#setup-manual-title")!;
+  const help = element("span", "?", "setting-help");
+  help.tabIndex = 0;
+  help.title = t("最多可选 128 个模型。手填时每次添加一个 ID。离线建议不代表账号权限。",
+    "Select up to 128 models. Enter custom IDs one at a time. Offline suggestions don’t guarantee access.");
+  help.setAttribute("aria-label", help.title);
   const hint = form.querySelector<HTMLElement>("#setup-source")!;
   const status = form.querySelector<HTMLElement>("#setup-discovery")!;
   const problem = failureSlot(f => credentialFailure(f)
@@ -33,12 +53,18 @@ export function setupModels(
   const retry = form.querySelector<HTMLButtonElement>("#setup-retry")!;
   const cancel = form.querySelector<HTMLButtonElement>("#setup-cancel")!;
   let product: PresetId | OfficialProduct | undefined;
+  let driver: OfficialDriver | undefined;
   let preset: PresetId | undefined;
   let pending: AbortController | undefined;
   let attempted = false;
 
+  const checked = new Set<string>();
   const efforts = new Map<string, string>();
-  const radios = new Map<string, HTMLInputElement>();
+  const entries = new Map<string, HTMLInputElement>();
+  let reported: OfficialModel[] = [];
+  let target = "";
+  const ids = () => field.value ? [...checked, field.value] : [...checked];
+  const bound = () => mainLabel.hidden || main.checked;
   const manualEntry = () => !list.hidden || choices.selectedOptions[0] === manual;
   let saved: ChoiceItem[] = [];
   const reuse = createChoice({
@@ -66,9 +92,11 @@ export function setupModels(
       field.dispatchEvent(new Event("input", { bubbles: true }));
     },
   });
-  list.before(reuse.root);
+  manualRow.append(reuse.root);
   function sync() {
     field.closest("label")!.hidden = !manualEntry();
+    manualRow.hidden = !manualEntry() && reuse.root.hidden;
+    if (!list.hidden) updateSelection();
     choices.setCustomValidity("");
     changed();
   }
@@ -76,55 +104,151 @@ export function setupModels(
     sync();
     if (manualEntry()) field.focus();
   };
-  field.oninput = () => {
-    if (!list.hidden) {
-      for (const [id, radio] of radios) radio.checked = id === field.value;
+  field.oninput = () => { if (!list.hidden) updateSelection(); };
+  main.oninput = () => { if (!list.hidden) updateSelection(); };
+
+  // The report owns available options only. Selection order and the explicit
+  // target belong to the draft, even when a filter or a refresh hides a row.
+  function updateSelection() {
+    if (!checked.has(target)) target = checked.values().next().value ?? field.value;
+    const role = [bound() && t("主模型", "Main model"), selecting() && t("创建后选用", "Use after creation")].filter(Boolean).join(" · ");
+    add.disabled = !field.value;
+    for (const [id, box] of entries) {
+      const row = box.closest<HTMLElement>(".sc-table-row")!;
+      const active = id === target && box.checked && !!role;
+      const action = row.querySelector("button")!;
+      action.hidden = active || !box.checked || !role;
+      if (row.dataset.bound !== String(active) || active) catalogRole(row, active ? role : "");
     }
-    changed();
-  };
+    table.apply();
+  }
+
+  function check(id: string) {
+    checked.add(id);
+    if (id === field.value) field.value = "";
+    entries.get(id)!.checked = true;
+    updateSelection();
+  }
 
   function official(models: OfficialModel[]) {
-    // Keep the draft when this program is rechecked or its login changes.
-    // first-setup verifies the selected level against the new result.
     if (list.hidden || !product) return;
-    const items = new Map(models.map(model => [model.id, model]));
-    const entries = new Map(items);
-    for (const id of [...efforts.keys(), ...localModels(product)]) {
-      if (!entries.has(id)) entries.set(id, { id });
-    }
-    radios.clear();
-    const select = (id: string) => {
-      radios.get(id)!.checked = true;
-      field.value = id;
-      field.setCustomValidity("");
-      changed();
-    };
-    list.replaceChildren(...officialRows({
-      driver: product, models: entries.values(), efforts,
+    reported = models;
+    const found = new Map(models.map(model => [model.id, model]));
+    const local = localModels(product);
+    const keys = new Set([...found.keys(), ...checked, ...local]);
+    const focused = document.activeElement;
+    const previous = [...entries].find(([, box]) => box.closest(".sc-table-row")!.contains(focused))?.[0];
+    entries.clear();
+    table.replace(officialRows({
+      driver: product, models: Array.from(keys, id => found.get(id) ?? { id }), efforts,
       row(model) {
-        const radio = element("input");
-        radio.type = "radio";
-        radio.name = "setup-choice";
-        radio.checked = field.value === model.id;
-        radio.oninput = () => select(model.id);
-        radios.set(model.id, radio);
-        return modelLabel(model, radio, items.has(model.id) ? t("官方发现", "Discovered by program") : efforts.has(model.id) ? t("草稿", "Draft") : t("离线建议", "Offline suggestion"));
+        const { id } = model;
+        const box = element("input");
+        box.type = "checkbox";
+        box.value = id;
+        box.checked = checked.has(id);
+        entries.set(id, box);
+        box.oninput = () => {
+          if (box.checked) return check(id);
+          checked.delete(id);
+          if (efforts.delete(id)) {
+            const effort = box.closest(".sc-table-row")!.querySelector("select")!;
+            effort.value = "";
+            effort.title = t("沿用官方设置", "Use program default");
+          }
+          updateSelection();
+        };
+        const kind = found.has(id) ? "reported" : local.includes(id) ? "offline" : "draft";
+        const source = kind === "reported" ? t("官方发现", "Reported") : kind === "offline" ? t("离线建议", "Offline") : t("草稿", "Draft");
+        return catalogRow(model, box, source, "", kind, () => provider.value.trim() + "/" + id, () => {
+          if (!checked.has(id)) return;
+          target = id;
+          updateSelection();
+          fields.dispatchEvent(new Event("input", { bubbles: true }));
+          box.focus({ preventScroll: true });
+        }, selecting() ? t("选用", "Use") : t("设为主模型", "Set as main"));
       },
       change(id, effort) {
         if (effort) efforts.set(id, effort);
         else efforts.delete(id);
-        select(id);
+        check(id);
       },
     }));
+    updateSelection();
+    list.querySelectorAll("details").forEach(fold => { if (fold.querySelector("input:checked")) fold.open = true; });
+    if (previous) {
+      const box = entries.get(previous);
+      const row = box?.closest(".sc-table-row");
+      const control = focused instanceof HTMLSelectElement ? row?.querySelector("select") : box;
+      if (control && !control.closest("[hidden]")) control.focus({ preventScroll: true });
+      else if (!list.closest("[hidden]")) field.focus({ preventScroll: true });
+    }
   }
+
+  function include() {
+    if (!driver || list.hidden) return;
+    const error = officialModelError(driver, field.value);
+    if (error) return invalid(field, error);
+    if (checked.has(field.value)) return invalid(field, duplicate);
+    if (checked.size >= 128) return invalid(field, limit);
+    checked.add(field.value);
+    field.value = "";
+    official(reported);
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+    field.focus();
+  }
+  const duplicate = t("此模型已选中，无需重复添加。", "This model is already selected.");
+  const limit = t("每个官方实例最多可添加 128 项，请先移出部分模型。", "Each official instance can have up to 128 models. Remove some first.");
+  add.onclick = event => { if (event.detail <= 1) include(); };
+  field.onkeydown = event => {
+    if (list.hidden || event.key !== "Enter" || event.isComposing || event.keyCode === 229 || event.repeat) return;
+    event.preventDefault();
+    include();
+  };
+
+  function rowInput(id: string) {
+    const box = entries.get(id);
+    if (!box || !box.checked) return field;
+    if (box.closest("[hidden]")) table.reset();
+    return box.closest(".sc-table-row")!.querySelector("select") ?? box;
+  }
+
+  function validCatalog() {
+    if (!driver) return false;
+    const selected = ids();
+    if (checked.has(field.value)) return invalid(field, duplicate);
+    if (selected.length > 128) return invalid(rowInput(selected[128]), limit);
+    for (const id of selected) {
+      const error = officialModelError(driver, id);
+      if (error) return invalid(rowInput(id), error);
+    }
+    return true;
+  }
+
+  draftSection(fields, "model", () => JSON.stringify([manualEntry() ? field.value : choices.value,
+    efforts.get(field.value), [...checked], target, [...efforts].filter(([id]) => checked.has(id))]), data => {
+    const [value, preference, selected = [], use = "", levels = []] = JSON.parse(data);
+    if (list.hidden) manual.selected = true;
+    field.value = value;
+    target = use;
+    checked.clear();
+    efforts.clear();
+    for (const id of selected) checked.add(id);
+    for (const [id, effort] of levels) efforts.set(id, effort);
+    if (preference && !checked.has(value)) {
+      checked.add(value);
+      efforts.set(value, preference);
+      field.value = "";
+    }
+    official([]);
+    sync();
+  }, false);
 
   function populate(ids: readonly string[], reset = false) {
     if (!list.hidden) return;
     const previous = reset ? "" : choices.value;
     const handwritten = !reset && manualEntry();
     const local = product ? localModels(product) : [];
-    const official = product && Object.hasOwn(officialProducts, product);
-    const source = official ? t("官方 CLI 文档示例", "Official CLI documentation examples") : t("内置目录", "Built-in catalog");
     choices.replaceChildren(new Option(t("请选择模型", "Select a model"), ""));
     function group(title: string, values: readonly string[]) {
       if (!values.length) return;
@@ -134,16 +258,14 @@ export function setupModels(
       choices.append(node);
     }
     group(t("账号发现", "Found for account"), ids);
-    group(t("离线建议 · ", "Offline suggestions · ") + source, local.filter(id => !ids.includes(id)));
+    group(t("离线建议 · 内置目录", "Offline suggestions · Built-in catalog"), local.filter(id => !ids.includes(id)));
     choices.add(manual);
     choices.value = previous;
     if (handwritten || choices.selectedIndex < 0 || choices.length === 2) {
       if (previous) field.value = previous;
       manual.selected = true;
     }
-    hint.textContent = official ? t("离线建议来自官方文档，不代表账号权限。",
-      "Suggestions come from official documentation and don’t guarantee account access.")
-      : local.length ? t("离线建议来自内置目录。列表不代表账号权限、模型能力或限额。",
+    hint.textContent = local.length ? t("离线建议来自内置目录。列表不代表账号权限、模型能力或限额。",
         "Offline suggestions come from the built-in catalog. The list doesn’t guarantee account access, model capabilities or limits.") : "";
     sync();
   }
@@ -157,25 +279,30 @@ export function setupModels(
     problem.show();
     status.classList.remove("warning");
     password.setCustomValidity("");
+    if (list.hidden) statusCell("models", offline);
   }
 
-  function reset(next?: PresetId | OfficialProduct, automatic?: PresetId) {
+  function reset(next: PresetId | OfficialProduct | undefined, automatic: PresetId | undefined, officialDriver?: OfficialDriver) {
     invalidate();
-    password.value = field.value = "";
+    password.value = field.value = target = "";
     product = next;
     preset = automatic;
+    driver = officialDriver;
+    checked.clear();
     efforts.clear();
+    entries.clear();
+    reported = [];
     saved = [];
     reuse.root.hidden = !sourceOf();
-    radios.clear();
-    list.replaceChildren();
-    list.hidden = next !== "codex" && next !== "claude" && next !== "antigravity";
+    table.reset();
+    list.hidden = add.hidden = !driver;
+    statusCell("models", offline);
     choices.closest("label")!.hidden = !list.hidden;
-    title.textContent = list.hidden ? t("手填模型名", "Enter model name") : t("模型 ID · 可手填", "Model ID · Manual entry allowed");
+    title.textContent = list.hidden ? t("手填模型名", "Enter model name") : t("手填模型 ID", "Custom model ID");
     if (!list.hidden) {
+      title.append(help);
       choices.replaceChildren();
-      hint.textContent = t("选择一项或手填。离线建议来自官方文档，实际权限以运行时为准。",
-        "Select a model or enter one. Offline suggestions come from official documentation. Actual access is determined at runtime.");
+      hint.textContent = "";
       official([]);
       sync();
       return;
@@ -206,6 +333,7 @@ export function setupModels(
     }
     const controller = new AbortController();
     pending = controller;
+    statusCell("models", checking, "running");
     const current = () => pending === controller && connection() === ack && !document.hidden && !form.hidden && form.isConnected;
     retry.hidden = true;
     retry.textContent = t("重新获取模型", "Fetch models again");
@@ -219,10 +347,12 @@ export function setupModels(
         params: { preset_id, api_key: password.value, timeout_ms: 10000 } }));
       if (!current()) return;
       status.textContent = t("远端账号 · ", "Remote account · ") + discoverySummary(report);
+      statusCell("models", discoverySummary(report), report.state === "complete" && !report.failure ? "ok" : "warn");
       problem.show(inspectionFailure(report));
       populate(report.ids);
     } catch (error) {
       if (!current()) return;
+      statusCell("models", failed, "error");
       status.classList.add("warning");
       status.textContent = inspectionProblem(error) + t("。可选离线建议。", ". You can choose an offline suggestion.");
       problem.inspect(error);
@@ -234,14 +364,17 @@ export function setupModels(
       }
     }
   }
+  function syncPreset() {
+    if (attempted) return;
+    retry.hidden = !preset || !password.value || !supportsMethod(connection(), "preset_models_discover");
+    retry.textContent = t("获取账号模型", "Fetch account models");
+  }
   password.oninput = () => {
     if (attempted) {
       invalidate();
       populate([]);
     }
     password.setCustomValidity("");
-    retry.hidden = !preset || !password.value || !supportsMethod(connection(), "preset_models_discover");
-    retry.textContent = t("获取账号模型", "Fetch account models");
     changed();
   };
   password.onpaste = password.ondrop = (event: ClipboardEvent | DragEvent) => {
@@ -270,14 +403,7 @@ export function setupModels(
     if (document.hidden && pending) cancelDiscovery();
   });
   return {
-    password, reset, clear, official, effort: () => efforts.get(field.value),
-    restore(value: string, effort?: string) {
-      if (list.hidden) manual.selected = true;
-      field.value = value;
-      if (effort) efforts.set(value, effort);
-      if (!list.hidden) official([]);
-      sync();
-    },
+    password, reset, clear, official, efforts, ids, rowInput, validCatalog, syncPreset,
     retarget(next?: PresetId) {
       preset = next;
       clear();
@@ -287,8 +413,8 @@ export function setupModels(
       preset = next;
     },
     model() {
-      if (!manualEntry()) return choices.value;
-      return product && Object.hasOwn(officialProducts, product) ? field.value : field.value.trim();
+      if (!list.hidden) return target;
+      return manualEntry() ? field.value.trim() : choices.value;
     },
     modelInput: () => manualEntry() ? field : choices,
     stop: invalidate,

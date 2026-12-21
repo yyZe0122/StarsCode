@@ -39,8 +39,7 @@ export function verificationCause(f?: Failure, state?: string) {
 
 // The tabs only change visibility. All inputs keep the same fieldset, staged
 // defaults and save owner, including while a write is in flight.
-export function createProviderConsole(provider: ProviderView, setMain: (ref: string) => void, problem?: Failure,
-  filters = { query: "", filter: "all" }) {
+export function providerPanels(prefix: "setup" | "provider", http = false) {
   const root = element("div", "", "provider-console");
   const actions = element("div", "", "line provider-check-actions");
   const telemetry = element("dl", "", "sc-telemetry");
@@ -55,19 +54,15 @@ export function createProviderConsole(provider: ProviderView, setMain: (ref: str
     connection: element("div", "", "provider-panel provider-connection"),
     advanced: element("div", "", "provider-panel provider-advanced-panel"),
   };
-  if (provider.options) {
-    panes.catalog.append(element("p", t("连接更改生效后即可管理模型目录。请检查未完成的字段。",
-      "Review incomplete fields. The catalog will be available once connection changes take effect."), "setup-hint catalog-pending"));
-  }
   const sections: Section[] = ["catalog", "connection", "advanced"];
   const titles = [t("模型目录", "Model catalog"), t("连接与权限", "Connection & permissions"), t("高级设置", "Advanced")];
   const buttons = sections.map((section, i) => {
     const button = element("button", titles[i], "quiet");
-    button.id = "provider-tab-" + section;
+    button.id = prefix + "-tab-" + section;
     button.type = "button";
     button.setAttribute("role", "tab");
     const pane = panes[section];
-    pane.id = "provider-panel-" + section;
+    pane.id = prefix + "-panel-" + section;
     pane.setAttribute("role", "tabpanel");
     pane.setAttribute("aria-labelledby", button.id);
     button.setAttribute("aria-controls", pane.id);
@@ -100,7 +95,7 @@ export function createProviderConsole(provider: ProviderView, setMain: (ref: str
   root.append(telemetry, issues, notice, tabs);
 
   const labels = {
-    config: t("配置", "Config"), program: provider.options ? t("连接", "Connection") : t("程序", "Program"),
+    config: t("配置", "Config"), program: http ? t("连接", "Connection") : t("程序", "Program"),
     account: t("账号", "Account"), models: t("模型目录", "Catalog"),
   };
   const cells = new Map<Metric, HTMLElement>();
@@ -126,6 +121,21 @@ export function createProviderConsole(provider: ProviderView, setMain: (ref: str
     }
   }
 
+  function connectionLabel(http: boolean) {
+    cells.get("program")!.firstChild!.textContent = http ? t("连接", "Connection") : t("程序", "Program");
+  }
+  return { root, actions, notice, issues, labels, ...panes, select, active: () => active,
+    focus: () => buttons[sections.indexOf(active)].focus({ preventScroll: true }), status, connectionLabel };
+}
+
+export function createProviderConsole(provider: ProviderView, setMain: (ref: string) => void, problem?: Failure,
+  filters = { query: "", filter: "all" }) {
+  const panes = providerPanels("provider", !!provider.options);
+  const { root, issues, labels, select, status } = panes;
+  if (provider.options) {
+    panes.catalog.append(element("p", t("连接更改生效后即可管理模型目录。请检查未完成的字段。",
+      "Review incomplete fields. The catalog will be available once connection changes take effect."), "setup-hint catalog-pending"));
+  }
   function repair(f?: Failure, verification = false): Repair | "diagnostics" {
     const path = !provider.options && (verification || f && executableFailure(f));
     const credential = provider.options && f && credentialFailure(f);
@@ -142,7 +152,7 @@ export function createProviderConsole(provider: ProviderView, setMain: (ref: str
         : provider.options ? '[data-reference="apiKey"] select'
         : f?.category === "permission" ? ".provider-permission" : ".provider-login";
       const field = panes.connection.querySelector<HTMLElement>(selector);
-      if (!field || field.matches(":disabled")) return buttons[1].focus();
+      if (!field || field.matches(":disabled")) return panes.focus();
       focusRepairField(field);
     } };
   }
@@ -209,5 +219,5 @@ export function createProviderConsole(provider: ProviderView, setMain: (ref: str
   status("account", unchecked);
   status("models", offline);
   const makeMain = (id: string) => () => setMain(provider.id + "/" + id);
-  return { root, actions, notice, filters, ...panes, makeMain, select, active: () => active, status, issue, inspection, observe, repair, saved, draft };
+  return { ...panes, filters, makeMain, issue, inspection, observe, repair, saved, draft };
 }
