@@ -51,6 +51,36 @@ button[aria-disabled="true"] { cursor: default; opacity: 0.6; }
 button:enabled:hover:where(:not([aria-disabled="true"])) { background: var(--hover); }
 :where(input, select, textarea):enabled:hover { border-color: color-mix(in srgb, var(--muted) 45%, var(--edge)); }
 :where(input, select, textarea):focus-visible { border-color: var(--accent); }
+
+/* Catalog rows share the switch appearance and keep native checkbox semantics. */
+input[type=checkbox]:is([role=switch], .catalog-toggle) {
+  appearance: none;
+  flex: none;
+  width: 2.125rem;
+  height: 1.25rem;
+  min-height: 0;
+  padding: 0.125rem;
+  margin: 0;
+  border: 0;
+  border-radius: 1rem;
+  background: var(--muted);
+  &.catalog-toggle { width: 1.75rem; height: 1rem; }
+  &::before {
+    content: "";
+    display: block;
+    height: 100%;
+    aspect-ratio: 1;
+    border-radius: 50%;
+    background: var(--on-accent);
+  }
+  &:checked { background: var(--primary); }
+  &:checked::before { margin-inline-start: auto; }
+  &:enabled { cursor: pointer; }
+  &:disabled { opacity: 0.5; }
+}
+label:has(> input[role=switch]:enabled) { cursor: pointer; }
+label:has(> input[role=switch]:disabled) { cursor: default; }
+
 button.primary { color: var(--on-accent); background: var(--primary); border-color: transparent; font-weight: 600; }
 button.primary:enabled:hover:where(:not([aria-disabled="true"])) { background: var(--accent-hover); }
 button.primary:is(:disabled, [aria-disabled="true"]) {

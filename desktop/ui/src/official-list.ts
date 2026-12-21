@@ -1,5 +1,6 @@
 import { t } from "./i18n";
 import { draftSection } from "./settings-draft";
+import { editorFocus } from "./settings-focus";
 import { effortLabel } from "./effort";
 import { bindContextMenu, controlItem, copyModel } from "./context-menu";
 import { element } from "./turn";
@@ -32,6 +33,7 @@ export function modelCatalog(provider: ProviderView, custom: HTMLInputElement, r
     const removed = model_ids ? saved.filter(id => !model_ids.includes(id)) : [];
     const cleared = model_efforts ? [...original.keys()].filter(id => !Object.hasOwn(model_efforts, id)) : [];
     if (!removed.length && !cleared.length) return;
+    const restoreFocus = editorFocus(document.activeElement);
     const detail = (title: string, ids: string[]) => ids.length ? [title, ...ids.map(id => provider.id + "/" + id)] : [];
     return {
       title: removed.length ? t("确认从目录移除模型", "Confirm model removal") : t("确认清除自定义推理强度", "Confirm clearing custom reasoning effort"),
@@ -41,6 +43,7 @@ export function modelCatalog(provider: ProviderView, custom: HTMLInputElement, r
         for (const id of removed) checked.add(id);
         for (const id of cleared) if (!efforts.has(id)) efforts.set(id, original.get(id)!);
         render();
+        restoreFocus?.();
       },
     };
   }
@@ -112,20 +115,26 @@ export function catalogTools(http: boolean, state = { query: "", filter: "all" }
   return { tools, search, filter };
 }
 
+const catalogHint = t("可多选。选中模型可加入目录，取消选择可移出目录。",
+  "Select one or more models to add to the catalog. Deselect to remove them.");
+
 export function catalogTable(state?: { query: string; filter: string }) {
   const root = element("div", "", "sc-table official-table");
   const list = element("div");
   const { tools, search, filter } = catalogTools(false, state);
+  tools.append(element("small", catalogHint));
   const empty = element("p", t("没有匹配的模型。", "No matching models."), "setup-hint");
   root.append(tools, tableHead(), list, empty);
   function apply() {
     const query = search.value.trim().toLowerCase();
+    const focused = document.activeElement;
     let count = 0;
     list.querySelectorAll<HTMLElement>(".sc-table-row").forEach(row => {
       const match = filter.value === "all" || (filter.value === "added" ? row.querySelector("input")!.checked
         : filter.value === "bound" ? row.dataset.bound === "true" : row.dataset.source === filter.value);
       row.hidden = !match || !row.querySelector("bdi")!.textContent!.toLowerCase().includes(query);
       if (!row.hidden) count++;
+      else if (row.contains(focused)) filter.focus();
     });
     list.querySelectorAll("details").forEach(group => {
       group.hidden = !group.querySelector(".sc-table-row:not([hidden])");
@@ -134,27 +143,36 @@ export function catalogTable(state?: { query: string; filter: string }) {
     empty.hidden = count > 0;
   }
   tools.oninput = apply;
-  return { root, replace(rows: HTMLElement[]) { list.replaceChildren(...rows); apply(); } };
+  return { root, apply, replace(rows: HTMLElement[]) { list.replaceChildren(...rows); apply(); },
+    reset() { search.value = ""; filter.value = "all"; apply(); } };
+}
+
+export function catalogRole(row: HTMLElement, role: string) {
+  row.dataset.bound = String(!!role);
+  const name = row.querySelector("bdi")!;
+  name.querySelector(".assignment")?.remove();
+  if (role) name.append(element("small", role, "assignment"));
 }
 
 export function catalogRow(model: OfficialModel, toggle: HTMLInputElement, source: string, role: string,
-  kind: "saved" | "reported" | "offline" | "draft", ref: string, makeMain?: () => void) {
+  kind: "saved" | "reported" | "offline" | "draft", ref: string | (() => string), makeMain?: () => void,
+  action = t("设为主模型", "Set as main")) {
   const row = element("div", "", "sc-table-row");
-  row.dataset.bound = String(!!role);
   row.dataset.source = kind;
   const name = element("bdi", model.id);
   if (model.name && model.name !== model.id) name.append(element("small", model.name));
-  if (role) name.append(element("small", role, "assignment"));
   const badge = element("span", source, "sc-badge");
   if (kind === "reported") badge.dataset.tone = "running";
   if (kind === "saved") badge.dataset.tone = "ok";
   const actions = element("div", "", "catalog-actions");
   const label = element("label", "", "official-choice");
+  toggle.classList.add("catalog-toggle");
+  toggle.title = catalogHint;
   toggle.setAttribute("aria-label", t("加入模型目录 · ", "Include in catalog · ") + model.id);
   toggle.onclick = event => { if (event.detail > 1) event.preventDefault(); };
   label.append(toggle);
   if (makeMain) {
-    const main = element("button", t("设为主模型", "Set as main"), "quiet");
+    const main = element("button", action, "quiet");
     main.setAttribute("aria-label", main.textContent + " · " + model.id);
     main.type = "button";
     main.onclick = event => { if (event.detail <= 1 && main.isConnected) makeMain(); };
@@ -162,11 +180,12 @@ export function catalogRow(model: OfficialModel, toggle: HTMLInputElement, sourc
   }
   actions.append(label);
   row.append(name, badge, element("span", "—", "catalog-effort"), actions);
+  catalogRole(row, role);
   bindContextMenu(row, () => {
-    const items = [copyModel(ref)];
+    const items = [copyModel(typeof ref === "function" ? ref() : ref)];
     const main = actions.querySelector("button");
     const effort = row.querySelector("select");
-    if (main) items.push(controlItem(main));
+    if (main && !main.hidden) items.push(controlItem(main));
     if (effort && !effort.matches(":disabled")) items.push({
       label: t("选择推理强度", "Choose reasoning effort"),
       run(event) {

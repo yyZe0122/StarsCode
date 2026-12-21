@@ -124,7 +124,7 @@ export function createOfficialModels(provider: ProviderView, view: ConfigView,
     if (custom.value) {
       const error = officialModelError(provider.driver!, custom.value);
       if (error) return invalid(custom, error);
-      if (next.includes(custom.value)) return invalid(custom, t("此模型已勾选，无需重复添加。", "This model is already selected."));
+      if (next.includes(custom.value)) return invalid(custom, t("此模型已选中，无需重复添加。", "This model is already selected."));
       next.push(custom.value);
     }
     if (next.length > 128) return form.inform(t("每个官方实例最多可添加 128 项，请先移出部分模型。",

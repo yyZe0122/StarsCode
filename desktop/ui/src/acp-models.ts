@@ -109,8 +109,8 @@ export function commandModels(provider: ProviderView, view: ConfigView, connecti
       element("h3", t("模型与推理强度", "Models and reasoning effort")));
   }
   (ui?.catalog ?? form.fields).append(
-    element("p", t("勾选要保留的模型，最多 128 项。@default 使用程序默认模型。移出目录会清除对应强度，不改变绑定。",
-      "Select up to 128 models to keep. @default uses the program default. Removing a model clears its effort and keeps bindings unchanged."), "setup-hint"),
+    element("p", t("选择要保留在目录中的模型，最多 128 项。@default 使用程序默认模型。移出目录会清除对应强度，不改变绑定。",
+      "Select up to 128 models to keep in the catalog. @default uses the program default. Removing a model clears its effort and keeps bindings unchanged."), "setup-hint"),
     label(t("手填模型 ID（不含实例前缀）", "Enter model ID without the instance prefix"), custom), list.root, publish, effortHint);
   const models = modelCatalog(provider, custom, render);
   const { saved, checked, original, efforts, supported } = models;
@@ -332,7 +332,7 @@ export function commandModels(provider: ProviderView, view: ConfigView, connecti
     if (custom.value) {
       const error = officialModelError("acp", custom.value);
       if (error) return invalid(custom, error);
-      if (checked.has(custom.value)) return invalid(custom, t("该模型已勾选。", "Model already selected."));
+      if (checked.has(custom.value)) return invalid(custom, t("该模型已选中。", "Model already selected."));
       next.push(custom.value);
     }
     if (next.length > 128 || next.some(id => officialModelError("acp", id))) {

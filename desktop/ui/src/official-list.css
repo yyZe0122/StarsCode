@@ -15,7 +15,7 @@
 .official-card .official-fold p { color: var(--muted); font-size: 0.75rem; }
 #settings-body .official-fold select { width: calc(100% - 1rem); }
 .official-choice small { display: block; font-weight: 400; color: var(--muted); }
-.official-choice:has(:checked) { background: var(--tint); color: var(--accent); }
+.official-choice:has(:checked:not(.catalog-toggle)) { background: var(--tint); color: var(--accent); }
 .official-choice span { font-size: 0.75rem; text-align: right; }
 .official-models :focus-visible { outline-offset: -2px; }
 
@@ -44,7 +44,7 @@
   border-radius: var(--radius-xs);
 }
 .catalog-actions .official-choice:has(:disabled) { cursor: default; }
-.catalog-actions .official-choice input { flex: none; margin: 0; min-height: 0; width: 0.9375rem; height: 0.9375rem; cursor: inherit; }
+.catalog-actions .official-choice input:not(.catalog-toggle) { flex: none; margin: 0; min-height: 0; width: 0.9375rem; height: 0.9375rem; cursor: inherit; }
 .catalog-actions button {
   padding: 0.125rem 0.25rem;
   min-height: 1.625rem;

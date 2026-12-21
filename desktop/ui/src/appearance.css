@@ -61,7 +61,7 @@
   gap: 0.4375rem;
   cursor: pointer;
 }
-#appearance-page :is(input[type="radio"], input[type="checkbox"]) {
+#appearance-page input[type="radio"] {
   flex: none;
   min-height: 0;
   margin: 0;

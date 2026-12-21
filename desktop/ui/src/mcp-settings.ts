@@ -382,6 +382,7 @@ export function createMCPSettings(root: HTMLElement, connection: () => Negotiate
     const name = input(id, "my_server");
     name.readOnly = !!id;
     const enabled = toggle(t("启用此服务", "Enable this server"), saved?.enabled ?? true);
+    enabled.control.setAttribute("role", "switch");
     const transport = element("select");
     for (const [kind, label] of Object.entries(transports)) {
       if (saved?.type && (kind === "stdio") !== (saved.type === "stdio")) continue;

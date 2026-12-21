@@ -26,6 +26,7 @@ function button(name: string, action: () => void) {
 function check(name: string, checked: boolean, change: (shown: boolean) => void) {
   const field = element("input");
   field.type = "checkbox";
+  field.setAttribute("role", "switch");
   field.checked = checked;
   field.onchange = () => change(field.checked);
   const label = element("label");
@@ -163,7 +164,7 @@ function layoutOptions(value: Preferences, actions: Actions) {
 function renderPreferences(page: HTMLElement, status: HTMLElement, value: Preferences, actions: Actions) {
   const { layouts, setWidth } = layoutOptions(value, actions);
   const rows = element("section");
-  const choices = element("div", "", "line");
+  const choices = element("div", "", "line preference-fields");
   rows.append(element("h3", t("侧栏会话信息", "Sidebar conversations")), choices);
   function update() { actions.display(); actions.save(); }
   for (const id of Object.keys(fields) as (keyof typeof fields)[]) {
@@ -172,8 +173,8 @@ function renderPreferences(page: HTMLElement, status: HTMLElement, value: Prefer
   const composer = element("section");
   const list = element("div");
   composer.append(element("h3", t("输入区操作", "Composer actions")),
-    element("p", t("取消勾选的操作移入「更多」。模型跟随高级选项排序，始终保留当前选择、发送和停止。",
-      "Unchecked actions move to More. The model moves with advanced options. Current selections, Send and Stop stay available.")), list);
+    element("p", t("关闭开关后，该操作移入「更多输入操作」。模型跟随高级选项排序，始终保留当前选择、发送和停止。",
+      "Turn off an action to move it to More composer actions. The model moves with advanced options. Current selections, Send and Stop stay available.")), list);
   function order() {
     list.replaceChildren();
     value.order.forEach((id, index) => {

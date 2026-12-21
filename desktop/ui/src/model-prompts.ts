@@ -105,6 +105,7 @@ export function createModelPrompts(saves: SettingsSaves) {
   controls.append(field(t("作用范围", "Scope"), scope), selector, read, reset);
   const includeProject = element("input");
   includeProject.type = "checkbox";
+  includeProject.setAttribute("role", "switch");
   const context = field(t("预览时包含当前项目", "Include current project in preview"), includeProject);
   context.className = "mp-context";
   const location = element("p");

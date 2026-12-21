@@ -107,30 +107,6 @@
 .provider-copy > small, .provider-toggle small, .directory-model small { display: block; margin-top: 0.125rem; }
 button.provider-upgrade, button.provider-install { color: var(--accent); }
 button.provider-upgrade { width: 24px; height: 24px; background: var(--tint); border-radius: 50%; }
-#settings-body input[role=switch] {
-  appearance: none;
-  flex: none;
-  border-radius: 1rem;
-  width: 2.125rem;
-  height: 1.25rem;
-  min-height: 0;
-  padding: 0.125rem;
-  margin: 0;
-  background: var(--muted);
-  border: 0;
-  cursor: pointer;
-}
-#settings-body input[role=switch]::before {
-  content: "";
-  display: block;
-  width: 1rem;
-  height: 1rem;
-  border-radius: 50%;
-  background: var(--on-accent);
-}
-#settings-body input[role=switch]:checked { background: var(--primary); }
-#settings-body input[role=switch]:checked::before { transform: translateX(0.875rem); }
-#settings-body input[role=switch]:disabled { cursor: default; }
 .provider-heading { gap: 0.375rem; flex-wrap: wrap; }
 .provider-heading bdi { min-width: 0; font-size: 0.9375rem; font-weight: 600; }
 .provider-heading small, .provider-identity { font-family: var(--mono); font-variant-numeric: tabular-nums; }
@@ -164,7 +140,6 @@ button.provider-upgrade { width: 24px; height: 24px; background: var(--tint); bo
 }
 #settings-editor .provider-panel > :first-child > label:first-child,
 #settings-editor .provider-catalog > label:has(.catalog-entry) { border-top: 0; }
-#settings-body .provider-toggle { cursor: pointer; }
 #settings-body .provider-basics .provider-toggle { grid-template-columns: minmax(0, 1fr) auto; }
 #settings-editor label > :is(.choice-field, input:not([type=checkbox]), select, .setup-hint) { grid-column: 2; width: 100%; min-width: 0; }
 #settings-editor .provider-url .choice-trigger { font-family: var(--mono); font-variant-numeric: tabular-nums; }

@@ -405,6 +405,7 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
 
     const terminal = element("input");
     terminal.type = "checkbox";
+    terminal.setAttribute("role", "switch");
     terminal.onchange = () => {
       if (!available()) return;
       if (terminal.checked) {

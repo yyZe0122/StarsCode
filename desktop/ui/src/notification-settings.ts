@@ -27,6 +27,7 @@ export function createNotificationSettings(changed: (next: NotificationPreferenc
     const label = element("label");
     const input = element("input");
     input.type = "checkbox";
+    input.setAttribute("role", "switch");
     label.append(input, name);
     group.append(label);
     return input;

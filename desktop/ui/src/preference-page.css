@@ -17,6 +17,7 @@
 #preferences-page .preference-status.warning { color: var(--warn); }
 #preferences-page :is(.preference-status, .field-error):empty { display: none; }
 #preferences-page .line, .preference-row { flex-wrap: wrap; gap: .375rem .625rem; }
+#preferences-page .preference-fields { column-gap: 1.5rem; }
 .preference-row {
   display: flex;
   align-items: center;
