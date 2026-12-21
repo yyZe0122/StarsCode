@@ -58,6 +58,15 @@ func (c *Core) observeModelAccountLocked(product, revision, scope string, a agen
 	if scope == "" || a == (agentenv.Account{}) {
 		return
 	}
+	// A verified login change also invalidates samples of aliases sharing it.
+	if product == providerconfig.CodexDriver && revision == c.inspectionRevision {
+		for id, q := range c.quotas {
+			if q.scope == scope && (a.State == "signed_out" || a.State == "changed" ||
+				q.replacedBy(quotaEntry{authType: a.AuthType, owner: a.Owner})) {
+				c.quotas[id] = quotaEntry{changed: true}
+			}
+		}
+	}
 	sameLogin := func(_ string, r *officialModelReport) bool {
 		return r.product == product && r.revision == revision && r.scope == scope
 	}
@@ -99,6 +108,7 @@ func (c *Core) publishModelReportLocked(report localipc.OfficialModelsDiscoverRe
 		source.account.State = "signed_out"
 	}
 	// Account evidence can precede an empty list or a failed model query.
+	c.observeQuotaSourceLocked(id, report.ExpectedRevision, report.InstallationID, source.scope)
 	c.observeModelAccountLocked(report.Product, report.ExpectedRevision, source.scope, source.account)
 	if report.State != "ok" || source.scope == "" || source.account.State == "signed_out" || source.account.State == "changed" {
 		delete(c.officialModels, id)

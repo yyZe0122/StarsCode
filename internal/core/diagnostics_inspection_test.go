@@ -20,6 +20,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/diagnostics"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/modelcatalog"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 type wantInspectionDiagnostic struct {
@@ -237,6 +238,38 @@ func TestInspectionDiagnosticsRefresh(t *testing.T) {
 			}
 			requireInspectionDiagnostics(t, c, wantInspectionDiagnostic{diagnostics.ModelMetadataRefresh, tc.result, "", new(int64(tc.want.ModelCount))})
 		})
+	}
+}
+
+func TestInspectionDiagnosticsACP(t *testing.T) {
+	c, _, logs := openDiagnosticsIPC(t, configHome(t))
+	sub := localipc.LogsSubscribeParams{LogsFilter: localipc.LogsFilter{Component: "inspection"}}
+	resultWire[localipc.LogsSubscribeResult](t, callWire(t, logs, "sub", localipc.LogsSubscribe, sub), "sub")
+	exit := providerapi.OfficialFailure("acp", "process_exit")
+	exit.ExitCode = new(int32(17))
+	exitErr := providerapi.WithFailure(errors.New("private exit"), exit)
+	fallback := providerapi.NewFailure("command_failed")
+	for _, tc := range []struct {
+		reason string
+		wire   *providerapi.Failure
+		err    error
+		want   diagnostics.Result
+		detail *providerapi.Failure
+	}{
+		{"deadline_exceeded", fallback, context.DeadlineExceeded, diagnostics.DeadlineExceeded, nil},
+		{"deadline_exceeded", fallback, errors.Join(context.DeadlineExceeded, exitErr), diagnostics.DeadlineExceeded, exit},
+		{"process_exit", exit, exitErr, diagnostics.Failed, exit},
+	} {
+		report := localipc.ACPInspectReport{ProviderID: "work", ExpectedRevision: strings.Repeat("a", 64),
+			State: "failed", Reason: tc.reason, Failure: tc.wire, Options: []localipc.ACPSelectOption{}}
+		d := inspectionDiagnostic{provider: c.hashProvider(report.ProviderID)}
+		d.result, d.failure = acpDiagnostic(report, tc.err)
+		c.finishInspection(t.Context(), nil, diagnostics.ProviderProbe, d, nil)
+		push, ok := readWire(t, logs).(localipc.LogEntry)
+		if !ok || push.Entry.Result != tc.want || push.Entry.Operation != diagnostics.ProviderProbe ||
+			!reflect.DeepEqual(push.Entry.Failure, tc.detail) || !report.Valid() || report.Failure != tc.wire {
+			t.Fatalf("wrong ACP diagnostic for %s: %+v", tc.reason, push)
+		}
 	}
 }
 

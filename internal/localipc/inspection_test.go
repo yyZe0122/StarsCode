@@ -16,6 +16,29 @@ import (
 
 var inspectionCaps = []string{ProviderProbe, ProviderModelsDiscover, ModelMetadataRefresh, OfficialCLICheck}
 
+func TestInspectionCorrelationVectorAndScope(t *testing.T) {
+	const instance = "0123456789abcdef0123456789abcdef"
+	const ticket = "ticket-1.A:B"
+	const want = "5d09eff3b7755385d1093ca5c83561d7"
+	id := func(host, method, request string) string {
+		return InspectionCorrelationID(inspectionContext(t.Context(), host, method, request))
+	}
+	if id(instance, OfficialQuotaRead, ticket) != want || id(instance, OfficialQuotaRead, ticket+"2") == want ||
+		id(strings.Repeat("a", 32), OfficialQuotaRead, ticket) == want || InspectionCorrelationID(t.Context()) != "" {
+		t.Fatal("correlation does not bind the original inspection envelope")
+	}
+	for _, method := range []string{ProviderProbe, ProviderModelsDiscover, PresetModelsDiscover, OfficialCLICheck, OfficialSetupCheck, OfficialModelsDiscover, ACPInspect} {
+		if got := id(instance, method, ticket); got == want || !hexIDPattern.MatchString(got) {
+			t.Fatalf("invalid correlation for %s", method)
+		}
+	}
+	for _, method := range []string{OfficialAccountRead, OfficialCLIUpdateApply, OfficialCLIUpdatePreview, ModelMetadataRefresh, ConfigApply} {
+		if id(instance, method, ticket) != "" {
+			t.Fatalf("unexpected correlation for %s", method)
+		}
+	}
+}
+
 type inspectionTestHost struct {
 	rulesTestHost
 	onCall func(context.Context, any) error

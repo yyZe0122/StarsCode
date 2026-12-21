@@ -1,6 +1,7 @@
 package core
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"strings"
@@ -22,7 +23,7 @@ func (c *Core) ACPInspect(ctx context.Context, p localipc.ACPInspectParams) (res
 	}
 	var diag inspectionDiagnostic
 	i, err := c.beginInspection(ctx, p.ProviderID, p.TimeoutMS)
-	defer func() { c.finishInspection(i, diagnostics.ProviderProbe, diag, err) }()
+	defer func() { c.finishInspection(ctx, i, diagnostics.ProviderProbe, diag, err) }()
 	if err != nil {
 		return result, err
 	}
@@ -93,13 +94,21 @@ func (c *Core) ACPInspect(ctx context.Context, p localipc.ACPInspectParams) (res
 	if _, _, err := i.readTarget(p.ExpectedRevision, providerconfig.Inputs.OfficialInspectionTarget); err != nil {
 		return result, i.updateFailure(err)
 	}
-	diag.result = diagnostics.Failed
-	if report.State == "ok" {
-		diag.result = diagnostics.OK
-	}
-	diag.failure = report.Failure
+	diag.result, diag.failure = acpDiagnostic(report, probeErr)
 	result.ACPInspect = report
 	return result, nil
+}
+
+func acpDiagnostic(report localipc.ACPInspectReport, probeErr error) (diagnostics.Result, *providerapi.Failure) {
+	if report.State == "ok" {
+		return diagnostics.OK, nil
+	}
+	// The timeout report uses command_failed on the wire. An accompanying
+	// driver failure can still carry more specific diagnostic evidence.
+	if result := inspectionFailure(report.Reason); result == diagnostics.DeadlineExceeded {
+		return result, cmp.Or(knownFailure(probeErr), report.Failure)
+	}
+	return diagnostics.Failed, report.Failure
 }
 
 func (c *Core) projectACPProbe(report *localipc.ACPInspectReport, probe acp.ProbeResult) error {

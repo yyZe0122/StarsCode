@@ -2,6 +2,8 @@ package localipc
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -128,6 +130,26 @@ func decodeInspectionParams(method string, raw json.RawMessage) (any, error) {
 	return nil, errInspectionParams
 }
 
+type inspectionCorrelationKey struct{}
+
+// InspectionCorrelationID is absent for direct calls and for methods outside
+// the logged read-only inspections. Never pass the original ticket to the host.
+func InspectionCorrelationID(ctx context.Context) string {
+	id, _ := ctx.Value(inspectionCorrelationKey{}).(string)
+	return id
+}
+
+func inspectionContext(ctx context.Context, instance, method, ticket string) context.Context {
+	switch method {
+	case ProviderProbe, ProviderModelsDiscover, PresetModelsDiscover, OfficialCLICheck, OfficialSetupCheck,
+		OfficialModelsDiscover, OfficialQuotaRead, ACPInspect:
+		// The desktop bridge hashes the same NUL-separated UTF-8 fields.
+		sum := sha256.Sum256([]byte("starscode/diagnostics/inspection/v1\x00" + instance + "\x00" + method + "\x00" + ticket))
+		return context.WithValue(ctx, inspectionCorrelationKey{}, hex.EncodeToString(sum[:16]))
+	}
+	return ctx
+}
+
 func (c *serverConn) dispatchInspection(ctx context.Context, req Request) error {
 	if !allowsInspection(c.capabilities, req.Method) {
 		c.reply(errorReply(req.RequestID, "unsupported_command"))
@@ -138,6 +160,7 @@ func (c *serverConn) dispatchInspection(ctx context.Context, req Request) error 
 		return err
 	}
 	// Even a cache refresh is connection-scoped and has no replayable receipt.
+	ctx = inspectionContext(ctx, c.server.instanceID, req.Method, req.RequestID)
 	c.readCommand(req.RequestID, func() (any, error) {
 		switch p := params.(type) {
 		case ProviderProbeParams:

@@ -16,7 +16,7 @@ import (
 func (c *Core) ProviderProbe(ctx context.Context, p localipc.ProviderProbeParams) (result localipc.ProviderProbeResult, err error) {
 	var diag inspectionDiagnostic
 	i, err := c.beginInspection(ctx, p.ProviderID, p.TimeoutMS)
-	defer func() { c.finishInspection(i, diagnostics.ProviderProbe, diag, err) }()
+	defer func() { c.finishInspection(ctx, i, diagnostics.ProviderProbe, diag, err) }()
 	if err != nil {
 		return result, err
 	}
@@ -85,7 +85,7 @@ func (c *Core) ProviderProbe(ctx context.Context, p localipc.ProviderProbeParams
 func (c *Core) ProviderModelsDiscover(ctx context.Context, p localipc.ProviderModelsDiscoverParams) (result localipc.ProviderModelsDiscoverResult, err error) {
 	var diag inspectionDiagnostic
 	i, err := c.beginInspection(ctx, p.ProviderID, p.TimeoutMS)
-	defer func() { c.finishInspection(i, diagnostics.ProviderModelsDiscover, diag, err) }()
+	defer func() { c.finishInspection(ctx, i, diagnostics.ProviderModelsDiscover, diag, err) }()
 	if err != nil {
 		return result, err
 	}
@@ -112,7 +112,7 @@ func (c *Core) PresetModelsDiscover(ctx context.Context, p localipc.PresetModels
 	}
 	var diag inspectionDiagnostic
 	i, err := c.beginInspection(ctx, "preset/"+p.PresetID, p.TimeoutMS)
-	defer func() { c.finishInspection(i, diagnostics.PresetModelsDiscover, diag, err) }()
+	defer func() { c.finishInspection(ctx, i, diagnostics.PresetModelsDiscover, diag, err) }()
 	if err != nil {
 		return result, err
 	}

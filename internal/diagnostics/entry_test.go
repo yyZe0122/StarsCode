@@ -82,6 +82,49 @@ func TestOperationResults(t *testing.T) {
 	}
 }
 
+func TestQuotaDiagnosticsCorrelationCodec(t *testing.T) {
+	for _, result := range []Result{OK, Failed, Cancelled, DeadlineExceeded, UnknownProvider, "core_closing", "inspection_busy",
+		"config_conflict", "config_invalid", "config_unsafe", "config_io_error", "unsupported", "response_invalid",
+		"response_too_large", "auth_required", "forbidden", "remote_unavailable"} {
+		e := stamped(t, OfficialQuotaRead, result, Fields{CorrelationID: hostID, DurationMS: new(int64(0))})
+		line, err := e.Line()
+		if err != nil || e.Result != result || !bytes.Contains(line, []byte(`"correlation_id":"`+hostID+`"`)) {
+			t.Fatalf("invalid quota entry for %s: %q, %v", result, line, err)
+		}
+		if got, err := DecodeLine(line); err != nil || !reflect.DeepEqual(got, e) {
+			t.Fatalf("failed to round trip %s: %v", result, err)
+		}
+	}
+	for _, op := range []Operation{CoreStart, ConfigApply, ModelMetadataRefresh} {
+		if _, err := NewRecord(Info, op, OK, Fields{CorrelationID: hostID}); err == nil {
+			t.Fatalf("accepted correlation on %s", op)
+		}
+	}
+	const prefix = `{"seq":"1","at":"2026-01-02T03:04:05Z","level":"warn","component":"inspection","operation":"official_quota_read","result":"inspection_busy"`
+	const field = `,"correlation_id":"` + hostID + `"`
+	for _, row := range []string{
+		prefix + `,"correlation_id":null`, prefix + `,"correlation_id":""`, prefix + `,"correlation_id":123`,
+		prefix + `,"correlation_id":"private"`, prefix + strings.ToUpper(field), prefix + field + field,
+		prefix + strings.Replace(field, hostID, strings.ToUpper(hostID), 1),
+		prefix + strings.Replace(field, hostID, hostID[1:], 1), prefix + strings.Replace(field, hostID, hostID+"a", 1),
+		prefix + `,"request_id":"private"`, prefix + `,"duration_ms":-1`, strings.TrimSuffix(sample, "}") + field,
+		strings.Replace(prefix, "inspection_busy", "cache_write_failed", 1),
+		strings.Replace(prefix, "inspection_busy", "command_failed", 1),
+		strings.Replace(prefix, "official_quota_read", "official_account_read", 1),
+	} {
+		if _, err := DecodeLine([]byte(row + "}\n")); err == nil {
+			t.Fatalf("accepted invalid inspection row %s", row)
+		}
+	}
+	exact := prefix + field + strings.Repeat(" ", MaxLineBytes-len(prefix)-len(field)-2) + "}\n"
+	if _, err := DecodeLine([]byte(exact)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecodeLine([]byte(" " + exact)); err == nil {
+		t.Fatal("accepted oversized quota entry")
+	}
+}
+
 func TestProviderRedactionAndUnknownFailures(t *testing.T) {
 	hash, other := NewProviderHasher(), NewProviderHasher()
 	const name = "SECRET_PROVIDER 供应商"

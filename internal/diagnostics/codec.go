@@ -61,7 +61,7 @@ func (e *Entry) UnmarshalJSON(data []byte) error {
 		"failure": &v.Failure, "seq": &v.Seq, "at": &v.At, "level": &v.Level, "component": &v.Component,
 		"operation": &v.Operation, "result": &v.Result, "duration_ms": &v.DurationMS,
 		"tree_id": &v.TreeID, "run_id": &v.RunID, "task_id": &v.TaskID,
-		"provider_id": &v.ProviderID.digest, "instance_id": &v.InstanceID, "attrs": &v.Attrs,
+		"provider_id": &v.ProviderID.digest, "instance_id": &v.InstanceID, "correlation_id": &v.CorrelationID, "attrs": &v.Attrs,
 	})
 	if err != nil || !v.valid() {
 		return errEntry

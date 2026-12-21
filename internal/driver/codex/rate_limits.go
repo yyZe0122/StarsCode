@@ -87,27 +87,36 @@ func ReadRateLimits(ctx context.Context, launch agentenv.Launch, reuse func([32]
 			result, err = AccountRateLimits{}, errors.Join(err, providerapi.WithFailure(e, providerapi.OfficialFailure(ID, "process_exit")))
 		}
 	}()
-	identity := func() ([32]byte, error) {
+	identity := func() (agentenv.Account, error) {
 		raw, err := rpc.call(ctx, "account/read", map[string]bool{"refreshToken": false}, checkAccountChange, nil)
 		if err != nil {
-			return [32]byte{}, err
+			return agentenv.Account{}, err
 		}
 		var response providerconfig.Fields
 		if response.UnmarshalJSON(raw) != nil {
-			return [32]byte{}, discoveryError(errors.New("invalid Codex account response"))
+			return agentenv.Account{}, discoveryError(errors.New("invalid Codex account response"))
 		}
 		if account, present := response["account"]; present && account == nil {
-			return [32]byte{}, providerapi.WithFailure(errors.New("sign in to Codex to read rate limits"), providerapi.OfficialFailure(ID, "not_authenticated"))
+			return agentenv.Account{}, providerapi.WithFailure(errors.New("sign in to Codex to read rate limits"), providerapi.OfficialFailure(ID, "not_authenticated"))
 		}
 		a, ok := response["account"].(providerconfig.Fields)
 		if !ok {
-			return [32]byte{}, discoveryError(errors.New("invalid Codex account"))
+			return agentenv.Account{}, discoveryError(errors.New("invalid Codex account"))
 		}
-		return accountOwner(a), nil
+		account := accountSummary(a)
+		return agentenv.Account{AuthType: account.AuthType, Owner: account.Owner}, nil
 	}
-	owner, err := identity()
-	if err != nil || owner != ([32]byte{}) && reuse(owner) {
+	first, err := identity()
+	if err != nil {
 		return result, err
+	}
+	// The login type can disprove continuity even if the quota RPC fails.
+	// Only a verified owner can authorize reuse.
+	if launch.DiscoveryAccount != nil {
+		*launch.DiscoveryAccount = first
+	}
+	if first.Owner != ([32]byte{}) && reuse(first.Owner) {
+		return result, nil
 	}
 	rpc.rateLimits = AccountRateLimits{}
 	raw, err := rpc.call(ctx, "account/rateLimits/read", struct{}{}, checkAccountChange, nil)
@@ -138,7 +147,7 @@ func ReadRateLimits(ctx context.Context, launch agentenv.Launch, reuse func([32]
 	if err != nil {
 		return AccountRateLimits{}, err
 	}
-	if current != owner {
+	if current != first {
 		return AccountRateLimits{}, ErrAccountChanged
 	}
 	return rpc.rateLimits, nil

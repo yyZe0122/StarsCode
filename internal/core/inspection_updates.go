@@ -18,7 +18,7 @@ import (
 func (c *Core) ModelMetadataRefresh(ctx context.Context, p localipc.ModelMetadataRefreshParams) (result localipc.ModelMetadataRefreshResult, err error) {
 	var diag inspectionDiagnostic
 	i, err := c.beginInspection(ctx, "", p.TimeoutMS)
-	defer func() { c.finishInspection(i, diagnostics.ModelMetadataRefresh, diag, err) }()
+	defer func() { c.finishInspection(ctx, i, diagnostics.ModelMetadataRefresh, diag, err) }()
 	if err != nil {
 		return result, err
 	}
@@ -49,7 +49,7 @@ func localCLIReport(local agentenv.LocalCLI) localipc.LocalCLI {
 func (c *Core) OfficialCLICheck(ctx context.Context, p localipc.OfficialCLICheckParams) (result localipc.OfficialCLICheckResult, err error) {
 	var diag inspectionDiagnostic
 	i, err := c.beginInspection(ctx, p.ProviderID, p.TimeoutMS)
-	defer func() { c.finishInspection(i, diagnostics.OfficialCLICheck, diag, err) }()
+	defer func() { c.finishInspection(ctx, i, diagnostics.OfficialCLICheck, diag, err) }()
 	if err != nil {
 		return result, err
 	}
@@ -66,6 +66,7 @@ func (c *Core) OfficialCLICheck(ctx context.Context, p localipc.OfficialCLICheck
 			return result, i.updateFailure(err)
 		}
 		c.configMu.Lock()
+		c.observeQuotaSourceLocked(p.ProviderID, revision, local.InstallationID, "")
 		if saved := c.officialModels[p.ProviderID]; saved != nil && saved.revision == revision &&
 			local.InstallationID != saved.installation {
 			delete(c.officialModels, p.ProviderID)
@@ -122,7 +123,7 @@ func (c *Core) OfficialSetupCheck(ctx context.Context, p localipc.OfficialSetupC
 	}
 	var diag inspectionDiagnostic
 	i, err := c.beginInspection(ctx, "setup/"+p.Product, p.TimeoutMS)
-	defer func() { c.finishInspection(i, diagnostics.OfficialSetupCheck, diag, err) }()
+	defer func() { c.finishInspection(ctx, i, diagnostics.OfficialSetupCheck, diag, err) }()
 	if err != nil {
 		return result, err
 	}

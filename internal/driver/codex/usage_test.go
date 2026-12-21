@@ -3,9 +3,11 @@ package codex
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -25,6 +27,7 @@ func TestMain(m *testing.M) {
 		return
 	}
 	in, out := json.NewDecoder(os.Stdin), json.NewEncoder(os.Stdout)
+	accountType, nextType, _ := strings.Cut(os.Getenv("STARSCODE_TEST_QUOTA_TYPES"), ",")
 	for {
 		var req rpcMessage
 		if in.Decode(&req) != nil {
@@ -51,6 +54,12 @@ func TestMain(m *testing.M) {
 				os.Exit(2)
 			}
 			result = `{"account":{"type":"chatgpt","userId":"fixture"},"requiresOpenaiAuth":true}`
+			if accountType != "" {
+				result = fmt.Sprintf(`{"account":{"type":%q},"requiresOpenaiAuth":true}`, accountType)
+			}
+			if nextType != "" {
+				accountType = nextType
+			}
 		case "model/list":
 			var params struct {
 				ModelProvider, Cursor string
@@ -69,6 +78,10 @@ func TestMain(m *testing.M) {
 				os.Exit(2)
 			}
 		case "account/rateLimits/read":
+			if os.Getenv("STARSCODE_TEST_QUOTA_REJECT") == "1" {
+				_ = out.Encode(rpcMessage{ID: req.ID, Error: json.RawMessage(`{"code":-32001,"message":"fixture"}`)})
+				continue
+			}
 			if os.Getenv("STARSCODE_TEST_ACCOUNT_SWITCH") == "1" {
 				fmt.Println(`{"method":"account/updated","params":{}}`)
 			}
@@ -81,6 +94,65 @@ func TestMain(m *testing.M) {
 		if out.Encode(rpcMessage{ID: req.ID, Result: json.RawMessage(result)}) != nil {
 			os.Exit(2)
 		}
+	}
+}
+
+func TestReadRateLimitsAccountType(t *testing.T) {
+	path, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := t.TempDir()
+	for _, tc := range []struct {
+		types, want   string
+		owner, reject bool
+	}{
+		{"", "chatgpt", true, true},
+		{"chatgpt", "chatgpt", false, true}, // No userId.
+		{"apiKey", "apiKey", false, true},
+		{"amazonBedrock", "amazonBedrock", false, true},
+		{"gcp", "gcp", false, true},
+		{"unrecognized", "", false, true},
+		{"apiKey,apiKey", "apiKey", false, false},
+		{"apiKey,amazonBedrock", "apiKey", false, false},
+		{"gcp,chatgpt", "gcp", false, false},
+	} {
+		t.Run(tc.types, func(t *testing.T) {
+			var account agentenv.Account
+			launch := agentenv.Launch{Path: path, Dir: home, AuthDir: home, DiscoveryAccount: &account,
+				CodexAuthStore: "file", CodexVersion: agentenv.CodexVersion, CodexProvider: agentenv.CodexProvider{ID: "openai"},
+				Env: []string{"STARSCODE_TEST_CODEX_QUOTA_HOME=" + home, "STARSCODE_TEST_QUOTA_TYPES=" + tc.types}}
+			if tc.reject {
+				launch.Env = append(launch.Env, "STARSCODE_TEST_QUOTA_REJECT=1")
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			var offered bool
+			limits, err := ReadRateLimits(ctx, launch, func(owner [32]byte) bool {
+				offered = true
+				return owner == account.Owner
+			})
+			if account.AuthType != tc.want || (account.Owner != [32]byte{}) != tc.owner || offered != tc.owner {
+				t.Fatal("wrong first account observation or cache eligibility")
+			}
+			switch {
+			case tc.owner:
+				if err != nil || limits.RateLimits != nil {
+					t.Fatal("verified owner did not reuse its reading", err)
+				}
+			case tc.reject:
+				f := providerapi.FailureOf(err)
+				if limits.RateLimits != nil || f == nil || f.Code != "rpc_rejected" || f.RPCCode == nil || *f.RPCCode != -32001 {
+					t.Fatal("lost rate limit failure", err)
+				}
+			case tc.types == "apiKey,apiKey":
+				if err != nil || limits.RateLimits == nil {
+					t.Fatal("unchanged ownerless login lost its fresh result", err)
+				}
+			case limits.RateLimits != nil || !errors.Is(err, ErrAccountChanged):
+				t.Fatal("missed a change between two ownerless account reads", err)
+			}
+		})
 	}
 }
 

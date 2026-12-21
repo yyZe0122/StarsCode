@@ -8,6 +8,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/yyZe0122/starscode/v2/internal/diagnostics"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/driver/antigravity"
 	"github.com/yyZe0122/starscode/v2/internal/driver/codex"
@@ -21,9 +22,28 @@ import (
 type quotaEntry struct {
 	installation string
 	scope        string
+	authType     string
 	owner        [32]byte
+	changed      bool
 	expires      time.Time
 	report       localipc.OfficialQuotaReport
+}
+
+// A failed refresh withdraws the reusable reading. Keep only its identity
+// while a desktop window can still be showing the previous sample.
+func (q quotaEntry) identity() quotaEntry {
+	return quotaEntry{installation: q.installation, scope: q.scope, authType: q.authType, owner: q.owner, changed: q.changed}
+}
+
+func (q quotaEntry) replacedBy(next quotaEntry) bool {
+	return knownChange(q.installation, next.installation) || knownChange(q.scope, next.scope) || knownChange(q.authType, next.authType) ||
+		q.owner != ([32]byte{}) && next.owner != ([32]byte{}) && q.owner != next.owner
+}
+
+func (c *Core) observeQuotaSourceLocked(id, revision, installation, scope string) {
+	if c.inspectionRevision == revision && c.quotas[id].replacedBy(quotaEntry{installation: installation, scope: scope}) {
+		c.quotas[id] = quotaEntry{changed: true}
+	}
 }
 
 // Quotas and official model reports share the same saved installation
@@ -51,6 +71,7 @@ func (i *inspection) quotaTarget(revision string) (providerconfig.InspectionTarg
 	if in.Revision(c.configKey[:]) != revision {
 		return empty, localipc.CommandError("config_conflict")
 	}
+	c.inspectionRevision = revision
 	target, err := in.OfficialInspectionTarget(i.providerID)
 	switch {
 	case errors.Is(err, driver.UnknownProvider):
@@ -65,23 +86,38 @@ func (i *inspection) quotaTarget(revision string) (providerconfig.InspectionTarg
 	return target, i.interrupted()
 }
 
-func (c *Core) OfficialQuotaRead(ctx context.Context, p localipc.OfficialQuotaReadParams) (result localipc.OfficialQuotaReadResult, err error) {
+func (c *Core) OfficialQuotaRead(ctx context.Context, p localipc.OfficialQuotaReadParams) (localipc.OfficialQuotaReadResult, error) {
+	return c.readQuota(ctx, p, (*inspection).queryQuota)
+}
+
+type quotaQuery func(*inspection, localipc.OfficialQuotaReadParams, providerconfig.InspectionTarget, quotaEntry) (quotaEntry, error)
+
+func (c *Core) readQuota(ctx context.Context, p localipc.OfficialQuotaReadParams, query quotaQuery) (result localipc.OfficialQuotaReadResult, err error) {
+	started := time.Now()
+	var diag inspectionDiagnostic
+	var i *inspection
+	defer func() {
+		diag.durationMS = new(time.Since(started).Milliseconds())
+		c.finishInspection(ctx, i, diagnostics.OfficialQuotaRead, diag, err)
+	}()
 	if !driver.ValidMachineID(p.ProviderID) || p.ExpectedRevision == "" {
 		return result, localipc.CommandError("protocol_error")
 	}
-	i, err := c.beginInspection(ctx, p.ProviderID, p.TimeoutMS)
+	i, err = c.beginInspection(ctx, p.ProviderID, p.TimeoutMS)
 	if err != nil {
 		return result, err
 	}
-	defer i.end()
 	c.configMu.Lock()
 	target, err := i.quotaTarget(p.ExpectedRevision)
+	diag.provider = i.diagnosticProvider(err)
 	if err != nil {
 		c.configMu.Unlock()
 		return result, err
 	}
-	old := c.quotas[p.ProviderID]
-	delete(c.quotas, p.ProviderID)
+	old, cached := c.quotas[p.ProviderID]
+	if cached {
+		c.quotas[p.ProviderID] = old.identity()
+	}
 	generation := c.quotaGeneration
 	if c.quotaQueries == nil {
 		c.quotaQueries = make(map[string]context.CancelFunc)
@@ -89,36 +125,61 @@ func (c *Core) OfficialQuotaRead(ctx context.Context, p localipc.OfficialQuotaRe
 	c.quotaQueries[p.ProviderID] = i.cancel
 	c.configMu.Unlock()
 
-	entry, probeErr := i.queryQuota(p, target, old)
+	entry, probeErr := query(i, p, target, old)
 	c.configMu.Lock()
 	defer c.configMu.Unlock()
 	delete(c.quotaQueries, p.ProviderID)
 	if generation != c.quotaGeneration {
 		return result, localipc.CommandError("config_conflict")
 	}
-	if _, err := i.quotaTarget(p.ExpectedRevision); err != nil {
-		return result, err
+	_, checkErr := i.quotaTarget(p.ExpectedRevision)
+	switch checkErr {
+	case nil, localipc.CommandError("deadline_exceeded"), localipc.CommandError("cancelled"), errClosing:
+	default:
+		return result, checkErr
 	}
-	if target.Official != nil && target.Official.AuthMode() == "local" && target.Official.Driver() == codex.ID {
-		if failure := knownFailure(probeErr); errors.Is(probeErr, codex.ErrAccountChanged) || failure != nil && failure.Code == "not_authenticated" {
-			c.observeModelAccountLocked(codex.ID, p.ExpectedRevision, entry.scope, agentenv.Account{State: "changed"})
-		} else if entry.owner != ([32]byte{}) {
-			c.observeModelAccountLocked(codex.ID, p.ExpectedRevision, entry.scope, agentenv.Account{Owner: entry.owner})
+	failure := knownFailure(probeErr)
+	loginLost := errors.Is(probeErr, codex.ErrAccountChanged) || failure != nil && failure.Code == "not_authenticated"
+	// An alias can disprove continuity while this query holds the old sample.
+	// Do not republish that sample or feed its identity back to the alias.
+	invalidated := !old.changed && c.quotas[p.ProviderID].changed
+	if !invalidated && target.Official != nil && target.Official.AuthMode() == "local" && target.Official.Driver() == codex.ID {
+		account := agentenv.Account{AuthType: entry.authType, Owner: entry.owner}
+		if loginLost {
+			account = agentenv.Account{State: "changed"}
 		}
+		c.observeModelAccountLocked(codex.ID, p.ExpectedRevision, entry.scope, account)
 	}
-	if probeErr != nil {
-		return result, i.updateFailure(probeErr)
-	}
-	if !entry.report.Valid() {
+	if invalidated || checkErr != nil || probeErr != nil || !entry.report.Valid() {
+		// A deadline can expire during shutdown or the second target check.
+		// It must not hide a confirmed change from a caller retaining a sample.
+		changed := loginLost || old.replacedBy(entry) || c.quotas[p.ProviderID].changed
+		if changed && cached {
+			c.quotas[p.ProviderID] = quotaEntry{changed: true}
+		}
+		if changed && (checkErr == nil || checkErr == localipc.CommandError("deadline_exceeded")) {
+			return result, publicFailure("auth_required", probeErr)
+		}
+		if checkErr != nil {
+			return result, checkErr
+		}
+		if probeErr != nil {
+			return result, i.updateFailure(probeErr)
+		}
 		return result, localipc.CommandError("response_invalid")
 	}
-	if entry.owner != ([32]byte{}) {
+	result.OfficialQuotaRead = entry.report
+	diag.result = diagnostics.Result(entry.report.State)
+	if entry.installation != "" {
 		if c.quotas == nil {
 			c.quotas = make(map[string]quotaEntry)
 		}
+		if entry.owner == ([32]byte{}) {
+			entry = entry.identity()
+		}
 		c.quotas[p.ProviderID] = entry
 	}
-	return localipc.OfficialQuotaReadResult{OfficialQuotaRead: entry.report}, nil
+	return result, nil
 }
 
 func (i *inspection) queryQuota(p localipc.OfficialQuotaReadParams, target providerconfig.InspectionTarget, old quotaEntry) (quotaEntry, error) {
@@ -139,17 +200,19 @@ func (i *inspection) queryQuota(p localipc.OfficialQuotaReadParams, target provi
 		return entry, err
 	}
 	defer cleanup()
+	entry.scope = launch.OfficialScope
+	entry.installation = agentenv.ProgramID(r.Product, launch.Path, cmp.Or(launch.CodexVersion, launch.AntigravityVersion))
 	if err := i.interrupted(); err != nil {
 		return entry, err
 	}
 	if r.Product == codex.ID {
-		entry.scope = launch.OfficialScope
-		entry.installation = agentenv.InstallationKey(launch.Path) + ":" + launch.CodexVersion
+		var account agentenv.Account
+		launch.DiscoveryAccount = &account
 		limits, err := codex.ReadRateLimits(i.ctx, launch, func(owner [32]byte) bool {
-			entry.owner = owner
-			return !p.Refresh && old.owner == owner && old.scope == entry.scope && old.installation == entry.installation &&
-				old.report.SavedRevision == p.ExpectedRevision && time.Now().Before(old.expires)
+			return !p.Refresh && old.owner == owner && old.authType == account.AuthType && old.scope == entry.scope &&
+				old.installation == entry.installation && old.report.SavedRevision == p.ExpectedRevision && time.Now().Before(old.expires)
 		})
+		entry.authType, entry.owner = account.AuthType, account.Owner
 		if err != nil {
 			return entry, quotaFailure(err)
 		}
@@ -189,12 +252,12 @@ func (i *inspection) queryQuota(p localipc.OfficialQuotaReadParams, target provi
 }
 
 func quotaFailure(err error) error {
+	if errors.Is(err, codex.ErrAccountChanged) {
+		// Preserve the observation through process cleanup, including joined failures.
+		return errors.Join(localipc.CommandError("auth_required"), err)
+	}
 	if knownFailure(err) != nil {
 		return err
-	}
-	if errors.Is(err, codex.ErrAccountChanged) {
-		// Preserve the internal reason until the cache has been withdrawn.
-		return errors.Join(localipc.CommandError("remote_unavailable"), codex.ErrAccountChanged)
 	}
 	return localipc.CommandError("remote_unavailable")
 }

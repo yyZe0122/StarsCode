@@ -23,7 +23,7 @@ func (c *Core) OfficialModelsDiscover(ctx context.Context, p localipc.OfficialMo
 	}
 	var diag inspectionDiagnostic
 	i, err := c.beginScopedInspection(ctx, "setup/"+p.Product, p.ProviderID, p.TimeoutMS)
-	defer func() { c.finishInspection(i, diagnostics.OfficialModelsDiscover, diag, err) }()
+	defer func() { c.finishInspection(ctx, i, diagnostics.OfficialModelsDiscover, diag, err) }()
 	if err != nil {
 		return result, err
 	}

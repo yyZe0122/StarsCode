@@ -72,6 +72,7 @@ func (c *Core) OfficialAccountRead(ctx context.Context, p localipc.OfficialAccou
 		if generation != c.quotaGeneration {
 			return result, localipc.CommandError("config_conflict")
 		}
+		c.observeQuotaSourceLocked(p.ProviderID, revision, "", scope)
 		c.observeModelAccountLocked(r.Product, revision, scope, account)
 	}
 	return localipc.OfficialAccountReadResult{OfficialAccountRead: r}, nil

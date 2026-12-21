@@ -56,6 +56,7 @@ const (
 	OfficialCLICheck       Operation = "official_cli_check"
 	OfficialSetupCheck     Operation = "official_setup_check"
 	OfficialModelsDiscover Operation = "official_models_discover"
+	OfficialQuotaRead      Operation = "official_quota_read"
 )
 
 // Component is derived from the operation and is empty for unknown operations.
@@ -73,7 +74,7 @@ func (op Operation) Component() string {
 		return "injectscan"
 	case ConfigCatalog, ConfigGet, ConfigApply, ConfigInit, CredentialSet, CredentialDelete:
 		return "config"
-	case ProviderProbe, ProviderModelsDiscover, PresetModelsDiscover, OfficialCLICheck, OfficialSetupCheck, OfficialModelsDiscover:
+	case ProviderProbe, ProviderModelsDiscover, PresetModelsDiscover, OfficialCLICheck, OfficialSetupCheck, OfficialModelsDiscover, OfficialQuotaRead:
 		return "inspection"
 	}
 	return ""
@@ -98,12 +99,14 @@ const (
 // Only command and observation codes are accepted. Capability gates and
 // individual catalog item permissions are not operation outcomes.
 func (op Operation) allows(result Result) bool {
-	if op == OfficialModelsDiscover {
+	if op == OfficialModelsDiscover || op == OfficialQuotaRead {
 		switch result {
 		case OK, Failed, Cancelled, DeadlineExceeded, UnknownProvider, "core_closing", "inspection_busy",
 			"config_conflict", "config_invalid", "config_unsafe", "config_io_error", "unsupported",
 			"response_invalid", "response_too_large":
 			return true
+		case "auth_required", "forbidden", "remote_unavailable":
+			return op == OfficialQuotaRead
 		}
 		return false
 	}
@@ -149,6 +152,8 @@ func (op Operation) allows(result Result) bool {
 		return op.Component() == "inspection"
 	case "auth_required":
 		return op == ProviderProbe || op == ProviderModelsDiscover || op == PresetModelsDiscover
+	case "invalid_workspace":
+		return op == ProviderProbe // ACP inspection
 	case "unsupported_profile", "unsupported_driver", "executable_missing", "executable_unsafe", "executable_unknown":
 		return op == ProviderProbe || op == OfficialCLICheck
 	}
@@ -179,14 +184,15 @@ func NewProviderHasher() func(string) ProviderID {
 // Fields contains only host-confirmed identifiers and scalar measurements.
 // A nil measurement is absent, while a measured zero is preserved.
 type Fields struct {
-	Failure    *providerapi.Failure `json:"failure,omitempty"`
-	DurationMS *int64               `json:"duration_ms,omitempty"`
-	TreeID     string               `json:"tree_id,omitempty"`
-	RunID      string               `json:"run_id,omitempty"`
-	TaskID     string               `json:"task_id,omitempty"`
-	ProviderID ProviderID           `json:"provider_id,omitzero"`
-	InstanceID string               `json:"instance_id,omitempty"`
-	Attrs      Attrs                `json:"attrs,omitzero"`
+	Failure       *providerapi.Failure `json:"failure,omitempty"`
+	DurationMS    *int64               `json:"duration_ms,omitempty"`
+	TreeID        string               `json:"tree_id,omitempty"`
+	RunID         string               `json:"run_id,omitempty"`
+	TaskID        string               `json:"task_id,omitempty"`
+	ProviderID    ProviderID           `json:"provider_id,omitzero"`
+	InstanceID    string               `json:"instance_id,omitempty"`
+	CorrelationID string               `json:"correlation_id,omitempty"`
+	Attrs         Attrs                `json:"attrs,omitzero"`
 }
 
 type Attrs struct {
@@ -226,7 +232,7 @@ var (
 )
 
 func (f Fields) valid() bool {
-	for _, id := range [...]string{f.TreeID, f.RunID, f.TaskID, f.ProviderID.digest, f.InstanceID} {
+	for _, id := range [...]string{f.TreeID, f.RunID, f.TaskID, f.ProviderID.digest, f.InstanceID, f.CorrelationID} {
 		if id != "" && !idPattern.MatchString(id) {
 			return false
 		}
@@ -277,6 +283,7 @@ func NewRecord(level Level, op Operation, result Result, fields Fields) (Record,
 
 func (b body) valid() bool {
 	return (b.Failure == nil || b.Failure.Valid() && b.Result != OK && b.Result != Cancelled) && b.Level.Valid() && b.Component != "" && b.Component == b.Operation.Component() &&
+		(b.CorrelationID == "" || b.Component == "inspection") &&
 		b.Operation.allows(b.Result) && (b.Result != UnknownProvider || b.ProviderID.digest == "") && b.Fields.valid()
 }
 

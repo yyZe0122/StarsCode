@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"errors"
 
 	"github.com/yyZe0122/starscode/v2/internal/diagnostics"
@@ -10,10 +11,11 @@ import (
 )
 
 type inspectionDiagnostic struct {
-	failure  *providerapi.Failure
-	provider diagnostics.ProviderID
-	result   diagnostics.Result
-	count    *int64
+	failure    *providerapi.Failure
+	provider   diagnostics.ProviderID
+	result     diagnostics.Result
+	count      *int64
+	durationMS *int64
 }
 
 // A credential lookup follows a successful declaration lookup. A revision
@@ -27,7 +29,7 @@ func (i *inspection) diagnosticProvider(targetErr error) diagnostics.ProviderID 
 
 // Record the final host outcome before releasing the worker to shutdown.
 // Rechecking the context here could downgrade a completed cache publication.
-func (c *Core) finishInspection(i *inspection, op diagnostics.Operation, d inspectionDiagnostic, err error) {
+func (c *Core) finishInspection(ctx context.Context, i *inspection, op diagnostics.Operation, d inspectionDiagnostic, err error) {
 	if i != nil {
 		defer i.end()
 	}
@@ -36,18 +38,23 @@ func (c *Core) finishInspection(i *inspection, op diagnostics.Operation, d inspe
 		d.failure = localipc.CommandFailure(code, err)
 		d.result = inspectionFailure(string(code))
 	}
+	// A generic command fallback adds no evidence to a specific outcome.
+	if d.failure != nil && d.failure.Code == "command_failed" && d.result != diagnostics.Failed {
+		d.failure = nil
+	}
 	level := diagnostics.Warn
 	if d.result == diagnostics.OK {
 		level = diagnostics.Info
 	}
 	c.recordDiagnostic(level, op, d.result, diagnostics.Fields{
+		CorrelationID: localipc.InspectionCorrelationID(ctx), DurationMS: d.durationMS,
 		Failure: d.failure, ProviderID: d.provider, Attrs: diagnostics.Attrs{Count: d.count},
 	})
 }
 
 func inspectionFailure(code string) diagnostics.Result {
 	switch code {
-	case "cancelled", "deadline_exceeded", "core_closing", "inspection_busy", "unknown_provider",
+	case "cancelled", "deadline_exceeded", "core_closing", "inspection_busy", "unknown_provider", "invalid_workspace",
 		"config_conflict", "config_invalid", "config_unsafe", "config_io_error", "credential_unavailable",
 		"unsupported", "unsupported_profile", "unsupported_driver", "executable_missing", "executable_unsafe",
 		"executable_unknown", "auth_required", "forbidden", "rate_limited", "remote_unavailable",
