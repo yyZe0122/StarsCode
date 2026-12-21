@@ -558,6 +558,7 @@ func TestClaudePendingTerminalsSealAndReclaim(t *testing.T) {
 		want     error
 	}{
 		{"early success", finishTurn("completed"), errUnresolved},
+		{"conversation reset", resetNotice(), errSessionReset},
 		{"official interrupt", finishTurn("interrupted"), ErrInterrupted},
 		{"EOF", fixtureAction{CloseOutput: true}, errProcessExit},
 		{"root exit with pipe holder", fixtureAction{Exit: true}, errProcessExit},
@@ -593,6 +594,9 @@ func TestClaudePendingTerminalsSealAndReclaim(t *testing.T) {
 			signalFixture(t, f, "end")
 			got := waitTurn(t, result, teardownWait)
 			checkTurnError(t, got.err, tc.want)
+			if tc.want == errUnresolved {
+				requireClaudeFailure(t, got.err, "protocol_invalid")
+			}
 			if errors.Is(got.err, context.Canceled) != errors.Is(tc.want, ErrInterrupted) {
 				t.Fatalf("unexpected cancellation classification: %v", got.err)
 			}

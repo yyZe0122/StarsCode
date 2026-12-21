@@ -294,6 +294,12 @@ read:
 			h.failStream(err)
 			break
 		}
+		if consumed, err := h.consumeNotice(frame, line, user); err != nil {
+			h.failStream(err)
+			break
+		} else if consumed {
+			continue
+		}
 		if frame.Type == "control_request" {
 			request, key, err := h.decodeMCP(frame)
 			if err != nil || controlIDs[frame.RequestID] {
@@ -384,6 +390,10 @@ read:
 				continue
 			}
 		case "stream_event", "assistant", "result", "user":
+			if frame.Type == "result" && !h.resuming && !userComplete && frame.rootOf(h.ref) && !frame.IsReplay {
+				h.failStream(errUnexpectedFrame)
+				break read
+			}
 			if user == nil || !frame.rootOf(h.ref) || !frame.belongsToUser(user.UUID) ||
 				(frame.IsReplay && (frame.Type != "user" || user.ClientComposed && turnStarted)) {
 				continue
@@ -400,7 +410,7 @@ read:
 					// Fresh sessions can stream ahead of their replay.
 					turnStarted = true
 				case user.ClientComposed && frame.Type != "user":
-					h.failStream(errors.New("Claude Code sent turn output before replaying the handoff message"))
+					h.failStream(errUnexpectedFrame)
 					break read
 				default:
 					continue
@@ -409,7 +419,8 @@ read:
 				continue
 			}
 		default:
-			continue
+			h.failStream(errUnexpectedFrame)
+			break read
 		}
 		if err := h.enqueueTurnFrame(frame, size); err != nil {
 			h.failStream(err)
@@ -452,7 +463,7 @@ func (h *Handle) decodeFrame(line []byte, err error) (frame streamFrame, _ error
 		// A type mismatch in optional notice metadata (e.g. uuid) is
 		// ignorable. Invalid JSON or UTF-8 never populates the envelope.
 		if frame.Type == "system" && frame.Subtype == "model_refusal_fallback" || frame.Type == "rate_limit_event" {
-			return streamFrame{Type: "system"}, nil
+			return streamFrame{Type: frame.Type, Subtype: frame.Subtype}, nil
 		}
 		return frame, providerapi.WithFailure(errors.New("invalid Claude Code stdout frame"), providerapi.OfficialFailure(ID, "protocol_invalid"))
 	default:
@@ -554,7 +565,7 @@ func (h *Handle) next(ctx context.Context, frames <-chan streamFrame) (streamFra
 	case <-h.streamFailed:
 		return streamFrame{}, h.streamErr
 	case <-h.process.Done():
-		return streamFrame{}, errProcessExit
+		return streamFrame{}, h.streamFailureOr(errProcessExit)
 	}
 }
 
@@ -663,17 +674,23 @@ func (h *Handle) checkLive(ctx context.Context) error {
 		return err
 	}
 	select {
+	case <-h.stopping:
+		return h.streamFailureOr(errClosing)
+	case <-h.process.Done():
+		return h.streamFailureOr(errProcessExit)
+	default:
+		return h.streamFailureOr(nil)
+	}
+}
+
+// The reader publishes its cause and timestamp before initiating shutdown.
+// Recheck after observing a close or exit so it cannot hide that failure.
+func (h *Handle) streamFailureOr(fallback error) error {
+	select {
 	case <-h.streamFailed:
 		return h.streamErr
 	default:
-	}
-	select {
-	case <-h.stopping:
-		return errClosing
-	case <-h.process.Done():
-		return errProcessExit
-	default:
-		return nil
+		return fallback
 	}
 }
 

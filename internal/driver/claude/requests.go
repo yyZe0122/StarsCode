@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -21,7 +22,7 @@ const maxInteractionText = 4 << 10
 
 var (
 	controlID         = regexp.MustCompile(`^[a-zA-Z0-9_.:-]{1,128}$`)
-	errControlRequest = errors.New("Claude Code sent an invalid or unsupported control request")
+	errControlRequest = fmt.Errorf("Claude Code sent an invalid or unsupported control request: %w", errUnexpectedFrame)
 	errToolOwnership  = errors.New("Claude Code control request does not match an active root tool call")
 	errApprovalTarget = errors.New("Claude Code approval target could not be verified")
 	errQuestionGroup  = errors.New("Claude Code sent an unsupported question group")

@@ -3,6 +3,7 @@ package claude
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sync/atomic"
 	"time"
@@ -18,7 +19,7 @@ const (
 
 var (
 	errWithdrawn           = errors.New("Claude Code withdrew an active control request")
-	errUnresolved          = errors.New("Claude Code ended a turn with an unresolved control request")
+	errUnresolved          = fmt.Errorf("Claude Code ended a turn with an unresolved control request: %w", errUnexpectedFrame)
 	errWriteUnknown        = errors.New("Claude Code control response write outcome is unknown")
 	errPendingRequestLimit = errors.New("Claude Code exceeded the pending control request limit")
 )
@@ -257,15 +258,6 @@ func (h *Handle) receiveTurn(ctx context.Context, turn *turnProjection, opts dri
 	handle := func(frame streamFrame) (bool, error) {
 		return h.handleTurnFrame(ctx, turn, &state, frame, emit)
 	}
-	stoppingError := func() error {
-		// An early stream failure can trigger shutdown before this loop starts.
-		select {
-		case <-h.streamFailed:
-			return h.streamErr
-		default:
-			return errClosing
-		}
-	}
 	for {
 		if err := workError(ctx); err != nil {
 			return err
@@ -278,7 +270,7 @@ func (h *Handle) receiveTurn(ctx context.Context, turn *turnProjection, opts dri
 		case <-h.streamFailed:
 			return h.streamErr
 		case <-h.stopping:
-			return stoppingError()
+			return h.streamFailureOr(errClosing)
 		case <-cutoff:
 			return driver.Cancellation{At: exitAt, Cause: errProcessExit}
 		default:
@@ -343,7 +335,7 @@ func (h *Handle) receiveTurn(ctx context.Context, turn *turnProjection, opts dri
 		case <-h.streamFailed:
 			return h.streamErr
 		case <-h.stopping:
-			return stoppingError()
+			return h.streamFailureOr(errClosing)
 		case <-exit:
 			observeExit()
 		case <-cutoff:

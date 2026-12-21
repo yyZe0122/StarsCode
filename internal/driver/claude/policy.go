@@ -3,7 +3,6 @@ package claude
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"runtime"
 	"slices"
 	"strings"
@@ -91,7 +90,7 @@ func (h *Handle) checkPermissionRules(ctx context.Context, frames <-chan streamF
 			return err
 		}
 		switch frame.Type {
-		case "system", "keep_alive", "rate_limit_event":
+		case "system", "rate_limit_event":
 			continue
 		case "control_request":
 			if frame.mcp == nil {
@@ -107,7 +106,7 @@ func (h *Handle) checkPermissionRules(ctx context.Context, frames <-chan streamF
 			required, _ := ctx.Value(requiredDenialsKey{}).([]string)
 			return h.verifyPermissionRules(frame.Response, required...)
 		default:
-			return errors.New("unexpected Claude Code frame during permission policy verification")
+			return errUnexpectedFrame
 		}
 	}
 }

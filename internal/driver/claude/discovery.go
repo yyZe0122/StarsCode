@@ -69,14 +69,14 @@ func readModelList(stdout io.Reader, expected string, account *agentenv.Account)
 			return nil, errModelList
 		}
 		switch frame["type"] {
-		case "system", "keep_alive", "rate_limit_event":
-			continue
 		case "control_response":
 			reply, _ := frame["response"].(providerconfig.Fields)
 			data, _ := reply["response"].(providerconfig.Fields)
 			rows, ok := data["models"].([]any)
 			version, reported := data["claude_code_version"].(string)
-			if reply["request_id"] != "models-1" || reply["subtype"] != "success" || !reported || version == "" || !ok || len(rows) > 1024 {
+			if frame["isReplay"] != nil && frame["isReplay"] != false || frame["agent_id"] != nil || frame["parent_tool_use_id"] != nil ||
+				frame["error"] != nil || reply["error"] != nil || reply["request_id"] != "models-1" || reply["subtype"] != "success" ||
+				!reported || version == "" || !ok || len(rows) > 1024 {
 				return nil, errModelList
 			}
 			if !matchesVersion(expected, version) {
@@ -88,7 +88,9 @@ func readModelList(stdout io.Reader, expected string, account *agentenv.Account)
 			}
 			return projectModels(rows)
 		default:
-			return nil, errModelList
+			if err := checkNotice(frame, "", ""); err != nil {
+				return nil, err
+			}
 		}
 	}
 }

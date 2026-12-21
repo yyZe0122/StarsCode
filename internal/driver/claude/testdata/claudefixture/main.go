@@ -152,8 +152,8 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	if test.Mode == "route" {
-		return runRoute(in, ref, cwd, init)
+	if test.Mode == "route" || strings.HasPrefix(test.Mode, "route-") {
+		return runRoute(in, ref, cwd, init, test.Mode)
 	}
 	hooks := init.Request.Hooks["SessionStart"]
 	if init.Type != "control_request" || init.RequestID == "" || init.Request.Subtype != "initialize" ||
@@ -198,6 +198,17 @@ func run(args []string) error {
 		const pre, post = `{"type":"system","message":"`, "\"}\n"
 		padding := (1 << 20) - len(pre) - len(post)
 		fmt.Fprint(os.Stdout, pre+strings.Repeat("x", padding)+post)
+	}
+	if test.Mode == "turn-notices" {
+		if err := sendNotices(ref); err != nil {
+			return err
+		}
+	}
+	if test.Mode == "auth-error" {
+		if err := turnFrame(ref, "", "auth_status", map[string]any{"isAuthenticating": false, "error": secret}); err != nil {
+			return err
+		}
+		return collectInput(in)
 	}
 	if test.Mode == "turn-task-discovery" {
 		if err := exchangeMCP(in, "binding-mcp", "initialize", json.RawMessage("9007199254740993"),
@@ -343,6 +354,22 @@ func run(args []string) error {
 	}
 	if policy.Type != "control_request" || policy.Request.Subtype != "list_permission_rules" || policy.RequestID == "" {
 		return errors.New("fixture expected a permission rules query")
+	}
+	switch test.Mode {
+	case "turn-notices":
+		if err := sendNotices(ref); err != nil {
+			return err
+		}
+	case "policy-reset":
+		if err := turnFrame(ref, "", "conversation_reset", map[string]any{"new_conversation_id": otherSession}); err != nil {
+			return err
+		}
+		return collectInput(in)
+	case "policy-result":
+		if err := turnFrame(ref, "", "result", resultFields("success", "completed", false)); err != nil {
+			return err
+		}
+		return collectInput(in)
 	}
 	if test.Mode == "turn-task-discovery" {
 		if err := exchangeMCP(in, "policy-mcp-notification", "notifications/initialized", nil, nil); err != nil {
@@ -500,6 +527,22 @@ func collectInput(in *bufio.Reader) error {
 }
 
 func writeFrame(frame any) error { return json.NewEncoder(os.Stdout).Encode(frame) }
+
+func sendNotices(ref string) error {
+	for _, notice := range []map[string]any{
+		{"type": "auth_status", "isAuthenticating": true, "output": []string{secret}},
+		{"type": "system", "subtype": "informational", "level": "notice", "content": secret},
+		{"type": "system", "subtype": "status", "status": "compacting"},
+		{"type": "auth_status", "isAuthenticating": false, "output": []string{secret}, "extra": true},
+		{"type": "future_banner", "level": "info", "message": secret},
+	} {
+		notice["session_id"] = ref
+		if err := writeFrame(notice); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 func record(item event) error {
 	file, err := os.OpenFile("fixture-events.jsonl", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)

@@ -361,6 +361,17 @@ func (h *Handle) finish(p *turnProjection, frame streamFrame) error {
 	if usage != nil {
 		p.emit(driver.Event{Type: "usage", Usage: usage})
 	}
+	var deferred any
+	if raw := frame.DeferredToolUse; raw != nil && string(raw) != "null" && frame.StopReason != "tool_deferred" {
+		var tool providerconfig.Fields
+		if tool.UnmarshalJSON(raw) != nil {
+			return errUnexpectedFrame
+		}
+		deferred = tool
+	}
+	if err := deferredResult(frame.StopReason, deferred); err != nil {
+		return err
+	}
 	switch frame.TerminalReason {
 	case "", "completed", "end_turn":
 		if frame.Subtype == "success" && !*frame.IsError {
