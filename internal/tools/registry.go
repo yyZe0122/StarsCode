@@ -67,13 +67,14 @@ type Handler func(context.Context, Env, json.RawMessage) (any, error)
 type ArgumentError struct{ error }
 
 type Tool struct {
-	Name        string
-	Description string
-	Schema      json.RawMessage
-	ReadOnly    bool
-	RootOnly    bool
-	Effects     driver.Permission
-	Handler     Handler
+	Name         string
+	Description  string
+	Schema       json.RawMessage
+	ReadOnly     bool
+	RootOnly     bool
+	WorkflowTask bool // The host registered task with the workflow action schema.
+	Effects      driver.Permission
+	Handler      Handler
 }
 type Registry struct {
 	tools     map[string]Tool

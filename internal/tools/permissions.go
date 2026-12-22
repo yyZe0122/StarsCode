@@ -679,7 +679,7 @@ func (tool Tool) permissionTarget(env Env, raw json.RawMessage) (permissionTarge
 	}
 	switch tool.Name {
 	case "task":
-		if tool.RootOnly {
+		if tool.WorkflowTask {
 			// Workflow approvals cover a parsed action, never model-supplied text.
 			action, err := driver.ParseWorkflowAction(raw)
 			if err != nil {

@@ -54,7 +54,7 @@ func (e *Engine) registerTask(r *tools.Registry, s session.Session, options RunO
 	description, schema := driver.HostToolTextFor(lang, "task", options.Tasks.WorkflowStar, options.Tasks.RetainedWorkflowTools)
 	if options.Tasks.WorkflowStar {
 		r.Register(tools.Tool{
-			Name: "task", ReadOnly: true, RootOnly: true, Effects: driver.Task,
+			Name: "task", ReadOnly: true, RootOnly: true, WorkflowTask: true, Effects: driver.Task,
 			Description: description, Schema: json.RawMessage(schema),
 			Handler: func(ctx context.Context, _ tools.Env, raw json.RawMessage) (any, error) {
 				plan, ok := ctx.Value(hostedTaskKey{}).(*hostedTaskPlan)
