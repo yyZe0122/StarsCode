@@ -110,7 +110,7 @@ func TestRuntimeGateAndVersions(t *testing.T) {
 	revised := take(denied.Rework(12, r.Root, "revise", 11))
 	reject(revised.Rework(13, r.Root, "redo", 11))
 	if revised.RunStartSeq("first") != 1 || revised.RunStartSeq("second") != 9 ||
-		revised.NextFeedbackSeq("draft") != 11 || revised.NextFeedbackSeq("side") != 0 ||
+		revised.NextFeedbackSeq("draft") != 11 || revised.NextFeedbackSeq("side") != 0 || revised.NextModelFeedbackSeq("draft") != 0 ||
 		denied.NextFeedbackSeq("draft") != 0 {
 		t.Fatal("lost producer run or bound feedback before a unique edge was selected")
 	}
@@ -182,10 +182,13 @@ func TestRuntimeRetryAndReview(t *testing.T) {
 		reject(r.End(7, reviewer, NodeCompleted, nil, ""))
 		r = take(r.End(7, reviewer, NodeCompleted, nil, ChangesRequested))
 		r = take(r.Rework(8, r.Root, "revise", 7))
-		if r.NextFeedbackSeq("draft") != 0 {
-			t.Fatal("a planet review acquired human feedback")
+		if r.NextFeedbackSeq("draft") != 0 || r.NextModelFeedbackSeq("draft") != 7 || r.ResultSeq("gate") != 0 || r.ResultSeq("draft") != 0 {
+			t.Fatal("wrong private feedback or stale results after model rework")
 		}
 		a3 := admit("draft")
+		if r.NextModelFeedbackSeq("draft") != 0 {
+			t.Fatal("admission did not consume the review")
+		}
 		r = take(r.End(10, a3, NodeCompleted, runtimeOutput("draft"), ""))
 		if r.TotalAttempts != 5 || r.Nodes["draft"].Retries != 1 || r.Reworks["revise"] != 1 {
 			t.Fatal("attempt, retry and rework accounting diverged")

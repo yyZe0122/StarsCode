@@ -15,6 +15,8 @@ const (
 	NoLegalNext            = "no_legal_next"
 	NoProgress             = "no_progress"
 	RunCancelled           = "run_cancelled"
+	SupervisorRequest      = "supervisor_request"
+	WriteUnconfirmed       = "write_unconfirmed"
 )
 
 type Actions struct {
@@ -101,8 +103,11 @@ func (r *Runtime) inputs(n Node) ([]Input, error) {
 // Actions and the admission checks use the same ordered frontier. A blocked
 // run may finish, but only the finish row opens the durable decision.
 func (r *Runtime) Actions() Actions {
-	open := r.Root.Seq != 0 && r.InFlight == "" && !r.CompleteRequested && !r.Nodes[r.star].CancelRequested
+	open := r.Root.Seq != 0 && r.InFlight == "" && !r.CompleteRequested && !r.Nodes[r.star].CancelRequested && r.pause == nil
 	a := r.actions(open, r.maxTotalAttempts-r.TotalAttempts)
+	if r.pause != nil {
+		a.Blocked = r.pause
+	}
 	a.restrict(r.redirect)
 	return a
 }
@@ -150,12 +155,15 @@ func (r *Runtime) actions(open bool, remaining int) Actions {
 			continue
 		}
 		a.RemainingReworks[e.EdgeID] = r.maxReworks[e.EdgeID] - r.Reworks[e.EdgeID]
-		if s := r.Nodes[e.From]; open && s.Status == ChangesRequested && a.RemainingReworks[e.EdgeID] > 0 {
+		if s := r.Nodes[e.From]; open && s.Status == ChangesRequested && a.RemainingReworks[e.EdgeID] > 0 &&
+			(!r.Supervised || s.Review == ChangesRequested && s.ReviewSeq > 0 && remaining >= r.reworkCost(e)) {
 			a.Reworks = append(a.Reworks, ReworkAction{e.EdgeID, s.ReviewSeq})
 		}
 	}
-	a.CanComplete = open && len(a.Unmet) == 0
-	if open && !a.CanComplete {
+	a.CanComplete = open && len(a.Unmet) == 0 && r.PendingRequirements() == 0
+	// A supervisor can read and address new requirements after the graph
+	// itself is satisfied. Only a missing graph prerequisite has a blocker.
+	if open && len(a.Unmet) != 0 {
 		if d := r.blocker(a); d != nil {
 			a.Blocked = d
 			a.CanSeed, a.Ready, a.Reworks = false, []string{}, []ReworkAction{}
@@ -181,6 +189,12 @@ func (r *Runtime) blocker(a Actions) *Decision {
 		if s.Status == ChangesRequested && !slices.ContainsFunc(a.Reworks, func(action ReworkAction) bool {
 			return action.ReviewSeq == s.ReviewSeq
 		}) {
+			for _, e := range r.Graph.Edges {
+				if r.Supervised && e.Kind == Rework && e.From == id && a.RemainingReworks[e.EdgeID] > 0 &&
+					a.RemainingAttempts < r.reworkCost(e) {
+					return r.atNode(TotalAttemptsExhausted, id)
+				}
+			}
 			for _, e := range r.Graph.Edges {
 				if e.Kind == Rework && e.From == id {
 					return &Decision{Reason: ReworksExhausted, EdgeID: e.EdgeID, AttemptNo: s.AttemptNo, ReviewSeq: s.ReviewSeq}

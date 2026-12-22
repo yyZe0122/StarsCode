@@ -17,12 +17,12 @@ func pendingID(treeID, kind, instanceID, runID string, seq int64) string {
 	return hex.EncodeToString(sum[:16])
 }
 
-// Until a decision is consumed, only the physical head can advance.
+// Supplements advance the graph without replacing a pending decision.
 func (r *Runtime) PendingID() string {
 	if r.NeedsDecision == nil {
 		return ""
 	}
-	return pendingID(r.TreeID, "needs_decision", "", "", r.StateSeq)
+	return pendingID(r.TreeID, "needs_decision", "", "", r.LastSettlementSeq)
 }
 
 // Core checks the original generation and absence of a local lease. Use the
@@ -56,6 +56,7 @@ func (r Runtime) RejectResume(seq int64, runID, reason string) (*Runtime, error)
 		return nil, err
 	}
 	r.NeedsDecision = r.atNode(reason, r.star)
+	r.LastSettlementSeq = seq
 	return r.changed(seq)
 }
 
@@ -147,7 +148,8 @@ func (r Runtime) prepareControl(c Control) (*Runtime, error) {
 	}
 	a := r.DecisionActions()
 	a.restrict(r.redirect)
-	if !a.CanComplete && !a.CanSeed && len(a.Ready) == 0 && len(a.Reworks) == 0 {
+	onlyRequirements := r.PendingRequirements() > 0 && len(a.Unmet) == 0 && r.redirect == (redirect{})
+	if !onlyRequirements && !a.CanComplete && !a.CanSeed && len(a.Ready) == 0 && len(a.Reworks) == 0 {
 		return nil, ErrConflict
 	}
 	r.NeedsDecision = nil

@@ -34,8 +34,10 @@ type NodeState struct {
 	ReviewSeq       int64    `json:"review_seq,omitempty"`
 	CancelRequested bool     `json:"cancel_requested,omitempty"`
 
-	next        AttemptOverride
-	feedbackSeq int64 // private human review bound by the chosen rework edge
+	next             AttemptOverride
+	feedbackSeq      int64 // private human review bound by the chosen rework edge
+	modelFeedbackSeq int64 // successful reviewing planet's task_end
+	resultSeq        int64 // this attempt's successful task_end, including a pending review
 }
 
 // Runtime is one read-only projection. Transitions return candidates for the
@@ -46,24 +48,30 @@ type Runtime struct {
 	TreeID            string
 	HeadSeq           int64
 	StateSeq          int64
+	LastSettlementSeq int64 // run.finished or the decision opened by a rejected successor
+	RequirementsSeq   int64 // last user supplement, retained after acknowledgement
 	Root              driver.ParentRef
 	Nodes             map[string]NodeState
 	TotalAttempts     int
+	FollowupAttempts  int
 	Reworks           map[string]int
 	InFlight          string
 	CompleteRequested bool
 	Completed         bool
 	Terminated        bool
 	NeedsDecision     *Decision
+	Supervised        bool // frozen at first admission, independent of the strict acceptance preference
 
-	star             string
-	required         map[string]bool
-	runs             map[string]int64 // run ID -> supervisor start sequence
-	progress         bool
-	maxTotalAttempts int
-	maxRetries       map[string]int
-	maxReworks       map[string]int
-	redirect         redirect
+	star                string
+	pause               *Decision // blocks changes immediately, becomes actionable only at settlement
+	required            map[string]bool
+	runs                map[string]int64 // run ID -> supervisor start sequence
+	progress            bool
+	pendingRequirements []int64
+	maxTotalAttempts    int
+	maxRetries          map[string]int
+	maxReworks          map[string]int
+	redirect            redirect
 }
 
 func NewRuntime(treeID string, g ExecutionGraph) (*Runtime, error) {
@@ -184,6 +192,18 @@ func (r *Runtime) NodeForTask(taskID string) (string, bool) {
 // admission replaces this node's state and consumes it, including on replay.
 func (r *Runtime) NextFeedbackSeq(nodeID string) int64 { return r.Nodes[nodeID].feedbackSeq }
 
+func (r *Runtime) NextModelFeedbackSeq(nodeID string) int64 { return r.Nodes[nodeID].modelFeedbackSeq }
+
+// ResultSeq is private to the host. A pending review may have a short
+// report, but its outputs do not become valid inputs until approval.
+func (r *Runtime) ResultSeq(nodeID string) int64 {
+	s := r.Nodes[nodeID]
+	if s.Valid || s.Status == ChangesRequested {
+		return s.resultSeq
+	}
+	return 0
+}
+
 func (r Runtime) Admit(seq int64, root driver.ParentRef, taskID string, a Attempt) (*Runtime, error) {
 	if root != r.Root || a.NodeID == r.star || taskID == "" || taskID == r.TreeID {
 		return nil, driver.TaskParentMismatch
@@ -234,10 +254,13 @@ func (r Runtime) End(seq int64, child driver.ParentRef, state string, outputs []
 		if err != nil {
 			return nil, err
 		}
+		// End projects the committed decision. Only the publication parser
+		// decides whether a new reply can request a return. Reinterpreting a
+		// settled decision here would also change its recorded run finish.
 		if review != Approved && review != ChangesRequested && (review != "" || r.Graph.RequiresReview(n.NodeID)) {
 			return nil, n.invalid("review", "expected a structured decision")
 		}
-		s.Outputs, s.Review = out, review
+		s.Outputs, s.Review, s.resultSeq = out, review, seq
 		if len(out) != 0 {
 			s.OutputAttemptNo = s.AttemptNo
 		}
@@ -307,11 +330,13 @@ func (r Runtime) Rework(seq int64, root driver.ParentRef, edgeID string, reviewS
 		if e.EdgeID != edgeID {
 			continue
 		}
+		target := r.Nodes[e.To]
 		if source, _ := r.Graph.Node(e.From); source.Kind == HumanGate {
-			target := r.Nodes[e.To]
 			target.feedbackSeq = reviewSeq
-			r.Nodes[e.To] = target
+		} else {
+			target.modelFeedbackSeq = reviewSeq
 		}
+		r.Nodes[e.To] = target
 		// The source is a strict successor of the target. Invalidating this
 		// closure consumes its decision on every competing back edge at once.
 		for id := range r.Graph.closure([]string{e.To}, false) {
@@ -362,15 +387,18 @@ func (r Runtime) Cancel(seq int64, call driver.ParentRef) (*Runtime, error) {
 func (r Runtime) Finish(seq int64, runID, state string) (*Runtime, error) {
 	s := r.Nodes[r.star]
 	if r.Root.Seq == 0 || runID != r.Root.RunID || r.InFlight != "" || !driver.TaskTerminal(state).Valid() ||
-		s.CancelRequested && state == NodeCompleted {
+		s.CancelRequested && state == NodeCompleted || r.CompleteRequested && r.PendingRequirements() != 0 {
 		return nil, invalid("run", "invalid supervision finish")
 	}
 	s.Status = state
 	r.setNode(r.star, s)
 	r.Completed = r.CompleteRequested && state == NodeCompleted
+	r.LastSettlementSeq = seq
 	r.CompleteRequested = false
 	r.Root = driver.ParentRef{}
-	if !r.Completed {
+	if r.pause != nil {
+		r.NeedsDecision, r.pause = r.pause, nil
+	} else if !r.Completed {
 		r.NeedsDecision = r.finishDecision(state)
 	}
 	return r.changed(seq)
