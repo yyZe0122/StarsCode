@@ -21,10 +21,10 @@ const (
 func (h *Handle) hostTools() driver.HostTools {
 	return driver.HostTools{TaskRegistered: h.taskRegistered, ListModelsRegistered: h.listModelsRegistered,
 		TaskBatchRegistered:     h.taskBatchRegistered,
-		GenerateImageRegistered: h.generateImageRegistered, RecallRegistered: h.recallRegistered}
+		GenerateImageRegistered: h.generateImageRegistered, RecallRegistered: h.recallRegistered, NotebookRegistered: h.notebookRegistered}
 }
 
-func batchInputFingerprint(raw json.RawMessage) [sha256.Size]byte {
+func dynamicInputFingerprint(raw json.RawMessage) [sha256.Size]byte {
 	var input providerconfig.Fields
 	if input.UnmarshalJSON(raw) != nil {
 		return [sha256.Size]byte{}
@@ -44,8 +44,8 @@ func (h *Handle) taskInteraction(turn *turnProjection, req serverInteraction, ta
 	if json.Unmarshal(req.message.Params, &call) != nil || call.CallID == "" {
 		return req, errUnsupportedRequest
 	}
-	if !h.hostTools().Allows(call.Tool) || h.workflowStar != tasks.WorkflowStar ||
-		call.Tool != "generate_image" && call.Tool != "recall_context" && (h.permission&driver.Task == 0 || tasks.Dispatch == nil) ||
+	if !h.hostTools().Allows(call.Tool) || h.workflowStar != tasks.WorkflowStar || h.retainedWorkflowTools != tasks.RetainedWorkflowTools ||
+		call.Tool != "generate_image" && call.Tool != "recall_context" && call.Tool != "task_notebook" && (h.permission&driver.Task == 0 || tasks.Dispatch == nil) ||
 		call.Tool == "list_models" && tasks.ListModels == nil ||
 		call.ThreadID != h.ref || call.TurnID == "" || call.TurnID != turn.turnID ||
 		!validItemID(call.CallID) || (call.Namespace != nil && string(call.Namespace) != "null") {
@@ -69,15 +69,42 @@ func (h *Handle) taskInteraction(turn *turnProjection, req serverInteraction, ta
 		if err != nil {
 			return req, nil
 		}
-		if item.batchInput == ([sha256.Size]byte{}) || item.batchInput != batchInputFingerprint(call.Arguments) {
+		if item.inputProof == ([sha256.Size]byte{}) || item.inputProof != dynamicInputFingerprint(call.Arguments) {
 			return req, errors.New("Codex task batch does not match the active tool input")
 		}
 		req.taskBatch, req.approveBatch = batch, h.approveBatch
 		return req, nil
 	}
+	// A private operation must be the exact call announced on this thread.
+	checkPrivateCall := func() error {
+		var fields providerconfig.Fields
+		if fields.UnmarshalJSON(req.message.Params) != nil {
+			return errUnsupportedRequest
+		}
+		delete(fields, "namespace") // already verified absent or JSON null
+		if !tasks.Parent.IsRoot() || req.message.ID == nil || len(fields) != 5 ||
+			fields["threadId"] != h.ref || fields["turnId"] != turn.turnID || fields["callId"] != call.CallID ||
+			fields["tool"] != call.Tool || fields["arguments"] == nil ||
+			item.inputProof == ([sha256.Size]byte{}) || item.inputProof != dynamicInputFingerprint(call.Arguments) {
+			return errors.New("Codex private request does not match the active tool input")
+		}
+		return nil
+	}
 	var work driver.TaskWork
 	var err error
-	if call.Tool == "recall_context" {
+	if call.Tool == "task_notebook" {
+		if err := checkPrivateCall(); err != nil {
+			return req, err
+		}
+		// Reserve room for an escaped full page before invoking the host.
+		envelope, marshalErr := json.Marshal(rpcResult{req.message.ID, taskResponse{Success: true, Content: []inputText{{Type: "inputText"}}}})
+		if marshalErr != nil || len(envelope)+6*driver.MaxNotebookResultBytes+1 > maxRPCLine {
+			return req, errUnsupportedRequest
+		}
+		var args driver.NotebookArgs
+		args, err = driver.ParseNotebookCall(call.Arguments, h.workflowStar)
+		req.notebook = &args
+	} else if call.Tool == "recall_context" {
 		var args driver.RecallArgs
 		args, err = driver.ParseRecallArgs(call.Arguments)
 		req.recall = &args
@@ -90,10 +117,20 @@ func (h *Handle) taskInteraction(turn *turnProjection, req serverInteraction, ta
 		args, err = driver.ParseListModelsArguments(call.Arguments)
 		req.models = &args
 	} else {
-		work, err = driver.ParseHostedTask(call.Arguments, h.workflowStar)
-		if err == driver.BindingMismatch || err == driver.WorktreeBindingMismatch {
-			req.taskError = err
+		work, err = driver.ParseHostedTaskFor(call.Arguments, h.workflowStar, h.retainedWorkflowTools)
+		if err == nil && work.Workflow != nil {
+			if work.Workflow.Action == "step" || work.Workflow.Action == "ask" {
+				work.WorkflowResultTokens = turn.contextRoom
+			}
+			if work.Workflow.RequiresSupervision() || h.notebookRegistered && work.Workflow.Action == "step" {
+				if err := checkPrivateCall(); err != nil {
+					return req, err
+				}
+			}
 		}
+	}
+	if err == driver.BindingMismatch || err == driver.WorktreeBindingMismatch || call.Tool == "task_notebook" || call.Tool == "task" && h.workflowStar {
+		req.taskError = err
 	}
 	if err == nil {
 		timeout := driver.HostToolTimeout(call.Tool == "task", tasks.ToolTimeout)
@@ -112,7 +149,7 @@ func (r serverInteraction) answerTask(ctx context.Context, hooks driver.TaskHook
 	if r.taskError != nil {
 		return driver.TaskResult{Err: r.taskError}, nil
 	}
-	if r.task == nil || r.image != nil || r.recall != nil {
+	if r.task == nil || r.image != nil || r.recall != nil || r.notebook != nil {
 		return driver.TaskResult{Err: driver.InvalidSelection}, nil
 	}
 	if r.models != nil {
@@ -133,7 +170,7 @@ func (r serverInteraction) taskResponse(out driver.TaskResult, lang promptlang.L
 	if r.task != nil && !r.task.Deadline.IsZero() && !time.Now().Before(r.task.Deadline) {
 		out.Err, out.Text, out.StartReason = context.DeadlineExceeded, "", ""
 	}
-	if out.Err == nil && r.recall != nil {
+	if out.Err == nil && (r.recall != nil || r.notebook != nil) {
 		return taskResponse{Success: true, Content: []inputText{{Type: "inputText", Text: out.Recall.JSON}}}
 	}
 	if out.Err == nil && r.models != nil {

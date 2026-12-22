@@ -81,7 +81,7 @@ func RestrictProfile(caps *driver.Capabilities, p agentenv.ACPProfile) {
 	caps.TextContext = caps.TextContext && limits.TextContext
 	caps.DeliveryReceipt = caps.DeliveryReceipt && limits.DeliveryReceipt
 	caps.SupportsHandoff = caps.AcceptsHandoff()
-	caps.StructuredHistory, caps.ContextRecall, caps.ProgressProof = false, false, false
+	caps.StructuredHistory, caps.ContextRecall, caps.ProgressProof, caps.TaskNotebook = false, false, false, false
 }
 
 // HostHooks exposes only the registered MCP operations, never a second
@@ -218,7 +218,7 @@ func (d Driver) checkBinding(spec driver.TurnSpec) error {
 	if err := CheckSelection(s); err != nil {
 		return err
 	}
-	if spec.CheckHostTools() != nil || spec.GenerateImageRegistered || spec.RecallRegistered || spec.WorkflowPlanet || spec.WorkflowStar {
+	if spec.CheckHostTools() != nil || spec.GenerateImageRegistered || spec.RecallRegistered || spec.NotebookRegistered || spec.WorkflowPlanet || spec.WorkflowStar {
 		return driver.PermissionUnsupported
 	}
 	if !filepath.IsAbs(spec.Workspace) || !utf8.ValidString(spec.Workspace) {

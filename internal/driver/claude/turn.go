@@ -97,7 +97,7 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 	if opts.Approve == nil || opts.Ask == nil {
 		return "", driver.ApprovalUnavailable
 	}
-	if h.workflowStar != opts.Tasks.WorkflowStar || !h.hostTools.Ready(opts) {
+	if h.workflowStar != opts.Tasks.WorkflowStar || h.retainedWorkflowTools != opts.Tasks.RetainedWorkflowTools || !h.hostTools.Ready(opts) {
 		return "", driver.PermissionUnsupported
 	}
 	if opts.ResolveImport != nil {
@@ -173,6 +173,10 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 }
 
 func (h *Handle) deliverUser(ctx context.Context, user *userFrame, opts driver.TurnOptions) error {
+	// An ask rule can only be satisfied by an approved MCP call.
+	if h.taskApprovalRequired[hostNotebookTool] || h.workflowStar && h.taskApprovalRequired[hostTaskTool] {
+		opts.NotebookContext = nil
+	}
 	line, err := user.inputLine(ctx, opts)
 	if err != nil {
 		if opts.Handoff != nil {

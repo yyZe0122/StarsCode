@@ -109,6 +109,11 @@ type RunOptions struct {
 	taskWorkspace  string
 	permission     driver.Permission // Effective parent mask, including feature and worktree limits.
 	worktree       *os.Root
+
+	Notebook             driver.Notebook
+	NotebookContext      driver.NotebookContext
+	notebookView         notebookView // active invocation only, never passed to a child
+	workflowResultTokens *int64       // allowance for private additions to the next tool result
 }
 
 type OpenOptions struct {

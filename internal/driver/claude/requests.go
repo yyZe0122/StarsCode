@@ -102,7 +102,7 @@ func (h *Handle) parseToolRequest(frame streamFrame) (toolRequest, error) {
 }
 
 func toolFingerprint(name string, raw []byte) ([sha256.Size]byte, bool) {
-	if name != hostRecallTool && name != hostTaskBatchTool && name != "AskUserQuestion" {
+	if name != hostRecallTool && name != hostNotebookTool && name != hostTaskBatchTool && name != "AskUserQuestion" {
 		return inputFingerprint(raw)
 	}
 	// Reject ambiguous keys and malformed Unicode before computing ownership.
@@ -131,6 +131,30 @@ func (h *Handle) prepareInteraction(job interactionJob) (interactionJob, error) 
 		if job.approvalBatch == nil {
 			return job, errControlRequest
 		}
+		return job, nil
+	}
+	if request.name == hostNotebookTool || request.name == hostTaskTool && h.workflowStar {
+		var args driver.NotebookArgs
+		var work driver.TaskWork
+		var err error
+		if request.name == hostNotebookTool {
+			args, err = driver.ParseNotebookCall(request.input, h.workflowStar)
+		} else {
+			work, err = driver.ParseHostedTaskFor(request.input, true, h.retainedWorkflowTools)
+		}
+		if err != nil {
+			// Ownership and CLI policy have already been checked. Deny
+			// malformed arguments without presenting them for approval.
+			job.reply = controlResponse(request.requestID, map[string]string{
+				"behavior": "deny", "message": string(driver.InvalidSelection) + " — " + driver.ActionHint(err, h.promptLanguage),
+			})
+			return job, nil
+		}
+		if request.name == hostNotebookTool {
+			job.approval = driver.ApprovalRequest{Summary: h.promptLanguage.Text("当前 StarsCode 任务记录操作 ", "StarsCode task notebook action ") + args.Action}
+			return job, nil
+		}
+		job.approval = driver.ApprovalRequest{Effects: driver.Task, Summary: h.promptLanguage.Text("当前 StarsCode 星链操作 ", "StarsCode workflow action ") + work.Workflow.Action}
 		return job, nil
 	}
 	if request.name == hostRecallTool {

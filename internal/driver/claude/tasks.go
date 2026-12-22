@@ -19,6 +19,13 @@ type taskInvocation struct {
 	models       *driver.ListModelsArguments
 	image        *driver.ImageArguments
 	recall       *driver.RecallArgs
+	notebook     *driver.NotebookArgs
+}
+
+// The CLI's effective ask rules have been checked before Open or Resume
+// returns. Only the two decisions are needed to describe a workflow turn.
+func (h *Handle) WorkflowApprovals() (task, notebook bool) {
+	return h.taskApprovalRequired[hostTaskTool], h.taskApprovalRequired[hostNotebookTool]
 }
 
 func (h *Handle) mcpInteraction(ctx context.Context, turn *turnProjection, state *turnInteractions, frame streamFrame) (interactionJob, error) {
@@ -43,6 +50,14 @@ func (h *Handle) mcpInteraction(ctx context.Context, turn *turnProjection, state
 		return job, nil
 	}
 	rawArgs := rawParams["arguments"]
+	if name == "task_notebook" || h.workflowStar && name == "task" {
+		// Reject duplicate tool IDs or argument objects in the MCP envelope
+		// before authorizing a private operation against the active tool.
+		var fields providerconfig.Fields
+		if fields.UnmarshalJSON(m.Params) != nil {
+			return job, errToolOwnership
+		}
+	}
 	fingerprint, ok := toolFingerprint(hostMCPPrefix+name, rawArgs)
 	if !ok {
 		job.reply = h.taskReply(frame.RequestID, m.ID, driver.TaskResult{Err: driver.InvalidSelection})
@@ -66,7 +81,12 @@ func (h *Handle) mcpInteraction(ctx context.Context, turn *turnProjection, state
 	}
 	if !frame.handoffReady || !frame.taskPolicyReady ||
 		((h.taskApprovalRequired[job.name] || state.toolIDs[job.toolID]) && !state.taskApproved[job.toolID]) {
-		job.reply = h.taskReply(frame.RequestID, m.ID, driver.TaskResult{Err: driver.PermissionUnsupported})
+		out := driver.TaskResult{Err: driver.PermissionUnsupported}
+		if frame.handoffReady && frame.taskPolicyReady && h.taskApprovalRequired[job.name] && !state.toolIDs[job.toolID] &&
+			(name == "task_notebook" || h.workflowStar && name == "task") {
+			out.Text = h.promptLanguage.Text("此工具须逐次审批。未获批准，未执行。", "This tool requires approval for each call. No approval was received and nothing ran.")
+		}
+		job.reply = h.taskReply(frame.RequestID, m.ID, out)
 		return job, nil
 	}
 	invocation := &taskInvocation{id: m.ID}
@@ -86,6 +106,15 @@ func (h *Handle) mcpInteraction(ctx context.Context, turn *turnProjection, state
 			invocation.batch, err = driver.ParseTaskBatch(rawArgs, job.deadline, nil)
 			invocation.approveBatch = h.permissionMode != "bypassPermissions" || h.taskApprovalRequired[hostTaskTool]
 		}
+	} else if name == "task_notebook" {
+		var args driver.NotebookArgs
+		args, err = driver.ParseNotebookCall(rawArgs, h.workflowStar)
+		invocation.notebook = &args
+		// The SDK echoes both request IDs. A write must have room for its reply.
+		envelope, marshalErr := encodeFrame(h.taskReply(frame.RequestID, m.ID, driver.TaskResult{}))
+		if marshalErr != nil || len(envelope)+6*driver.MaxNotebookResultBytes+1 > maxProtocolLine {
+			return job, errControlRequest
+		}
 	} else if name == "recall_context" {
 		var args driver.RecallArgs
 		args, err = driver.ParseRecallArgs(rawArgs)
@@ -100,10 +129,16 @@ func (h *Handle) mcpInteraction(ctx context.Context, turn *turnProjection, state
 		invocation.models = &args
 	} else {
 		job.deadline = frame.receivedAt.Add(driver.HostToolTimeout(true, state.taskTimeout))
-		invocation.work, err = driver.ParseHostedTask(rawArgs, h.workflowStar)
+		invocation.work, err = driver.ParseHostedTaskFor(rawArgs, h.workflowStar, h.retainedWorkflowTools)
+		if h.workflowStar {
+			invocation.work.TaskApprovalRequired, invocation.work.NotebookApprovalRequired = h.WorkflowApprovals()
+			if u := turn.lastCall.snapshot(h.model, h.usageSnapshot.Models); u != nil {
+				invocation.work.WorkflowResultTokens = new(int64(u.WindowTokens - u.UsedTokens))
+			}
+		}
 	}
 	if err != nil {
-		if err != driver.BindingMismatch && err != driver.WorktreeBindingMismatch {
+		if !errors.Is(err, driver.InvalidSelection) && err != driver.BindingMismatch && err != driver.WorktreeBindingMismatch {
 			err = driver.InvalidSelection
 		}
 		job.reply = h.taskReply(frame.RequestID, m.ID, driver.TaskResult{Err: err})

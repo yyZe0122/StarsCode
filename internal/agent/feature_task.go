@@ -20,7 +20,7 @@ import (
 func NativeCapabilities() driver.Capabilities {
 	return driver.Capabilities{
 		Modes: []driver.Mode{driver.Agent, driver.Plan}, Effects: driver.AllEffects,
-		StrictPlan: true, PermissionRules: true, NativeResume: true, ContextRecall: true,
+		StrictPlan: true, PermissionRules: true, NativeResume: true, ContextRecall: true, TaskNotebook: true,
 		ImageInput: true, ImageOutput: true, VideoInput: true,
 		MaxImagesPerTurn: providerapi.MaxImagesPerTurn, MaxImageBytes: providerapi.MaxInputImageBytes,
 		ContextUsage: true,
@@ -51,7 +51,7 @@ func (e *Engine) registerTask(r *tools.Registry, s session.Session, options RunO
 		return
 	}
 	lang := options.PromptLanguage
-	description, schema := driver.HostToolText(lang, "task", options.Tasks.WorkflowStar)
+	description, schema := driver.HostToolTextFor(lang, "task", options.Tasks.WorkflowStar, options.Tasks.RetainedWorkflowTools)
 	if options.Tasks.WorkflowStar {
 		r.Register(tools.Tool{
 			Name: "task", ReadOnly: true, RootOnly: true, Effects: driver.Task,
@@ -61,13 +61,13 @@ func (e *Engine) registerTask(r *tools.Registry, s session.Session, options RunO
 				if !ok {
 					return nil, errors.New("hosted task requires a batch")
 				}
-				action, err := driver.ParseWorkflowAction(raw)
+				work, err := driver.ParseHostedTaskFor(raw, true, options.Tasks.RetainedWorkflowTools)
 				if err != nil {
-					return nil, err
+					return nil, driver.InvalidSelection
 				}
-				plan.work.Workflow = action
+				plan.work.Workflow = work.Workflow
 				plan.work.Deadline, _ = ctx.Deadline()
-				if action.Action == "step" {
+				if work.Workflow.Action == "step" {
 					plan.work.RunWorkflow = func(ctx context.Context, node driver.AdmittedNode, prompt string, create bool, turn driver.TurnOptions) (string, error) {
 						req := taskRequest{Prompt: prompt}
 						if !create {
@@ -227,7 +227,7 @@ func taskResult(lang promptlang.Language, out driver.TaskResult) tools.Result {
 	node.AddReceipt(result)
 	result["result"] = tools.BoundTextFor(lang, text, driver.MaxTaskResultBytes)
 	encoded, _ := json.Marshal(result)
-	return tools.Result{Text: string(encoded), Failed: err != nil, Digest: sha256.Sum256(digestInput)}
+	return tools.Result{Text: string(encoded), Failed: err != nil, Digest: sha256.Sum256(digestInput), Recall: out.Recall}
 }
 
 func (e *Engine) runHostedTask(ctx, parentCtx context.Context, workspace string, node driver.AdmittedNode, req taskRequest, rules *driver.RuleBundle, parentOptions RunOptions, turn driver.TurnOptions, budget *runBudget) (text string, err error) {
@@ -360,7 +360,13 @@ func (e *Engine) runTaskSession(ctx context.Context, node driver.AdmittedNode, p
 			return fallbackAsk(ctx, q)
 		}
 	}
-	return e.run(ctx, node.TaskID, prompt, options, budget)
+	text, err := e.run(ctx, node.TaskID, prompt, options, budget)
+	// A hosted planet may exhaust the shared Native iteration limit before
+	// its own quota. Keep the original limit error and its billing semantics.
+	if turn.WorkflowPlanet && errors.Is(err, errMaxIterations) && !errors.Is(err, driver.TaskBudgetExceeded) {
+		err = errors.Join(driver.TaskBudgetExceeded, err)
+	}
+	return text, err
 }
 
 // The host serializes attempts under its tree lease. Only an empty session

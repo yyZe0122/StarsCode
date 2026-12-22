@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/yyZe0122/starscode/v2/internal/contextpack"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/providers"
@@ -45,7 +46,7 @@ func (b binding) metered(ctx context.Context, opts RunOptions, purpose string) c
 	})
 }
 
-func (e *Engine) stream(ctx context.Context, b binding, request providerapi.CompletionRequest, options RunOptions, acceptInput func() error, budget *runBudget) (providerapi.CompletionResponse, providerapi.CompletionResponse, error) {
+func (e *Engine) stream(ctx context.Context, b binding, request providerapi.CompletionRequest, options RunOptions, acceptInput func() error, pages map[string]*driver.NotebookResult, budget *runBudget) (providerapi.CompletionResponse, providerapi.CompletionResponse, error) {
 	ctx = providers.WithStreamRetries(ctx)
 	for attempt := 0; ; attempt++ {
 		if err := runExpiry(ctx); err != nil {
@@ -71,6 +72,16 @@ func (e *Engine) stream(ctx context.Context, b binding, request providerapi.Comp
 				return err
 			}
 			emitted = true
+			// A page receipt is never an uncommitted first candidate input.
+			if len(pages) != 0 {
+				if err := runExpiry(ctx); err != nil {
+					return err
+				}
+				if err := notebookReceipt(request.Messages, pages); err != nil {
+					return err
+				}
+				pages = nil
+			}
 			switch event.Type {
 			case providerapi.StreamDelta:
 				options.emit(Event{Type: "delta", Text: event.ContentDelta})
@@ -139,7 +150,7 @@ func (e *Engine) executeTools(ctx context.Context, id, token string, registry *t
 	markers := make([]driver.ToolCallMarker, len(calls))
 	emitTool := func(index int, kind, text string, proof *driver.ToolEvidence) {
 		name := calls[index].Name
-		if privateRecall(name) || options.Tasks.WorkflowStar && name == "task" || name == "generate_image" && kind == "tool_start" {
+		if privateTool(name) || options.privatePlanet() || options.Tasks.WorkflowStar && name == "task" || name == "generate_image" && kind == "tool_start" {
 			text = ""
 		}
 		options.emit(Event{Type: kind, Tool: name, Text: text, ToolCall: &markers[index], ToolEvidence: proof})
@@ -155,7 +166,10 @@ func (e *Engine) executeTools(ctx context.Context, id, token string, registry *t
 		}
 		dispatched[index] = true
 		callEnv := env
-		if privateRecall(call.Name) {
+		if record := options.Tasks.BeforeWorkflowEffect; options.WorkflowPlanet && record != nil {
+			callEnv.BeforeEffect = func() error { return record(markers[index].StartSeq.Load()) }
+		}
+		if privateTool(call.Name) {
 			callEnv.Evidence = nil
 		} else if !env.Child && !options.Tasks.WorkflowStar && !options.WorkflowPlanet && strings.TrimSpace(call.ID) != "" {
 			callEnv.Evidence = new(driver.ToolEvidence)
@@ -167,11 +181,20 @@ func (e *Engine) executeTools(ctx context.Context, id, token string, registry *t
 		}
 		result, err := registry.Execute(toolCtx, callEnv, call.Name, json.RawMessage(call.Arguments))
 		if err != nil {
+			// The registry can reject missing, null or extra keys before
+			// reaching a handler. Diagnose only those argument failures.
+			issue := err
+			_, preflight := err.(tools.ArgumentError)
+			if call.Name == "task" && options.Tasks.WorkflowStar && (preflight || err == driver.InvalidSelection) {
+				_, issue = driver.ParseHostedTaskFor(json.RawMessage(call.Arguments), true, options.Tasks.RetainedWorkflowTools)
+			} else if call.Name == "task_notebook" && err == driver.InvalidSelection {
+				_, issue = driver.ParseNotebookCall(json.RawMessage(call.Arguments), options.Tasks.WorkflowStar)
+			}
 			// Registry errors may quote untrusted field names. A directory
 			// reply exposes only selection codes, never the raw error.
-			if privateRecall(call.Name) {
+			if privateTool(call.Name) {
 				if err != driver.InvalidSelection {
-					err = driver.RecallFailed
+					err = privateToolFailure(call.Name)
 				}
 			} else if call.Name == "list_models" || call.Name == "generate_image" {
 				code, ok := errors.AsType[driver.SelectionError](err)
@@ -181,6 +204,10 @@ func (e *Engine) executeTools(ctx context.Context, id, token string, registry *t
 				err = code
 			}
 			result = failedToolResult(err)
+			if hint := driver.ActionHint(issue, options.PromptLanguage); hint != "" {
+				raw, _ := json.Marshal(map[string]string{"error": toolFailureCode(err), "result": hint})
+				result = tools.Result{Text: string(raw), Failed: true, Digest: sha256.Sum256(raw)}
+			}
 		}
 		if plan != nil && plan.ready() {
 			return
@@ -221,13 +248,21 @@ func (e *Engine) executeTools(ctx context.Context, id, token string, registry *t
 		}
 		call := calls[index]
 		message := providerapi.Message{Role: providerapi.RoleTool, ToolCallID: call.ID, Content: results[index].Text}
-		if err := e.saveResult(ctx, id, token, message, results[index].Usage); err != nil {
-			if privateRecall(call.Name) {
-				saveErr = errors.Join(saveErr, driver.RecallFailed)
+		stored := message
+		private := call.Name == "task_notebook" && options.Notebook != nil || options.Tasks.WorkflowStar && call.Name == "task" || options.privatePlanet()
+		if private {
+			stored.Content = `{"private":true}`
+		}
+		seq, err := e.saveResultID(ctx, id, token, stored, results[index].Usage)
+		if err != nil {
+			if privateTool(call.Name) {
+				saveErr = errors.Join(saveErr, privateToolFailure(call.Name))
 			} else {
 				saveErr = errors.Join(saveErr, fmt.Errorf("save tool result %q: %w", call.ID, err))
 			}
 			stopSaving = errors.Is(err, session.ErrBusy) || errors.Is(err, context.DeadlineExceeded)
+		} else if private {
+			options.notebookView[seq] = message
 		} else if page := results[index].Recall; page != nil && page.Received != nil && !runExpired(ctx) {
 			// Stream accumulation rejects blank IDs and Run rejects duplicate
 			// IDs before saving the assistant batch. Preserve that exact pairing.
@@ -277,6 +312,13 @@ func (e *Engine) executeTools(ctx context.Context, id, token string, registry *t
 						item.ready = true
 						continue
 					}
+					if plan.work.Workflow != nil && options.workflowResultTokens != nil {
+						room := *options.workflowResultTokens
+						for _, earlier := range results[:index] {
+							room -= contextpack.EstimateText(earlier.Text)
+						}
+						plan.work.WorkflowResultTokens = &room
+					}
 					plan.work.Settled = func(outcome driver.TaskResult) {
 						mu.Lock()
 						defer mu.Unlock()
@@ -286,6 +328,15 @@ func (e *Engine) executeTools(ctx context.Context, id, token string, registry *t
 						switch {
 						case plan.work.Workflow != nil && outcome.Text != "", errors.Is(outcome.Err, driver.TaskNotResumable):
 							// Workflow replies and rejected resumes have no new admission.
+							if action := plan.work.Workflow; action != nil && action.Action == "rework" && outcome.Err == nil {
+								// A successful return invalidates previous report and artifact pages.
+								// The next pack rebuilds progress from current host versions.
+								for seq, msg := range options.notebookView {
+									if msg.Role == providerapi.RoleTool {
+										delete(options.notebookView, seq)
+									}
+								}
+							}
 							results[index] = taskResult(options.PromptLanguage, outcome)
 						case outcome.Node.TaskID == "" && outcome.Err != nil:
 							results[index] = failedToolResult(outcome.Err)
@@ -372,8 +423,15 @@ func (e *Engine) executeTools(ctx context.Context, id, token string, registry *t
 	return results, saveErr
 }
 
-func privateRecall(name string) bool {
-	return name == "recall_context" || name == "mcp__starscode__recall_context"
+func privateTool(name string) bool {
+	return name == "recall_context" || name == "mcp__starscode__recall_context" || privateNotebook(name)
+}
+
+func privateToolFailure(name string) error {
+	if privateNotebook(name) {
+		return driver.NotebookFailed
+	}
+	return driver.RecallFailed
 }
 
 // The tool result can be persisted and sent back to a model. Raw registry
@@ -410,28 +468,34 @@ func failedToolResult(err error) tools.Result {
 // file Store reports a committed append as successful even if cancellation
 // occurred while syncing it.
 func (e *Engine) saveResult(ctx context.Context, id, token string, message providerapi.Message, usage providerapi.Usage) error {
+	_, err := e.saveResultID(ctx, id, token, message, usage)
+	return err
+}
+
+func (e *Engine) saveResultID(ctx context.Context, id, token string, message providerapi.Message, usage providerapi.Usage) (int64, error) {
 	run := lifetimeOf(ctx)
 	for {
+		var seq int64
 		deadline, hasDeadline := ctx.Deadline()
 		err := context.Cause(ctx)
 		if err == nil {
 			if hasDeadline && !deadline.After(time.Now()) {
 				err = context.DeadlineExceeded
 			} else {
-				_, err = e.appendResult(ctx, id, token, message, usage)
+				seq, err = e.appendResult(ctx, id, token, message, usage)
 			}
 		}
 		if err == nil || run == nil || errors.Is(err, session.ErrBusy) {
-			return err
+			return seq, err
 		}
 		if !errors.Is(err, context.Cause(ctx)) && !errors.Is(err, ctx.Err()) &&
 			!(errors.Is(err, context.DeadlineExceeded) && hasDeadline && !deadline.After(time.Now())) {
-			return err
+			return seq, err
 		}
 		// The run latches its own deadline here, even before Err is published.
 		next := run.resultContext()
 		if next == ctx {
-			return err
+			return seq, err
 		}
 		ctx = next
 	}

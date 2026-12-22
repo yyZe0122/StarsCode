@@ -257,7 +257,7 @@ func (h *Handle) preparePrompt(ctx context.Context, req turnRequest) error {
 	if h.bridge != nil && !h.bridge.ready(opts) {
 		return driver.PermissionUnsupported
 	}
-	if opts.RecallContext != nil || opts.WriteImage != nil || opts.GenerateImage != nil ||
+	if opts.RecallContext != nil || opts.Notebook != nil || opts.NotebookContext != nil || opts.WriteImage != nil || opts.GenerateImage != nil ||
 		opts.WorkflowPlanet || opts.Tasks.WorkflowStar || h.child != (opts.Tasks.Parent.TaskID != opts.Tasks.Parent.TreeID) {
 		return driver.PermissionUnsupported
 	}

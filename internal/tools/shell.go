@@ -309,6 +309,9 @@ func executeShell(ctx context.Context, cmd *exec.Cmd, reader io.ReadCloser, writ
 	cmd.Stdout, cmd.Stderr = writer, writer
 	var process *proctree.Process
 	err := context.Cause(ctx)
+	if err == nil && env.BeforeEffect != nil {
+		err = env.BeforeEffect()
+	}
 	if err == nil {
 		process, err = proctree.Start(cmd)
 	}

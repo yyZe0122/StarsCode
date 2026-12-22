@@ -33,6 +33,7 @@ type Env struct {
 	MCPAllowed      func(server, tool string) bool
 	Worktree        *os.Root
 	Progress        func(string)
+	BeforeEffect    func() error         // after approval and validation, before a potentially mutating operation
 	Evidence        *driver.ToolEvidence // Private to this invocation, populated before output truncation.
 	searchAllowed   func(path string, dir bool) bool
 
@@ -60,6 +61,11 @@ type JSONResult struct {
 }
 
 type Handler func(context.Context, Env, json.RawMessage) (any, error)
+
+// ArgumentError distinguishes rejection before the task handler from an
+// authorization or dispatch failure. Its text is never a tool reply.
+type ArgumentError struct{ error }
+
 type Tool struct {
 	Name        string
 	Description string
@@ -133,6 +139,9 @@ func (r *Registry) Definitions(env Env) []providerapi.ToolDefinition {
 }
 
 func (t Tool) denied(lang promptlang.Language, env Env) string {
+	if t.Name == "task_notebook" && env.PermissionRules.decide(env.PermissionTier, permissionTarget{tool: t.Name}) == deny {
+		return lang.Text(" 已被权限规则禁用", " is disabled by permission rules")
+	}
 	if env.Worktree != nil && t.Effects&driver.WorktreeForbiddenEffects != 0 {
 		return lang.Text(" 在独立工作树中不可用", " is unavailable in an isolated worktree")
 	}
@@ -173,8 +182,11 @@ func (r *Registry) Execute(ctx context.Context, env Env, name string, args json.
 		return Result{}, errors.New(name + reason)
 	}
 	if err := validateArguments(r.lang, args, t.Schema); err != nil {
-		if name == "recall_context" {
+		if name == "recall_context" || name == "task_notebook" {
 			return Result{}, driver.InvalidSelection
+		}
+		if name == "task" {
+			return Result{}, ArgumentError{err}
 		}
 		return Result{}, err
 	}
@@ -205,6 +217,9 @@ func (r *Registry) Execute(ctx context.Context, env Env, name string, args json.
 	if result, ok := value.(Result); ok {
 		if name == "recall_context" && (len(result.Text) > r.MaxOutput || ctx.Err() != nil) {
 			return Result{}, driver.RecallFailed
+		}
+		if name == "task_notebook" && (len(result.Text) > r.MaxOutput || ctx.Err() != nil) {
+			return Result{}, driver.NotebookFailed
 		}
 		if result.Digest == ([sha256.Size]byte{}) {
 			result.Digest = sha256.Sum256([]byte(result.Text))

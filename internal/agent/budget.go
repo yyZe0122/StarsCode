@@ -33,6 +33,7 @@ type runBudget struct {
 }
 
 type taskBudgetKey struct{}
+type runBudgetKey struct{}
 
 // A child ceiling narrows claims on the same root meter. Each request still
 // consumes the root's actual remainder under the same lock.
@@ -271,7 +272,17 @@ func newRunBudget(ctx context.Context, config providerconfig.ChatConfig) (contex
 	b.mu.Lock()
 	b.timer = time.AfterFunc(time.Until(b.deadline), b.expire)
 	b.mu.Unlock()
-	return ctx, b
+	return context.WithValue(ctx, runBudgetKey{}, b), b
+}
+
+// ClaimWorkflowFollowup shares the supervisor's actual Native meter. A
+// context without the root meter cannot authorize an auxiliary request.
+func ClaimWorkflowFollowup(ctx context.Context) error {
+	b, ok := ctx.Value(runBudgetKey{}).(*runBudget)
+	if !ok || ctx.Value(taskBudgetKey{}) != nil {
+		return driver.TaskBudgetExceeded
+	}
+	return b.claimStep(ctx, true)
 }
 
 // claim admits one logical model request. Standalone compaction has no turn budget.

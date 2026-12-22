@@ -18,6 +18,7 @@ const (
 	hostListModelsTool    = hostMCPPrefix + "list_models"
 	hostGenerateImageTool = hostMCPPrefix + "generate_image"
 	hostRecallTool        = hostMCPPrefix + "recall_context"
+	hostNotebookTool      = hostMCPPrefix + "task_notebook"
 	taskMCPConfig         = `{"mcpServers":{"starscode":{"type":"sdk","name":"starscode","timeout":600000}}}`
 	mcpToolsCall          = "tools/call"
 )
@@ -25,7 +26,7 @@ const (
 func (h *Handle) mcpTools() []map[string]any {
 	var tools []map[string]any
 	for _, name := range h.hostTools.Names("") {
-		description, schema := driver.HostToolText(h.promptLanguage, name, h.workflowStar)
+		description, schema := driver.HostToolTextFor(h.promptLanguage, name, h.workflowStar, h.retainedWorkflowTools)
 		tools = append(tools, map[string]any{
 			"name": name, "description": description, "inputSchema": json.RawMessage(schema),
 			"_meta": map[string]bool{"anthropic/alwaysLoad": true},

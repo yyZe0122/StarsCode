@@ -60,6 +60,7 @@ type serverInteraction struct {
 	models       *driver.ListModelsArguments
 	image        *driver.ImageArguments
 	recall       *driver.RecallArgs
+	notebook     *driver.NotebookArgs
 	verify       func() bool // evaluates the reader's current item bindings
 }
 
@@ -429,6 +430,9 @@ func (r serverInteraction) answer(ctx context.Context, opts driver.TurnOptions) 
 		}
 		if r.recall != nil && r.task != nil {
 			return opts.RecallContext.Hosted(ctx, *r.recall, r.task.Deadline), nil
+		}
+		if r.notebook != nil && r.task != nil {
+			return opts.Notebook.Hosted(ctx, *r.notebook, r.task.Deadline), nil
 		}
 		if r.image != nil && r.task != nil {
 			return opts.GenerateImage.Hosted(ctx, *r.image, r.task.Deadline, opts.PromptLanguage), nil

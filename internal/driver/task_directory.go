@@ -129,5 +129,8 @@ func (s HostTools) Names(prefix string) []string {
 	if s.RecallRegistered {
 		names = append(names, prefix+"recall_context")
 	}
+	if s.NotebookRegistered {
+		names = append(names, prefix+"task_notebook")
+	}
 	return names
 }

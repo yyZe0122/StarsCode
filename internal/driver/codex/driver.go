@@ -77,7 +77,7 @@ func (Driver) Describe() driver.Capabilities {
 	return driver.Capabilities{
 		Modes: []driver.Mode{driver.Agent}, Effects: driver.AllEffects, CanBeChild: true, HostTasks: true,
 		NativeResume: true, NeedsApprovalBridge: true,
-		TextContext: true, DeliveryReceipt: true, SupportsHandoff: true, ProgressProof: true, ContextRecall: true, ContextUsage: true,
+		TextContext: true, DeliveryReceipt: true, SupportsHandoff: true, ProgressProof: true, ContextRecall: true, ContextUsage: true, TaskNotebook: true,
 		ImageInput: true, MaxImagesPerTurn: maxImagesPerTurn, MaxImageBytes: providerapi.MaxInputImageBytes,
 	}
 }
@@ -123,7 +123,7 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (_ d
 	if ref != "" {
 		registration = d.binding.RegistrationLanguage
 	}
-	tools := dynamicTools(spec.HostTools, spec.WorkflowStar, registration)
+	tools := dynamicToolsFor(spec.HostTools, spec.WorkflowStar, spec.RetainedWorkflowTools, registration)
 	digest, err := d.binding.registrationDigest(ref, spec, tools)
 	if err != nil {
 		return nil, err
@@ -170,7 +170,8 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (_ d
 		promptLanguage: spec.PromptLanguage, delegation: spec.InvocationPrompt(""), toolsSHA256: digest,
 		resuming: ref != "", taskRegistered: spec.TaskRegistered, listModelsRegistered: spec.ListModelsRegistered,
 		taskBatchRegistered: spec.TaskBatchRegistered, approveBatch: !launch.CodexFullAccess,
-		generateImageRegistered: spec.GenerateImageRegistered, recallRegistered: spec.RecallRegistered, workflowStar: spec.WorkflowStar, effort: effort}
+		generateImageRegistered: spec.GenerateImageRegistered, recallRegistered: spec.RecallRegistered,
+		notebookRegistered: spec.NotebookRegistered, workflowStar: spec.WorkflowStar, retainedWorkflowTools: spec.RetainedWorkflowTools, effort: effort}
 	if h.resuming {
 		h.usageBase = tokenCounts{
 			Total: d.binding.PriorUsage.TotalTokens, Input: d.binding.PriorUsage.PromptTokens(), Output: d.binding.PriorUsage.OutputTokens,
@@ -854,7 +855,9 @@ type Handle struct {
 	listModelsRegistered    bool
 	generateImageRegistered bool
 	recallRegistered        bool
+	notebookRegistered      bool
 	workflowStar            bool
+	retainedWorkflowTools   bool
 	usageBase               tokenCounts
 	commitBaseline          func(string, providerapi.Usage) error
 	ran                     atomic.Bool

@@ -673,7 +673,14 @@ func (f *fakeCodexServer) startTurn(msg fakeCodexRPC, input string) error {
 	if err := f.reply(msg, map[string]any{"turn": map[string]string{"id": f.turnID, "status": "inProgress"}}); err != nil {
 		return err
 	}
-	if turn, ok := f.setup.HostTurns[input]; ok {
+	// Keep the exact frame in the trace. Fixture actions are keyed by the
+	// original question, independent of the current recovery projection.
+	question := input
+	if prefix, rest, found := strings.Cut(input, "\n\n"); f.registered["task_notebook"] && found &&
+		strings.HasPrefix(prefix, `{"task_notebook":`) && json.Valid([]byte(prefix)) {
+		question = rest
+	}
+	if turn, ok := f.setup.HostTurns[question]; ok {
 		f.hostTurn = true
 		return f.runHostTurn(turn)
 	}

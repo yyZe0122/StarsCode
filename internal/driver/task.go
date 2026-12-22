@@ -38,6 +38,10 @@ type ParentRef struct {
 	Seq    int64
 }
 
+func (p ParentRef) IsRoot() bool {
+	return p.TreeID != "" && p.TaskID == p.TreeID && p.RunID != "" && p.Seq > 0
+}
+
 type NodeSpec struct {
 	TaskID     string // empty for a new node
 	ProfileRef *ProfileRef
@@ -168,26 +172,36 @@ func ParseTaskArgumentsFor(lang promptlang.Language, raw json.RawMessage) (TaskA
 // Consume each exact, non-null key at most once. The caller can check which
 // optional keys were omitted, even when their zero values are meaningful.
 func decodeTaskFields(raw json.RawMessage, fields map[string]any) error {
+	if _, problem := consumeTaskFields(raw, fields); problem != "" {
+		return InvalidSelection
+	}
+	return nil
+}
+
+// The offending key is untrusted. Only action decoders consult it, and only
+// to select a field from their own allowlist.
+func consumeTaskFields(raw json.RawMessage, fields map[string]any) (string, string) {
 	d := json.NewDecoder(bytes.NewReader(raw))
 	if token, err := d.Token(); err != nil || token != json.Delim('{') || !json.Valid(raw) || !ValidJSONUnicode(raw) {
-		return InvalidSelection
+		return "", "object"
 	}
 	for d.More() {
 		key, err := d.Token()
 		if err != nil {
-			return InvalidSelection
+			return "", "object"
 		}
-		field, ok := fields[key.(string)]
+		name := key.(string)
+		field, ok := fields[name]
 		if !ok {
-			return InvalidSelection
+			return name, "unexpected"
 		}
-		delete(fields, key.(string))
+		delete(fields, name)
 		var value json.RawMessage
 		if d.Decode(&value) != nil || bytes.Equal(value, []byte("null")) || json.Unmarshal(value, field) != nil {
-			return InvalidSelection
+			return name, "value"
 		}
 	}
-	return nil
+	return "", ""
 }
 
 func (a TaskArguments) Spec() NodeSpec {
@@ -265,6 +279,12 @@ type TaskWork struct {
 	// A Native supervisor shares its meter with a Native planet. Only the
 	// host knows the prompt and session binding after checking the step.
 	RunWorkflow func(ctx context.Context, node AdmittedNode, prompt string, create bool, turn TurnOptions) (string, error)
+	// Active driver policy, never supplied by the model. Approving a task
+	// cannot also approve a report.
+	TaskApprovalRequired     bool `json:"-"`
+	NotebookApprovalRequired bool `json:"-"`
+	// A known remaining context allowance for this entire workflow reply.
+	WorkflowResultTokens *int64 `json:"-"`
 	// Settled can record a result while the parent is waiting. Dispatch
 	// calls it serially as results become available, outside scheduler and tree locks.
 	Settled func(TaskResult)
@@ -279,10 +299,17 @@ type TaskResult struct {
 	Node        AdmittedNode
 	Text        string
 	Models      string        // complete, bounded list_models JSON for an official tool reply
-	Recall      *RecallResult `json:"-"` // private recall page, never a child result
+	Recall      *RecallResult `json:"-"` // exact private tool page, never a child result
 	Err         error
 	Executed    bool   // entered the executor, not proof of a committed task_start
 	StartReason string // safe pre-start failure code, independent of the internal error chain
+}
+
+// Workflow tools wrap the state page once. Only a byte-exact echo of
+// that envelope can credit the private artifacts selected for this step.
+func (r *TaskResult) TrackWorkflowDelivery(received func() error) {
+	raw, _ := json.Marshal(map[string]string{"result": r.Text})
+	r.Recall = &RecallResult{JSON: string(raw), Received: received, receiptError: NotebookFailed}
 }
 
 // ValidTaskStartReason is shared by the tree log, subscriptions and task history.
@@ -306,6 +333,9 @@ func (r TaskResult) ForToolIn(lang promptlang.Language) TaskResult {
 	unbound := lang.Text("未能确认官方会话。此 task_id 只能用于查询历史。禁止用它续接、编造 UUID 或自动重新提交任务。",
 		"No official session was confirmed. This task_id is for history only. Do not resume it, invent a UUID, or automatically resubmit the task.")
 	if r.StartReason == "" {
+		if hint := ActionHint(r.Err, lang); hint != "" {
+			r.Text = hint
+		}
 		f := providerapi.FailureOf(r.Err)
 		switch {
 		case r.Node.TaskID == "" && r.Text == "" && errors.Is(r.Err, TaskNotResumable):
@@ -398,3 +428,14 @@ const (
 )
 
 const WorktreeForbiddenEffects = Shell | MCP
+
+// PlanetTruncation describes only the last Native request. A nil counter
+// was not reported. Keep the error text identical to the safe tool code.
+type PlanetTruncation struct {
+	MaxOutputTokens int64
+	OutputTokens    *providerapi.TokenCount
+	ReasoningTokens *providerapi.TokenCount
+}
+
+func (*PlanetTruncation) Error() string { return OutputTruncated.Error() }
+func (*PlanetTruncation) Unwrap() error { return OutputTruncated }

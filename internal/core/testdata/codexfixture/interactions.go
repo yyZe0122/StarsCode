@@ -39,7 +39,10 @@ func (f *fakeCodexServer) sendInteraction(req fixtureRequest) error {
 	if _, ok := req.params["turnId"]; !ok {
 		req.params["turnId"] = f.turnID
 	}
-	req.params["private"] = RPCSentinel
+	// A notebook request must contain only its exact owner and arguments.
+	if req.params["tool"] != "task_notebook" {
+		req.params["private"] = RPCSentinel
+	}
 	if err := f.output.Encode(map[string]any{"method": req.method, "id": json.RawMessage(req.id), "params": req.params}); err != nil {
 		return err
 	}

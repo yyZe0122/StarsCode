@@ -32,8 +32,9 @@ type RecallArgs struct {
 }
 
 type RecallResult struct {
-	JSON     string       `json:"-"`
-	Received func() error `json:"-"`
+	JSON         string       `json:"-"`
+	Received     func() error `json:"-"`
+	receiptError SelectionError
 }
 
 type RecallContext func(context.Context, RecallArgs) (RecallResult, error)
@@ -111,6 +112,14 @@ func (recall RecallContext) Hosted(ctx context.Context, args RecallArgs, deadlin
 	return TaskResult{Recall: &page}
 }
 
+// ReceiptError keeps failure reporting specific to the registered tool.
+func (p RecallResult) ReceiptError() SelectionError {
+	if p.receiptError != "" {
+		return p.receiptError
+	}
+	return RecallFailed
+}
+
 // The turn loop owns each receipt. A peer may see the newline while Write
 // is still returning, so settle that exact reply before accepting its echo.
 func (p RecallResult) Receipt(ctx context.Context, deadline time.Time, settle func() error) func(string) error {
@@ -122,7 +131,7 @@ func (p RecallResult) Receipt(ctx context.Context, deadline time.Time, settle fu
 			return err
 		}
 		if ctx.Err() == nil && time.Now().Before(deadline) && p.Received() != nil {
-			return RecallFailed
+			return p.ReceiptError()
 		}
 		return nil
 	}

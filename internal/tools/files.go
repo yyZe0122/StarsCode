@@ -277,6 +277,13 @@ func (r *Registry) files(versions *FileVersions) {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
+			// Both write and edit pass here before publication can create a
+			// directory or stage a file. Rejected edits have had no effect.
+			if e.BeforeEffect != nil {
+				if err := e.BeforeEffect(); err != nil {
+					return nil, err
+				}
+			}
 			content := []byte(a.Content)
 			var finish func(bool)
 			if hook, _ := ctx.Value(fileCheckpointKey{}).(FileCheckpointHook); hook != nil {

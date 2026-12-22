@@ -15,9 +15,13 @@ import (
 // Both registration and its proof use this ordered array, including [] for
 // a thread without host tools. The server loads registrations on resume.
 func dynamicTools(host driver.HostTools, workflowStar bool, lang promptlang.Language) []json.RawMessage {
+	return dynamicToolsFor(host, workflowStar, false, lang)
+}
+
+func dynamicToolsFor(host driver.HostTools, workflowStar, retained bool, lang promptlang.Language) []json.RawMessage {
 	tools := []json.RawMessage{}
 	for _, name := range host.Names("") {
-		description, schema := driver.HostToolText(lang, name, workflowStar)
+		description, schema := driver.HostToolTextFor(lang, name, workflowStar, retained)
 		quoted, _ := json.Marshal(description)
 		// Keep the original key order and formatting. The English registration
 		// is part of the persisted proof for existing threads.
@@ -29,7 +33,16 @@ func dynamicTools(host driver.HostTools, workflowStar bool, lang promptlang.Lang
 
 // ToolsSHA256 returns the registration digest for an ordinary root.
 func ToolsSHA256(host driver.HostTools, lang promptlang.Language) string {
-	return toolsDigest(dynamicTools(host, false, lang))
+	return ToolsSHA256For(host, false, lang)
+}
+
+// ToolsSHA256For hashes the exact tool array for this root and registration language.
+func ToolsSHA256For(host driver.HostTools, workflowStar bool, lang promptlang.Language) string {
+	if workflowStar && (!host.TaskRegistered || host.ListModelsRegistered || host.TaskBatchRegistered ||
+		host.RecallRegistered || host.GenerateImageRegistered) {
+		return ""
+	}
+	return toolsDigest(dynamicTools(host, workflowStar, lang))
 }
 
 func toolsDigest(tools []json.RawMessage) string {
@@ -77,13 +90,26 @@ func RetainedTaskRegistration(host driver.HostTools, lang promptlang.Language, d
 
 // CheckRegistration is also used by the host's side-effect-free handoff preview.
 func CheckRegistration(host driver.HostTools, lang promptlang.Language, prior string) error {
-	if (prior != "" || host.RecallRegistered || host.TaskBatchRegistered) && prior != ToolsSHA256(host, lang) && !RetainedTaskRegistration(host, lang, prior) {
+	if host.NotebookRegistered && lang != "" && lang != promptlang.EN && lang != promptlang.ZH ||
+		(prior != "" || host.RecallRegistered || host.TaskBatchRegistered || host.NotebookRegistered) && prior != ToolsSHA256(host, lang) && !RetainedTaskRegistration(host, lang, prior) {
 		return driver.BindingMismatch
 	}
 	return nil
 }
 
 func (b Binding) registrationDigest(ref string, spec driver.TurnSpec, tools []json.RawMessage) (string, error) {
+	if spec.WorkflowStar && !spec.NotebookRegistered && b.PriorToolsSHA256 != "" {
+		return "", driver.BindingMismatch
+	}
+	if spec.NotebookRegistered {
+		lang := spec.PromptLanguage
+		if ref != "" {
+			lang = b.RegistrationLanguage
+		}
+		if lang != "" && lang != promptlang.EN && lang != promptlang.ZH || ref != "" && b.PriorToolsSHA256 == "" {
+			return "", driver.BindingMismatch
+		}
+	}
 	if b.ResumeHandoff != nil {
 		p := *b.ResumeHandoff
 		if ref == "" || spec.Child || spec.WorkflowPlanet || spec.WorkflowStar {
@@ -98,7 +124,7 @@ func (b Binding) registrationDigest(ref string, spec driver.TurnSpec, tools []js
 	if ref != "" && (spec.RecallRegistered || spec.TaskBatchRegistered && !spec.Child && !spec.Rules.HasProfile()) && b.PriorToolsSHA256 == "" {
 		return "", driver.BindingMismatch
 	}
-	if spec.Child || spec.WorkflowPlanet || spec.WorkflowStar || ref != "" && b.PriorToolsSHA256 == "" {
+	if spec.Child || spec.WorkflowPlanet || spec.WorkflowStar && !spec.NotebookRegistered || ref != "" && b.PriorToolsSHA256 == "" {
 		// An ordinary continuation cannot retroactively prove registration.
 		return "", nil
 	}
@@ -106,7 +132,7 @@ func (b Binding) registrationDigest(ref string, spec driver.TurnSpec, tools []js
 	if b.PriorToolsSHA256 == "" {
 		return digest, nil
 	}
-	if ref == "" || b.PriorToolsSHA256 != digest && !RetainedTaskRegistration(spec.HostTools, b.RegistrationLanguage, b.PriorToolsSHA256) {
+	if ref == "" || b.PriorToolsSHA256 != digest && (spec.WorkflowStar || !RetainedTaskRegistration(spec.HostTools, b.RegistrationLanguage, b.PriorToolsSHA256)) {
 		return "", driver.BindingMismatch
 	}
 	return b.PriorToolsSHA256, nil

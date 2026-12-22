@@ -27,7 +27,7 @@ func NewTurnRunner(engine *agent.Engine) (driver.TurnRunner, error) {
 }
 
 func (r turnRunner) RunTurn(ctx context.Context, req driver.TurnRequest, opts driver.TurnOptions) (string, error) {
-	if opts.Candidate || opts.RecallContext != nil || opts.ResolveImport != nil {
+	if opts.Candidate || opts.RecallContext != nil || opts.Notebook != nil || opts.NotebookContext != nil || opts.ResolveImport != nil {
 		return "", driver.InvalidSelection // No new-session proof on this entry point.
 	}
 	return r.run(ctx, req.SessionID, req.Input, agent.RunOptions{
@@ -135,7 +135,8 @@ func (d Driver) handle(ref string, spec driver.TurnSpec) Handle {
 	if spec.RequireApproval && spec.Selection.EffectiveTier() == driver.TierFull {
 		spec.Selection.PermissionTier = driver.TierWork
 	}
-	h := Handle{engine: d.engine, selection: spec.Selection, compactModel: d.binding.CompactModel, rules: spec.Rules, tools: spec.HostTools}
+	h := Handle{engine: d.engine, selection: spec.Selection, compactModel: d.binding.CompactModel, rules: spec.Rules, tools: spec.HostTools,
+		workflowStar: spec.WorkflowStar, retainedWorkflowTools: spec.RetainedWorkflowTools}
 	if d.binding.ResumeHandoff != nil {
 		h.resumeHandoff = new(d.binding.ResumeHandoff.record())
 	}
@@ -154,16 +155,18 @@ type RootOptions struct {
 }
 
 type Handle struct {
-	root          RootOptions
-	engine        Engine
-	tools         driver.HostTools
-	selection     driver.Selection
-	compactModel  string
-	effort        *string
-	rules         driver.RuleBundle
-	opened        bool
-	canImport     bool
-	resumeHandoff *driver.ResumePoint
+	root                  RootOptions
+	engine                Engine
+	tools                 driver.HostTools
+	workflowStar          bool
+	retainedWorkflowTools bool
+	selection             driver.Selection
+	compactModel          string
+	effort                *string
+	rules                 driver.RuleBundle
+	opened                bool
+	canImport             bool
+	resumeHandoff         *driver.ResumePoint
 }
 
 func (h Handle) WithRoot(options RootOptions) Handle {
@@ -177,12 +180,19 @@ func (h Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOptio
 	if opts.ResolveImport != nil || opts.Candidate {
 		return "", driver.InvalidSelection
 	}
-	opts.Candidate = h.root.CandidateBudget != nil
-	if !h.tools.Ready(opts) {
+	if !h.tools.Ready(opts) || h.workflowStar != opts.Tasks.WorkflowStar || h.retainedWorkflowTools != opts.Tasks.RetainedWorkflowTools {
 		return "", driver.PermissionUnsupported
 	}
-	if opts.Candidate && !h.opened {
-		return "", driver.InvalidSelection
+	// A newly admitted profile root runs the actual turn under its remaining
+	// budget. The candidate flag below preserves first-request refusal handling.
+	if h.root.CandidateBudget != nil {
+		if h.tools.RecallRegistered || h.tools.NotebookRegistered && (h.workflowStar || !h.rules.HasProfile()) {
+			return "", driver.PermissionUnsupported
+		}
+		if !h.opened {
+			return "", driver.InvalidSelection
+		}
+		opts.Candidate = true
 	}
 	hasMedia := len(opts.Attachments) != 0 || opts.Media != nil
 	if h.root.ResolveImport != nil && (!h.canImport || opts.Handoff != nil || hasMedia || opts.WriteImage != nil ||
@@ -206,6 +216,7 @@ func (h Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOptio
 		Steering:       opts.Steering, Steered: opts.Steered,
 		Emit: opts.Emit, Ask: nativeAsk(opts.Ask), Approve: opts.Approve, Selection: &h.selection, Tasks: opts.Tasks, Rules: &h.rules,
 		CompactModel: h.compactModel, CheckCompact: opts.CheckCompact, SkipHistoryMedia: opts.SkipHistoryMedia, RecallContext: opts.RecallContext,
+		Notebook: opts.Notebook, NotebookContext: opts.NotebookContext,
 		Effort: h.effort, Candidate: opts.Candidate, CandidateRootBudget: h.root.CandidateBudget,
 		Attachments: opts.Attachments, Media: opts.Media, ReadMedia: opts.ReadMedia,
 		WriteImage: opts.WriteImage, GenerateImage: opts.GenerateImage, WorkflowPlanet: opts.WorkflowPlanet,

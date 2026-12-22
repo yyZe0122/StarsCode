@@ -125,18 +125,21 @@ type queuedTurnFrame struct {
 }
 
 type Handle struct {
-	use                  agentenv.InstallationUse
-	promptLanguage       promptlang.Language
-	ref                  string
-	model                string
-	account              agentenv.Account
-	effortPermit         *agentenv.EffortPermit
-	priorCost            providerapi.Cost
-	usageSnapshot        UsageSnapshot
-	workspace            string
-	permissionMode       string
-	hostTools            driver.HostTools
-	workflowStar         bool
+	use            agentenv.InstallationUse
+	promptLanguage promptlang.Language
+	ref            string
+	model          string
+	account        agentenv.Account
+	effortPermit   *agentenv.EffortPermit
+	priorCost      providerapi.Cost
+	usageSnapshot  UsageSnapshot
+	workspace      string
+	permissionMode string
+	hostTools      driver.HostTools
+	workflowStar   bool
+	// Frozen on the workflow's first launch, even if this process is new.
+	retainedWorkflowTools bool
+
 	taskApprovalRequired map[string]bool
 	initTools            atomic.Pointer[reportedTools]
 	rules                driver.RuleBundle

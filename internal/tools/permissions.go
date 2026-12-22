@@ -115,7 +115,7 @@ func parsePermissionRule(raw string) (permissionRule, string, error) {
 	case "bash", "powershell":
 		r.tool = "shell"
 	case "read", "write", "edit", "glob", "grep", "shell", "mcp":
-	case "task", "list_models", "ask_user", "skills_list", "skill_view", "web_search", "web_extract", "generate_image", "recall_context":
+	case "task", "list_models", "ask_user", "skills_list", "skill_view", "web_search", "web_extract", "generate_image", "recall_context", "task_notebook":
 		if hasSpec {
 			return r, "", fmt.Errorf("%s does not accept a specifier", r.tool)
 		}
@@ -277,6 +277,30 @@ func (p *ParsedPermissionRules) decide(tier driver.PermissionTier, target permis
 		return ask
 	}
 	return allow
+}
+
+// Automatic delivery has no per-call approval. An ask rule still permits
+// the model to request a page through Registry.Execute.
+func (p *ParsedPermissionRules) AllowsNotebookContext() bool {
+	return p.decide(driver.TierPlan, permissionTarget{tool: "task_notebook"}) == allow
+}
+
+// Accept a user supplement only if the supervisor can request both tools.
+// An ask rule still applies to each call and never enables automatic delivery.
+func (p *ParsedPermissionRules) AllowsWorkflowSupplement() bool {
+	task, _ := p.WorkflowToolAccess("task")
+	book, _ := p.WorkflowToolAccess("task_notebook")
+	return task && book
+}
+
+// Both host tools are workspace read-only and have no scoped rule syntax.
+// Report only the decision. Execution still goes through authorize.
+func (p *ParsedPermissionRules) WorkflowToolAccess(name string) (allowed, approval bool) {
+	if name != "task" && name != "task_notebook" {
+		return false, false
+	}
+	decision := p.decide(driver.TierPlan, permissionTarget{tool: name})
+	return decision != deny, decision == ask
 }
 
 func (t *permissionTarget) file(env Env, path string) error {
@@ -654,6 +678,15 @@ func (tool Tool) permissionTarget(env Env, raw json.RawMessage) (permissionTarge
 		return t, err
 	}
 	switch tool.Name {
+	case "task":
+		if tool.RootOnly {
+			// Workflow approvals cover a parsed action, never model-supplied text.
+			action, err := driver.ParseWorkflowAction(raw)
+			if err != nil {
+				return t, err
+			}
+			t.summary += " " + action.Action
+		}
 	case "glob", "grep":
 		path := orSearchRoot(args.Path)
 		if err := t.file(env, path); err != nil {

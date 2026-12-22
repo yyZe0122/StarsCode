@@ -116,8 +116,10 @@ type TurnOptions struct {
 	// WriteImage requests one generated image and stages it for this invocation.
 	WriteImage func(context.Context, []byte) (providerapi.MediaRef, error)
 	// GenerateImage is an optional tool for the current ordinary root only.
-	GenerateImage ImageGenerator
-	RecallContext RecallContext
+	GenerateImage   ImageGenerator
+	RecallContext   RecallContext
+	Notebook        Notebook
+	NotebookContext NotebookContext
 	// Approve returns the decision for the operation that made this request.
 	Approve func(context.Context, ApprovalRequest) (ApprovalDecision, error)
 	// Ask returns the response to this invocation's question.
@@ -214,13 +216,14 @@ type TurnSpec struct {
 	RequireApproval bool
 	// Effort is the resolved per-call choice. nil inherits the current
 	// preference. A pointer to "" freezes omission of the wire parameter.
-	Effort         *string
-	Rules          RuleBundle
-	HostTools      // frozen registration on this backend reference
-	Child          bool
-	WorkflowPlanet bool
-	WorkflowStar   bool          // host-selected task schema for the workflow root
-	Directory      TaskDirectory // current invocation only, before official Open or Resume
+	Effort                *string
+	Rules                 RuleBundle
+	HostTools             // frozen registration on this backend reference
+	Child                 bool
+	WorkflowPlanet        bool
+	WorkflowStar          bool          // host-selected task schema for the workflow root
+	RetainedWorkflowTools bool          // resume the original workflow task grammar
+	Directory             TaskDirectory // current invocation only, before official Open or Resume
 }
 
 func (s TurnSpec) EffectiveEffort(preference string) string {
@@ -282,11 +285,15 @@ type InterruptedUsageReporter interface{ InterruptedUsage() *providerapi.Usage }
 
 // TaskHooks are bound to one invocation, including each resumed child.
 type TaskHooks struct {
-	Parent               ParentRef
-	WorkflowStar         bool
-	Directory            TaskDirectory // current Native invocation, including hosted children
-	BindMeter            func(BudgetMeter)
-	BindInteractionClock func(InteractionClock)
+	Parent                ParentRef
+	WorkflowStar          bool
+	RetainedWorkflowTools bool
+	Directory             TaskDirectory // current Native invocation, including hosted children
+	BindMeter             func(BudgetMeter)
+	BindInteractionClock  func(InteractionClock)
+	// A Native planet records an authorized, potentially mutating tool
+	// immediately before execution. A failed recording stops the call.
+	BeforeWorkflowEffect func(toolStartSeq int64) error
 	// Lookup verifies ownership for the active parent. An owned legacy Native
 	// child may have a zero Selection if its history predates selections.
 	Lookup func(taskID string) (Selection, bool)

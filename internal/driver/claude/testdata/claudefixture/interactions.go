@@ -90,6 +90,7 @@ func sendTurnInit(ref, mode string, hostTools []string) error {
 				mode == "missing-task-batch" && tool == "mcp__starscode__task_batch" ||
 				mode == "missing-list-models" && tool == "mcp__starscode__list_models" ||
 				mode == "missing-recall" && tool == "mcp__starscode__recall_context" ||
+				mode == "missing-notebook" && tool == "mcp__starscode__task_notebook" ||
 				mode == "missing-generate-image" && tool == "mcp__starscode__generate_image" {
 				continue
 			}

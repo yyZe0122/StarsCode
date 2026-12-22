@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -79,6 +80,8 @@ func (h *Handle) interactionWorker(ctx context.Context, opts driver.TurnOptions)
 						}
 					} else if step.task.recall != nil {
 						answer.task = opts.RecallContext.Hosted(ctx, *step.task.recall, step.task.work.Deadline)
+					} else if step.task.notebook != nil {
+						answer.task = opts.Notebook.Hosted(ctx, *step.task.notebook, step.task.work.Deadline)
 					} else if step.task.image != nil {
 						answer.task = opts.GenerateImage.Hosted(ctx, *step.task.image, step.task.work.Deadline, opts.PromptLanguage)
 					} else if step.task.models != nil {
@@ -591,7 +594,7 @@ func (h *Handle) deliverDecision(ctx context.Context, turn *turnProjection, stat
 	state.answer = nil
 	if active.job.task != nil {
 		state.remaining = answer.remaining
-		if page := answer.task.Recall; active.job.task.recall != nil && page != nil && page.Received != nil {
+		if page := answer.task.Recall; answer.task.Err == nil && page != nil && page.Received != nil {
 			turn.tools[active.job.toolID].recall = page.Receipt(ctx, active.job.deadline, func() error {
 				if state.active == active {
 					return state.settleWrite(ctx, errUnresolved)
@@ -619,8 +622,7 @@ func (h *Handle) deliverDecision(ctx context.Context, turn *turnProjection, stat
 			if active.job.approvalBatch != nil {
 				turn.tools[active.job.toolID].approvalBatch = active.job.approvalBatch
 			}
-			active.taskAllowed = active.job.name == hostTaskTool || active.job.name == hostListModelsTool ||
-				active.job.name == hostTaskBatchTool || active.job.name == hostGenerateImageTool || active.job.name == hostRecallTool
+			active.taskAllowed = h.hostTools.Allows(strings.TrimPrefix(active.job.name, hostMCPPrefix))
 			payload = map[string]any{"behavior": "allow", "updatedInput": active.job.input}
 		case driver.Deny:
 			payload = map[string]string{"behavior": "deny", "message": h.promptLanguage.Text("用户拒绝了此操作。", "User denied this operation")}

@@ -42,6 +42,17 @@ func (u *userFrame) inputLine(ctx context.Context, opts driver.TurnOptions) ([]b
 		}
 	}
 	if len(refs) == 0 {
+		if opts.NotebookContext != nil && !u.ClientComposed {
+			raw, err := encodeFrame(u)
+			if err != nil {
+				return nil, err
+			}
+			text, err := opts.NotebookInput(ctx, u.Message.Content.(string), maxProtocolLine-len(raw)-1)
+			if err != nil {
+				return nil, err
+			}
+			u.Message.Content = text
+		}
 		return encodeFrame(u)
 	}
 	if opts.ReadMedia == nil || opts.WorkflowPlanet || opts.Tasks.WorkflowStar ||
@@ -71,10 +82,32 @@ func (u *userFrame) inputLine(ctx context.Context, opts driver.TurnOptions) ([]b
 	if err != nil {
 		return nil, err
 	}
-	size += len(envelope)
-	if size > maxImageRequestBytes {
+	if size+len(envelope) > maxImageRequestBytes {
 		return nil, errInputSize
 	}
+	if opts.NotebookContext != nil && !u.ClientComposed {
+		room := min(maxProtocolLine-1, maxImageRequestBytes-size) - len(envelope)
+		if u.Message.Content == "" {
+			room -= len(`{"type":"text","text":""},`)
+		}
+		text, err := opts.NotebookInput(ctx, u.Message.Content.(string), room)
+		if err != nil {
+			return nil, err
+		}
+		if text != u.Message.Content {
+			if u.Message.Content == "" {
+				blocks = append([]inputBlock{{Type: "text", Text: text}}, blocks...)
+			} else {
+				blocks[0].Text = text
+			}
+			u.Message.Content, wire.Message.Content = text, blocks
+			envelope, err = encodeFrame(&wire)
+			if err != nil || size+len(envelope) > maxImageRequestBytes {
+				return nil, errInputSize
+			}
+		}
+	}
+	size += len(envelope)
 	// Quotes in user text are escaped, so this delimiter occurs only at
 	// source.data. Fill a single final buffer, one authorized image at a time.
 	parts := bytes.SplitAfter(envelope, []byte(`"data":"`))

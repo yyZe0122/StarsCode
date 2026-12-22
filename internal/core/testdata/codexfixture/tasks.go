@@ -100,11 +100,21 @@ func (f *fakeCodexServer) setHostRegistration(raw json.RawMessage) error {
 		case "generate_image":
 			properties = map[string]string{"prompt": "string", "use_attachment": "boolean"}
 		case "recall_context":
-			if i != len(list)-1 || schema.Required != nil {
+			if i != len(list)-1 && (i != len(list)-2 || list[i+1].Name != "task_notebook") || schema.Required != nil {
 				return errors.New("unexpected recall registration order or required fields")
 			}
 			required = nil
 			properties = map[string]string{"run_id": "string", "path": "string", "keyword": "string", "ref": "string", "offset": "integer"}
+		case "task_notebook":
+			if i != len(list)-1 {
+				return errors.New("unexpected notebook registration order")
+			}
+			required = []string{"action"}
+			properties = map[string]string{"action": "string", "section": "string", "offset": "integer", "expected_version": "integer", "text": "string"}
+			if f.setup.Behavior == "workflow" {
+				properties["through_seq"], properties["attempt_no"] = "string", "integer"
+				properties["node_id"], properties["port_id"], properties["sha256"] = "string", "string", "string"
+			}
 		default:
 			return errors.New("unexpected registered tool")
 		}
@@ -120,7 +130,7 @@ func (f *fakeCodexServer) setHostRegistration(raw json.RawMessage) error {
 		f.registered[tool.Name] = true
 	}
 	if f.registered["list_models"] && !f.registered["task"] ||
-		f.setup.Behavior == "workflow" && (len(list) != 1 || !f.registered["task"]) {
+		f.setup.Behavior == "workflow" && (!f.registered["task"] || len(list) != 1 && (len(list) != 2 || !f.registered["task_notebook"])) {
 		return errors.New("invalid dynamic tool set")
 	}
 	return nil
@@ -217,6 +227,15 @@ func (f *fakeCodexServer) receiveHostResponse(req fixtureRequest, call HostCall,
 		if err := checkRecallResponse(text, call.Expect == "failure"); err != nil {
 			return err
 		}
+	} else if call.tool() == "task_notebook" && call.Expect != "failure" {
+		var page struct {
+			Section string
+			Version int64
+			Items   []json.RawMessage
+		}
+		if len(text) > 10000 || json.Unmarshal([]byte(text), &page) != nil || page.Section == "" || page.Items == nil || page.Version < 0 {
+			return errors.New("invalid notebook response")
+		}
 	} else {
 		var body map[string]string
 		if json.Unmarshal([]byte(text), &body) != nil || (call.Expect == "failure") != (body["error"] != "") ||
@@ -228,7 +247,7 @@ func (f *fakeCodexServer) receiveHostResponse(req fixtureRequest, call HostCall,
 	if err := f.recordInteractionReply(req, reply); err != nil {
 		return err
 	}
-	if call.tool() == "recall_context" && call.Expect != "failure" && call.Fault != "no-echo" {
+	if (call.tool() == "recall_context" || call.tool() == "task_notebook") && call.Expect != "failure" && call.Fault != "no-echo" {
 		return f.announce("item/completed", map[string]any{"item": map[string]any{
 			"type": "dynamicToolCall", "id": call.CallID, "tool": call.tool(), "status": "completed",
 			"success": true, "contentItems": content,

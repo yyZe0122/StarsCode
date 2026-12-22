@@ -49,6 +49,11 @@ func readOnlyBatch(calls []providerapi.ToolCall, results []tools.Result) bool {
 		}
 		switch call.Name {
 		case "read", "grep", "glob", "list_models", "recall_context", "skills_list", "skill_view", "web_search", "web_extract":
+		case "task_notebook":
+			args, err := driver.ParseNotebookArgs(json.RawMessage(call.Arguments), true)
+			if err != nil || args.Action != "read" && args.Action != "read_artifact" {
+				return false
+			}
 		case "task":
 			action, err := driver.ParseWorkflowAction(json.RawMessage(call.Arguments))
 			if err != nil || action.Action != "state" {

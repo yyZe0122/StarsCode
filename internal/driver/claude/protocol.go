@@ -133,6 +133,7 @@ func bindSession(work, startup context.Context, cmd *exec.Cmd, ref, version, sou
 	h.permissionMode = permissionMode
 	h.workspace, h.rules, h.resuming = cmd.Dir, spec.Rules, source == "resume"
 	h.hostTools, h.workflowStar, h.promptLanguage = spec.HostTools, spec.WorkflowStar, spec.PromptLanguage
+	h.retainedWorkflowTools = spec.RetainedWorkflowTools
 	frames, bound := make(chan streamFrame), make(chan struct{})
 	go h.readStdout(frames, bound)
 	if err := h.initialize(startup, frames, version, source, spec.InvocationPrompt(hostMCPPrefix)); err != nil {

@@ -544,6 +544,20 @@ func TestTurnRejectsRecallBeforePrompt(t *testing.T) {
 	f.requests(t, "initialize", "session/new")
 }
 
+func TestTurnRejectsNotebookBeforePrompt(t *testing.T) {
+	f := newFixture(t, turnScenario("script"))
+	h := f.open(t, t.Context())
+	text, err := h.RunTurn(t.Context(), turnInput, driver.TurnOptions{
+		Approve: unexpectedFixtureApproval,
+		Notebook: func(context.Context, driver.NotebookArgs) (driver.NotebookResult, error) {
+			panic("unexpected notebook")
+		},
+	})
+	assertTurnError(t, text, err, driver.PermissionUnsupported)
+	requireTreeClose(t, h)
+	f.requests(t, "initialize", "session/new")
+}
+
 func TestTurnTaskKeyEchoRejected(t *testing.T) {
 	key := strings.Repeat("ab12", 16)
 	for _, event := range []string{"delta", "thinking"} {

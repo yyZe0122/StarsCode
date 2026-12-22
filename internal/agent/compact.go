@@ -74,6 +74,7 @@ func compactionTailBudget(window contextpack.Budget, records []session.Record) i
 
 func (e *Engine) compactWithTail(ctx context.Context, s *session.Session, token string, records []session.Record, main binding, tailBudget int64, focus string, options RunOptions, budget *runBudget) (_ bool, err error) {
 	defer func() { err = runContextError(ctx, err) }()
+	records = options.notebookView.compactable(records)
 	if len(records) == 0 {
 		return false, nil
 	}
@@ -263,7 +264,7 @@ func textCompactionRequest(lang promptlang.Language, modelID string, output int6
 
 func (e *Engine) compactNative(ctx context.Context, s session.Session, records []session.Record, b binding, focus string, options RunOptions, budget *runBudget) (string, *providerapi.Replay, error) {
 	lang := options.PromptLanguage
-	messages, historyStart := appendHistoryFor(lang, nil, s, records, b.config)
+	messages, historyStart := appendHistoryFor(lang, nil, s, records, b.config, nil)
 	repaired := contextpack.RepairToolMessagesFor(lang, messages)
 	// The retained prefix contains no tool batches, so repair leaves it intact.
 	if len(repaired) == historyStart {

@@ -318,10 +318,10 @@ func (h *Handle) receiveTurn(ctx context.Context, turn *turnProjection, early []
 			if result, ok := answer.value.(driver.TaskResult); ok {
 				reply := job.taskResponse(result, h.promptLanguage)
 				answer.value = reply
-				if job.recall != nil && reply.Success && result.Recall.Received != nil {
+				if page := result.Recall; page != nil && page.Received != nil && reply.Success && len(reply.Content) == 1 && reply.Content[0].Text == page.JSON {
 					turn.items[job.identity.item].recall = result.Recall.Receipt(ctx, job.task.Deadline, func() error {
 						if state.active == job {
-							return h.requireWrittenReply(ctx, &state, driver.RecallFailed)
+							return h.requireWrittenReply(ctx, &state, result.Recall.ReceiptError())
 						}
 						return nil
 					})

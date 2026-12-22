@@ -22,3 +22,19 @@ func TestUnsupportedDriversRejectRecall(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestUnsupportedDriversRejectNotebook(t *testing.T) {
+	if (acp.Driver{}).Describe().TaskNotebook || (antigravity.Driver{}).Describe().TaskNotebook {
+		t.Fatal("unexpected notebook capability")
+	}
+	for _, opts := range []driver.TurnOptions{
+		{Notebook: func(context.Context, driver.NotebookArgs) (driver.NotebookResult, error) {
+			panic("unexpected notebook")
+		}},
+		{NotebookContext: func(context.Context, int) (string, error) { panic("unexpected restore") }},
+	} {
+		if _, err := (&antigravity.Handle{}).RunTurn(t.Context(), "input", opts); err != driver.PermissionUnsupported {
+			t.Fatal(err)
+		}
+	}
+}

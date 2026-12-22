@@ -71,7 +71,7 @@ type projectedItem struct {
 	terminal   commandTarget
 	changes    []fileChange
 	mcp        mcpTarget
-	batchInput [sha256.Size]byte
+	inputProof [sha256.Size]byte
 	parts      map[int]*strings.Builder
 	recall     func(string) error
 }
@@ -126,14 +126,18 @@ func (p *turnProjection) project(message rpcMessage) (bool, error) {
 		}
 	case "item/started", "item/completed":
 		done := message.Method == "item/completed"
+		if !done && n.Item.Type == dynamicToolItem && (n.Item.Tool == "task_notebook" || p.workflowStar && n.Item.Tool == "task") &&
+			p.privateItem(message.Params, n.Item.ID, n.Item.Tool) == nil {
+			return false, errors.New("invalid Codex private tool item owner")
+		}
 		if err := p.lifecycle(n.Item, done); err != nil {
 			return false, err
 		}
-		if done && n.Item.Type == dynamicToolItem && n.Item.Tool == "recall_context" {
+		if done && n.Item.Type == dynamicToolItem {
 			item := p.items[n.Item.ID]
 			if receive := item.recall; receive != nil {
 				item.recall = nil
-				return false, receive(p.recallEcho(message.Params, n.Item.ID))
+				return false, receive(p.privateEcho(message.Params, n.Item.ID, item.mcp.Tool))
 			}
 		}
 		return false, nil
@@ -151,16 +155,24 @@ func (p *turnProjection) project(message rpcMessage) (bool, error) {
 	return false, nil
 }
 
-// A completion without an unambiguous, successful full echo is not a receipt.
-func (p *turnProjection) recallEcho(raw json.RawMessage, id string) string {
+func (p *turnProjection) privateItem(raw json.RawMessage, id, tool string) providerconfig.Fields {
 	var fields providerconfig.Fields
 	if fields.UnmarshalJSON(raw) != nil || fields["threadId"] != p.threadID || fields["turnId"] != p.turnID {
-		return ""
+		return nil
 	}
 	item, _ := fields["item"].(providerconfig.Fields)
+	if item["type"] != dynamicToolItem || item["id"] != id || item["tool"] != tool || item["namespace"] != nil ||
+		(tool == "task_notebook" || tool == "task") && (fields["agentId"] != nil || item["agentId"] != nil) {
+		return nil
+	}
+	return item
+}
+
+// A completion without an unambiguous, successful full echo is not a receipt.
+func (p *turnProjection) privateEcho(raw json.RawMessage, id, tool string) string {
+	item := p.privateItem(raw, id, tool)
 	content, _ := item["contentItems"].([]any)
-	if item["type"] != dynamicToolItem || item["id"] != id || item["tool"] != "recall_context" ||
-		item["namespace"] != nil || item["status"] != "completed" || item["success"] != true || len(content) != 1 {
+	if item["status"] != "completed" || item["success"] != true || len(content) != 1 {
 		return ""
 	}
 	block, _ := content[0].(providerconfig.Fields)
@@ -283,8 +295,8 @@ func (item *projectedItem) bindTargets(n itemNotice) error {
 			return errors.New("invalid Codex dynamic tool item")
 		}
 		item.mcp = n.mcpTarget
-		if n.Tool == "task_batch" {
-			item.batchInput = batchInputFingerprint(n.Arguments)
+		if n.Tool == "task_batch" || n.Tool == "task_notebook" || n.Tool == "task" {
+			item.inputProof = dynamicInputFingerprint(n.Arguments)
 		}
 	case "commandExecution":
 		target := commandTarget{cwd: n.Cwd}
@@ -665,12 +677,12 @@ func (p *turnProjection) usage(notice *tokenUsage) error {
 	// Its input count already includes the cached part of the prompt.
 	used := last.Total
 	if used > 0 && used <= usage.TotalTokens && notice.ModelContextWindow > 0 {
-		p.hasContext = true
+		p.contextRoom = new(int64(notice.ModelContextWindow - used))
 		p.emit(driver.Event{Type: driver.EventContextUsage, ContextUsage: &driver.ContextUsage{
 			UsedTokens: used, WindowTokens: notice.ModelContextWindow,
 		}})
-	} else if p.hasContext {
-		p.hasContext = false
+	} else if p.contextRoom != nil {
+		p.contextRoom = nil
 		p.emit(driver.Event{Type: driver.EventContextUsage, ContextUsage: &driver.ContextUsage{Cleared: true}})
 	}
 	return nil

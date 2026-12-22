@@ -82,10 +82,10 @@ func replayRecords(records []session.Record, skipHistoryMedia bool, inputID int6
 
 // appendHistory returns the provider view and the index where stored records begin.
 func appendHistory(dst []providerapi.Message, s session.Session, records []session.Record, model providerconfig.Resolved) ([]providerapi.Message, int) {
-	return appendHistoryFor("", dst, s, records, model)
+	return appendHistoryFor("", dst, s, records, model, nil)
 }
 
-func appendHistoryFor(lang promptlang.Language, dst []providerapi.Message, s session.Session, records []session.Record, model providerconfig.Resolved) ([]providerapi.Message, int) {
+func appendHistoryFor(lang promptlang.Language, dst []providerapi.Message, s session.Session, records []session.Record, model providerconfig.Resolved, view notebookView) ([]providerapi.Message, int) {
 	out := dst
 	replayProtocol := string(model.Protocol)
 	switch model.Protocol {
@@ -111,6 +111,9 @@ func appendHistoryFor(lang promptlang.Language, dst []providerapi.Message, s ses
 	historyStart := len(out)
 	for _, r := range records {
 		msg := r.Message
+		if original, ok := view[r.ID]; ok {
+			msg = original
+		}
 		if msg.Replay != nil && !providerapi.HasReplayContent(msg.Replay) {
 			msg.Replay = nil
 		}

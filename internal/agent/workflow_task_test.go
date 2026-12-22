@@ -22,6 +22,43 @@ func TestWorkflowTaskNative(t *testing.T) {
 	}
 }
 
+func TestWorkflowTaskNativeCorrections(t *testing.T) {
+	calls := []providerapi.ToolCall{
+		{ID: "query", Name: "task", Arguments: `{"action":"state","state_seq":"PRIVATE"}`},
+		{ID: "unknown", Name: "task", Arguments: `{"action":"state","PRIVATE_key":"PRIVATE"}`},
+		{ID: "notebook", Name: "task_notebook", Arguments: `{"action":"read","section":"plan","offset":null}`},
+		{ID: "write", Name: "task_notebook", Arguments: `{"action":"write","section":"notes","expected_version":"0","text":"PRIVATE"}`},
+	}
+	e, s := newMemoryTestEngine(t, runBinding(runTestProvider{stream: func(_ context.Context, req providerapi.CompletionRequest, h providerapi.StreamHandler) error {
+		if req.Messages[len(req.Messages)-1].Role == providerapi.RoleUser {
+			return respond(h, "", calls...)
+		}
+		for i, msg := range req.Messages[len(req.Messages)-len(calls):] {
+			data := toolResultBody(t, msg)
+			want := []string{"state_seq", "after_id", "offset", "expected_version"}[i]
+			if data["error"] == "" || !strings.Contains(data["result"], want) || strings.Contains(msg.Content, "PRIVATE") {
+				t.Fatalf("unsafe or missing correction for %s: %s", calls[i].ID, msg.Content)
+			}
+		}
+		return respond(h, "done")
+	}}))
+	opts := notebookRoot()
+	opts.PromptLanguage = promptlang.ZH
+	opts.Tasks.WorkflowStar = true
+	opts.Tasks.Dispatch = func(context.Context, []driver.TaskWork) ([]driver.TaskResult, error) {
+		t.Fatal("invalid action dispatched")
+		return nil, nil
+	}
+	opts.Notebook = func(context.Context, driver.NotebookArgs) (driver.NotebookResult, error) {
+		t.Fatal("invalid notebook call")
+		return driver.NotebookResult{}, nil
+	}
+	e.Config.Task = nil
+	if got, err := e.Run(t.Context(), s.ID, "start", opts); err != nil || got != "done" {
+		t.Fatal(got, err)
+	}
+}
+
 func testWorkflowTaskNative(t *testing.T, lang promptlang.Language) {
 	description, schema := driver.WorkflowTaskDescription, driver.WorkflowTaskSchema
 	if lang == promptlang.ZH {
@@ -95,6 +132,9 @@ func TestWorkflowTaskNativeStepBudget(t *testing.T) {
 		childRequests++
 		if req.Messages[len(req.Messages)-1].Content != "host prompt" {
 			t.Fatal("lost the prompt selected by the host")
+		}
+		if !slices.ContainsFunc(req.Tools, func(d providerapi.ToolDefinition) bool { return d.Name == "write" }) {
+			t.Fatal("supervisor restrictions leaked into an authorized planet")
 		}
 		return respond(h, `{"outputs":[]}`)
 	}})

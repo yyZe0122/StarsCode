@@ -252,6 +252,14 @@ func (e *Engine) registerMCP(lang promptlang.Language, r *tools.Registry) {
 			if len(a.Arguments) == 0 {
 				a.Arguments = json.RawMessage(`{}`)
 			}
+			if env.BeforeEffect != nil {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				if err := env.BeforeEffect(); err != nil {
+					return nil, err
+				}
+			}
 			result, err := client.session.CallTool(ctx, a.Tool, a.Arguments)
 			if err != nil {
 				return nil, errors.Join(err, e.dropMCP(ctx, env.SessionID, name, client))

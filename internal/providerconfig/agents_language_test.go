@@ -43,9 +43,18 @@ func TestRuleLanguageNewAndExistingDefaults(t *testing.T) {
 		text := lang.Text(defaultRulesZH, defaultRulesEN)
 		s := checkRuleBytes(t, resolve(lang), lang.Text(zhRulesIntro, originalPreamble)+global+text)
 		if len(s.Sources) != 1 || s.Sources[0].MergedRunes != utf8.RuneCountInString(text) || s.Truncated ||
-			!strings.Contains(text, lang.Text("plan 只读分析；agent 直接执行工具", "plan for read-only analysis. In agent mode, run tools directly")) ||
-			!strings.Contains(text, "\n4. ") || !strings.Contains(text, "\n5. ") || !strings.Contains(text, "skill_view") {
+			!strings.Contains(text, lang.Text("plan 始终只读", "read-only in plan mode")) ||
+			!strings.Contains(text, lang.Text("本轮实际提供且获准", "available and authorized this turn")) ||
+			!strings.Contains(text, lang.Text("遵守审批结果", "Respect approval decisions")) ||
+			!strings.Contains(text, lang.Text("按授权验证", "Verify within authorization")) ||
+			!strings.Contains(text, lang.Text("缺少证据不能算通过", "Missing evidence cannot establish a pass")) ||
+			!strings.Contains(text, "\n4. ") || !strings.Contains(text, "\n5. ") {
 			t.Fatalf("wrong %q defaults: %q, %+v", lang, text, s)
+		}
+		for _, unavailable := range []string{"ask_user", "skill_view", "task_notebook", "shell", "直接执行工具", "run tools directly"} {
+			if strings.Contains(text, unavailable) {
+				t.Fatalf("global rules assume %q before registration or approval", unavailable)
+			}
 		}
 		checkFile("<!-- starscode:defaults -->\n")
 	}

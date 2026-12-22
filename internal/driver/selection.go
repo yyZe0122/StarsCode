@@ -135,6 +135,7 @@ type Capabilities struct {
 	CanBeChild          bool
 	HostTasks           bool
 	ContextRecall       bool
+	TaskNotebook        bool
 	NativeResume        bool
 	TextContext         bool // Accepts a confirmed text handoff alongside the new input.
 	DeliveryReceipt     bool // Can acknowledge that exact handoff on the selected thread.

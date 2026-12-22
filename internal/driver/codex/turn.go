@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"strings"
 	"time"
@@ -132,7 +133,7 @@ func (h *Handle) injectRules(ctx context.Context, opts driver.TurnOptions) error
 	if h.workflowStar && h.resuming {
 		// A resumed thread keeps the original tool description, even after
 		// the user switches languages for a new supervision turn.
-		guidance, _ := driver.HostToolText(h.promptLanguage, "task", true)
+		guidance, _ := driver.HostToolTextFor(h.promptLanguage, "task", true, h.retainedWorkflowTools)
 		content[0].Text = guidance + "\n\n" + content[0].Text
 	} else if h.delegation != "" && !opts.Tasks.WorkflowStar && !opts.WorkflowPlanet {
 		content[0].Text = h.delegation + "\n\n" + content[0].Text
@@ -170,7 +171,7 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 	if opts.Approve == nil || opts.Ask == nil {
 		return "", driver.ApprovalUnavailable
 	}
-	if h.workflowStar != opts.Tasks.WorkflowStar || !h.hostTools().Ready(opts) {
+	if h.workflowStar != opts.Tasks.WorkflowStar || h.retainedWorkflowTools != opts.Tasks.RetainedWorkflowTools || !h.hostTools().Ready(opts) {
 		return "", driver.PermissionUnsupported
 	}
 	if opts.ResolveImport != nil || h.resumeTurn != "" && opts.Handoff == nil {
@@ -242,6 +243,12 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 			return "", err
 		}
 		params = imageTurnStartParams{ThreadID: h.ref, Input: items, Effort: h.effort}
+	}
+	if opts.NotebookContext != nil && opts.Handoff == nil {
+		params, err = withNotebookInput(ctx, opts, params)
+		if err != nil {
+			return "", err
+		}
 	}
 	if err := h.verifyTurns(ctx, ""); err != nil {
 		return "", err
@@ -345,7 +352,7 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 		emit = func(driver.Event) {}
 	}
 	turn := turnProjection{
-		steering: opts.Steering,
+		steering: opts.Steering, workflowStar: h.workflowStar,
 		threadID: h.ref, turnID: reply.Turn.ID, items: make(map[string]*projectedItem), workspace: h.workspace,
 		total: h.usageBase, freshUsage: !h.resuming, emit: emit, workflowPlanet: opts.WorkflowPlanet, childFinal: opts.ChildFinal != nil && !opts.WorkflowPlanet,
 	}
@@ -366,6 +373,32 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 		opts.ChildFinal(turn.final)
 	}
 	return turn.text.String(), err
+}
+
+func withNotebookInput(ctx context.Context, opts driver.TurnOptions, params any) (any, error) {
+	// Include paths, effort, an upper bound for the RPC ID, and the LF.
+	raw, err := json.Marshal(rpcRequest{ID: math.MaxInt64, Method: "turn/start", Params: params})
+	if err != nil {
+		return nil, driver.InvalidSelection
+	}
+	room := maxRPCLine - len(raw) - 1
+	switch p := params.(type) {
+	case turnStartParams:
+		p.Input[0].Text, err = opts.NotebookInput(ctx, p.Input[0].Text, room)
+		return p, err
+	case imageTurnStartParams:
+		if p.Input[0].Type == "text" {
+			p.Input[0].Text, err = opts.NotebookInput(ctx, p.Input[0].Text, room)
+		} else {
+			var text string
+			text, err = opts.NotebookInput(ctx, "", room-len(`{"type":"text","text":""},`))
+			if text != "" {
+				p.Input = append([]turnInput{{Type: "text", Text: text}}, p.Input...)
+			}
+		}
+		return p, err
+	}
+	return nil, driver.InvalidSelection
 }
 
 func turnStartFailure(handoff *driver.Handoff, detail string) error {
@@ -417,7 +450,7 @@ type turnProjection struct {
 	items            map[string]*projectedItem
 	total            tokenCounts
 	freshUsage       bool
-	hasContext       bool
+	contextRoom      *int64
 	emit             func(driver.Event)
 	text             strings.Builder
 	messages         []*projectedItem
@@ -425,6 +458,7 @@ type turnProjection struct {
 	hasAnswer        bool
 	ended            bool
 	workflowPlanet   bool
+	workflowStar     bool
 	childFinal       bool
 	finalItem        *projectedItem
 	final            string

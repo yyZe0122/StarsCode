@@ -78,6 +78,23 @@ func (e *Engine) registry(s session.Session, options RunOptions, catalog *skillc
 		}})
 	}
 	e.registerTask(r, s, options, budget)
+	if options.notebookEnabled(s) {
+		star := options.Tasks.WorkflowStar
+		description, schema := driver.HostToolText(lang, "task_notebook", star)
+		r.Register(tools.Tool{
+			// ReadOnly concerns the workspace. Only the host may update the tree.
+			Name: "task_notebook", ReadOnly: true, RootOnly: true,
+			Description: description, Schema: json.RawMessage(schema),
+			Handler: func(ctx context.Context, _ tools.Env, raw json.RawMessage) (any, error) {
+				args, err := driver.ParseNotebookArgs(raw, star)
+				if err != nil {
+					return nil, err
+				}
+				page, err := options.Notebook.Call(ctx, args)
+				return privateToolPage(ctx, page), err
+			},
+		})
+	}
 	if options.RecallContext != nil && s.ParentID == "" && options.Tasks.Parent.TaskID == options.Tasks.Parent.TreeID &&
 		!options.Tasks.WorkflowStar && !options.WorkflowPlanet && !options.Candidate && options.WriteImage == nil {
 		description, schema := driver.HostToolText(lang, "recall_context", false)
@@ -90,18 +107,7 @@ func (e *Engine) registry(s session.Session, options RunOptions, catalog *skillc
 					return nil, err
 				}
 				page, err := options.RecallContext.Read(ctx, args)
-				if received := page.Received; received != nil {
-					// Execute cancels its context on return. Keep only the absolute
-					// cutoff while the engine appends the result under its lease.
-					deadline, _ := ctx.Deadline()
-					page.Received = func() error {
-						if !time.Now().Before(deadline) {
-							return nil
-						}
-						return received()
-					}
-				}
-				return tools.Result{Text: page.JSON, Recall: &page}, err
+				return privateToolPage(ctx, page), err
 			},
 		})
 	}
@@ -122,4 +128,26 @@ func (e *Engine) registry(s session.Session, options RunOptions, catalog *skillc
 	}
 	e.registerMCP(lang, r)
 	return r
+}
+
+func (o RunOptions) notebookEnabled(s session.Session) bool {
+	if o.Notebook == nil || s.ParentID != "" || o.taskParentID != "" || !o.Tasks.Parent.IsRoot() || o.WorkflowPlanet || o.WriteImage != nil {
+		return false
+	}
+	return !o.Candidate || o.CandidateRootBudget != nil && !o.Tasks.WorkflowStar && o.Rules != nil && o.Rules.HasProfile() &&
+		o.Selection != nil && o.Selection.Driver == driver.NativeID && o.Selection.BackendRef == s.ID
+}
+
+func privateToolPage(ctx context.Context, page driver.RecallResult) tools.Result {
+	if received := page.Received; received != nil {
+		// Execute cancels its context on return. Keep only the absolute cutoff.
+		deadline, _ := ctx.Deadline()
+		page.Received = func() error {
+			if !time.Now().Before(deadline) {
+				return nil
+			}
+			return received()
+		}
+	}
+	return tools.Result{Text: page.JSON, Recall: &page}
 }

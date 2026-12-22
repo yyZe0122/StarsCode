@@ -195,6 +195,7 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 		return "", driver.InvalidHandoff
 	}
 	if len(opts.Attachments) != 0 || opts.Media != nil || opts.WriteImage != nil || opts.RecallContext != nil ||
+		opts.Notebook != nil || opts.NotebookContext != nil ||
 		opts.WorkflowPlanet || opts.Tasks.WorkflowStar || opts.Tasks.Parent.TaskID != opts.Tasks.Parent.TreeID {
 		return "", driver.PermissionUnsupported
 	}

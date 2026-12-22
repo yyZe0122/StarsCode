@@ -158,6 +158,11 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 		permission &^= driver.Task
 	}
 	options.permission = permission
+	// runHostedTask checks an admitted planet against the original ceiling.
+	// Only the supervisor's own registry and prompt use the narrower mask.
+	if options.Tasks.WorkflowStar && !options.Tasks.RetainedWorkflowTools {
+		permission &^= driver.MutatingEffects
+	}
 	b, err := e.resolve(s.Model)
 	if err != nil {
 		return "", err
@@ -235,6 +240,20 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 			return "", err
 		}
 	}
+	if options.Notebook != nil || options.NotebookContext != nil {
+		if !options.notebookEnabled(s) {
+			return "", driver.PermissionUnsupported
+		}
+		if !e.permissionRules.AllowsNotebookContext() {
+			options.NotebookContext = nil
+		}
+	}
+	// For a Core admission the host owns the pinned input and terminal
+	// publication. Never replay these private packets on the next attempt.
+	privatePlanet := options.privatePlanet()
+	if options.Notebook != nil || options.Tasks.WorkflowStar || privatePlanet {
+		options.notebookView = make(notebookView)
+	}
 	registry := e.registry(s, options, catalog, budget)
 	var inputID int64
 	var acceptInput func() error
@@ -256,11 +275,19 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 			return nil
 		}
 	} else if !firstHandoff {
-		inputID, err = e.store.AppendWithLease(ctx, id, token, user, providerapi.Usage{})
+		stored := user
+		if privatePlanet {
+			stored = providerapi.Message{Role: providerapi.RoleUser, Content: `{"private":true}`}
+		}
+		inputID, err = e.store.AppendWithLease(ctx, id, token, stored, providerapi.Usage{})
 		if err != nil {
 			return "", err
 		}
+		if privatePlanet {
+			options.notebookView[inputID] = user
+		}
 	}
+	pendingInput := inputID != 0 && options.notebookView != nil && !privatePlanet
 	env := tools.Env{
 		Workspace: s.Workspace, SessionID: id, Ephemeral: e.ephemeral, ReadOnly: s.Mode == session.Plan, Child: s.ParentID != "",
 		Permission: &permission, Worktree: options.worktree, ObserveReclaim: e.observeReclaim,
@@ -284,6 +311,7 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 		key.kind = requestChild
 	}
 	var records []session.Record
+	var pages map[string]*driver.NotebookResult
 	after := s.SummaryThrough
 	last := ""
 	complete := func() error {
@@ -386,7 +414,12 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 		for len(records) > 0 && records[0].ID <= s.SummaryThrough {
 			records = records[1:]
 		}
-		messages, historyStart := appendHistoryFor(lang, system, s, records, b.config)
+		// Native compaction can return only an opaque replay. A text
+		// summary keeps the last message, which may already be a steer.
+		if pendingInput && user.Blocks == nil && (b.config.NativeCompaction || after > inputID) {
+			options.notebookView[inputID] = user
+		}
+		messages, historyStart := appendHistoryFor(lang, system, s, records, b.config, options.notebookView)
 		if acceptInput != nil {
 			messages = append(messages, user)
 		}
@@ -409,7 +442,7 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 				for len(records) > 0 && records[0].ID <= s.SummaryThrough {
 					records = records[1:]
 				}
-				messages, historyStart = appendHistoryFor(lang, system, s, records, b.config)
+				messages, historyStart = appendHistoryFor(lang, system, s, records, b.config, options.notebookView)
 				options.emit(Event{Type: "info", Text: "Context compacted"})
 			}
 		}
@@ -445,8 +478,14 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 			}
 		} else {
 			packed = contextpack.Pack(messages, contextpack.PackOptions{PromptLanguage: options.PromptLanguage, Budget: window, HistoryStart: historyStart})
-			if packed.OverBudget {
+			if packed.OverBudget || pendingInput && options.notebookView.droppedInput(records, packed.DroppedTurns) {
 				return last, errors.New("current turn exceeds the model context window; use a model with a larger window")
+			}
+			if options.NotebookContext != nil {
+				packCtx := driver.WithNotebookInputs(ctx, packed.Messages, s.SummaryThrough == 0 && packed.DroppedTurns == 0)
+				if err := options.restoreNotebook(packCtx, &packed, window); err != nil {
+					return last, err
+				}
 			}
 		}
 		if err := budget.claim(ctx); err != nil {
@@ -483,7 +522,7 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 				return last, err
 			}
 		}
-		response, partial, streamErr := e.stream(ctx, b, request, options, acceptInput, budget)
+		response, partial, streamErr := e.stream(ctx, b, request, options, acceptInput, pages, budget)
 		acceptInput = nil
 		if streamErr != nil {
 			if !firstHandoff && partial.Content == "" && partial.Thinking == "" && !overflowAttempted &&
@@ -507,11 +546,18 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 			}
 			if partial.Content != "" || partial.Thinking != "" {
 				message := providerapi.Message{Role: providerapi.RoleAssistant, Content: partial.Content, Thinking: partial.Thinking}
+				if privatePlanet {
+					message = providerapi.Message{Role: providerapi.RoleAssistant, Content: `{"private":true}`}
+				}
 				if err := e.saveResult(ctx, id, token, message, partial.Usage); err != nil {
 					streamErr = errors.Join(streamErr, fmt.Errorf("save partial response: %w", err))
 				}
 			}
 			return partial.Content, streamErr
+		}
+		if pendingInput {
+			delete(options.notebookView, inputID)
+			pendingInput = false
 		}
 		firstHandoff = false
 		assistant := providerapi.Message{Role: providerapi.RoleAssistant, Content: response.Content, Thinking: response.Thinking}
@@ -528,9 +574,18 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 				seen[id] = true
 			}
 		case providerapi.CompletionTruncated:
-			terminalErr = fmt.Errorf("model reached its output limit (finish reason %q). Increase maxTokens or send a message to continue", response.FinishReason)
 			if options.WorkflowPlanet {
-				terminalErr = driver.OutputTruncated
+				cut := &driver.PlanetTruncation{MaxOutputTokens: request.MaxOutputTokens}
+				u := response.Usage
+				if u.Has(providerapi.UsageOutput) && u.OutputTokens >= 0 {
+					cut.OutputTokens = new(u.OutputTokens)
+				}
+				if u.Has(providerapi.UsageReasoning) && u.ReasoningTokens >= 0 {
+					cut.ReasoningTokens = new(u.ReasoningTokens)
+				}
+				terminalErr = cut
+			} else {
+				terminalErr = fmt.Errorf("model reached its output limit (finish reason %q). Increase maxTokens or send a message to continue", response.FinishReason)
 			}
 		default:
 			if response.FinishReason == "" {
@@ -558,11 +613,16 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 			e.recordPromptUsage(key, packed.EstimateTokens+toolTokens, response.Usage)
 		}
 		if terminalErr == nil || assistant.Content != "" || assistant.Thinking != "" || response.Usage != (providerapi.Usage{}) {
-			if saveErr := e.saveResult(ctx, id, token, assistant, response.Usage); saveErr != nil {
+			stored, private := options.notebookArchive(assistant)
+			seq, saveErr := e.saveResultID(ctx, id, token, stored, response.Usage)
+			if saveErr != nil {
 				if terminalErr != nil {
 					return response.Content, errors.Join(terminalErr, saveErr)
 				}
 				return last, saveErr
+			}
+			if private && options.notebookView != nil {
+				options.notebookView[seq] = assistant
 			}
 			options.emit(Event{Type: "assistant_end"})
 		}
@@ -577,10 +637,18 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 		// A committed terminal response still needs its undispatched results
 		// when the deadline passed during the append.
 		expiry := runExpiry(ctx)
+		if options.Tasks.WorkflowStar && window.Known {
+			room := window.Tokens - packed.EstimateTokens - contextpack.EstimateMessage(assistant)
+			for _, call := range assistant.ToolCalls {
+				room -= contextpack.PerMessageOverhead + contextpack.EstimateText(call.ID)
+			}
+			options.workflowResultTokens = &room
+		}
 		results, err := e.executeTools(ctx, id, token, registry, env, assistant.ToolCalls, options)
 		if err != nil {
 			return last, err
 		}
+		pages = notebookPages(assistant.ToolCalls, results)
 		if expiry != nil {
 			return last, expiry
 		}
