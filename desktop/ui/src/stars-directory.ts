@@ -26,6 +26,7 @@ interface Directory<T extends Resource> {
   changed(row: T, receipt?: ProfileWriteReceipt | WorkflowWriteReceipt): void;
   clear(): void;
   filter?: HTMLSelectElement;
+  beforeCreate?(): void;
   run?: (row: T) => void;
   unfinished?: (row: T) => string[];
   loadingRuns?: () => boolean;
@@ -51,15 +52,12 @@ export function createStarsDirectory<T extends Resource>(session: ThreadSession,
   const roles = kind === "profiles";
   const root = document.getElementById(kind + "-directory")!;
   const tools = element("div", "", "line stars-tools");
-  const search = element("input");
-  search.type = "search";
-  search.placeholder = roles ? t("搜索角色", "Search roles") : t("搜索星链", "Search chains");
-  search.setAttribute("aria-label", search.placeholder);
-  const create = iconButton(element("button", "", "quiet stars-new"), "plus",
-    roles ? t("新建角色或选择预设", "New role or preset") : t("新建工作流", "New workflow"));
+  const search = roles ? element("input") : document.getElementById("runs-search") as HTMLInputElement;
+  const create = iconButton(roles ? element("button", "", "quiet stars-new") : document.getElementById("new-workflow") as HTMLButtonElement,
+    "plus", roles ? t("新建角色或选择预设", "New role or preset") : t("新建星链或选择预设", "New chain or preset"));
   create.setAttribute("aria-haspopup", "menu");
-  const filter = iconButton(element("button", "", "quiet icon"), "tune", roles ? t("筛选范围", "Filter scope")
-    : t("筛选或刷新目录", "Filter or refresh catalog"));
+  const filter = iconButton(element("button", "", "quiet icon"), "tune", t("筛选范围", "Filter scope"));
+  const layer = document.getElementById("stars-layer") as HTMLSelectElement;
   filter.setAttribute("aria-haspopup", "menu");
   const refreshLabel = t("刷新目录", "Refresh catalog");
   const list = element("div", "", "stars-list");
@@ -69,14 +67,18 @@ export function createStarsDirectory<T extends Resource>(session: ThreadSession,
   const warning = element("p", "", "stars-status stars-warning");
   warning.setAttribute("role", "status");
   const filters = element("div", "", "line stars-filters");
-  tools.append(search, filter, create);
   if (options.filter) filters.append(options.filter);
   if (roles) {
+    search.type = "search";
+    search.placeholder = t("搜索角色", "Search roles");
+    search.setAttribute("aria-label", search.placeholder);
+    tools.append(search, filter, create);
+    root.append(tools);
     const button = iconButton(element("button", "", "quiet icon"), "refresh", refreshLabel);
     button.onclick = refresh;
     filters.append(button);
   }
-  root.append(tools, status, warning, list);
+  root.append(status, warning, list);
   const archive = element("details", "", "stars-archive");
   let scope: ProfileScope | undefined;
   let active: T | undefined;
@@ -89,8 +91,7 @@ export function createStarsDirectory<T extends Resource>(session: ThreadSession,
     ? persistent ??= savedPins() : temporary;
   const pinKey = (row: T) => presetLockKey(session.workspace, row.scope, "workflow", resourceId(row));
   const pinned = (row: T) => !roles && pins().has(pinKey(row));
-  let searching = false;
-  let archiveOpen = false;
+  let archived = false;
   const blocked = (row: T) => !!options.unfinished?.(row).length || !!options.loadingRuns?.();
   const feedback = options.feedback ?? panel;
   const actions = createStarActions<T>(session, feedback, options.direct,
@@ -288,28 +289,29 @@ export function createStarsDirectory<T extends Resource>(session: ThreadSession,
       names.add(display_name);
     }
     const entry = (row: T) => item(row, duplicates.has(row.display_name));
-    const groups = roles ? [t("恒星", "Stars"), t("行星", "Planets")] : [t("我的星链", "My chains")];
     list.replaceChildren();
-    groups.forEach((label, i) => {
-      const group = matches.filter(row => row.state === "active" && (!roles || "profile_id" in row && row.kind === (i ? "planet" : "star")));
-      const heading = element("div", "", "line stars-group");
-      heading.append(element("h3", label + " · " + group.length));
-      if (!i) heading.append(filters);
+    function group(items: T[]) {
       const ul = element("ul");
-      ul.append(...group.map(entry));
-      list.append(heading, ul);
-    });
-    const inactive = matches.filter(row => row.state === "archived");
-    const ul = element("ul");
-    ul.append(...inactive.map(entry));
-    if (!roles) {
-      if (query && !searching) archiveOpen = archive.open;
-      if (query) archive.open = !!inactive.length;
-      else if (searching) archive.open = archiveOpen;
-      searching = !!query;
+      ul.append(...items.map(entry));
+      return ul;
     }
-    archive.replaceChildren(element("summary", t("已归档", "Archived") + " · " + inactive.length), ul);
-    list.append(archive);
+    if (roles) {
+      [t("恒星", "Stars"), t("行星", "Planets")].forEach((label, i) => {
+        const items = matches.filter(row => row.state === "active" && "profile_id" in row && row.kind === (i ? "planet" : "star"));
+        const heading = element("div", "", "line stars-group");
+        heading.append(element("h3", label + " · " + items.length));
+        if (!i) heading.append(filters);
+        list.append(heading, group(items));
+      });
+      const inactive = matches.filter(row => row.state === "archived");
+      archive.replaceChildren(element("summary", t("已归档", "Archived") + " · " + inactive.length), group(inactive));
+      list.append(archive);
+    } else {
+      const items = matches.filter(row => row.state === (archived ? "archived" : "active"));
+      list.append(group(items));
+      if (!items.length && !status.textContent) list.append(element("p", query ? t("无匹配星链", "No matching chains")
+        : archived ? t("暂无已归档星链", "No archived chains") : t("暂无星链，点 ＋ 新建", "Use + to create a chain"), "stars-status"));
+    }
     const after = buttons();
     function neighbor(i: number) {
       const last = before[i];
@@ -392,11 +394,19 @@ export function createStarsDirectory<T extends Resource>(session: ThreadSession,
     warning.textContent = "";
     select();
     rows = [];
-    search.value = "";
+    if (roles) search.value = "";
     if (options.filter) options.filter.value = "";
     scope = target;
-    filter.hidden = roles && !session.workspace;
-    describeFilter();
+    if (roles) {
+      filter.hidden = !session.workspace;
+      describeFilter();
+    } else {
+      layer.replaceChildren(new Option(t("当前生效", "Effective"), ""));
+      for (const value of ["global", "workspace", "project"] as const) {
+        if (value === "global" || session.workspace) layer.append(new Option(scopeLabels[value], value));
+      }
+      layer.value = scope ?? "";
+    }
     list.scrollTop = 0;
     render();
     void reload();
@@ -416,18 +426,25 @@ export function createStarsDirectory<T extends Resource>(session: ThreadSession,
         render();
       },
     })) : [];
-    if (!roles) items.push({ label: refreshLabel, separator: !!items.length, run: refresh });
     menu(filter, items);
   };
-  create.onclick = () => menu(create, options.menu(scope ?? "global", create));
+  create.onclick = () => {
+    options.beforeCreate?.();
+    menu(create, options.menu(scope ?? "global", create));
+  };
   function refresh() { if (!actions.busy) void reload(options.busy() ? undefined : active); }
-  search.oninput = () => render();
-  search.onkeydown = event => {
-    if (event.key === "Escape" && !event.isComposing) {
-      event.preventDefault();
-      search.value = "";
-      render();
-    }
+  if (roles) {
+    search.oninput = () => render();
+    search.onkeydown = event => {
+      if (event.key === "Escape" && !event.isComposing) {
+        event.preventDefault();
+        search.value = "";
+        render();
+      }
+    };
+  } else layer.onchange = () => {
+    scope = (layer.value || undefined) as ProfileScope | undefined;
+    render();
   };
   if (options.filter) options.filter.onchange = () => render();
   list.onkeydown = event => {
@@ -455,5 +472,6 @@ export function createStarsDirectory<T extends Resource>(session: ThreadSession,
     }
   }
   return { reset, reload, select, create, search, restore, duplicate, get scope() { return scope; },
+    filter(showArchived: boolean) { archived = showArchived; render(); },
     get active() { return active; }, get busy() { return actions.busy; } };
 }

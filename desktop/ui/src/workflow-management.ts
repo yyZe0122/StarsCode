@@ -18,7 +18,7 @@ import { diagnosticText, preflightField, resolveWorkflowLocation, workflowProble
 import { createWorkflowDraft, graphFields, type GraphInput } from "./workflow-draft";
 import { createWorkflowGraphEditor } from "./workflow-graph-editor";
 import { verifyWorkflowModels } from "./workflow-model-choice";
-import { mountSavedRun, startPreflight } from "./workflow-start";
+import { mountSavedRun, savedPreflight } from "./workflow-start";
 import { ownsResource } from "./workflow-workspace";
 import "./workflow-management.css";
 
@@ -524,7 +524,7 @@ export function openWorkflowManagement(options: Management) {
       const active = await effectiveVersion(file);
       if (!current()) return;
       if (active.diagnostic) return issue(active.diagnostic);
-      const result = await startPreflight(grant.ack, workspace, reference(file), active.workflow);
+      const result = await savedPreflight(session, { ack: grant.ack, current }, workspace, active);
       if (!current()) return;
       function report() {
         if (!editing() || !visible() || file !== saved || dirty() || editor!.connecting || document.querySelector("dialog:modal")) return;
@@ -781,7 +781,7 @@ export function openWorkflowManagement(options: Management) {
         detail.output.textContent = t("正在预检已生效版本…", "Checking the applied version…");
         try {
           const active = await effective();
-          const report = await startPreflight(ack, workspace, ref, active.workflow);
+          const report = await savedPreflight(session, { ack, current }, workspace, active);
           if (current()) detail.output.replaceChildren(workflowReport(report, active.workflow, locate));
         } catch (error) {
           if (current()) detail.output.replaceChildren(workflowProblem(error));

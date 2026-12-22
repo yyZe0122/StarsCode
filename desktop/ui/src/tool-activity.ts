@@ -108,6 +108,7 @@ function actionName(tool: string) {
     case "other": return t("其他工具", "Other tool");
     case "list_models": return t("查看模型", "List models");
     case "recall_context": return t("查回资料", "Recall context");
+    case "task_notebook": return t("任务记录", "Task notebook");
     case "ask_user": return t("提问", "Question");
     default: return tool || t("工具", "Tool");
   }

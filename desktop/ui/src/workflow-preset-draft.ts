@@ -50,7 +50,7 @@ export function presetEdit(template: WorkflowPreset, workspace: string, scope: P
       return { spec, draft, matches: [], selected: selected && selected !== "new" ? { profile: draft, ref: selected } : selected };
     });
     const plan: PresetPlan = { template, workspace, scope, roles, id: raw.id, name: raw.name, occupied: new Set() };
-    return { plan, task: { ...raw.task, edit: 0 }, steps: raw.steps };
+    return { plan, task: { ...launchInput(raw.task), edit: 0 }, steps: raw.steps };
   }
   return { edit, restore };
 }

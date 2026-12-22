@@ -7,7 +7,8 @@ export function toolCallLabel(call?: Sequence) {
 }
 
 export function recallTool(name?: string) {
-  return name === "recall_context" || name === "mcp__starscode__recall_context";
+  return name === "recall_context" || name === "mcp__starscode__recall_context"
+    || name === "task_notebook" || name === "mcp__starscode__task_notebook";
 }
 
 export function hiddenToolText(type: string, name?: string) {

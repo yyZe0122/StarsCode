@@ -6,8 +6,6 @@
 .workflow-presets > .preset-close { display: block; margin: .375rem .625rem 0 auto; color: var(--muted); }
 .workflow-presets > .preset-target { padding-inline: clamp(.875rem, 2vw, 1.5rem); }
 .workflow-presets .preset-target > button { margin: .25rem .375rem .25rem 0; color: var(--accent); }
-.workflow-presets .workflow-workspace label { gap: .375rem; }
-.workflow-presets .workflow-workspace select { flex-basis: 10rem; padding: .3125rem; }
 .preset-step svg { flex: none; width: 1.125rem; height: 1.125rem; color: var(--accent); }
 .preset-match {
   flex-wrap: wrap;

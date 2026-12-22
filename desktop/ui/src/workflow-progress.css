@@ -23,6 +23,23 @@
 }
 #workflow-progress :focus-visible { scroll-margin-block: 0.5rem; }
 #workflow-outcome { font-size: 1rem; }
+#workflow-summary {
+  max-width: 42%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  color: var(--accent);
+}
+#workflow-summary[data-result="done"] { color: var(--ok); }
+#workflow-summary[data-result="warning"] { color: var(--warn); }
+#workflow-summary[data-result="failed"] { color: var(--error); }
+#workflow-acceptance { margin-top: .375rem; font-size: .875rem; line-height: 1.5; }
+#workflow-records { display: flex; flex-wrap: wrap; gap: .25rem; margin: .625rem 0; }
+#workflow-records button, #workflow-request { color: var(--accent); font-size: .8125rem; }
+#workflow-records button { background: var(--surface); padding-inline: .5rem; }
+#workflow-execution-details { margin-top: .75rem; font-size: .875rem; }
+#workflow-execution-title { font-weight: 600; }
 #workflow-budget { margin: 0.1875rem 0 0.5rem; }
 #workflow-identity, #workflow-progress .progress-note, .progress-links {
   color: var(--muted);
@@ -59,6 +76,8 @@
 }
 .progress-shortcuts:empty { display: none; }
 .progress-shortcuts p { flex-basis: 100%; }
+.progress-shortcuts .control-check { display: flex; align-items: center; gap: .375rem; flex-basis: 100%; }
+.progress-shortcuts input[type=checkbox] { flex: none; min-height: 0; margin: 0; accent-color: var(--accent); }
 .progress-shortcuts button { white-space: normal; overflow-wrap: anywhere; }
 .progress-pending > .quiet { color: var(--accent); }
 #workflow-execution { margin-top: 1rem; }

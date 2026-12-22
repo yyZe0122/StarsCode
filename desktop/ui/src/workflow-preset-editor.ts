@@ -2,7 +2,6 @@ import type { WriteGuard } from "./bridge";
 import { setupBusinessIdInput } from "./business-id";
 import { t } from "./i18n";
 import { catalogModel, resolveCatalogItem, sameModel, type ModelItem } from "./model-candidates";
-import { bindingProblem } from "./profile-bindings";
 import { developmentPermissions, kindNames, limits, officialAccessHint, permissionNames, permissionPlans } from "./profile-presets";
 import { profileModelLabels } from "./profile-types";
 import { layers, profileDescription } from "./profiles";
@@ -11,11 +10,12 @@ import type { CatalogPage, ProfilePermission, ProfileV1 } from "./types";
 import { verifyWorkflowModels, type WorkflowPick } from "./workflow-model-choice";
 import { verifyOfficialEffort } from "./official-effort";
 import type { PresetPlan } from "./workflow-preset-batch";
+import { keepRoleLimits, type PermissionDraft } from "./workflow-permissions";
 import { roleMatch, type PresetRole } from "./workflow-preset-roles";
 import { minimumMode, presetBudget, stageName } from "./workflow-presets";
 import { validWorkflowModel } from "./workflow-types";
 
-export interface Task {
+export interface Task extends PermissionDraft {
   input: string;
   mainModel?: WorkflowPick;
   edit: number;
@@ -55,7 +55,7 @@ export function presetModel(star: ProfileV1, task: Task, { ack }: WriteGuard, pa
     || item && (!capable(item) || pick.driver && pick.driver !== item.driver || pick.configured && !item.configured));
   const problem = missingModel || invalidPick
     ? t("本次主模型不可用，请在高级选项中重新核对。", "Check the primary model in Advanced options.")
-    : pick?.driver ? bindingProblem(star, ack, pick.driver) : "";
+    : "";
   return {
     problem,
     async confirmMain(current: () => boolean) {
@@ -155,6 +155,7 @@ export function presetEditor(plan: PresetPlan, guard: WriteGuard, page: CatalogP
       const defaults = shortcut.value === "defaults";
       for (const [i, role] of roles.entries()) {
         const { spec, draft } = role;
+        if (shortcut.value === "native") keepRoleLimits(task, i ? template.path[i - 1] : "coordinator");
         role.selected = defaults ? original[i] : "new";
         draft.permission_ceiling = defaults ? [...spec.permissions] : developmentPermissions(spec.kind, shortcut.value === "official");
         draft.role = defaults ? spec.role : "general";
@@ -168,7 +169,7 @@ export function presetEditor(plan: PresetPlan, guard: WriteGuard, page: CatalogP
       t("执行方案会为所有阶段新建角色，保留已有角色。只读 explore 会改用 general。", "Execution presets create new roles for every stage, keeping existing roles intact. Read-only explore switches to general.") +
       " " + officialAccessHint, "workflow-impact"));
   } else form.append(element("p", t("要更换权限方案，请选择「另建副本」。", "Choose Create a copy to change permission presets."), "workflow-muted"));
-  for (const role of roles) {
+  for (const [i, role] of roles.entries()) {
     const { spec, matches, draft } = role;
     const section = element("section", "", "preset-role");
     const select = element("select");
@@ -196,6 +197,7 @@ export function presetEditor(plan: PresetPlan, guard: WriteGuard, page: CatalogP
         check.checked = draft.permission_ceiling.includes(key);
         check.onchange = () => {
           shortcut.value = "custom";
+          if (!check.checked) keepRoleLimits(task, i ? template.path[i - 1] : "coordinator");
           draft.permission_ceiling = available.filter(k => k === key ? check.checked : draft.permission_ceiling.includes(k));
           const execution = draft.permission_ceiling.some(k => k !== "task");
           draft.role = execution ? "general" : spec.role;

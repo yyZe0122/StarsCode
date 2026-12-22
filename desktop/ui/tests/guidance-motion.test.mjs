@@ -2366,7 +2366,7 @@ for (const language of ["zh", "en"]) {
   test("recall calls hide private text without inferring an outcome in " + language, async ctx => {
     setup(ctx, language);
     const { ToolActivity, toolIssues } = await source("tool-activity");
-    for (const tool of ["recall_context", "mcp__starscode__recall_context"]) {
+    for (const tool of ["recall_context", "mcp__starscode__recall_context", "task_notebook", "mcp__starscode__task_notebook"]) {
       for (const text of ["", "failed: private query or answer"]) {
         const group = new ToolActivity();
         for (const [index, type] of ["tool_start", "tool_progress", "tool_end"].entries()) {

@@ -183,7 +183,7 @@ export function starsDOM() {
   const catalog = get("catalog");
   catalog.dataset.view = "chains";
   catalog.append(panel);
-  body.append(directory, catalog, get("workflow-launch"));
+  body.append(get("runs-search"), get("stars-archive"), get("new-workflow"), directory, catalog, get("workflow-launch"));
   return { get, panel, catalog, directory, host: get("workflow-presets-host") };
 }
 

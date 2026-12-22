@@ -1,5 +1,7 @@
 import { t, locale } from "./i18n";
 import { failureCapsule } from "./failure";
+import { limits } from "./profile-presets";
+import { budgetText } from "./model-budget";
 import { element, modelHint } from "./turn";
 import type {
   BridgeError, WorkflowDiagnostic, WorkflowDiagnosticField, WorkflowDiagnosticReason,
@@ -164,6 +166,9 @@ export function workflowReport(result: WorkflowPreflightResult, graph: WorkflowV
   const report = element("section", "", "workflow-report");
   const basis = result.basis === "running" ? t("新会话已加载", "Configuration loaded for new conversations") : t("新会话预览，启动时重新核对", "Preview for new conversations. Core checks again at launch");
   report.append(element("h3", (locale === "zh-CN" ? `逐节点预检 · ${basis}` : `Node preflight · ${basis}`)));
+  if (result.permission_plan?.requires_confirmation) {
+    report.append(element("p", t("下列新增权限须在启动时确认，未修改角色。", "Extra permissions require launch approval. Roles stay unchanged."), "workflow-impact"));
+  }
   const nodes = uniqueNodes(graph);
   const missing = missingTaskSummaries(graph);
   const layer = { global: t("全局", "Global"), workspace: t("工作区", "Workspace"), project: t("项目", "Project") }[result.workflow_ref.scope];
@@ -175,15 +180,25 @@ export function workflowReport(result: WorkflowPreflightResult, graph: WorkflowV
       "Check permissions in Stars and planets → Manage roles. For read-only Native coordination use general + plan + Task. If verification needs Shell, adding Task to a read-only star is insufficient. The explore role stays read-only. Choose a general + agent star with Task and Shell. The star can also run shell commands."), "workflow-impact"));
   }
   const states = { allowed: t("允许", "Allowed"), conditional: t("有条件", "Conditional"), blocked: t("已拒绝", "Blocked") };
-  for (const { node_id, driver, state, reason, failure } of result.nodes) {
+  for (const { node_id, driver, state, reason, failure, budget } of result.nodes) {
     const node = nodes.get(node_id)!;
     const button = element("button", "", "quiet");
     button.type = "button";
     button.dataset.state = state;
     const explanation = modelHint(reason) || reasons[reason];
     const label = [nodeKinds[node.kind], node_id, node.profile_ref?.profile_id].filter(Boolean).join(" · ");
-    button.append(element("strong", states[state]), element("code", label), element("span", driver ? t("后端 ", "Driver ") + driver : "—"),
-      element("span", locale === "zh-CN" ? `${explanation}（${reason}）` : `${explanation} (${reason})`));
+    const grant = result.permission_plan?.nodes.find(item => item.node_id === node_id);
+    const effective = grant ? [
+      grant.model, grant.mode, limits(grant.permissions),
+      grant.read_only === "enforced" && t("强制只读", "Enforced read-only"),
+      grant.read_only === "instruction" && t("仅靠指令只读", "Read-only by instruction only"),
+      grant.added_permissions.length && t("新增 ", "Extra ") + limits(grant.added_permissions),
+    ].filter(Boolean).join(" · ") : "";
+    const detail = element("span", locale === "zh-CN" ? `${explanation}（${reason}）` : `${explanation} (${reason})`);
+    if (budget) detail.append(element("br"), grant ? t("方案中的模型预算（Token） · ", "Selected model budget (tokens) · ")
+      : t("预选预算（Token） · ", "Preselected budget (tokens) · "), budgetText(budget));
+    button.append(element("strong", states[state]), element("code", label),
+      element("span", effective || (driver ? t("后端 ", "Driver ") + driver : "—")), detail);
     if (locate) {
       button.title = t("定位节点 ", "Locate node ") + node_id;
       button.onclick = () => locate({ node_id, field: preflightField(reason) });

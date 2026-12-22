@@ -1,0 +1,25 @@
+.preset-update-trigger { color: var(--accent); font-weight: 500; font-size: .8125rem; }
+.preset-update-offer { flex-wrap: wrap; justify-content: space-between; }
+.workflow-steps > .preset-update-trigger { margin-inline-start: auto; }
+.preset-update-dialog.workflow-start { width: min(65rem, 94vw); max-height: 88vh; color: var(--ink); overflow-wrap: anywhere; }
+.preset-update-dialog header { display: grid; gap: .25rem; }
+.preset-update-dialog :is(header, .preset-comparison) p { margin: 0; }
+.preset-update-dialog footer { justify-content: flex-end; gap: .625rem; flex-wrap: wrap; }
+.preset-update-dialog footer p { flex: 1 1 12rem; color: var(--muted); }
+.preset-update-dialog footer button { padding: .5rem .875rem; }
+.preset-comparison, .preset-comparison section { display: grid; gap: .5rem; }
+.preset-comparison section { margin-top: .5rem; }
+.preset-comparison section > p:empty { display: none; }
+.preset-comparison-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; }
+.preset-comparison-columns > div {
+  padding: .75rem;
+  display: grid;
+  align-content: start;
+  gap: .375rem;
+  background: var(--side);
+  border-radius: var(--radius-control);
+}
+.preset-comparison-columns > div + div { background: var(--tint); }
+.preset-comparison-columns > div + div strong { color: var(--accent); }
+.preset-comparison-columns p { user-select: text; line-height: 1.55; }
+.preset-comparison-columns .workflow-muted { font-size: .75rem; }

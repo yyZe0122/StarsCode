@@ -144,6 +144,7 @@ type SaveResult =
 type Draft = Omit<ReturnType<typeof createProviderEditor>, "live" | "syncConnection" | "permissionBlocked" | "stage" | "removal" | "authorizeCommand"> & {
   authorizeCommand?: ReturnType<typeof createFirstSetup>["authorizeCommand"] | undefined;
   stage?(ops: ConfigOperation[]): void;
+  showBudget?(view?: ConfigView): void;
   removal?(ops: ConfigOperation[]): Removal | undefined;
   live?: {
     stop(): void;
@@ -169,6 +170,10 @@ type Editor = Draft & {
   baseline?: RawFields;
   failed?: { snapshot: number; ops?: ConfigOperation[] };
 };
+
+function declarationKey(params: ConfigGetParams) {
+  return params.prefixed_key ? params.provider_id + "/" + params.model_key : params.model_key;
+}
 
 function retainDraft(draft: Editor, snapshot: number, ops: ConfigOperation[]) {
   // When inputs still compare to the saved configuration, omission means
@@ -198,6 +203,7 @@ function correctedDraft(previous: ConfigOperation[], corrections: ConfigOperatio
 }
 
 const superseded = Symbol();
+const changedModelKey = t("原引用已无法匹配此模型条目，请重新选择。", "The original reference no longer selects this entry. Select the model again.");
 
 // Use only known error codes and the request ID, never an exception or peer detail.
 function problem(error: unknown, writing: boolean, uncertain = t("保存结果未知，请勿重复提交。", "Save outcome unknown. Don’t submit again.")) {
@@ -341,6 +347,7 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
   let ack: Negotiated | undefined;
   let unavailable = "";
   let view: ConfigView | undefined;
+  let viewedSelection: ConfigGetParams | undefined;
   let catalogRevision: string | undefined;
   let credentialDiscovery: AbortController | undefined;
   let reading = false;
@@ -799,9 +806,10 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
         "Can’t locate this instance in the current configuration.")));
       return;
     }
-    const key = draft.params.model_key;
+    const key = declarationKey(draft.params);
     if (key && !next.model) {
-      comparison.append(element("p", t("当前文件中没有此模型条目。", "This model isn’t in the current file.")));
+      comparison.append(element("p", draft.params.prefixed_key ? changedModelKey
+        : t("当前文件中没有此模型条目。", "This model isn’t in the current file.")));
       return;
     }
     const details = element("details");
@@ -823,9 +831,10 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
       comparison.append(details);
       return;
     }
-    const latest = key ? createModelEditor(next.provider.id, key, next) : createProviderEditor(next.provider.id, next.provider, () => ack);
+    const latest = key ? createModelEditor(next.provider.id, key, next, { selected: draft.params.model_key! })
+      : createProviderEditor(next.provider.id, next.provider, () => ack);
     latest.fields.disabled = true;
-    latest.heading.textContent = key ? next.provider.id + "/" + key : next.provider.id;
+    latest.heading.textContent = key ? next.provider.id + "/" + draft.params.model_key : next.provider.id;
     details.append(element("summary", key ? t("核对已保存的模型（只读）", "Review saved model (read-only)") : t("核对已保存的实例（只读）", "Review saved instance (read-only)")), latest.fields);
     comparison.append(details);
   }
@@ -1225,6 +1234,8 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
       : directAdd ? t("返回", "Back") : t("完成", "Done");
     if (editor) {
       const current = editorConnection();
+      editor.showBudget?.(current && view && editor.loadedRevision === view.saved_revision
+        && editor.params.provider_id === view.provider?.id && editor.params === viewedSelection ? view : undefined);
       editor.fields.hidden = !!creation && !editor.officialModels && !editor.params.model_key;
       editor.fields.disabled = busy || check || blocked || !view || !matches(editor, view) || readOnlyModels || (!!(editor.syncConnection || editor.live) && !current);
       if (!current) editor.live?.stop();
@@ -1346,7 +1357,8 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     const candidate = typeof intent === "object";
     let restoreFocus: (() => void) | undefined;
     try {
-      let next = await config_get({ params });
+      let next = await config_get({ params: params.provider_id && params.model_key && !params.prefixed_key
+        ? { provider_id: params.provider_id, model_key: params.model_key, include_budget: true, include_candidates: true } : params });
       if (token !== generation) return;
       if (reconcile) {
         if (saves.more() || editor?.hasDraft()) return;
@@ -1378,8 +1390,7 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
         readError = t("会话或提供方已变化，请重新核对实例。", "The conversation or provider changed. Check the instance again.");
         return render();
       }
-      const { provider_id } = params;
-      let { model_key } = params;
+      const { provider_id, model_key: selectedModel } = params;
       if (intent === "reuse" && (next.state !== "editable" || next.provider?.id !== provider_id
         || !creation && view?.saved_revision !== next.saved_revision)) {
         throw { code: "config_conflict" };
@@ -1390,24 +1401,25 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
         || credentials || needsCheck() || !provider_id || previous.params.provider_id !== provider_id
         || previous.revision !== intent.revision || next.saved_revision !== intent.revision
         || next.state !== "editable" || next.provider?.id !== provider_id
-        || !model_key || !next.provider.options)) {
+        || !selectedModel || !next.provider.options)) {
         throw { code: "config_conflict" };
       }
       let alias: string | undefined;
-      // As in Core, p/m only selects the key "p/m" if "m" is absent.
-      // Catalog rows may be inferred from bindings, so query the exact key.
-      if ((intent === "select" || candidate && intent.configured) && provider_id && model_key && next.provider?.options && !next.model) {
-        const full = provider_id + "/" + model_key;
-        const fallback = await config_get({ params: { provider_id, model_key: full } });
+      // Resolve a new selection exact-first. A reread stays on the original
+      // declaration even if a different key now matches the same reference.
+      const selecting = intent === "select" && previous?.params !== params || candidate && intent.configured;
+      if (selecting && provider_id && selectedModel && !params.prefixed_key && next.provider?.options && !next.model) {
+        const lookup = { provider_id, model_key: selectedModel, prefixed_key: true, include_budget: true, include_candidates: true } as const;
+        const fallback = await config_get({ params: lookup });
         if (token !== generation) return;
         observeRevision(fallback.saved_revision);
         if (fallback.saved_revision !== next.saved_revision) throw { code: "config_conflict" };
         if (fallback.model) {
           next = fallback;
-          model_key = full;
-          params = { provider_id, model_key };
+          params = lookup;
         }
       }
+      const model_key = declarationKey(params);
       if (intent === "delete" && provider_id && model_key?.startsWith(provider_id + "/") && next.model) {
         const key = model_key.slice(provider_id.length + 1);
         if (key) {
@@ -1419,6 +1431,7 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
         }
       }
       view = next;
+      viewedSelection = params;
       if (!editor || candidate || intent === "delete" || verify || editor.loadedRevision !== next.saved_revision) {
         const revision = next.saved_revision;
         catalog = next.state === "editable" && owner.capabilities.includes("profiles")
@@ -1464,7 +1477,14 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
             "Open the official connection to choose a model or enter a full reference under Defaults and assignments.");
           else if (!next.provider) readError = t("无法定位此 HTTP 实例，请先核对实例 ID。",
             "Can’t locate this HTTP instance. Check the instance ID first.");
-          else if (next.model || create) draft = createModelEditor(provider_id, model_key, next, catalog, candidate ? intent.discovered : undefined);
+          else if (params.prefixed_key && !next.model) readError = changedModelKey;
+          else if (next.model || create) draft = createModelEditor(provider_id, model_key, next, {
+            selected: selectedModel!, catalog, discovered: candidate ? intent.discovered : undefined,
+            saveLimits(saved, change) {
+              if (saved !== view || !automatic() || editor?.fields !== draft?.fields || editor?.params !== params || edit?.read()) return;
+              applyHttpModel(change);
+            },
+          });
           else readError = t("此引用没有同名模型条目。请按「实例 ID/完整模型键」查找。若实例为 p、模型键本身为 p/m，请输入 p/p/m。",
             "No model matches that reference. Search by instance ID/full model key. For instance p with model key p/m, enter p/p/m.");
         } else if (provider_id) {
@@ -1478,12 +1498,13 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
       if (draft) {
         editor = { ...draft, params, instance: owner.instance_id, loadedRevision: next.saved_revision, revision: next.saved_revision, deleting: intent === "delete", officialModels,
           newModel: !!params.model_key && !next.model, ...(ui && { ui }) };
-        editor.fields.dataset.editorScope = JSON.stringify([editor.instance, params.provider_id, params.model_key, officialModels, editor.deleting]);
+        const target = [params.provider_id, params.model_key];
+        if (params.prefixed_key) target.push(model_key);
+        editor.fields.dataset.editorScope = JSON.stringify([editor.instance, ...target, officialModels, editor.deleting]);
         comparison.replaceChildren();
         if (ui) editor.fields.append(ui.catalog, ui.connection, ui.advanced);
         host.replaceChildren(comparison, ...(ui ? [ui.root] : []), editor.fields, remove);
-        mount(editor.deleting ? "deletion" : provider_id ? "provider" : "bindings",
-          JSON.stringify([provider_id, params.model_key]), editor.fields);
+        mount(editor.deleting ? "deletion" : provider_id ? "provider" : "bindings", JSON.stringify(target), editor.fields);
         if (creation && editor.modelIds) {
           selected.replaceChildren();
           updateReturnModel();

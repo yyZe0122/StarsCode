@@ -6,7 +6,7 @@ import type {
   CatalogCapabilities, CatalogCapability, HandoffContinuity,
   HandoffConfirmation, HandoffContext, HandoffImport, HandoffImportPlan, HandoffPlan, HandoffSelection, Negotiated,
   PermissionRuleSummary, PrepareHandoffParams, PreparedHandoff, ReadSharedContextParams, SharedContextPage,
-  StartTurnParams, TurnHandoff, UpdateSharedContextParams,
+  ReadTaskNotebookParams, StartTurnParams, TaskNotebookItem, TaskNotebookPage, TurnHandoff, UpdateSharedContextParams, WorkflowSupplementParams,
 } from "./types";
 
 
@@ -98,6 +98,60 @@ function text(s: string) {
 
 function seq(s: string) {
   return typeof s === "string" && /^[1-9]\d{0,18}$/.test(s) && BigInt(s) <= maxSeq;
+}
+
+export const notebookSections = ["overview", "requirements", "progress", "plan", "notes", "data"] as const;
+const notebookFields = ["workspace", "tree_id", "head_seq", "section", "offset"];
+
+export function validNotebookQuery(q: ReadTaskNotebookParams) {
+  return fields(q, notebookFields) && text(q.workspace) && id(q.tree_id) && seq(q.head_seq)
+    && notebookSections.includes(q.section) && Number.isSafeInteger(q.offset) && q.offset >= 0;
+}
+
+export function validSupplementInput(input: string) {
+  return text(input) && !input.includes("\0") && encoder.encode(input).length <= 128 * 1024;
+}
+
+export function validWorkflowSupplement(p: WorkflowSupplementParams) {
+  return fields(p, ["workspace", "tree_id", "expected_state_seq", "input"]) && text(p.workspace)
+    && !p.workspace.includes("\0") && id(p.tree_id) && seq(p.expected_state_seq) && validSupplementInput(p.input);
+}
+
+function notebookSource({ kind, author }: TaskNotebookItem, section: TaskNotebookPage["section"], workflows: boolean) {
+  if (!workflows && ["supplement", "node", "report", "acceptance", "followup", "decision_request"].includes(kind)) return false;
+  switch (kind) {
+    case "input": case "steer": case "supplement":
+      return author === "user" && (section === "overview" || section === "requirements");
+    case "decision":
+      return author === "user" && ["overview", "progress", "requirements"].includes(section);
+    case "run": case "tool": case "child": case "node": case "acceptance":
+      return author === "core" && (section === "overview" || section === "progress");
+    case "report": case "followup": case "decision_request":
+      return author === "model" && (section === "overview" || section === "progress");
+    case "notes": case "plan": case "data":
+      return author === "model" && (section === "overview" || section === kind);
+    default: return false;
+  }
+}
+
+export function validNotebookPage(p: TaskNotebookPage, q: ReadTaskNotebookParams, ack: Negotiated) {
+  if (!fields(p, [...notebookFields, "version", "items"], ["next_offset"]) || p.workspace !== q.workspace
+    || p.tree_id !== q.tree_id || p.head_seq !== q.head_seq || p.section !== q.section || p.offset !== q.offset
+    || !Array.isArray(p.items)) return false;
+  const head = BigInt(q.head_seq);
+  const writable = ["notes", "plan", "data"].includes(q.section);
+  if (writable ? p.version !== "0" && (!seq(p.version) || BigInt(p.version) > head) : p.version !== q.head_seq) return false;
+  if ("next_offset" in p && (!Number.isSafeInteger(p.next_offset) || !p.items.length || p.next_offset !== p.offset + p.items.length)) return false;
+  let bytes = 0;
+  for (const item of p.items) {
+    if (!fields(item, ["seq", "kind", "author", "text", "version"]) || !seq(item.seq) || BigInt(item.seq) > head
+      || !seq(item.version) || BigInt(item.version) > head || writable && item.version !== p.version
+      || !notebookSource(item, q.section, ack.capabilities.includes("workflows"))
+      || typeof item.text !== "string" || !item.text || /[\uD800-\uDFFF]/u.test(item.text)) return false;
+    bytes += encoder.encode(item.text).length;
+    if (bytes > 10_000) return false;
+  }
+  return true;
 }
 
 function ref(s: string, head: bigint) {
@@ -195,7 +249,7 @@ export function validPrepare(p: PrepareHandoffParams, ack: Negotiated) {
 }
 
 const builtins = new Set(["read", "write", "edit", "glob", "grep", "shell", "mcp", "task", "list_models", "ask_user",
-  "skills_list", "skill_view", "web_search", "web_extract", "generate_image", "recall_context"]);
+  "skills_list", "skill_view", "web_search", "web_extract", "generate_image", "recall_context", "task_notebook"]);
 
 function validRules(r: PermissionRuleSummary) {
   return fields(r, ["sha256", "restricted"], ["denied_tools"]) && hash(r.sha256) && typeof r.restricted === "boolean"

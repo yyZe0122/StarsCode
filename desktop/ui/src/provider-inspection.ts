@@ -212,8 +212,7 @@ export function createHttpModels({
     if (!live() || add.disabled) return;
     if (!validKey(key)) return invalid(search, t("请输入模型 ID，不能包含控制字符或首尾空格。",
       "Enter a model ID without control characters or surrounding spaces."));
-    key = realKey(key);
-    const saved = table?.keys.has(key) ?? false;
+    const saved = table?.keys.has(realKey(key)) ?? false;
     if (saved || !onApply || !table) return onSelect?.(key, expected_revision, discovered, saved);
     const ops = addModels(provider_id, key, {}, table.manual ? table.bindings : undefined);
     if (!table.manual) return confirm(t("创建模型", "Create model"), element("bdi", prefix + key),
@@ -293,7 +292,7 @@ export function createHttpModels({
         const edit = choiceButton(t("高级编辑", "Advanced"));
         edit.setAttribute("aria-label", edit.textContent + " · " + key);
         const inspect = (event: MouseEvent | KeyboardEvent) => {
-          if (event.isTrusted && event.detail <= 1 && live() && entry.isConnected) onSelect(key, expected_revision, discovered, saved);
+          if (event.isTrusted && event.detail <= 1 && live() && entry.isConnected) onSelect(via ?? key, expected_revision, discovered, saved);
         };
         edit.onclick = inspect;
         menu.push(controlItem(edit, edit.textContent!, inspect));

@@ -8,22 +8,26 @@ export function createWorkflowHome(session: ThreadSession, starts: ReturnType<ty
   newTask: () => void) {
   const launch = document.getElementById("workflow-launch")!;
   const heading = element("h2", "", "workflow-launch-title");
-  const target = element("div");
+  const steps = element("div", "", "workflow-steps");
+  const target = element("div", "", "workflow-start-options");
   const message = element("p", "", "workflow-muted");
   message.setAttribute("role", "status");
   const host = element("section", "", "workflow-start inline-start");
-  launch.append(heading, target, message, host);
-  let selection: { ref: WorkflowRef; workspace: string; name: string } | undefined;
+  launch.append(heading, steps, target, message, host);
+  let selection: { ref: WorkflowRef; workspace: string | undefined; name: string } | undefined;
+  let preparedWorkspace = "";
   let epoch = 0;
   let signature = "";
   let owner = session.connection;
   let negotiated = owner.status === "connected" ? owner.negotiated : undefined;
 
-  function reload() {
+  async function reload(focus?: "project" | "task") {
     const token = ++epoch;
     const item = selection;
+    preparedWorkspace = "";
     starts.reset();
     target.replaceChildren();
+    steps.replaceChildren();
     host.hidden = true;
     heading.textContent = "";
     message.textContent = "";
@@ -44,45 +48,50 @@ export function createWorkflowHome(session: ThreadSession, starts: ReturnType<ty
     const current = () => epoch === token && selection === item && !launch.closest("[hidden]")
       && session.generation === generation && session.connection === connection && connection.negotiated === ack
       && session.allows("workflow_start") && !session.deleteBlocked;
-    const { workspace, ref } = item;
-    target.append(starts.targets.controls(workspace, host, current, path => {
+    const previous = document.activeElement;
+    message.textContent = t("正在读取项目…", "Loading projects…");
+    const data = await starts.targets.resolve(current, item.workspace);
+    if (!data || !current()) return;
+    message.textContent = "";
+    const { workspace } = data;
+    target.append(starts.targets.controls(data, host, current, path => {
       if (!current()) return;
-      const focus = path && (target.contains(document.activeElement) || document.activeElement === document.body);
+      const refocus = target.contains(document.activeElement) || document.activeElement === document.body;
       item.workspace = path;
-      signature = "";
-      update(true);
-      if (focus) target.querySelector("select")?.focus({ preventScroll: true });
+      void reload(refocus ? "project" : undefined);
     }));
-    if (!starts.targets.usable(workspace)) return;
-    host.hidden = false;
-    starts.inline(ref, host, workspace, name => { item.name = heading.textContent = name; });
+    if (workspace) {
+      preparedWorkspace = workspace;
+      host.hidden = false;
+      starts.inline(item.ref, host, workspace, name => { item.name = heading.textContent = name; }, { steps, target });
+    }
+    if (focus && (document.activeElement === previous || document.activeElement === document.body)) {
+      const field = focus === "task" && workspace ? host.querySelector("textarea") : target.querySelector("select");
+      field?.focus({ preventScroll: true });
+    }
   }
 
   function update(visible: boolean) {
     const ack = session.connection.status === "connected" ? session.connection.negotiated : undefined;
     const next = visible && selection
       ? JSON.stringify([session.generation, ack?.instance_id, ack?.mode, ack?.capabilities,
-        session.deleteBlocked, starts.targets.usable(selection.workspace)]) : "";
+        session.deleteBlocked, !!preparedWorkspace && !starts.targets.usable(preparedWorkspace)]) : "";
     launch.hidden = !next;
     if (signature === next && session.connection === owner && negotiated === ack) return;
     signature = next;
     owner = session.connection;
     negotiated = ack;
-    reload();
+    void reload("task");
   }
 
   // Entering preparation is an explicit route. Changing its target never
   // selects a session, and a refresh never chooses a replacement definition.
-  function use(ref: WorkflowRef, workspace = session.workspace, name = ref.workflow_id) {
+  function use(ref: WorkflowRef, workspace?: string, name = ref.workflow_id) {
     const { scope, workflow_id, revision } = ref;
-    selection = { ref: { scope, workflow_id, revision }, workspace: starts.targets.usable(workspace) ? workspace : "", name };
+    selection = { ref: { scope, workflow_id, revision }, workspace, name };
     signature = "";
     newTask();
     update(true);
-    if (launch.closest("[hidden]")) return;
-    const folder = target.querySelector("select");
-    const focus = host.querySelector("textarea") ?? (folder?.disabled ? target.querySelector("button") : folder);
-    focus?.focus();
   }
   function clear() {
     selection = undefined;

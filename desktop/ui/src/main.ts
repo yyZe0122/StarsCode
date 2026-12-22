@@ -32,6 +32,7 @@ import { clearInspections } from "./discovery-cache";
 import { createControlCenter } from "./control-center";
 import { createWorkbench } from "./workbench";
 import { createInspector } from "./inspector";
+import { createTaskNotebook } from "./task-notebook";
 import { createWorkflowStart } from "./workflow-start";
 import { createInteractions } from "./interactions";
 
@@ -98,12 +99,14 @@ const starts = createWorkflowStart(session, inspectRun);
 const composer = createComposer(session, starts.records, media.records);
 updateSessionActions.addSharedContext(composer.sharedContext);
 const inspector = createInspector(session, taskHistory.leave, composer.insertQuote);
+const updateNotebook = createTaskNotebook(session, inspector);
 const output = new RootOutput(session, media, composer, inspector);
 const interactions = createInteractions(session, media, inspector);
 const workflowControls = createWorkflowControls(session);
 function workflowFinished(tree: string) {
   interactions.workflowFinished(tree);
   workflowControls.workflowFinished(tree);
+  updateNotebook.workflowFinished(tree);
 }
 const workspaceStatus = createWorkspaceStatus(session, inspector, () => workbench.quotas());
 const workspace = element<HTMLInputElement>("workspace");
@@ -130,9 +133,10 @@ const agent = {
 const workbench = createWorkbench(session, composer.watchProfile, starts, inspectRun, pickWorkspace, agent => {
   closeContextMenu();
   inspector.update();
+  updateNotebook();
   if (!agent) composer.leaveView();
   updateLists.render(!element("stars-navigation").hidden);
-}, workspaceStatus.snapshot, agent, updateSessionActions, () => progress.update(), workflowFinished);
+}, workspaceStatus.snapshot, agent, updateSessionActions, () => progress.update(), workflowFinished, switchProject);
 const updateControlCenter = createControlCenter(session, composer, workbench.manageProfiles, pickWorkspace, {
   dock: inspector.dock, setDock: inspector.setDock, setNavigation: open => setNavigation(open, false),
 });
@@ -143,11 +147,14 @@ const navigation = element("navigation");
 const emptyAction = element<HTMLButtonElement>("empty-action");
 const narrow = matchMedia("(max-width: 42rem)");
 const progress = createWorkflowProgress(session, workflowControls, interactions, workbench.follow, inspector,
-  workbench.reference, starts.direct.use, workbench.summary, view => output.workflowTasks(view));
+  workbench.reference, starts.direct.use, workbench.summary, view => {
+    output.workflowTasks(view);
+    updateNotebook.progress(view, () => progress.refresh());
+  });
 function updateBlockers() {
   const blocks: UpdateBlocker[] = [...starts.updateBlockers(), ...workflowControls.updateBlockers(), ...notifications.updateBlockers(),
     ...interactions.updateBlockers(), ...updateSessionActions.updateBlockers(), ...updateTaskCancel.updateBlockers(),
-    ...media.updateBlockers(), ...sharedUpdateBlockers()];
+    ...media.updateBlockers(), ...sharedUpdateBlockers(), ...updateNotebook.updateBlockers()];
   if (metadataRefreshReceipts.childElementCount) blocks.push({ location: t("设置", "Settings"),
     target: { kind: "providers", row: () => metadataRefreshReceipts },
     reason: t("请核实公共模型限额刷新结果。", "Verify the public model limit refresh.") });
@@ -519,6 +526,7 @@ function renderThread(root: RootView) {
 
 function render(event?: TreeEvent) {
   syncRewind();
+  updateNotebook();
   const { root } = session;
   if (panelGeneration !== session.generation) output.rememberPosition();
   if (panelGeneration !== session.generation || connection !== session.connection) {

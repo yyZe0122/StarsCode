@@ -200,10 +200,10 @@ export function createCommandPalette(session: ThreadSession, desk: ReturnType<ty
       if (session.supports("profiles")) options.push({ id: "profiles", label: t("角色", "Roles"), detail: t("群星", "Stars"),
         keywords: "群星 角色 恒星 行星 星球角色 主 Agent 主代理 子代理 stars roles profiles planet lead agent subagent", run: work(() => desk.manageProfiles()) });
       if (session.supports("workflows")) options.push({
-        id: "chains", label: t("工作流", "Workflows"),
-        keywords: "星链工作流 新建自动化任务 新建任务 Chains New automation",
+        id: "chains", label: t("星链", "Chains"),
+        keywords: "星链 工作流 新建自动化任务 新建任务 Chains Workflows New automation",
         detail: workspace && session.allows("workflow_start") && !session.worktreeCleaned
-          ? t("群星 · 选择工作流准备新任务", "Stars · Choose a workflow for a new task") : t("群星", "Stars"),
+          ? t("群星 · 选择星链准备新任务", "Stars · Choose a chain for a new task") : t("群星", "Stars"),
         run: work(() => desk.select("chains")),
       });
       options.push({ id: "roleUsage", label: t("角色用量", "Role usage"), detail: shortcuts.usage,

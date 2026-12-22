@@ -6,7 +6,7 @@ import type { ThreadSession } from "./session";
 import type { Negotiated, ProfileScope, ProfileSummary, ProfileV1 } from "./types";
 import { nextWorkflowId } from "./workflow-fields";
 import { workflowProfilePage } from "./workflow-profile-picker";
-import { minimumMode, type WorkflowPreset } from "./workflow-presets";
+import { minimumMode, workflowPresets, type WorkflowPreset } from "./workflow-presets";
 
 export interface PresetRole {
   spec: ProfilePreset;
@@ -28,12 +28,33 @@ export function missingPermissions(spec: ProfilePreset, profile: ProfileV1) {
   return spec.permissions.filter(key => !profile.permission_ceiling.includes(key));
 }
 
+// A fixed model can change the candidate, never the role's duty or grants.
+// Check the binding separately before reusing the profile.
+export function exactPresetRole(spec: ProfilePreset, profile: ProfileV1) {
+  return profile.state === "active" && profile.kind === spec.kind && profile.role === spec.role
+    && spec.prompts.includes(profile.initial_prompt) && profile.mode === minimumMode(spec)
+    && profile.worktree === "inherit" && profile.input_modalities.length === 1 && profile.input_modalities[0] === "text"
+    && profile.output_modalities.length === 1 && profile.output_modalities[0] === "text"
+    && profile.permission_ceiling.length === spec.permissions.length && !missingPermissions(spec, profile).length;
+}
+
+// Existing chains keep the same launch suggestions across a prompt update.
+// Only unchanged built-ins get those suggestions. A copy keeps the source language.
+export function updatedPrompt(spec: ProfilePreset, profile: ProfileV1) {
+  for (const prompts of [spec.previous, spec.earlier]) {
+    if (prompts && exactPresetRole({ ...spec, prompts }, profile)) {
+      return spec.prompts[prompts.indexOf(profile.initial_prompt)];
+    }
+  }
+}
+
 // A name can locate a customized role, but cannot establish its purpose.
 // Only the exact bilingual instructions and minimum grants qualify for
 // automatic selection. Never replace the stored prompt when reusing a role.
 export function roleMatch(spec: ProfilePreset, profile: ProfileV1, ack: Negotiated, parent?: ProfileV1) {
   const { binding, permission_ceiling: permissions } = profile;
-  const samePrompt = spec.prompts.includes(profile.initial_prompt);
+  const matches = (role: ProfilePreset) => [role.prompts, role.previous, role.earlier].some(pair => pair?.includes(profile.initial_prompt));
+  const samePrompt = matches(spec) || spec.kind === "star" && workflowPresets.some(item => matches(item.roles[0]));
   const named = spec.names.includes(profile.profile_id) || spec.names.includes(profile.display_name);
   // An explicit execution preset uses general for exploration. The built-in
   // explore role itself remains read-only, and broader grants never auto-match.
@@ -47,12 +68,10 @@ export function roleMatch(spec: ProfilePreset, profile: ProfileV1, ack: Negotiat
     const effective = parent ? { ...profile, permission_ceiling: permissions.filter(p => parent.permission_ceiling.includes(p)) } : profile;
     for (const candidate of [binding, ...(profile.fallbacks ?? [])]) {
       if (!["native", "codex", "claude"].includes(candidate.driver)
-          || candidateProblem(candidate) || bindingProblem(effective, ack, candidate.driver)) return;
+          || candidateProblem(candidate) || candidate.driver === "native" && bindingProblem(effective, ack, candidate.driver)) return;
     }
   }
-  return samePrompt && binding.slot === "default" && profile.mode === minimumMode(spec)
-    && !profile.fallbacks?.length && profile.input_modalities.length === 1 && profile.output_modalities.length === 1
-    && permissions.length === spec.permissions.length ? "automatic" : "explicit";
+  return binding.slot === "default" && !profile.fallbacks?.length && exactPresetRole(spec, profile) ? "automatic" : "explicit";
 }
 
 export async function readPresetRoles(session: ThreadSession, ack: Negotiated, current: () => boolean,

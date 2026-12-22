@@ -3,6 +3,7 @@ export type { WorkflowId, WorkflowRevision, WorkflowState, WorkflowRef, Workflow
 export { workflowDiagnosticFields, workflowDiagnosticReasons, workflowErrorCodes } from "./types";
 
 import { t } from "./i18n";
+import { validModelBudget } from "./model-budget";
 
 export const workflowBlockedReasons: Record<WorkflowBlockedReason, string> = {
   profile_conflict: t("模板版本已失效或被遮蔽", "Template version is invalid or overridden"),
@@ -48,8 +49,9 @@ export const workflowBlockedReasons: Record<WorkflowBlockedReason, string> = {
   credential_unavailable: t("凭据不可用", "Credentials unavailable"),
 };
 
-export function validWorkflowPreflightNode(node: WorkflowNodePreflight) {
-  if (Object.keys(node).some(k => !["node_id", "driver", "state", "reason", "failure"].includes(k))
+export function validWorkflowPreflightNode(node: WorkflowNodePreflight, includeBudget = false) {
+  if (Object.keys(node).some(k => !["node_id", "driver", "state", "reason", "failure", "budget"].includes(k))
+      || "budget" in node && (!includeBudget || node.driver !== "native" || node.state === "blocked" || !validModelBudget(node.budget))
       || "failure" in node && node.state !== "blocked"
       || "driver" in node && (typeof node.driver !== "string" || !/^[a-z][a-z0-9_.-]*$/.test(node.driver))) return false;
   switch (node.state) {

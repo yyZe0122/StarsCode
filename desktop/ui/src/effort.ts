@@ -15,14 +15,6 @@ export function offlineEffort(driver: string, level: string) {
     || driver === "codex" && ["none", "minimal", "ultra", "persistent"].includes(level));
 }
 
-const labels = new Map([
-  ["none", t("无", "None")], ["minimal", t("最低", "Minimal")], ["low", t("低", "Low")],
-  ["medium", t("中", "Medium")], ["high", t("高", "High")], ["xhigh", t("极高", "Extra High")],
-  ["max", t("最大", "Max")], ["ultra", t("超高", "Ultra")], ["persistent", t("持续", "Persistent")],
-]);
-
-export function effortLabel(driver: string, level: string, defaultLevel?: string) {
-  if (!officialEffortDriver(driver)) return level;
-  const label = labels.get(level) ?? level;
-  return level === defaultLevel ? label + t(" · 程序默认", " · Program default") : label;
+export function effortLabel(_driver: string, level: string, defaultLevel?: string) {
+  return level === defaultLevel ? level + t(" · 程序默认", " · Program default") : level;
 }

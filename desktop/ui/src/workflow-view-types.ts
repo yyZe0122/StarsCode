@@ -2,6 +2,7 @@ export type { WorkflowKey, WorkflowViewParams, WorkflowSubscribeParams, Executio
 export { workflowViewErrorCodes } from "./types";
 
 import { t } from "./i18n";
+import type { WorkflowDecisionReason } from "./types";
 
 export const workflowResumeRejections = {
   runtime_directory_error: t("无法使用本机 Codex 运行目录，请检查目录和访问权限",
@@ -19,4 +20,13 @@ export const workflowResumeRejections = {
   unknown_role: t("未找到原任务职责", "Original task role not found"),
   permission_unsupported: t("当前权限设置无法满足群星系统要求", "Current permissions do not meet the workflow requirements"),
   step_limit_unsupported: t("后端不支持当前步数上限", "The driver does not support the current step limit"),
+};
+
+export const workflowDecisionReasons: Record<WorkflowDecisionReason, string> = {
+  ...workflowResumeRejections,
+  total_attempts_exhausted: t("总尝试次数已用完", "No attempts left"), node_retries_exhausted: t("节点重试次数已用完", "No node retries left"),
+  reworks_exhausted: t("返工次数已用完", "Rework limit reached"), no_legal_next: t("没有可执行的下一步", "No valid next step"),
+  no_progress: t("本轮未取得进展", "No progress this turn"), run_cancelled: t("本轮已取消", "Turn canceled"),
+  supervisor_request: t("恒星请求人工决定", "The star requests a decision"),
+  write_unconfirmed: t("写入结果待核对", "Write outcome unconfirmed"),
 };

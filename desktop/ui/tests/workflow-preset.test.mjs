@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { source, starsDOM, menuItems, enterKey } from "./test-bundle.mjs";
 
@@ -261,6 +262,40 @@ test("preparation task text is filtered before persistence, including credential
 
 // Exercise the real WebView bridge including its single-use serializer and
 // receipt checks. The only replacement is the local Tauri invocation.
+function checkedPlan(env, { workspace, workflow_ref, permission_intents = [], share_task_reports = false, review_sharing, main_model }, graph) {
+  const nodes = [], grants = [];
+  for (const { node_id, kind, profile_ref } of graph.nodes) {
+    if (kind === "human_gate") {
+      nodes.push({ node_id, state: "conditional", reason: "human_approval_required" });
+      continue;
+    }
+    const { profile } = env.files.get(profile_ref.profile_id);
+    const star = kind === "star";
+    const intent = permission_intents.find(i => i.node_id === node_id)?.intent;
+    const driver = env.driver?.(node_id) ?? "native";
+    const model = star && main_model || (driver === "native" ? "a/default" : driver + "/code");
+    const read = intent === "strict_read_only" || intent === "prefer_read_only" && driver === "native"
+      || !intent && profile.mode === "plan";
+    if (driver !== "native" && read) {
+      nodes.push({ node_id, driver, state: "blocked", reason: "strict_plan_unsupported" });
+      continue;
+    }
+    const permissions = read ? star ? ["task"] : [] : driver === "native" && !(star && env.parentGrant)
+      ? [...profile.permission_ceiling].sort() : ["file_write", "mcp", "shell", ...(star ? ["task"] : [])];
+    nodes.push({ node_id, driver, state: star ? "allowed" : "conditional", reason: star ? "supported" : "parent_call_required" });
+    grants.push({ node_id, driver, model, ...(intent && { intent }), mode: read ? "plan" : "agent", permissions,
+      added_permissions: permissions.filter(p => !profile.permission_ceiling.includes(p)),
+      read_only: read ? "enforced" : intent === "prefer_read_only" ? "instruction" : "none" });
+  }
+  const result = { workflow_ref, basis: "running", nodes };
+  if ((review_sharing || permission_intents.length || share_task_reports) && !nodes.some(n => n.state === "blocked")) {
+    const share_scope = createHash("sha256").update(JSON.stringify([workspace, workflow_ref, main_model, grants, env.connection])).digest("hex");
+    result.permission_plan = { digest: env.digest ?? revision(777), share_scope, requires_confirmation: grants.some(n => n.added_permissions.length),
+      share_task_reports, nodes: grants };
+  }
+  return result;
+}
+
 function setup() {
   const ack = { major: 2, minor: 0, mode: "persistent", instance_id: ticket(42), capabilities: [...capabilities] };
   const session = { allows, supports, projectFor() {}, workspace, generation: 1, isRemoved: () => false, marked: [],
@@ -288,7 +323,7 @@ function setup() {
     if (method === "get_command_receipt") return { command_receipt: await env.receipt(params) };
     if (method === "list_workspaces") return { workspaces: [], partial: false, truncated: false };
     if (method === "pick_workspace") return env.pick();
-    if (method === "workflow_global_workspace") return { path: "C:\\Local\\StarsCode\\Workspaces\\" + revision(1), exists: false };
+    if (method === "workflow_global_workspace") return { path: "C:\\Local\\StarsCode\\Workspaces\\" + revision(1), exists: !!env.exists };
     if (data.prepare) {
       const value = ticket(env.reservations.length + 1);
       env.reservations.push({ method, instance: data.prepare, ticket: value });
@@ -315,6 +350,7 @@ function setup() {
         .map(({ scope, revision, workflow }) => ({ scope, revision, workflow_id: workflow.workflow_id, state: workflow.state, display_name: workflow.display_name }));
       return { workflows, truncated: false };
     }
+    if (method === "config_get" && env.config) return env.config(params);
     if (method === "config_catalog") return env.catalog ? env.catalog(params) : {
       view: "running", basis: "running", main: "a/default",
       items: [{ model: "a/default", provider_id: "a", driver: "native", capabilities: { host_tasks: { state: "allowed" } } }],
@@ -335,8 +371,7 @@ function setup() {
       const { workflow_ref } = params;
       const graph = env.files.get(workflow_ref.workflow_id).workflow;
       if (env.preflight) return env.preflight(params, graph);
-      return { workflow_ref, basis: "running",
-        nodes: graph.nodes.map(n => ({ node_id: n.node_id, state: "allowed", reason: "supported", driver: "native" })) };
+      return checkedPlan(env, params, graph);
     }
     throw Error("Unexpected " + method);
   } };
@@ -465,36 +500,50 @@ test("role checks keep extra grants and fixed models explicit and reject incompa
   const { spec, draft: base } = draft.roles[1];
   assert.equal(roleMatch(spec, base, ack), "automatic");
   assert.equal(roleMatch(spec, { ...base, binding: { driver: "native", model: "a/x/y" } }, ack), "explicit");
+  for (const driver of ["codex", "claude"]) {
+    assert.equal(roleMatch(spec, { ...base, binding: { driver, model: "p/a" } }, ack), "explicit");
+  }
   assert.equal(roleMatch(spec, { ...base, initial_prompt: "Custom prompt" }, ack), "explicit");
   const lead = draft.roles[0];
   assert.equal(roleMatch(lead.spec, { ...lead.draft, mode: "agent", permission_ceiling: ["task", "shell"] }, ack), "explicit");
   for (const patch of [{ state: "archived" }, { kind: "star" }, { worktree: "isolated" }, { role: "general" },
     { output_modalities: ["image"] }, { input_modalities: ["video"] }, { permission_ceiling: ["task"] },
-    { binding: { driver: "codex", model: "p/a" } }, { binding: { driver: "native", model: "a" } }]) {
+    { binding: { driver: "acp", model: "p/a" } }, { binding: { driver: "native", model: "a" } }]) {
     assert.equal(roleMatch(spec, { ...base, ...patch }, ack), undefined);
   }
   lead.draft.permission_ceiling = [];
   assert.match(presetIssue(draft, ack), /Required permissions missing/);
 });
 
-async function catalog(env = setup(), template = workflowPresets[0]) {
+async function catalog(env = setup(), template = workflowPresets[0], selectProject = true) {
   const { panel, host, directory, get, catalog } = starsDOM();
-  const { createWorkflows, createWorkflowStart, retainedEdits, editConnection } = await source("workflows", `
+  const { createWorkflows, createWorkflowStart, createWorkflowHome, retainedEdits, editConnection } = await source("workflows", `
     export { createWorkflowStart } from "./workflow-start";
+    export { createWorkflowHome } from "./workflow-home";
     export { retainedEdits, editConnection } from "./edit-queue";`);
   if (globalThis.localStorage?.key) editConnection(env.ack.mode);
   const form = get("workflow-launch");
   const followed = [], started = [];
   const starts = createWorkflowStart(env.session, (id, workspace) => { followed.push(id); env.opened = workspace; });
+  // Seed the explicit project choice used by these save and launch scenarios.
+  if (selectProject && env.session.workspace) {
+    const data = await starts.targets.resolve(() => true);
+    const picker = starts.targets.controls(data, form, () => true, () => {});
+    document.body.append(picker);
+    const select = picker.querySelector("select");
+    select.value = select.options.find(item => item.title === env.session.workspace).value;
+    select.onchange();
+    picker.remove();
+  }
   starts.onStarted((workspace, treeId, ref) => started.push({ workspace, treeId, ref }));
   const showRun = () => { catalog.dataset.view = "console"; };
-  starts.onUse((ref, path) => { showRun(); starts.inline(ref, form, path); });
+  createWorkflowHome(env.session, starts, showRun);
   const ui = createWorkflows(env.session, starts, showRun, { unfinished: () => [], loading: false }, assert.fail);
   ui.update();
   ui.open();
   await tick();
   async function choose(preset = workflowPresets[0]) {
-    const entries = menuItems(directory.querySelector(".stars-new")).slice(2);
+    const entries = menuItems(get("new-workflow")).slice(2);
     assert.deepEqual(entries.map(item => item.textContent), workflowPresets.map(item => item.name));
     entries.find(entry => entry.textContent === preset.name).click();
     await tick();
@@ -529,13 +578,41 @@ const run = Symbol("create and run");
 const startTask = Symbol("run existing chain");
 const launchButton = form => form.querySelector("footer").querySelector(".primary");
 const retry = "Review again";
+async function confirmLaunch(button) {
+  button("Confirm launch").click();
+  await tick();
+}
 
 async function importTarget(env, host, path) {
   env.pick = () => path;
-  host.querySelector(".workflow-workspace").querySelectorAll("button")
-    .find(button => button.textContent === "Import folder…").onclick({ detail: 1, isTrusted: true });
+  const select = host.querySelector(".workflow-workspace").querySelector("select");
+  select.value = "add";
+  select.onchange({ isTrusted: true });
   await tick();
 }
+
+test("a preset uses the same default global folder and explicit project preference as manual preparation", async () => {
+  const env = setup();
+  env.exists = true;
+  const { host, starts, form, button, enter } = await catalog(env, workflowPresets[0], false);
+  const global = "C:\\Local\\StarsCode\\Workspaces\\" + revision(1);
+  const picker = box => box.querySelector(".workflow-workspace").querySelector("select");
+  assert.equal(picker(host).value, global);
+  const other = "D:\\Projects\\Other";
+  await importTarget(env, host, other);
+  assert.equal(picker(host).value, other);
+  enter("Work only in the chosen project");
+  button(confirm).click();
+  await tick();
+  assert.ok(env.writes.length && env.writes.every(write => write.params.workspace === other));
+  const file = [...env.files.values()].find(item => item.workflow);
+  host.querySelector(".preset-close").click();
+  starts.direct.use({ scope: file.scope, revision: file.revision, workflow_id: file.workflow.workflow_id });
+  await tick();
+  assert.equal(picker(form).value, other);
+  assert.equal(env.session.workspace, workspace);
+  assert.equal(env.writes.some(write => write.method === "workflow_start"), false);
+});
 
 test("switching folders in a new preset isolates task and model and binds every save and launch to the chosen folder", async () => {
   const { env, enter, host, button, started, followed, choose } = await catalog();
@@ -558,6 +635,7 @@ test("switching folders in a new preset isolates task and model and binds every 
   assert.equal(model().value, "");
   button(run).click();
   await tick();
+  await confirmLaunch(button);
   assert.equal(env.session.workspace, workspace);
   for (const method of ["profiles_list", "profile_get", "workflow_get", "workflow_preflight"]) {
     const paths = env.calls.filter(c => c.method === method).map(c => c.params.workspace);
@@ -571,6 +649,9 @@ test("switching folders in a new preset isolates task and model and binds every 
   assert.equal(started[0].workspace, other);
   assert.deepEqual(followed, [ticket(88)]);
   assert.equal(env.opened, other);
+  await choose();
+  assert.equal(host.querySelector(".workflow-workspace").querySelector("select").value, other);
+  await importTarget(env, host, workspace);
   await choose();
   assert.equal(task().value, "First task");
   assert.equal(model().value, "a/default");
@@ -729,6 +810,9 @@ test("all six presets enable and run once, tagging only new items and binding th
     assert.equal(enterKey(input), true);
     start.onclick();
     await tick();
+    assert.equal(env.writes.at(-1).method, "workflow_save");
+    assert.match(panel.textContent, /Recipient star.*a\/default.*Sending planets and text ports.*a\/default/);
+    await confirmLaunch(button);
     assert.deepEqual(env.writes.map(row => row.method),
       [...template.roles.map(() => "profile_save"), "workflow_save", "workflow_start"]);
     assert.equal(env.writes.length, env.reservations.length);
@@ -739,7 +823,15 @@ test("all six presets enable and run once, tagging only new items and binding th
     }
     const params = env.writes.at(-1).params.params;
     assert.equal(params.input, key);
-    assert.deepEqual(params.workflow_ref, env.calls.find(c => c.method === "workflow_preflight").params.workflow_ref);
+    const preflight = env.calls.find(c => c.method === "workflow_preflight").params;
+    assert.deepEqual(params.workflow_ref, preflight.workflow_ref);
+    assert.equal(params.share_task_reports, true);
+    assert.equal(params.accepted_permission_digest, revision(777));
+    assert.deepEqual(params.permission_intents, preflight.permission_intents);
+    assert.deepEqual(params.permission_intents, ["coordinator", ...template.path.filter(id => id !== "approval")].map(node_id => ({
+      node_id, intent: ["findings", "review", "research"].includes(node_id)
+        || node_id === "coordinator" && ["quick", "review"].includes(template.key) ? "prefer_read_only" : "execute",
+    })));
     assert.deepEqual(started, [{ workspace, treeId: ticket(88), ref: params.workflow_ref }]);
     assert.deepEqual(followed, [ticket(88)]);
     assert.deepEqual(env.session.marked, followed);
@@ -747,15 +839,1060 @@ test("all six presets enable and run once, tagging only new items and binding th
   }
 });
 
-async function installed() {
+async function installed(index = 0) {
   const env = setup();
-  const draft = plan();
+  const draft = plan(index);
   draft.scope = "global";
   const saved = (await env.save(draft)).result.saved;
   assert.ok(saved);
   env.calls.length = env.reservations.length = env.writes.length = 0;
   return { env, saved, draft };
 }
+
+test("bilingual presets cover standalone duties, evidence and route-specific handoffs without promising an unregistered tool", async ctx => {
+  const oldLanguage = window.__STARSCODE_SYSTEM_LANGUAGE__;
+  ctx.after(() => { window.__STARSCODE_SYSTEM_LANGUAGE__ = oldLanguage; });
+  for (const [index, language] of ["zh", "en"].entries()) {
+    window.__STARSCODE_SYSTEM_LANGUAGE__ = language;
+    const { presets } = await source("profile-presets");
+    const { workflowPresets: templates } = await source("workflow-presets");
+    const check = (text, zh, en) => assert.match(text, index ? en : zh);
+    assert.equal(presets.length, 12);
+    assert.equal(presets.filter(p => p.kind === "star").length, 4);
+    for (const spec of [...presets, templates[3].roles[2]]) {
+      assert.equal(spec.prompt, spec.prompts[index]);
+      assert.doesNotMatch(spec.prompt, /task_notebook|task_summary|changes_requested|approved|review_feedback|星链|行星|workflow/);
+    }
+    check(presets[0].prompt, /核实.*证据.*未验证/, /check.*evidence.*open checks/);
+    check(presets[1].prompt, /范围.*验收条件/, /scope.*acceptance/);
+    check(presets[2].prompt, /模块边界.*取舍.*实施顺序/, /module boundaries.*trade-offs.*order/);
+    check(presets[3].prompt, /依赖.*反馈.*剩余额度.*停止重试/, /dependency.*feedback.*budget.*stop retrying/);
+    check(presets[10].prompt, /获准.*未验证/, /authorized.*unverified/);
+    const stars = templates.map(p => p.roles[0].prompt);
+    assert.equal(new Set(stars).size, 6);
+    for (const [i, text] of stars.entries()) {
+      check(text, /仅在本轮注册了 task_notebook.*处理新增要求.*plan.*data.*notes/, /task_notebook only when registered.*new requirements.*plan.*data.*notes/);
+      assert.equal(text.match(/task_notebook/g).length, 1);
+      if (i < 2) check(text, /只读.*禁止修改/, /read-only.*no changes/);
+      assert.deepEqual(templates[i].roles.map(r => r.prompt), templates[i].roles.map(r => r.prompts[index]));
+    }
+    check(stars[0], /入口.*触发条件.*假设/, /entry point.*trigger.*hypotheses/);
+    check(stars[1], /阻断.*正常交付分级报告.*不发结构化退回/, /severity-ranked.*blocking findings.*no rework edge.*Do not issue/);
+    check(stars[2], /根因.*同类影响.*回归证据.*退回修复/, /root cause.*related paths.*regression.*fixer/);
+    check(stars[3], /验收条件.*改动.*审查证据.*退回开发.*待验/, /criterion.*change.*review evidence.*development.*outstanding/);
+    check(stars[4], /接口样例.*异常.*后端.*前端.*返工对象/, /interface examples.*error.*backend.*frontend.*responsible/);
+    check(stars[5], /一手来源.*适用版本.*未证实.*人工验收.*禁止代替/, /primary sources.*versions.*unverified.*human approval.*Never approve/);
+  }
+});
+
+async function earlier(index = 3, language = 1) {
+  const { env, saved, draft } = await installed(index);
+  const profiles = draft.roles.map(({ spec, draft }) => {
+    const profile = env.files.get(draft.profile_id).profile;
+    profile.initial_prompt = spec.previous[language];
+    return profile;
+  });
+  const ref = { scope: saved.scope, workflow_id: saved.workflow.workflow_id, revision: saved.revision };
+  return { env, saved, template: draft.template, profiles, ref };
+}
+
+const command = (root, text) => root.querySelectorAll("button").find(item => item.textContent === text);
+async function openUpdate(root) {
+  const trigger = command(root, "View preset update");
+  assert.ok(trigger && !trigger.disabled);
+  trigger.click();
+  await tick();
+  const dialog = root.querySelector(".preset-update-dialog");
+  assert.ok(dialog?.open);
+  return dialog;
+}
+
+test("both languages and all six earlier graphs retain exact launch suggestions, but new chains never auto-select old prompts", async () => {
+  const { savedPermissions } = await source("workflow-permissions");
+  for (const index of workflowPresets.keys()) for (const language of [0, 1]) {
+    const { env, saved, profiles, template } = await earlier(index, language);
+    const source = await savedPermissions(env.session, env.guard(), saved, workspace);
+    assert.deepEqual(source.map(n => n.suggested), profiles.map(p => p.mode === "plan" ? "prefer_read_only" : "execute"));
+    const roles = await readPresetRoles(env.session, env.ack, () => true, template, "global", workspace);
+    assert.ok(roles.roles.every(r => r.selected === "new"));
+    const matches = await findPresetGraphs(env.session, env.guard(), template);
+    assert.equal(matches.matches.length, 1);
+    assert.equal(matches.matches[0].automatic, false);
+    assert.equal(matches.updates.length, 1);
+    assert.equal(env.reservations.length, 0);
+  }
+});
+
+test("manual delivery can compare and keep the original with no writes, then use a checked copy with the same explicit limits", async ctx => {
+  const data = presetStore(ctx);
+  const { env, saved, template, profiles, ref } = await earlier(3, 0);
+  env.driver = () => "codex";
+  const before = structuredClone(env.files);
+  const { starts, form } = await catalog(env, null);
+  starts.direct.use(ref, workspace);
+  await tick();
+  assert.deepEqual(instructions(form).map(i => i.value), ["execute", "prefer_read_only", "execute", "prefer_read_only", "execute"]);
+  const initialStorage = structuredClone(data);
+  const first = await openUpdate(form);
+  assert.equal(first.querySelectorAll(".preset-comparison-columns").length, 5);
+  const displaysRevision = (root, revision) => {
+    const label = root.querySelectorAll("p").find(row => row.title === revision);
+    assert.ok(label?.textContent.endsWith(revision.slice(0, 12)));
+    assert.ok(!root.textContent.includes(revision));
+  };
+  displaysRevision(first, saved.revision);
+  for (const [i, p] of profiles.entries()) {
+    const section = first.querySelectorAll(".preset-comparison-columns")[i];
+    displaysRevision(section, env.files.get(p.profile_id).revision);
+    assert.ok(section.textContent.includes(p.initial_prompt));
+    assert.ok(section.textContent.includes(template.roles[i].prompts[0]));
+    assert.ok(section.textContent.includes(p.mode));
+  }
+  command(first, "Keep current version").click();
+  assert.deepEqual(data, initialStorage);
+  assert.equal(env.reservations.length, 0);
+  typeTask(form, "Keep the original draft");
+  const review = instructions(form)[3];
+  review.value = "strict_read_only";
+  review.onchange();
+  await tick();
+  const dialog = await openUpdate(form);
+  const save = command(dialog, "Save updated copy");
+  save.click();
+  save.click();
+  await tick();
+  assert.deepEqual(env.writes.map(w => w.method), [...Array(5).fill("profile_save"), "workflow_save"]);
+  assert.ok(env.writes.every(w => w.params.expected_revision === "absent"));
+  assert.deepEqual(env.writes.slice(0, -1).map(w => w.params.profile.initial_prompt), template.roles.map(s => s.prompts[0]));
+  for (const [id, old] of before) assert.deepEqual(env.files.get(id), old);
+  const copy = env.writes.at(-1).params.workflow;
+  assert.notEqual(copy.workflow_id, ref.workflow_id);
+  assert.deepEqual(copy.nodes.map(n => n.profile_ref.revision), [1, 2, 3, 4, 5].map(revision));
+  assert.equal(lastCheck(env).workflow_ref.workflow_id, copy.workflow_id);
+  assert.equal(lastCheck(env).permission_intents[3].intent, "strict_read_only");
+  assert.equal(lastCheck(env).accepted_permission_digest, undefined);
+  command(dialog, "Use updated copy").click();
+  await tick();
+  assert.equal(instructions(form)[3].value, "strict_read_only");
+  assert.equal(form.querySelector("textarea").value, "Keep the original draft");
+  assert.equal(starts.direct.draftFor(workspace, ref).input, "Keep the original draft");
+  assert.equal(command(form, "View preset update"), undefined);
+  assert.ok(!env.writes.some(w => w.method === "workflow_start"));
+});
+
+test("updates copy the actual route by node ID and preserve overrides, fixed candidates, user prompts and revoked grants", async () => {
+  const { env, saved, template, profiles, ref } = await earlier();
+  const [star, explorer, developer, reviewer, verifier] = profiles;
+  star.binding = { driver: "codex", model: "special/main", effort: "high" };
+  star.fallbacks = [{ driver: "claude", model: "backup/code", effort: "medium" }];
+  explorer.initial_prompt = "Hand-written strict plan. Preserve me.";
+  developer.permission_ceiling = ["file_write"];
+  reviewer.initial_prompt = template.roles[3].prompt;
+  verifier.display_name = "My verification role";
+  const graph = saved.workflow;
+  graph.workflow_preset = "quick";
+  graph.limits.max_total_attempts = 49;
+  graph.edges.at(-1).max_reworks = 1;
+  graph.nodes.reverse();
+  graph.nodes[0].model = "a/default";
+  graph.nodes[0].max_retries = 4;
+  graph.nodes[0].layout = { x: 641, y: 11 };
+  const snapshot = structuredClone(env.files);
+  const { starts, form } = await catalog(env, null);
+  starts.inline(ref, form, workspace);
+  await tick();
+  assert.equal(lastCheck(env).permission_intents, undefined);
+  const dialog = await openUpdate(form);
+  assert.match(dialog.textContent, /special\/main.*backup\/code/);
+  assert.match(dialog.textContent, /Keep custom role.*Hand-written strict plan/);
+  assert.match(dialog.textContent, /View preset defaults \(not applied\)/);
+  assert.ok(dialog.textContent.includes(template.roles[1].prompt));
+  command(dialog, "Save updated copy").click();
+  await tick();
+  assert.deepEqual(env.writes.map(w => w.method), ["profile_save", "profile_save", "workflow_save"]);
+  const [a, b, c] = env.writes.map(w => w.params);
+  assert.deepEqual(a.profile.binding, star.binding);
+  assert.deepEqual(a.profile.fallbacks, star.fallbacks);
+  assert.equal(b.profile.display_name, verifier.display_name);
+  const copy = c.workflow;
+  assert.deepEqual(copy.limits, graph.limits);
+  assert.deepEqual(copy.edges, graph.edges);
+  assert.deepEqual(copy.nodes.slice(1, 4), graph.nodes.slice(1, 4));
+  assert.deepEqual(copy.nodes[0], { ...graph.nodes[0], profile_ref: { scope: "global", profile_id: b.profile_id, revision: revision(2) } });
+  assert.equal(lastCheck(env).permission_intents, undefined);
+  for (const [id, old] of snapshot) assert.deepEqual(env.files.get(id), old);
+});
+
+test("an exact latest role is reused without a write, changed and shadowed references stop the copy before the first ticket", async () => {
+  for (const drift of ["none", "graph", "role", "scope"]) {
+    const { env, saved, template, profiles } = await earlier(1);
+    const current = newProfile(template.roles[1], "Ready explorer");
+    env.files.set(current.profile_id, { scope: "global", revision: revision(51), profile: current });
+    const { host } = await catalog(env, template);
+    const dialog = await openUpdate(host);
+    assert.match(dialog.textContent, /Reuse updated role/);
+    if (drift === "graph") env.files.set(saved.workflow.workflow_id, { ...saved, revision: revision(90) });
+    if (drift === "role") env.files.get(profiles[1].profile_id).revision = revision(95);
+    if (drift === "scope") env.files.get(profiles[1].profile_id).scope = "project";
+    command(dialog, "Save updated copy").click();
+    await tick();
+    if (drift === "none") {
+      assert.deepEqual(env.writes.map(w => w.method), ["profile_save", "profile_save", "workflow_save"]);
+      assert.equal(env.writes.at(-1).params.workflow.nodes[1].profile_ref.revision, revision(51));
+    } else {
+      assert.equal(env.reservations.length, 0);
+      assert.match(dialog.textContent, /conflict|Review again/);
+    }
+  }
+});
+
+test("preset update only offers an unchanged route with actual older roles, even after a rename or a misleading origin", async () => {
+  for (const change of ["rename", "route", "manual", "revoked", "latest"]) {
+    const { env, saved, ref, template, profiles } = await earlier(1);
+    const graph = saved.workflow;
+    if (change === "rename") {
+      graph.display_name = "Completely different title";
+      graph.workflow_preset = "delivery";
+      profiles[0].display_name = "Renamed coordinator";
+    }
+    if (change === "route") graph.edges.pop();
+    if (change === "manual") profiles.forEach(p => { p.initial_prompt = "Strict. Keep exactly."; });
+    if (change === "revoked") profiles.forEach(p => { p.permission_ceiling = ["file_write"]; });
+    if (change === "latest") profiles.forEach((p, i) => { p.initial_prompt = template.roles[i].prompt; });
+    const { starts, form } = await catalog(env, null);
+    starts.direct.use(ref, workspace);
+    await tick();
+    assert.equal(!!command(form, "View preset update"), change === "rename");
+    if (change === "route") assert.equal(lastCheck(env).permission_intents, undefined);
+    if (change === "manual" || change === "revoked") assert.deepEqual(instructions(form).map(x => x.value), Array(3).fill("strict_read_only"));
+    assert.equal(env.reservations.length, 0);
+  }
+});
+
+test("a preset copy leaves an intervening creation alone and proposes a free ID after a refused step", async ctx => {
+  presetStore(ctx);
+  const { env, ref, template } = await earlier(0);
+  const { starts, form } = await catalog(env, null);
+  starts.direct.use(ref, workspace);
+  await tick();
+  const dialog = await openUpdate(form);
+  env.reject = 2;
+  command(dialog, "Save updated copy").click();
+  await tick();
+  const taken = env.writes[1].params.profile_id;
+  const profile = { ...newProfile(template.roles[1], taken), initial_prompt: "Unrelated changes." };
+  env.files.set(taken, { scope: "global", revision: revision(77), profile });
+  command(dialog, "Review again").click();
+  await tick();
+  assert.equal(env.writes.length, 2);
+  command(dialog, "Save updated copy").click();
+  await tick();
+  assert.deepEqual(env.writes.map(w => w.method), ["profile_save", "profile_save", "profile_save", "workflow_save"]);
+  assert.notEqual(env.writes[2].params.profile_id, taken);
+  assert.equal(env.files.get(taken).revision, revision(77));
+  assert.equal(env.writes.at(-1).params.workflow.nodes[0].profile_ref.revision, revision(1));
+});
+
+test("a preset copy retries only missing steps after partial refusal, rechecks confirmed copies and does not alter the source", async ctx => {
+  const data = presetStore(ctx);
+  const { env, saved, ref } = await earlier(1);
+  const old = structuredClone(saved);
+  env.reject = 2;
+  const first = await catalog(env, null);
+  first.starts.direct.use(ref, workspace);
+  await tick();
+  const original = await openUpdate(first.form);
+  command(original, "Save updated copy").click();
+  await tick();
+  assert.equal(env.writes.length, 2);
+  assert.match(original.textContent, /Created.*Rejected.*Not submitted/);
+  assert.ok(![...data.values()].some(value => value.includes("task_notebook") || value.includes("Delegate in dependency order")));
+  command(original, "Keep current version").click();
+  const next = await catalog(env, null);
+  next.starts.direct.use(ref, workspace);
+  await tick();
+  const retry = await openUpdate(next.form);
+  command(retry, "Save updated copy").click();
+  await tick();
+  assert.deepEqual(env.writes.map(w => w.method), ["profile_save", "profile_save", "profile_save", "profile_save", "workflow_save"]);
+  assert.equal(env.writes[1].params.profile_id, env.writes[2].params.profile_id);
+  assert.deepEqual(env.writes.at(-1).params.workflow.nodes.map(node => node.profile_ref.revision), [1, 3, 4].map(revision));
+  assert.deepEqual(saved, old);
+});
+
+test("a preset copy retains unknown role and graph receipts across restarts and querying them never triggers a save or a launch", async ctx => {
+  const data = presetStore(ctx);
+  for (const lost of [1, 3]) {
+    const { env, ref } = await earlier(0);
+    env.reply = (receipt, i) => i === lost ? null : receipt;
+    const first = await catalog(env, null);
+    first.starts.direct.use(ref, workspace);
+    await tick();
+    const dialog = await openUpdate(first.form);
+    command(dialog, "Save updated copy").click();
+    await tick();
+    assert.equal(env.writes.length, lost);
+    assert.match(dialog.textContent, /Outcome unknown/);
+    command(dialog, "Keep current version").click();
+    const second = await catalog(env, null);
+    second.starts.direct.use(ref, workspace);
+    await tick();
+    const pending = await openUpdate(second.form);
+    assert.equal(command(pending, "Save updated copy"), undefined);
+    const receipt = env.receipt;
+    env.receipt = () => ({ state: "unknown" });
+    command(pending, "Check original receipt").click();
+    await tick();
+    assert.equal(env.reservations.length, lost);
+    assert.equal(env.calls.at(-1).params.request_id, ticket(lost));
+    env.receipt = receipt;
+    command(pending, "Check original receipt").click();
+    await tick();
+    assert.equal(env.reservations.length, lost);
+    command(pending, lost === 1 ? "Save updated copy" : "Verify saved copy").click();
+    await tick();
+    assert.deepEqual(env.writes.map(w => w.method), ["profile_save", "profile_save", "workflow_save"]);
+    assert.equal(lastCheck(env).workflow_ref.revision, revision(3));
+    assert.ok(![...data.keys()].some(key => key.includes("workflow-preset-update") || key.includes("preset:")));
+  }
+});
+
+test("preset updates on a project switch, lost rights and an ephemeral connection cannot write to the new target", async ctx => {
+  const data = presetStore(ctx);
+  for (const reason of ["project", "ephemeral", "revoked"]) {
+    const { env, ref } = await earlier(1);
+    if (reason === "ephemeral") env.ack.mode = "ephemeral";
+    const { starts, form } = await catalog(env, null);
+    starts.direct.use(ref, workspace);
+    await tick();
+    const dialog = await openUpdate(form);
+    const action = command(dialog, "Save updated copy");
+    const response = Promise.withResolvers();
+    env.reply = receipt => response.promise.then(() => receipt);
+    if (reason === "ephemeral") assert.equal(action.disabled, true);
+    if (reason === "revoked") env.ack.capabilities = ["core", "workflows"];
+    action.click();
+    await tick();
+    if (reason === "project") {
+      assert.equal(env.writes.length, 1);
+      starts.direct.use(ref, "project-B");
+      await tick();
+      response.resolve();
+      await tick();
+      assert.equal(env.writes.length, 1);
+      assert.equal(env.writes[0].params.workspace, workspace);
+      assert.equal(command(await openUpdate(form), "Save updated copy").disabled, true);
+    } else assert.equal(env.writes.length, 0);
+    data.clear();
+  }
+});
+
+test("a preset update resumes after the library checked its original receipt outside the comparison dialog", async ctx => {
+  presetStore(ctx);
+  const { env, ref, template } = await earlier(0);
+  env.reply = (receipt, i) => i === 1 ? null : receipt;
+  const initial = await catalog(env, null);
+  initial.starts.direct.use(ref, workspace);
+  await tick();
+  const dialog = await openUpdate(initial.form);
+  command(dialog, "Save updated copy").click();
+  await tick();
+  command(dialog, "Keep current version").click();
+  const library = await catalog(env, template);
+  command(library.host, "Check original receipt").click();
+  await tick();
+  assert.equal(env.writes.length, 1);
+  assert.equal(env.calls.filter(c => c.method === "get_command_receipt").at(-1).params.request_id, ticket(1));
+  const next = await openUpdate(library.host);
+  command(next, "Save updated copy").click();
+  await tick();
+  assert.deepEqual(env.writes.map(w => w.method), ["profile_save", "profile_save", "workflow_save"]);
+  assert.equal(env.writes.at(-1).params.workflow.nodes[0].profile_ref.revision, revision(1));
+});
+
+test("a preset copy retains mixed role layers and rechecks a saved graph after a failed preflight without repeating writes", async ctx => {
+  presetStore(ctx);
+  const { env, ref, saved } = await earlier(1);
+  ref.scope = saved.scope = "project";
+  for (const [i, node] of saved.workflow.nodes.entries()) {
+    const scope = ["workspace", "global", "project"][i];
+    env.files.get(node.profile_ref.profile_id).scope = node.profile_ref.scope = scope;
+  }
+  const first = await catalog(env, null);
+  first.starts.direct.use(ref, workspace);
+  await tick();
+  const dialog = await openUpdate(first.form);
+  env.preflight = () => { throw { code: "storage_error" }; };
+  command(dialog, "Save updated copy").click();
+  await tick();
+  assert.deepEqual(env.writes.map(w => w.params.scope), ["workspace", "global", "project", "project"]);
+  const copy = env.writes.at(-1).params.workflow;
+  assert.deepEqual(copy.nodes.map(n => n.profile_ref.scope), ["workspace", "global", "project"]);
+  command(dialog, "Keep current version").click();
+  delete env.preflight;
+  const next = await catalog(env, null);
+  next.starts.direct.use(ref, workspace);
+  await tick();
+  const retry = await openUpdate(next.form);
+  command(retry, "Verify saved copy").click();
+  await tick();
+  assert.equal(env.reservations.length, 4);
+  assert.deepEqual(lastCheck(env).workflow_ref, { workflow_id: copy.workflow_id, revision: revision(4), scope: "project" });
+});
+
+const approve = "Allow extra permissions and start";
+const share = host => host.querySelector(".workflow-share").querySelector("input");
+const noShare = host => host.querySelector(".workflow-share").querySelectorAll("input")[1];
+async function chooseSharing(host, value) {
+  const input = value ? share(host) : noShare(host);
+  assert.equal(input.disabled, false);
+  input.checked = true;
+  input.onchange();
+  await tick();
+}
+const instructions = host => host.querySelector(".workflow-permission-nodes").querySelectorAll("select");
+const lastCheck = env => {
+  const { include_budget, ...launchFields } = env.calls.filter(item => item.method === "workflow_preflight").at(-1).params;
+  assert.equal(include_budget, true);
+  return launchFields;
+};
+function typeTask(host, message = key) {
+  const input = host.querySelector("textarea");
+  input.value = message;
+  input.oninput();
+}
+
+const sharingEntries = storage => [...storage].filter(([k]) => k.startsWith("starscode.workflow-sharing."));
+
+test("strict acceptance is confirmed for this launch only, outside sharing, preflight and saved templates", async ctx => {
+  const store = presetStore(ctx);
+  const strict = host => host.querySelector(".workflow-strict-acceptance").querySelector("input");
+  const fresh = await catalog();
+  const { env, host, enter, button } = fresh;
+  enter("Verify this delivery");
+  assert.equal(strict(host).checked, false);
+  strict(host).checked = true;
+  button(run).click();
+  await tick();
+  assert.equal(strict(host).disabled, true);
+  assert.match(host.querySelector(".workflow-permission-confirm").textContent, /Strict acceptance is on/);
+  assert.ok(env.writes.every(w => !JSON.stringify(w.params).includes("strict_acceptance")));
+  assert.equal("strict_acceptance" in lastCheck(env), false);
+  await confirmLaunch(button);
+  const launch = env.writes.at(-1).params.params;
+  assert.equal(launch.strict_acceptance, true);
+  assert.equal(launch.share_task_reports, true);
+  const manual = await catalog(env, null);
+  const { starts, form } = manual;
+  starts.inline(launch.workflow_ref, form, workspace);
+  await tick();
+  assert.equal(strict(form).checked, false);
+  await chooseSharing(form, false);
+  typeTask(form);
+  const before = env.calls.length;
+  strict(form).checked = true;
+  strict(form).onchange();
+  assert.equal(env.calls.length, before);
+  launchButton(form).click();
+  await tick();
+  assert.deepEqual(env.writes.at(-1).params.params, {
+    ...lastCheck(env), input: key, strict_acceptance: true, accepted_permission_digest: revision(777),
+  });
+  assert.equal("strict_acceptance" in lastCheck(env), false);
+  assert.deepEqual(sharingEntries(store).map(([, value]) => value), ["off"]);
+});
+
+test("sharing choices persist in both directions only after success, across launch forms without granting permissions", async ctx => {
+  const store = presetStore(ctx);
+  const { env, saved } = await installed();
+  env.driver = () => "codex";
+  const ref = { scope: saved.scope, workflow_id: saved.workflow.workflow_id, revision: saved.revision };
+  const manual = await catalog(env, null);
+  manual.starts.inline(ref, manual.form, workspace);
+  await tick();
+  assert.equal(share(manual.form).checked, false);
+  assert.equal(noShare(manual.form).checked, false);
+  assert.match(manual.form.textContent, /Off if unselected.*Star preview.*codex\/code.*findings/);
+  assert.match(manual.form.textContent, /codex\/code.*As the star, this model may write files directly/);
+  typeTask(manual.form, "Private task");
+  await chooseSharing(manual.form, true);
+  launchButton(manual.form).click();
+  await tick();
+  const panel = manual.form.querySelector(".workflow-permission-confirm");
+  assert.deepEqual(sharingEntries(store), []);
+  panel.querySelector(".primary").click();
+  await tick();
+  const [[key, value]] = sharingEntries(store);
+  assert.match(key, /^starscode\.workflow-sharing\.[a-f0-9]{64}$/);
+  assert.equal(value, "on");
+  const preset = await catalog(env);
+  assert.equal(share(preset.host).checked, true);
+  assert.equal(lastCheck(env).share_task_reports, true);
+  preset.enter("Check again");
+  preset.button(startTask).click();
+  await tick();
+  assert.ok(preset.button(approve));
+  preset.button("Cancel").click();
+  await tick();
+  await chooseSharing(preset.host, false);
+  preset.button(startTask).click();
+  await tick();
+  assert.deepEqual(sharingEntries(store), [[key, "on"]]);
+  preset.button(approve).click();
+  await tick();
+  assert.deepEqual(sharingEntries(store), [[key, "off"]]);
+  assert.deepEqual(env.writes.map(w => !!w.params.params.share_task_reports), [true, false]);
+  const next = await catalog(env, null);
+  next.starts.inline(ref, next.form, workspace);
+  await tick();
+  assert.equal(noShare(next.form).checked, true);
+  assert.match(next.form.textContent, /Last choice prefilled/);
+  env.connection = "another endpoint";
+  next.starts.inline(ref, next.form, workspace);
+  await tick();
+  assert.equal(noShare(next.form).checked, false);
+  assert.equal(share(next.form).checked, false);
+  assert.match(next.form.textContent, /Scope changed/);
+  typeTask(next.form);
+  assert.equal(launchButton(next.form).disabled, true);
+});
+
+test("workflow sharing clears a prefill if the automatic preview and pinned recipient differ", async ctx => {
+  const store = presetStore(ctx);
+  const { env, saved } = await installed();
+  saved.workflow.limits.max_total_attempts++;
+  const ref = { scope: saved.scope, workflow_id: saved.workflow.workflow_id, revision: saved.revision };
+  const first = await catalog(env, null);
+  first.starts.inline(ref, first.form, workspace);
+  await tick();
+  assert.equal(lastCheck(env).review_sharing, true);
+  assert.equal(lastCheck(env).permission_intents, undefined);
+  assert.match(first.form.textContent, /Automatic selection.*Codex or Claude Code.*write files directly/);
+  await chooseSharing(first.form, true);
+  typeTask(first.form);
+  launchButton(first.form).click();
+  await tick();
+  assert.equal(sharingEntries(store)[0][1], "on");
+
+  const next = await catalog(env, null);
+  const checked = [];
+  env.preflight = (params, graph) => {
+    checked.push(!!params.share_task_reports);
+    const result = checkedPlan(env, params, graph);
+    if (checked.length > 1) {
+      result.permission_plan.share_scope = revision(123);
+      result.permission_plan.nodes[0].model = "b/backup";
+    }
+    return result;
+  };
+  next.starts.inline(ref, next.form, workspace);
+  await tick();
+  typeTask(next.form);
+  assert.deepEqual(checked, [false, true, false]);
+  assert.match(next.form.textContent, /Scope changed.*Star preview.*b\/backup/);
+  assert.equal(share(next.form).checked, false);
+  assert.equal(noShare(next.form).checked, false);
+  assert.equal(launchButton(next.form).disabled, true);
+  assert.equal(env.reservations.length, 1);
+});
+
+test("new preset sharing defaults and cancelled, rejected or unresolved launches never save a choice", async ctx => {
+  const store = presetStore(ctx);
+  const fresh = await catalog();
+  fresh.enter("New");
+  fresh.button(run).click();
+  await tick();
+  assert.equal(share(fresh.host).checked, true);
+  assert.equal(fresh.env.writes.length, 3);
+  await confirmLaunch(fresh.button);
+  assert.equal(fresh.env.writes.at(-1).params.params.share_task_reports, true);
+  assert.deepEqual(sharingEntries(store), []);
+  for (const outcome of ["cancel", "rejected", "unknown"]) {
+    store.clear();
+    const { env } = await installed();
+    if (outcome === "cancel") env.driver = () => "codex";
+    env.launch = (_, request_id) => {
+      if (outcome === "rejected") throw { code: "permission_escalation", request_id };
+      throw Error("disconnected");
+    };
+    const view = await catalog(env);
+    await chooseSharing(view.host, true);
+    view.enter(outcome);
+    view.button(startTask).click();
+    await tick();
+    if (outcome === "cancel") {
+      view.button("Cancel").click();
+      await tick();
+    }
+    assert.equal(env.writes.length, outcome === "cancel" ? 0 : 1);
+    assert.deepEqual(sharingEntries(store), []);
+  }
+});
+
+test("five official nodes use one inline approval, cancel keeps all creations and the next run does not re-save", async () => {
+  const env = setup();
+  env.driver = () => "codex";
+  env.catalog = ({ view }) => ({ view, basis: view, main: "codex/code", items: [
+    { model: "codex/code", provider_id: "codex", driver: "codex", capabilities: { host_tasks: { state: "allowed" } } },
+  ] });
+  env.config = () => ({ state: "editable", provider: { id: "codex", driver: "codex" }, runtime_revision: revision(10), saved_revision: revision(10) });
+  const { host, button, enter, followed } = await catalog(env, workflowPresets[3]);
+  assert.equal(share(host).checked, true);
+  const model = host.querySelector(".preset-form").querySelector("select");
+  model.value = "codex/code";
+  model.onchange();
+  enter("Do not change the original templates");
+  button(run).click();
+  await tick();
+  assert.deepEqual(env.writes.map(w => w.method), [...Array(5).fill("profile_save"), "workflow_save"]);
+  assert.equal(env.reservations.length, 6);
+  const warning = host.querySelector(".workflow-permission-review").querySelectorAll(".workflow-start-warning");
+  assert.equal(warning.length, 1);
+  assert.match(warning[0].textContent, /codex\/code.*As the star, this model may write files directly/);
+  assert.match(warning[0].textContent, /codex\/code.*Codex.*Code explorer, Code reviewer.*may write files/);
+  assert.doesNotMatch(warning[0].textContent, /Feature developer|Test engineer|MCP/);
+  assert.equal(host.querySelector("dialog"), undefined);
+  assert.equal(document.activeElement, button("Cancel"));
+  assert.match(host.querySelector(".workflow-permission-confirm").textContent, /Feature developer.*MCP.*Code reviewer.*Shell/);
+  const stale = button(approve);
+  button("Cancel").click();
+  await tick();
+  stale.click();
+  assert.equal(env.writes.length, 6);
+  assert.equal(host.querySelector("textarea").value, "Do not change the original templates");
+  assert.equal(share(host).checked, false);
+  assert.equal(noShare(host).checked, false);
+  await chooseSharing(host, true);
+  assert.ok(button(startTask));
+  button(startTask).click();
+  await tick();
+  const allow = button(approve);
+  allow.click();
+  allow.click();
+  await tick();
+  assert.equal(env.writes.length, 7);
+  assert.equal(env.reservations.length, 7);
+  assert.deepEqual(followed, [ticket(88)]);
+  const actual = env.writes.at(-1).params.params;
+  assert.deepEqual(actual, { ...lastCheck(env), input: "Do not change the original templates", accepted_permission_digest: revision(777) });
+  assert.equal(actual.main_model, "codex/code");
+  assert.equal(env.writes[1].params.profile.role, "explore");
+  assert.equal(env.writes[1].params.profile.mode, "plan");
+  assert.deepEqual(env.writes[1].params.profile.permission_ceiling, []);
+});
+
+test("manual launch and preset reuse share only an approved digest and keep the warning until the user forgets it", async ctx => {
+  const store = presetStore(ctx);
+  const { env, saved } = await installed(3);
+  env.driver = id => id === "findings" || id === "review" ? "claude" : "native";
+  env.parentGrant = true;
+  env.digest = revision(888);
+  const original = structuredClone(saved);
+  const { starts, form } = await catalog(env, null);
+  const ref = { scope: saved.scope, workflow_id: saved.workflow.workflow_id, revision: saved.revision };
+  const manual = async (folder = workspace) => { starts.inline(ref, form, folder); await tick(); typeTask(form); };
+  await manual();
+  assert.equal(share(form).checked, false);
+  assert.equal("share_task_reports" in lastCheck(env), false);
+  assert.deepEqual(instructions(form).map(node => node.value), ["execute", "prefer_read_only", "execute", "prefer_read_only", "execute"]);
+  launchButton(form).click();
+  await tick();
+  const panel = form.querySelector(".workflow-permission-confirm");
+  assert.ok(panel);
+  assert.match(panel.textContent, /a\/default.*MCP/);
+  panel.querySelector("input").checked = true;
+  const stale = panel.querySelector(".primary");
+  typeTask(form, "modified");
+  typeTask(form);
+  stale.click();
+  await tick();
+  assert.equal(env.reservations.length, 0);
+  launchButton(form).click();
+  await tick();
+  const fresh = form.querySelector(".workflow-permission-confirm");
+  fresh.querySelector("input").checked = true;
+  fresh.querySelector(".primary").click();
+  await tick();
+  assert.equal(env.writes.length, 1);
+  assert.equal(env.writes[0].params.params.accepted_permission_digest, env.digest);
+  const memory = () => [...store].filter(([k]) => k.startsWith("starscode.workflow-permission."));
+  assert.deepEqual(memory(), [["starscode.workflow-permission." + env.digest, env.digest]]);
+  const reuse = await catalog(env, workflowPresets[3]);
+  assert.ok(reuse.button("Forget permissions for this chain"));
+  assert.match(reuse.host.querySelector(".workflow-permission-review").textContent, /claude\/code.*Code explorer, Code reviewer/);
+  reuse.enter("Second");
+  reuse.button(startTask).click();
+  await tick();
+  assert.equal(reuse.button(approve), undefined);
+  assert.deepEqual(env.writes.map(w => w.method), ["workflow_start", "workflow_start"]);
+  assert.deepEqual(saved, original);
+  env.digest = revision(889);
+  const other = await catalog(env, workflowPresets[3]);
+  other.enter("Changed plan");
+  other.button(startTask).click();
+  await tick();
+  assert.ok(other.button(approve));
+  other.button("Cancel").click();
+  await tick();
+  env.digest = revision(888);
+  const next = await catalog(env, workflowPresets[3]);
+  next.button("Forget permissions for this chain").click();
+  assert.deepEqual(memory(), []);
+  next.enter("Third");
+  next.button(startTask).click();
+  await tick();
+  assert.ok(next.button(approve));
+  assert.equal(env.reservations.length, 2);
+  next.button("Cancel").click();
+  await tick();
+});
+
+test("strict coordinator and revoked permissions survive rechecks, model changes and draft restoration", async ctx => {
+  presetStore(ctx);
+  const { env, saved } = await installed();
+  env.driver = () => "codex";
+  const { form, starts } = await catalog(env, null);
+  const ref = { scope: saved.scope, workflow_id: saved.workflow.workflow_id, revision: saved.revision };
+  starts.inline(ref, form, workspace);
+  await tick();
+  typeTask(form);
+  const [star] = instructions(form);
+  star.value = "strict_read_only";
+  star.onchange();
+  await tick();
+  assert.equal(lastCheck(env).permission_intents[0].intent, "strict_read_only");
+  assert.match(form.textContent, /strict_plan_unsupported/);
+  assert.equal(launchButton(form).disabled, true);
+  assert.equal(share(form).disabled, true);
+  share(form).checked = true;
+  share(form).onchange();
+  await tick();
+  assert.equal(lastCheck(env).share_task_reports, undefined);
+  assert.equal(launchButton(form).disabled, true);
+  const reopened = await catalog(env);
+  assert.equal(instructions(reopened.host)[0].value, "strict_read_only");
+  const model = reopened.host.querySelector(".preset-form").querySelector("select");
+  model.value = "a/default";
+  model.onchange();
+  await tick();
+  assert.equal(lastCheck(env).permission_intents[0].intent, "strict_read_only");
+  assert.equal(lastCheck(env).main_model, "a/default");
+  assert.equal(env.reservations.length, 0);
+  const fresh = await catalog(setup(), workflowPresets[3]);
+  const grant = fresh.host.querySelector(".preset-role").querySelectorAll("input").at(-1);
+  grant.checked = true;
+  grant.onchange();
+  grant.checked = false;
+  grant.onchange();
+  assert.equal(instructions(fresh.host)[0].value, "template");
+  fresh.button(confirm).click();
+  await tick();
+  assert.ok(!lastCheck(fresh.env).permission_intents.some(n => n.node_id === "coordinator"));
+  assert.ok(fresh.env.writes.every(w => w.method !== "workflow_start"));
+});
+
+test("manual custom graphs use no inferred grants, allow sharing alone, and separate two nodes using one role", async () => {
+  const { env, saved } = await installed();
+  const graph = saved.workflow;
+  graph.nodes.push({ ...structuredClone(graph.nodes[1]), node_id: "independent" });
+  graph.edges.push({ ...structuredClone(graph.edges[0]), edge_id: "extra", to: "independent" });
+  const { form, starts } = await catalog(env, null);
+  const ref = { scope: saved.scope, workflow_id: graph.workflow_id, revision: saved.revision };
+  starts.inline(ref, form, workspace);
+  await tick();
+  assert.equal(lastCheck(env).permission_intents, undefined);
+  assert.equal(lastCheck(env).share_task_reports, undefined);
+  assert.match(form.querySelector(".workflow-permission-review").textContent, /Automatic selection may pick another candidate.*Codex or Claude Code as the star may write files directly/);
+  share(form).checked = true;
+  share(form).onchange();
+  await tick();
+  assert.match(form.querySelector(".workflow-permissions").textContent, /independent/);
+  assert.equal(form.querySelector(".workflow-permission-review").querySelector(".workflow-start-warning"), undefined);
+  typeTask(form);
+  launchButton(form).click();
+  await tick();
+  assert.deepEqual(env.writes[0].params.params, { ...lastCheck(env), input: key, accepted_permission_digest: revision(777) });
+  starts.inline(ref, form, workspace);
+  await tick();
+  const [, first, second] = instructions(form);
+  first.value = "prefer_read_only";
+  first.onchange();
+  second.value = "strict_read_only";
+  second.onchange();
+  await tick();
+  assert.deepEqual(lastCheck(env).permission_intents, [{ node_id: "findings", intent: "prefer_read_only" },
+    { node_id: "independent", intent: "strict_read_only" }]);
+  assert.equal(lastCheck(env).share_task_reports, undefined);
+  assert.equal(env.reservations.length, 1);
+});
+
+test("an already authorized model still warns once with the two distinct node IDs, without confirming again", async () => {
+  const { env, saved } = await installed(1);
+  const [star, first, second] = saved.workflow.nodes;
+  second.profile_ref = first.profile_ref;
+  for (const node of [star, first]) {
+    const { profile } = env.files.get(node.profile_ref.profile_id);
+    profile.mode = "agent";
+    profile.role = "general";
+    profile.permission_ceiling = ["file_write", "mcp", "shell", ...(node === star ? ["task"] : [])];
+  }
+  env.driver = () => "codex";
+  const { starts, form } = await catalog(env, null);
+  starts.inline({ scope: saved.scope, workflow_id: saved.workflow.workflow_id, revision: saved.revision }, form, workspace);
+  await tick();
+  for (const select of instructions(form).slice(1)) {
+    select.value = "prefer_read_only";
+    select.onchange();
+  }
+  await tick();
+  const warnings = form.querySelector(".workflow-permission-review").querySelectorAll(".workflow-start-warning");
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0].textContent, /Code explorer \(findings\), Code explorer \(review\).*may write files/);
+  typeTask(form);
+  assert.equal(launchButton(form).disabled, true);
+  await chooseSharing(form, false);
+  launchButton(form).click();
+  await tick();
+  assert.deepEqual(env.writes.map(w => w.method), ["workflow_start"]);
+  assert.equal(lastCheck(env).share_task_reports, undefined);
+  assert.equal(lastCheck(env).accepted_permission_digest, undefined);
+  assert.deepEqual(env.writes[0].params.params, { ...lastCheck(env), input: key, accepted_permission_digest: revision(777) });
+});
+
+test("a recovered first star candidate cannot replace the displayed report recipient on the same click", async () => {
+  const { env, saved } = await installed();
+  const star = env.files.get(saved.workflow.nodes[0].profile_ref.profile_id).profile;
+  star.binding = { driver: "native", model: "a/primary" };
+  star.fallbacks = [{ driver: "native", model: "b/backup" }];
+  const original = structuredClone(star);
+  let recovered = false;
+  env.preflight = (params, graph) => {
+    const result = checkedPlan(env, params, graph);
+    result.permission_plan.nodes[0].model = recovered ? star.binding.model : star.fallbacks[0].model;
+    result.permission_plan.share_scope = revision(recovered ? 103 : 102);
+    result.permission_plan.digest = revision(recovered ? 12 : params.share_task_reports ? 11 : 10);
+    return result;
+  };
+  const { host, enter, button, followed } = await catalog(env);
+  enter(key);
+  share(host).checked = true;
+  share(host).onchange();
+  await tick();
+  const review = host.querySelector(".workflow-permission-review");
+  assert.match(review.textContent, /Recipient star.*b\/backup/);
+  const checks = () => env.calls.filter(item => item.method === "workflow_preflight").length;
+  const before = checks();
+  recovered = true;
+  button(startTask).click();
+  await tick();
+  assert.equal(checks(), before + 2);
+  assert.equal(env.reservations.length, 0);
+  assert.equal(env.writes.length, 0);
+  assert.deepEqual(followed, []);
+  assert.match(review.textContent, /Star preview.*a\/primary/);
+  assert.doesNotMatch(review.textContent, /b\/backup/);
+  assert.equal(host.querySelector("textarea").value, key);
+  assert.match(host.textContent, /Scope changed. Choose again/);
+  assert.equal(share(host).checked, false);
+  assert.equal(noShare(host).checked, false);
+  assert.equal(button(startTask).disabled, true);
+  assert.equal(button(approve), undefined);
+  button(startTask).onclick({ detail: 2 });
+  await tick();
+  assert.equal(checks(), before + 2);
+  assert.equal(env.reservations.length, 0);
+  await chooseSharing(host, true);
+  assert.match(review.textContent, /Recipient star.*a\/primary/);
+  button(startTask).click();
+  await tick();
+  assert.equal(checks(), before + 4);
+  assert.deepEqual(env.writes.map(w => w.method), ["workflow_start"]);
+  assert.equal(lastCheck(env).main_model, undefined);
+  assert.equal(lastCheck(env).share_task_reports, true);
+  assert.deepEqual(env.writes[0].params.params, { ...lastCheck(env), input: key, accepted_permission_digest: revision(12) });
+  assert.deepEqual(star, original);
+});
+
+test("a preset stops on a changed read-only guarantee before either a direct launch or an extra grant", async () => {
+  for (const extra of [false, true]) {
+    const { env, saved } = await installed();
+    if (!extra) {
+      for (const node of saved.workflow.nodes) {
+        const { profile } = env.files.get(node.profile_ref.profile_id);
+        profile.mode = "agent";
+        profile.role = "general";
+        profile.permission_ceiling = ["file_write", "mcp", "shell", ...(node.kind === "star" ? ["task"] : [])];
+      }
+    }
+    const { host, enter, button } = await catalog(env);
+    const planet = instructions(host)[1];
+    planet.value = "prefer_read_only";
+    planet.onchange();
+    enter(key);
+    await tick();
+    await chooseSharing(host, false);
+    assert.equal(lastCheck(env).share_task_reports, undefined);
+    assert.doesNotMatch(host.textContent, /may write files/);
+    env.driver = id => extra || id === "findings" ? "claude" : "native";
+    env.digest = revision(999);
+    button(startTask).click();
+    await tick();
+    assert.equal(env.reservations.length, 0);
+    assert.equal(button(approve), undefined);
+    assert.match(host.querySelector(".workflow-permission-review").textContent, /claude\/code.*may write files.*start again/);
+    assert.equal(button(startTask).disabled, true);
+    assert.equal(noShare(host).checked, false);
+    await chooseSharing(host, false);
+    button(startTask).click();
+    await tick();
+    if (extra) {
+      assert.equal(env.reservations.length, 0);
+      button(approve).click();
+      await tick();
+    }
+    assert.deepEqual(env.writes.map(w => w.method), ["workflow_start"]);
+    assert.equal(lastCheck(env).share_task_reports, undefined);
+    assert.deepEqual(env.writes[0].params.params, { ...lastCheck(env), input: key, accepted_permission_digest: env.digest });
+  }
+});
+
+test("a pending preset preview cannot authorize the recheck or replace it when it arrives late", async () => {
+  const { env } = await installed();
+  const { host, enter, button } = await catalog(env);
+  enter(key);
+  const pending = Promise.withResolvers();
+  let old;
+  env.preflight = (params, graph) => {
+    const report = checkedPlan(env, params, graph);
+    if (old) return report;
+    old = report;
+    old.permission_plan.nodes[0].model = "b/old";
+    old.permission_plan.digest = revision(10);
+    return pending.promise;
+  };
+  share(host).checked = true;
+  share(host).onchange();
+  button(startTask).click();
+  await tick();
+  assert.equal(env.reservations.length, 0);
+  assert.match(host.textContent, /Recipient star.*a\/default.*start again/);
+  pending.resolve(old);
+  await tick();
+  assert.doesNotMatch(host.textContent, /b\/old/);
+  assert.equal(env.reservations.length, 0);
+  button(startTask).click();
+  await tick();
+  assert.deepEqual(env.writes.map(w => w.method), ["workflow_start"]);
+  assert.equal(env.writes[0].params.params.accepted_permission_digest, revision(777));
+});
+
+test("ephemeral approvals stay in the current window and an unknown start remains locked after approval", async ctx => {
+  const store = presetStore(ctx);
+  const { env, saved } = await installed();
+  store.clear();
+  env.ack.mode = "ephemeral";
+  env.driver = () => "codex";
+  const ref = { scope: saved.scope, workflow_id: saved.workflow.workflow_id, revision: saved.revision };
+  const { starts, form } = await catalog(env, null);
+  const load = async () => { starts.inline(ref, form, workspace); await tick(); typeTask(form); };
+  await load();
+  launchButton(form).click();
+  await tick();
+  const confirm = form.querySelector(".workflow-permission-confirm");
+  assert.match(confirm.textContent, /in this window/);
+  confirm.querySelector("input").checked = true;
+  confirm.querySelector(".primary").click();
+  await tick();
+  assert.equal(env.writes.length, 1);
+  await load();
+  assert.match(form.querySelector(".workflow-permission-review").textContent, /Forget permissions/);
+  env.launch = () => { throw new Error("disconnected"); };
+  launchButton(form).click();
+  await tick();
+  assert.equal(env.writes.length, 2);
+  assert.equal(starts.direct.locked(starts.direct.draftFor(workspace, ref)), true);
+  starts.inline(ref, form, workspace);
+  await tick();
+  assert.equal(launchButton(form).disabled, true);
+  assert.equal(env.reservations.length, 2);
+  assert.deepEqual([...store], []);
+  const next = await catalog(env, null);
+  next.starts.inline(ref, next.form, workspace);
+  await tick();
+  assert.doesNotMatch(next.form.querySelector(".workflow-permission-review").textContent, /Forget permissions/);
+});
+
+test("a matching title and origin cannot adapt a hand-written plan or grant permission to an unrelated graph", async () => {
+  const { env, saved, draft } = await installed();
+  const profile = env.files.get(draft.roles[1].draft.profile_id).profile;
+  profile.initial_prompt = "Keep my hand-written read-only instructions";
+  const { starts, form } = await catalog(env, null);
+  const ref = { scope: saved.scope, workflow_id: saved.workflow.workflow_id, revision: saved.revision };
+  starts.inline(ref, form, workspace);
+  await tick();
+  assert.equal(instructions(form)[1].value, "strict_read_only");
+  assert.deepEqual(lastCheck(env).permission_intents[1], { node_id: "findings", intent: "strict_read_only" });
+  profile.initial_prompt = draft.roles[1].draft.initial_prompt;
+  saved.workflow.limits.max_total_attempts++;
+  starts.inline(ref, form, workspace);
+  await tick();
+  assert.equal(lastCheck(env).permission_intents, undefined);
+  assert.equal(share(form).checked, false);
+  assert.equal(env.reservations.length, 0);
+  typeTask(form);
+  await chooseSharing(form, false);
+  launchButton(form).click();
+  await tick();
+  assert.deepEqual(env.writes.map(w => w.method), ["workflow_start"]);
+  assert.equal(lastCheck(env).review_sharing, true);
+  assert.deepEqual(env.writes[0].params.params, { ...lastCheck(env), input: key, accepted_permission_digest: revision(777) });
+});
+
+test("strict, disabled MCP, approval and worktree failures never prompt, reserve a start ticket or retry on their own", async () => {
+  for (const reason of ["strict_plan_unsupported", "permission_unsupported", "official_permission_unavailable",
+    "approval_unavailable", "worktree_invalid_repository"]) {
+    const { env } = await installed();
+    env.preflight = ({ workflow_ref }, graph) => ({ workflow_ref, basis: "running",
+      nodes: graph.nodes.map(({ node_id }) => ({ node_id, state: "blocked", reason })) });
+    const { host, enter, button } = await catalog(env);
+    enter(key);
+    assert.equal(button(startTask).disabled, true);
+    button(startTask).onclick();
+    await tick();
+    assert.equal(host.querySelector(".workflow-permission-confirm"), undefined);
+    assert.equal(env.reservations.length, 0);
+    assert.equal(env.calls.filter(c => c.method === "workflow_preflight").length, 1);
+  }
+});
+
+test("fixed official profiles and a later candidate reach Core without relaxing normal role validation", async () => {
+  const { bindingProblem } = await source("profile-bindings");
+  for (const fallback of [false, true]) {
+    const { env, draft } = await installed();
+    env.driver = () => "claude";
+    env.catalog = ({ view }) => ({ view, basis: view, main: "claude/code", items: [
+      { model: "claude/code", provider_id: "claude", driver: "claude", capabilities: { host_tasks: { state: "allowed" } } },
+    ] });
+    env.config = () => ({ state: "editable", provider: { id: "claude", driver: "claude" }, runtime_revision: revision(1), saved_revision: revision(1) });
+    for (const role of draft.roles) {
+      const profile = env.files.get(role.draft.profile_id).profile;
+      const choice = { driver: "claude", model: "claude/code" };
+      profile.binding = fallback ? { driver: "codex", model: "inactive/gpt" } : choice;
+      if (fallback) profile.fallbacks = [choice];
+      assert.ok(bindingProblem(profile, env.ack, "claude"));
+    }
+    const { button, enter, host } = await catalog(env);
+    enter(key);
+    button(startTask).click();
+    await tick();
+    assert.match(host.querySelector(".workflow-permission-review").textContent, /claude\/code.*Claude Code/);
+    assert.equal(env.reservations.length, 0);
+    button(approve).click();
+    await tick();
+    assert.deepEqual(env.writes.map(w => w.method), ["workflow_start"]);
+    assert.equal(env.writes[0].params.params.accepted_permission_digest, revision(777));
+  }
+});
 
 async function oldBudget() {
   const env = setup();
@@ -847,7 +1984,7 @@ test("old preset budgets require review and an exact revision, preserving custom
   assert.deepEqual(graph, before);
 });
 
-test("switching permission presets immediately rechecks the selected official model before saving", async () => {
+test("a selected official model reaches workflow preflight with default or explicit execution roles", async () => {
   const env = setup();
   env.catalog = () => ({ view: "running", basis: "running", main: "a/default", items: [
     { model: "a/default", provider_id: "a", driver: "codex", capabilities: { host_tasks: { state: "allowed" } } },
@@ -858,7 +1995,7 @@ test("switching permission presets immediately rechecks the selected official mo
   const model = select("Primary model");
   model.value = "a/default";
   model.onchange();
-  assert.equal(button(run).disabled, true);
+  assert.equal(button(run).disabled, false);
   const plan = select("Permission preset");
   plan.value = "official";
   plan.onchange();
@@ -866,7 +2003,8 @@ test("switching permission presets immediately rechecks the selected official mo
   assert.match(host.textContent, /Local permission check/);
   plan.value = "defaults";
   plan.onchange();
-  assert.equal(button(run).disabled, true);
+  assert.equal(button(run).disabled, false);
+  assert.deepEqual(instructions(host).map(item => item.value), ["prefer_read_only", "prefer_read_only"]);
   assert.equal(env.reservations.length, 0);
 });
 
@@ -971,6 +2109,7 @@ test("a broad delivery coordinator is never silently selected for a read-only pr
   enter(key);
   button(run).click();
   await tick();
+  await confirmLaunch(button);
   assert.deepEqual(env.writes.map(w => w.method), ["profile_save", "workflow_save", "workflow_start"]);
   assert.equal(env.writes[0].params.profile.mode, "plan");
   assert.deepEqual(env.writes[0].params.profile.permission_ceiling, ["task"]);
@@ -1000,6 +2139,7 @@ test("a read-only coordinator and explorer show their usable limits without chan
   enter(key);
   button(run).click();
   await tick();
+  await confirmLaunch(button);
   assert.deepEqual(env.writes.map(w => w.method), ["workflow_save", "workflow_start"]);
   assert.deepEqual(star.permission_ceiling, ["task", "file_write", "shell"]);
   assert.deepEqual(explorer.permission_ceiling, ["file_write", "shell", "mcp"]);
@@ -1017,7 +2157,8 @@ test("a planet cannot advertise commands beyond its coordinator's file-only ceil
   pick.onchange();
   assert.match(role.querySelector(".profile-description").textContent, /Shell/);
   const overview = host.querySelector(".preset-overview").textContent;
-  assert.match(overview, /File writes.*Write files.*star can also write files/);
+  assert.match(overview, /File writes.*Write files.*Native star delegates to authorized planets and cannot write files/);
+  assert.doesNotMatch(overview, /star can also write files/);
   assert.doesNotMatch(overview, /Shell|Commands/);
 });
 
@@ -1089,14 +2230,138 @@ test("lost or malformed launch receipts lock the same draft across preset and ma
   }
 });
 
+test("verified and late launch success reset the original sharing choice and preflight in either reopened form", async () => {
+  for (const preset of [false, true]) for (const verify of [false, true]) {
+    const { env, saved } = await installed();
+    const { starts, form, host, choose, button, followed } = await catalog(env, null);
+    const ref = { scope: saved.scope, workflow_id: saved.workflow.workflow_id, revision: saved.revision };
+    const draft = starts.direct.draftFor(workspace, ref);
+    const pending = Promise.withResolvers();
+    env.launch = () => pending.promise;
+    starts.inline(ref, form, workspace);
+    await tick();
+    const star = instructions(form)[0];
+    star.value = "strict_read_only";
+    star.onchange();
+    await tick();
+    await chooseSharing(form, true);
+    typeTask(form, "Original task");
+    await tick();
+    launchButton(form).click();
+    await tick();
+    assert.equal(env.writes.length, 1);
+    assert.equal(env.writes[0].params.params.share_task_reports, true);
+    assert.equal(env.writes[0].params.params.permission_intents[0].intent, "strict_read_only");
+    if (verify) {
+      pending.reject(Error("disconnected"));
+      await tick();
+    }
+    starts.reset();
+    if (preset) await choose();
+    else starts.inline(ref, form, workspace);
+    await tick();
+    const view = preset ? host : form;
+    const start = () => preset ? button(startTask) : launchButton(form);
+    assert.equal(view.querySelector("textarea").value, "Original task");
+    assert.equal(share(view).checked, true);
+    assert.equal(instructions(view)[0].value, "strict_read_only");
+    assert.equal(start().disabled, true);
+    const result = { tree_id: ticket(70), run_id: ticket(71) };
+    const recheck = Promise.withResolvers();
+    env.digest = revision(778);
+    env.preflight = async (params, graph) => {
+      await recheck.promise;
+      return checkedPlan(env, params, graph);
+    };
+    if (verify) {
+      const request_id = env.writes[0].ticket;
+      const original = { method: "workflow_start", request_id, origin_instance: env.ack.instance_id };
+      starts.records.click();
+      const dialog = document.body.querySelector("dialog:modal");
+      const check = () => dialog.querySelectorAll("button").find(b => b.textContent === "Check original receipt").click();
+      env.receipt = () => ({ state: "unknown" });
+      check();
+      await tick();
+      assert.equal(starts.direct.locked(draft), true);
+      assert.equal(share(view).checked, true);
+      env.receipt = () => ({ state: "done", reply: JSON.stringify({ kind: "result", request_id, value: result }) });
+      check();
+      await tick();
+      assert.deepEqual(env.calls.filter(c => c.method === "get_command_receipt").map(c => c.params), [original, original]);
+      dialog.close();
+    } else {
+      pending.resolve(result);
+      await tick();
+    }
+    assert.equal(starts.direct.locked(draft), false);
+    assert.equal(draft.permissions, undefined);
+    assert.equal(draft.receipts[0].tree_id, result.tree_id);
+    assert.equal(view.querySelector("textarea").value, "");
+    assert.equal(share(view).checked, false);
+    assert.equal(instructions(view)[0].value, "prefer_read_only");
+    assert.doesNotMatch(view.querySelector(".workflow-permission-review").textContent, /Recipient star/);
+    assert.equal(lastCheck(env).share_task_reports, undefined);
+    assert.equal(lastCheck(env).permission_intents[0].intent, "prefer_read_only");
+    typeTask(view, "Next task");
+    if (!preset) assert.equal(start().disabled, true);
+    recheck.resolve();
+    await tick();
+    assert.equal(env.reservations.length, 1);
+    assert.deepEqual(followed, []);
+    delete env.launch;
+    start().click();
+    await tick();
+    assert.deepEqual(env.writes.map(w => w.method), ["workflow_start", "workflow_start"]);
+    assert.equal(lastCheck(env).share_task_reports, undefined);
+    assert.deepEqual(env.writes[1].params.params, { ...lastCheck(env), input: "Next task", accepted_permission_digest: env.digest });
+    assert.deepEqual(followed, [ticket(88)]);
+  }
+});
+
+test("checking the original launch receipt leaves a later edit intact and editable in the preset even after editing back", async () => {
+  const { env, saved } = await installed();
+  const { starts, form, host, choose, followed } = await catalog(env, null);
+  const ref = { scope: saved.scope, workflow_id: saved.workflow.workflow_id, revision: saved.revision };
+  starts.inline(ref, form, workspace);
+  await tick();
+  const pending = Promise.withResolvers();
+  env.launch = () => pending.promise;
+  typeTask(form);
+  launchButton(form).click();
+  await tick();
+  typeTask(form, "Later task");
+  typeTask(form);
+  pending.reject(Error("disconnected"));
+  await tick();
+  const draft = starts.direct.draftFor(workspace, ref);
+  assert.equal(starts.direct.locked(draft), true);
+  assert.notEqual(draft.local.read().generation, draft.local.read().receiptGeneration);
+  starts.reset();
+  await choose();
+  assert.equal(host.querySelector("textarea").readOnly, true);
+  env.receipt = ({ request_id }) => ({ state: "done", reply: JSON.stringify({ kind: "result", request_id,
+    value: { tree_id: ticket(70), run_id: ticket(71) } }) });
+  starts.records.click();
+  const dialog = document.body.querySelector("dialog:modal");
+  dialog.querySelectorAll("button").find(b => b.textContent === "Check original receipt").click();
+  await tick();
+  dialog.close();
+  assert.equal(starts.direct.locked(draft), false);
+  assert.equal(host.querySelector("textarea").value, key);
+  assert.equal(host.querySelector("textarea").readOnly, false);
+  assert.equal(draft.local.read().raw.input, key);
+  assert.equal(draft.local.read().receipt, undefined);
+  assert.equal(env.writes.length, 1);
+  assert.deepEqual(followed, []);
+});
+
 test("editing back during the first preflight keeps the draft without launching the newly saved chain", async () => {
   const { env, button, enter, host } = await catalog();
   enter(key);
-  env.preflight = ({ workflow_ref }, graph) => {
+  env.preflight = (params, graph) => {
     enter("changed");
     enter(key);
-    return { workflow_ref, basis: "running", nodes: graph.nodes.map(n =>
-      ({ node_id: n.node_id, state: "allowed", driver: "native", reason: "supported" })) };
+    return checkedPlan(env, params, graph);
   };
   button(run).click();
   await tick();
@@ -1116,6 +2381,7 @@ test("editing back to the original task and losing a grant invalidate a pending 
     };
     button(run).click();
     await tick();
+    await confirmLaunch(button);
     assert.equal(env.writes.length, 3, change + host.textContent);
     assert.equal(env.reservations.length, 4);
     if (change === "use") {
@@ -1141,6 +2407,7 @@ test("automatic allocation lets Core choose the supervisor even when the default
       enter(key);
       button(existing ? startTask : run).click();
       await tick();
+      if (!existing) await confirmLaunch(button);
       assert.deepEqual(followed, [ticket(88)]);
       assert.equal(env.writes.filter(w => w.method === "workflow_start").length, 1);
       assert.equal("main_model" in env.calls.find(c => c.method === "workflow_preflight").params, false);
@@ -1181,14 +2448,14 @@ test("the selected primary model is checked before saves and sent unchanged to p
       model.value = "a/other";
       model.onchange();
     }
-    if (drift.endsWith("after preflight")) env.preflight = ({ workflow_ref }, graph) => {
+    if (drift.endsWith("after preflight")) env.preflight = (params, graph) => {
       changed = true;
-      return { workflow_ref, basis: "running", nodes: graph.nodes.map(n =>
-        ({ node_id: n.node_id, state: "allowed", driver: "native", reason: "supported" })) };
+      return checkedPlan(env, params, graph);
     };
     else changed = drift !== "none";
     button(run).click();
     await tick();
+    if (drift === "none" || drift.endsWith("after preflight")) await confirmLaunch(button);
     assert.ok(!env.calls.some(c => c.method.includes("discover") || c.method === "config_save"));
     if (drift === "none") {
       assert.equal(env.writes.at(-1).params.params.main_model, "a/other");
@@ -1315,9 +2582,7 @@ test("scope changes keep the task, custom IDs and withdrawn permissions while re
 
 test("a conditional launch records the requirements with the original receipt", async () => {
   const { env, saved } = await installed();
-  env.preflight = ({ workflow_ref }, graph) => ({ workflow_ref, basis: "running", nodes: graph.nodes.map(n => n.kind === "star"
-    ? { node_id: n.node_id, state: "allowed", driver: "native", reason: "supported" }
-    : { node_id: n.node_id, state: "conditional", reason: "parent_call_required" }) });
+  env.preflight = (params, graph) => checkedPlan(env, params, graph);
   const { button, enter, starts } = await catalog(env);
   enter(key);
   button(startTask).click();

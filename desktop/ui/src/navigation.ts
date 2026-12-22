@@ -252,14 +252,7 @@ export function createNavigation(session: ThreadSession, switchProject: (path: s
   let tree = "";
   let groupSerial = 0;
   let stars = false;
-  const projectsToggle = byId<HTMLButtonElement>("stars-projects");
-  projectsToggle.append(starIcon("chevron"));
   const treeView = byId("project-tree");
-  function showProjects(show: boolean) {
-    projectsToggle.setAttribute("aria-expanded", String(show));
-    treeView.hidden = !projectsToggle.hidden && !show;
-  }
-  projectsToggle.onclick = () => showProjects(treeView.hidden);
   const refreshLabel = t("刷新项目和会话", "Refresh projects and chats");
   const refresh = iconButton(byId("project-refresh"), "refresh", refreshLabel);
   iconButton(byId("project"), "plus", t("打开项目", "Open project"));
@@ -407,7 +400,7 @@ export function createNavigation(session: ThreadSession, switchProject: (path: s
         next.hidden = false;
         next.textContent = t("加载", "Load ") + label;
       }
-      footer.hidden = stars || status.hidden && next.hidden && source.hidden;
+      footer.hidden = status.hidden && next.hidden && source.hidden;
     }
     return { line, footer, update };
   }
@@ -482,7 +475,7 @@ export function createNavigation(session: ThreadSession, switchProject: (path: s
       iconReason(view.add, view.add.disabled ? reconnect : "");
       view.add.hidden = active;
       if (active && currentTools.parentElement !== tools) more.before(currentTools);
-      count.hidden = stars || !chats.size;
+      count.hidden = !chats.size;
       count.textContent = chats.size.toLocaleString(locale) + (complete ? "" : "+");
       count.title = t("已加载普通会话", "Loaded Agent conversations");
       children.hidden = folded;
@@ -516,8 +509,7 @@ export function createNavigation(session: ThreadSession, switchProject: (path: s
       }
       placeRows(branches, lines);
       placeRows(pages, footers);
-      roots.hidden = stars;
-      empty.hidden = stars || !complete || !!chats.size || !!query;
+      empty.hidden = !complete || !!chats.size || !!query;
       const sorted = [...chats].sort(newestFirst<SessionEntry>(true));
       placeRows(roots, sorted.map(([tree, entry]) => {
         let row = rows.get(tree);
@@ -544,6 +536,7 @@ export function createNavigation(session: ThreadSession, switchProject: (path: s
   function render(workflows: boolean) {
     stars = workflows;
     if (!session.hasIndex) seen.clear();
+    if (stars) return;
     markViewed();
     const { workspace, selectedTree, projects } = session;
     const offline = !session.hasIndex;
@@ -559,16 +552,10 @@ export function createNavigation(session: ThreadSession, switchProject: (path: s
     create.disabled = !session.allows("root_worktree_create");
     iconReason(create, create.disabled ? offline ? reconnect : unsupported : "");
     iconReason(add, newChatReason());
-    archived.hidden = !session.supports("core") || stars;
+    archived.hidden = !session.supports("core");
     currentTools.hidden = !workspace;
     if (!workspace && currentTools.parentElement !== treeView) treeView.prepend(currentTools);
-    search.hidden = stars;
-    const query = stars ? "" : searchText;
-    if (projectsToggle.hidden === stars || workspace !== path) {
-      projectsToggle.hidden = !stars;
-      byId("projects-title").hidden = stars;
-      showProjects(false);
-    }
+    const query = searchText;
     const id = session.workspaceProject?.project_id ?? session.directoryKey(workspace);
     if (id && (id !== selected || workspace !== path || selectedTree !== tree)) expanded.add(id);
     path = workspace;
@@ -618,7 +605,6 @@ export function createNavigation(session: ThreadSession, switchProject: (path: s
   }
   return { render, expand: (reveal = false) => {
     if (reveal) {
-      showProjects(true);
       search.value = searchText = "";
     }
     if (selected) expanded.add(selected);

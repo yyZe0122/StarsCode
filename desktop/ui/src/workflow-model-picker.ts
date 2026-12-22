@@ -64,6 +64,11 @@ export function createWorkflowModelPicker(session: ThreadSession, options: Optio
     if (picker) {
       picker.trigger.disabled = busy || locked;
       picker.refresh();
+      if (running && !locked && !value) {
+        const text = node.model ?? t("自动分配", "Automatic");
+        picker.trigger.textContent = text;
+        picker.trigger.setAttribute("aria-label", title + " · " + text);
+      }
     }
     clear.hidden = value === undefined;
     clear.disabled = busy || (!running && !allowed());
@@ -98,7 +103,7 @@ export function createWorkflowModelPicker(session: ThreadSession, options: Optio
     field.append(picker.root);
     main = undefined;
     fixed = undefined;
-    inherited = running && node.model ? t("继承图中恒星 ", "Inherit the workflow’s star model · ") + node.model : t("继承模板绑定", "Inherit template binding");
+    inherited = running && node.model ? t("沿用星链指定模型", "Using the chain’s model") : t("继承模板绑定", "Inherit template binding");
     retry.hidden = true;
     lock = !ref ? t("请先绑定模板", "Bind a template first") : !ack.capabilities.includes("profiles")
       ? t("缺少模板读取权限，无法核对绑定", "Cannot check the binding without permission to read templates") : t("正在核对模板…", "Checking template…");
@@ -123,13 +128,15 @@ export function createWorkflowModelPicker(session: ThreadSession, options: Optio
         if (node.kind === "planet") {
           inherited = t("自动分配 · 恒星在首次分派时选择", "Automatic · Chosen by the star on first dispatch");
         } else if (!running || !node.model) {
-          inherited = t("自动分配 · 主模型在启动时选择", "Automatic · Chosen by the main model at launch");
+          inherited = running ? t("启动时由主模型选择", "Chosen by the main model at launch")
+            : t("自动分配 · 主模型在启动时选择", "Automatic · Chosen by the main model at launch");
           if (ack.capabilities.includes("profiles")) {
             const binding = await catalogModel(view, current).catch(() => undefined);
             if (!current()) return;
             main = binding ?? null;
-            inherited += binding ? " · " + sources[binding.basis] + " " + binding.driver + " · " + binding.model
-              : t(" · 无法读取当前主模型", " · Cannot read the current primary model");
+            const mainLabel = binding ? sources[binding.basis] + " " + binding.driver + " · " + binding.model
+              : t("无法读取当前主模型", "Cannot read the current primary model");
+            inherited = running ? mainLabel : inherited + " · " + mainLabel;
           }
         }
       }

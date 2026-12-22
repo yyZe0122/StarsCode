@@ -4,8 +4,9 @@ import type { createInteractions } from "./interactions";
 import type { ThreadSession } from "./session";
 import { iconButton, starIcon } from "./star-icons";
 import { element } from "./turn";
-import type { Capability, ConnectionState, WorkflowNodeState, WorkflowRef, WorkflowSessionSummary, WorkflowViewError } from "./types";
+import type { Capability, ConnectionState, WorkflowNodeState, WorkflowRef, WorkflowRunState, WorkflowSessionSummary, WorkflowViewError } from "./types";
 import { createProgressRows, invocationHistory, pendingSummary } from "./workflow-progress-rows";
+import { workflowDecisionReasons } from "./workflow-view-types";
 import { WorkflowStream, type WorkflowPhase, type WorkflowSnapshot } from "./workflow-stream";
 import "./workflow-progress.css";
 
@@ -17,14 +18,32 @@ export interface WorkflowControls {
 }
 
 function outcome({ state, pending }: WorkflowSnapshot) {
-  if (state.completed) return t("群星系统已完成", "Workflow completed");
+  if (state.completed) {
+    const a = state.acceptance;
+    if (!a) return t("群星系统已完成", "Workflow completed");
+    if (a.failed) return t("已完成 · 验收未通过", "Completed · Acceptance failed");
+    if (a.unverified) return t("已完成 · 有待验证", "Completed · Verification pending");
+    return t("已完成 · 已核实", "Completed · Verified");
+  }
   if (state.terminated) return t("群星系统已终止", "Workflow terminated");
+  if (pending?.reason === "supervisor_request" || pending?.reason === "write_unconfirmed") return workflowDecisionReasons[pending.reason];
   if (pending) return pending.kind === "lost_run" ? t("执行中断 · 待核实", "Interrupted · Check results") : t("等待人工决策", "Awaiting a human decision");
   if (state.in_flight) return t("正在处理 · ", "Processing · ") + state.in_flight;
-  if (state.complete_requested) return t("已请求完成，等待本轮结算", "Completion requested. Waiting for this turn to finish");
+  if (state.complete_requested) return t("正在汇总", "Finalizing");
   if (state.can_complete) return t("已满足完成条件", "Ready to complete");
   if (state.can_seed) return t("可发布首轮种子", "First turn can publish the seed");
   return state.run_id ? t("恒星监督中", "Star supervising") : t("本轮已结束，群星系统尚未结束", "Turn ended. Workflow still active");
+}
+
+function acceptanceSummary({ strict_acceptance, acceptance: a }: WorkflowRunState) {
+  const items: string[] = [];
+  if (strict_acceptance) items.push(t("严格验收", "Strict acceptance"));
+  if (a) {
+    items.push(t(`已核实 ${a.verified}`, `Verified ${a.verified}`), t(`有待验证 ${a.unverified}`, `Unverified ${a.unverified}`),
+      t(`未通过 ${a.failed}`, `Failed ${a.failed}`));
+    if (a.accepted_gaps) items.push(t("已接受缺口", "Gaps accepted"));
+  }
+  return items.join(" · ");
 }
 
 function failure(error: WorkflowViewError) {
@@ -82,11 +101,15 @@ export function createWorkflowProgress(session: ThreadSession,
   const body = document.getElementById("workflow-progress-body")!;
   const message = document.getElementById("workflow-follow")!;
   const title = document.getElementById("workflow-outcome")!;
+  const brief = document.getElementById("workflow-summary")!;
+  const acceptance = document.getElementById("workflow-acceptance")!;
   const budget = document.getElementById("workflow-budget")!;
   const identity = document.querySelector<HTMLDetailsElement>("#workflow-identity")!;
   const blocker = document.getElementById("workflow-blocker")!;
   const failureDetails = element("button", t("查看失败详情", "View failure details"), "quiet");
   const execution = document.getElementById("workflow-execution")!;
+  const details = document.querySelector<HTMLDetailsElement>("#workflow-execution-details")!;
+  const executionTitle = document.getElementById("workflow-execution-title")!;
   const gate = document.getElementById("workflow-gate")!;
   const approval = gate.querySelector("button")!;
   if (controls) document.getElementById("workflow-progress-controls")!.append(controls.element);
@@ -185,6 +208,9 @@ export function createWorkflowProgress(session: ThreadSession,
     clearHistory();
     rows = undefined;
     execution.replaceChildren();
+    details.open = false;
+    brief.hidden = acceptance.hidden = true;
+    brief.textContent = acceptance.textContent = executionTitle.textContent = "";
     identity.open = false;
     identity.querySelector("div")!.replaceChildren();
     title.textContent = budget.textContent = "";
@@ -214,9 +240,21 @@ export function createWorkflowProgress(session: ThreadSession,
       const { state, graph, head_seq, state_seq } = view;
       const { max_total_attempts, default_node_retries, max_reworks_per_edge } = graph.limits;
       setText(title, outcome(view));
+      const a = state.acceptance;
+      brief.dataset.result = a?.failed ? "failed" : a?.unverified || view.pending ? "warning" : state.completed ? "done" : "";
+      setText(brief, outcome(view) + (a?.accepted_gaps ? t(" · 已接受缺口", " · Gaps accepted") : ""));
+      setText(acceptance, acceptanceSummary(state));
+      acceptance.hidden = !acceptance.textContent;
+      const planets = graph.nodes.filter(n => n.kind === "planet");
+      const valid = planets.filter(n => view.nodes.get(n.node_id)!.valid).length;
+      setText(executionTitle, t(`执行细节 · ${valid}/${planets.length} 个行星结果有效`,
+        `Execution details · ${valid}/${planets.length} valid planet results`));
       const used = state.total_attempts.toLocaleString(locale);
       const remaining = state.remaining_attempts.toLocaleString(locale);
-      setText(budget, locale === "zh-CN" ? `总尝试已用 ${used} · 剩余 ${remaining}` : `Attempts used ${used} · Remaining ${remaining}`);
+      const followup = state.followup_attempts?.toLocaleString(locale);
+      const spent = t(`总尝试已用 ${used}`, `Attempts used ${used}`);
+      const detail = followup ? t(`（含只读补查 ${followup}）`, ` (read-only follow-ups · ${followup})`) : "";
+      setText(budget, spent + detail + t(` · 剩余 ${remaining}`, ` · Remaining ${remaining}`));
       const total = max_total_attempts.toLocaleString(locale);
       const ids = identity.querySelector("div")!;
       ids.replaceChildren(element("p", view.workspace), element("p", t("树 ID", "Tree ID")), element("code", view.tree_id),
@@ -275,6 +313,7 @@ export function createWorkflowProgress(session: ThreadSession,
       : row?.workflow_name ?? t("准备同类任务", "Prepare a similar task");
     const connected = session.connection.status === "connected";
     const active = connected && phase === "following";
+    brief.hidden = !active || !snapshot;
     setText(caption, error ? t("进度中断", "Progress paused") : t("进度", "Progress"));
     triggerLabel(active && snapshot?.pending
       ? snapshot.pending.kind === "lost_run" ? t("待裁决", "Resolution pending") : t("待决策", "Decision pending") : t("群星进度", "Workflow progress"));

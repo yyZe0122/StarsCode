@@ -6,7 +6,7 @@ import type { WorkflowSnapshot } from "./workflow-stream";
 
 type Resolution = Pick<WorkflowResolveRunParams, "state" | "confirmed" | "terminate">;
 
-function checkbox(body: HTMLElement, text: string) {
+export function controlCheckbox(body: HTMLElement, text: string) {
   const label = element("label", "", "control-check");
   const box = element("input");
   box.type = "checkbox";
@@ -51,8 +51,8 @@ export function resolutionEditor(view: WorkflowSnapshot) {
   state.add(new Option(t("记为取消", "Mark as canceled"), "cancelled"));
   label.append(state);
   body.append(label);
-  const checked = checkbox(body, t("我已核对原轮的外部影响", "I checked the external effects of the original turn"));
-  const end = checkbox(body, t("同时终止整个实例，放弃后续决策（不可恢复）",
+  const checked = controlCheckbox(body, t("我已核对原轮的外部影响", "I checked the external effects of the original turn"));
+  const end = controlCheckbox(body, t("同时终止整个实例，放弃后续决策（不可恢复）",
     "Also terminate the entire instance and skip further decisions (irreversible)"));
   function read(): Resolution | string {
     const value = state.value;

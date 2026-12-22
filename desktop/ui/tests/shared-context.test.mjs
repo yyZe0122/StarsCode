@@ -341,6 +341,18 @@ test("both full byte budgets and the no-plan frozen template probe", async () =>
   assert.deepEqual(Object.keys(confirmation({ record: frozen })).sort(), ["base_seq", "body", "confirmation_sha256", "confirmed"]);
 });
 
+test("a notebook deny rule is valid in a handoff and keeps the canonical tool order", () => {
+  const request = { ...prepare, context, body: "edit" };
+  const preview = structuredClone(record);
+  const rules = { ...selection.permission_rules, restricted: true, denied_tools: "recall_context,task_notebook" };
+  preview.source.selection.permission_rules = rules;
+  assert.equal(wire.validPreview(preview, request), false);
+  preview.target.permission_rules = rules;
+  assert.ok(wire.validPreview(preview, request));
+  rules.denied_tools = "task_notebook,recall_context";
+  assert.equal(wire.validPreview(preview, request), false);
+});
+
 test("edited deletions survive refusal without altering the confirmed request", () => {
   assert.ok(wire.validPreview(record, { ...prepare, context, body: "edit" }));
   assert.equal(wire.validPreview(record, { ...prepare, context }), false);

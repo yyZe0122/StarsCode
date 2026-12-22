@@ -1,35 +1,17 @@
-#panel-nav #stars-navigation {
-  display: flex;
-  flex-direction: column;
-  min-height: 13rem;
-  gap: .25rem;
-}
-#stars-navigation .stars-switch { grid-template-columns: minmax(0, 1fr) auto auto; }
-#stars-navigation .stars-switch #manage-profiles { padding-inline: .5rem; }
-#stars-navigation .stars-switch [aria-pressed="true"] {
-  color: var(--accent);
-  background: var(--tint);
-  font-weight: 600;
-}
-#stars-navigation .stars-switch #new-workflow { width: 1.75rem; color: var(--accent); }
-#manage-workflows { justify-content: start; gap: .25rem; }
-#manage-workflows svg { flex: none; width: .875rem; height: .875rem; }
-#manage-workflows[aria-expanded="false"] svg { transform: rotate(-90deg); }
 #resume-workflow { color: var(--accent); font-size: var(--text-meta); }
 #workflows-directory .stars-feedback { flex-wrap: wrap; padding: .25rem; }
 #workflows-directory .stars-feedback p { flex-basis: 100%; max-height: 3.25rem; }
 #stars-navigation > .stars-directory {
   max-height: 47%;
-  min-height: 7rem;
+  min-height: 2.5rem;
   border-bottom: 1px solid var(--line);
   overflow: auto;
   scrollbar-width: thin;
 }
-#stars-navigation > .stars-directory .stars-list { min-height: 3.5rem; }
+#stars-navigation > #profiles-directory { min-height: 7rem; }
 #stars-navigation #workflow-history { flex: 1; min-height: 7.75rem; }
-#stars-navigation #workflow-history > .line { justify-content: space-between; padding: .125rem 0 .125rem .375rem; }
-#runs-heading, #runs-notice, #runs-list .more, #tasks-notice { color: var(--muted); font-size: var(--text-meta); }
-#runs-search { flex: none; width: 100%; min-height: 1.875rem; font-size: var(--text-meta); padding-inline: .4375rem; }
+#runs-heading { padding: .5rem .375rem .25rem; }
+#runs-notice, #runs-list .more, #tasks-notice { color: var(--muted); font-size: var(--text-meta); }
 #runs-notice { padding: .25rem .375rem; max-height: 3.5rem; overflow: auto; }
 #runs-notice:empty, #tasks-notice:empty { display: none; }
 #runs-list { flex: 1; min-height: 3rem; margin-top: .1875rem; }
@@ -43,8 +25,6 @@
   font-weight: 600;
 }
 .run-group[aria-expanded="false"] svg { transform: rotate(-90deg); }
-.run-group:nth-last-child(2) { margin-top: .375rem; }
-.run-group:nth-last-child(2)[aria-expanded="false"] svg { transform: none; }
 .run-group bdi, .run-link bdi {
   min-width: 0;
   white-space: nowrap;
@@ -96,7 +76,7 @@
   right: -.125rem;
 }
 .run-quick { display: flex; flex: none; }
-.run-quick .icon, #runs-refresh { height: 1.625rem; width: 1.625rem; min-height: 0; color: var(--muted); }
+.run-quick .icon { height: 1.625rem; width: 1.625rem; min-height: 0; color: var(--muted); }
 @media (hover: hover) and (pointer: fine) {
   /* Offline the main link cannot take focus. Keep More in the tab order. */
   .workflow-session:not(:hover, :focus-within, :has([aria-expanded="true"])) .run-quick {

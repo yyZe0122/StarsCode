@@ -5,8 +5,8 @@ import type { ThreadSession } from "./session";
 import type { ProfileRef, ProfileScope, WorkflowGetResult, WorkflowV1 } from "./types";
 import { initialReworks } from "./workflow-edges";
 import { nextWorkflowId } from "./workflow-fields";
-import { roleMatch } from "./workflow-preset-roles";
-import { presetGraph, type WorkflowPreset } from "./workflow-presets";
+import { roleMatch, updatedPrompt } from "./workflow-preset-roles";
+import { presetGraph, workflowPresets, type WorkflowPreset } from "./workflow-presets";
 
 // Mirror Core's canonical graph. Retain every declaration, including optional
 // models, layout, budgets and port types. Origin is descriptive only.
@@ -38,6 +38,16 @@ export interface PresetMatch {
   roles: ProfileDetail[];
   automatic: boolean;
 }
+export interface SavedPreset {
+  template: WorkflowPreset;
+  saved: WorkflowGetResult;
+  roles: ProfileDetail[];
+  exact: boolean;
+}
+
+export function hasPromptUpdate({ template, roles }: SavedPreset) {
+  return roles.some(({ profile }, i) => updatedPrompt(template.roles[i], profile));
+}
 export interface PresetUpgrade {
   saved: WorkflowGetResult;
   workflow: WorkflowV1;
@@ -58,12 +68,27 @@ function presetShape(template: WorkflowPreset, { workflow, scope }: WorkflowGetR
   return { refs, expected };
 }
 
+// For a single effective graph, read just the referenced versions. A label
+// or source tag never identifies a preset. Callers check each role's content
+// separately before suggesting any changes to its original permissions.
+export async function matchSavedPreset(session: ThreadSession, guard: WriteGuard, saved: WorkflowGetResult, workspace: string): Promise<SavedPreset | undefined> {
+  if (saved.diagnostic || saved.workflow.state !== "active" || !guard.ack.capabilities.includes("profiles")) return;
+  for (const template of workflowPresets) {
+    const shape = presetShape(template, saved);
+    if (!shape) continue;
+    const exact = sameGraph(saved.workflow, shape.expected);
+    if (!exact && !sameRoute(saved.workflow, shape.expected)) continue;
+    const reader = createProfileReader(session, guard.current, undefined, workspace);
+    const roles = await Promise.all(shape.refs.map(ref => reader.get(ref, workspace ? undefined : "global")));
+    if (roles.some(({ profile }, i) => profile.state !== "active" || profile.kind !== template.roles[i].kind)) throw { code: "profile_conflict" };
+    return { template, saved, roles, exact };
+  }
+}
+
 // A title or origin tag alone cannot authorize replacing a user's graph.
 // Compare the route separately from the stricter automatic-reuse check.
-function recommendedBudget(saved: WorkflowGetResult, expected: WorkflowV1): PresetUpgrade | undefined {
-  const old = saved.workflow.limits;
-  if (old.default_node_retries !== 0 && old.max_total_attempts !== 64 && old.max_reworks_per_edge !== 1) return;
-  const shape = structuredClone(saved.workflow);
+function sameRoute(workflow: WorkflowV1, expected: WorkflowV1) {
+  const shape = structuredClone(workflow);
   shape.limits = expected.limits;
   for (const node of shape.nodes) {
     delete node.layout;
@@ -71,7 +96,12 @@ function recommendedBudget(saved: WorkflowGetResult, expected: WorkflowV1): Pres
     delete node.max_retries;
   }
   for (const edge of shape.edges) if (edge.kind === "rework") edge.max_reworks = initialReworks(expected);
-  if (!sameGraph(shape, expected)) return;
+  return sameGraph(shape, expected);
+}
+
+function recommendedBudget(saved: WorkflowGetResult, expected: WorkflowV1): PresetUpgrade | undefined {
+  const old = saved.workflow.limits;
+  if (old.default_node_retries !== 0 && old.max_total_attempts !== 64 && old.max_reworks_per_edge !== 1) return;
   const workflow = structuredClone(saved.workflow);
   if (old.default_node_retries === 0) {
     workflow.limits.default_node_retries = expected.limits.default_node_retries;
@@ -114,6 +144,7 @@ export async function findPresetGraphs(session: ThreadSession, { ack, current }:
   const reader = createProfileReader(session, current, undefined, workspace);
   const matches: PresetMatch[] = [];
   const upgrades: PresetUpgrade[] = [];
+  const updates: SavedPreset[] = [];
   const ids = new Set<string>();
   for await (const row of workflowRows(workspace, current)) {
     const { workflow_id, scope, revision } = row;
@@ -126,23 +157,31 @@ export async function findPresetGraphs(session: ThreadSession, { ack, current }:
     const shape = presetShape(template, saved);
     if (!shape) continue;
     const { refs, expected } = shape;
-    if (!sameGraph(saved.workflow, expected)) {
+    const exact = sameGraph(saved.workflow, expected);
+    if (!exact) {
+      if (row.diagnostic || saved.diagnostic || !sameRoute(saved.workflow, expected)) continue;
       const upgrade = recommendedBudget(saved, expected);
-      if (upgrade && !row.diagnostic && !saved.diagnostic) upgrades.push(upgrade);
-      continue;
+      if (upgrade) upgrades.push(upgrade);
     }
     if (row.diagnostic || saved.diagnostic) throw { code: "workflow_conflict" };
     const roles: ProfileDetail[] = [];
     for (const ref of refs) roles.push(await reader.get(ref, workspace ? undefined : "global"));
+    const match = { saved, roles, template, exact };
+    if (hasPromptUpdate(match)) updates.push(match);
+    if (!exact) continue;
     const kinds = roles.map(({ profile }, i) => roleMatch(template.roles[i], profile, ack, i ? roles[0].profile : undefined));
     if (kinds.every(Boolean)) matches.push({ saved, roles, automatic: kinds.every(kind => kind === "automatic") });
   }
-  return { ids, matches, upgrades };
+  return { ids, matches, upgrades, updates };
 }
 
 // Archived physical entries are absent from the effective list, but still
 // occupy their IDs. Only scan this layer when creating a new workflow.
-export async function availableWorkflow(workspace: string, scope: ProfileScope, current: () => boolean, ids: Set<string>, name: string) {
+export async function availableWorkflow(workspace: string, scope: ProfileScope, current: () => boolean, ids: Set<string> | undefined, name: string) {
+  if (!ids) {
+    ids = new Set();
+    for await (const row of workflowRows(workspace, current)) ids.add(row.workflow_id);
+  }
   const occupied = new Set(ids);
   for await (const row of workflowRows(workspace, current, scope)) {
     if (row.state === "active" && !ids.has(row.workflow_id)) throw { code: "workflow_conflict" };

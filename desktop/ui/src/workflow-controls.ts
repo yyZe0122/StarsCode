@@ -5,7 +5,7 @@ import type { ThreadSession } from "./session";
 import { element, modelHint } from "./turn";
 import type { BridgeError, Negotiated, WorkflowDecideParams, WorkflowResolveRunParams } from "./types";
 import { budgetRecovery, decisionEditor, decisionLabels } from "./workflow-decision";
-import { resolutionEditor } from "./workflow-resolution";
+import { controlCheckbox, resolutionEditor } from "./workflow-resolution";
 import type { WorkflowSnapshot } from "./workflow-stream";
 import "./workflow-controls.css";
 
@@ -273,6 +273,9 @@ export function createWorkflowControls(session: ThreadSession) {
       ? element("button", t("继续运行", "Continue"), "primary") : undefined;
     const terminate = pending.kind === "needs_decision" && pending.actions.includes("terminate")
       ? element("button", t("终止实例", "Terminate instance"), "danger-outline") : undefined;
+    const effects = pending.reason === "write_unconfirmed" && pending.actions.some(a => a !== "terminate")
+      ? controlCheckbox(shortcuts, t("我已核对原请求的实际写入和外部影响", "I checked the original request’s writes and external effects")) : undefined;
+    if (effects) effects.onchange = invalidate;
     if (recovery && recovery.notice) shortcuts.append(element("p", recovery.notice));
     if (quick) shortcuts.append(quick);
     if (resume) shortcuts.append(resume);
@@ -330,20 +333,24 @@ export function createWorkflowControls(session: ThreadSession) {
         operation: button === quick ? button.textContent! : "action" in choice ? decisionLabels[choice.action]
           : choice.terminate ? t("裁决并终止实例", "Resolve and terminate instance") : t("裁决原轮", "Resolve original turn"),
       };
-      const current = () => active === panel && authorized(panel) && generation === session.generation && editId === revision
+      const terminate = "action" in choice ? choice.action === "terminate" : choice.terminate;
+      const confirmed = () => !effects || terminate || effects.checked;
+      const current = () => confirmed() && active === panel && authorized(panel) && generation === session.generation && editId === revision
         && view.workspace === workspace && view.tree_id === tree_id && view.pending === pending
         && pending.run_id === record.run && pending.pending_id === record.pending
         && view.state_seq === record.seq && JSON.stringify(read()) === frozen
         && ("action" in choice ? pending.kind === "needs_decision" && pending.actions.includes(choice.action)
           : pending.kind === "lost_run" && view.state.run_id === record.run && pending.actions[0] === "resolve_run");
-      const terminate = "action" in choice ? choice.action === "terminate" : choice.terminate;
       if (button === action) {
         preview.append(element("strong", describe(params)));
+        if (!confirmed()) preview.append(element("p", t("请先核对写入结果，并在上方勾选确认。",
+          "Check the original writes and confirm above before proceeding."), "control-warning"));
         action.textContent = "state" in choice ? t("确认", "Confirm · ") + describe(params)
           : choice.action === "redirect" ? t("转至 ", "Go to ") + (choice.args.node_id ?? choice.args.edge_id)
           : record.operation;
       }
-      button.hidden = button.disabled = false;
+      button.hidden = false;
+      button.disabled = !confirmed();
       const send = async () => {
         if (form.disabled || button.disabled || active !== panel || revision !== editId || (terminate && !dialog.open)) return;
         if (!current()) {

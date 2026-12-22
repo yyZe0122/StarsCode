@@ -41,7 +41,6 @@
         <div id="project-links">
           <section id="browser" class="nav-list" aria-labelledby="projects-title">
             <div class="line">
-              <button class="quiet" id="stars-projects" aria-controls="project-tree" aria-expanded="false" hidden data-en="Projects">项目</button>
               <h2 id="projects-title" data-en="Projects">项目</h2>
               <button id="agent-archive" class="quiet icon" hidden></button>
               <button id="project-refresh" class="quiet icon"></button>
@@ -77,22 +76,35 @@
           </section>
         </div>
         <section id="stars-navigation" hidden aria-labelledby="open-workflows">
+          <div class="line stars-search">
+            <input type="search" id="runs-search" autocomplete="off" spellcheck="false"
+                   aria-label="搜索星链和已加载任务" data-en-aria-label="Search chains and loaded tasks"
+                   placeholder="搜索星链和任务" data-en-placeholder="Search chains and tasks" />
+            <button class="quiet icon" id="stars-archive" aria-pressed="false" aria-controls="workflows-directory runs-list"></button>
+            <button class="quiet" id="stars-manage" aria-expanded="false" aria-controls="stars-options" data-en="Manage">管理</button>
+          </div>
+          <section id="stars-options" aria-labelledby="stars-manage" hidden>
+            <label><span data-en="Browse project chains">浏览项目星链</span>
+              <select id="stars-source"></select>
+            </label>
+            <p id="stars-source-info" role="status" class="stars-status"></p>
+            <label><span data-en="Chain source">星链来源</span>
+              <select id="stars-layer"></select>
+            </label>
+            <div class="line">
+              <button class="quiet" id="manage-profiles" aria-controls="profiles-directory profiles-panel" data-en="Roles">角色</button>
+              <button class="quiet" id="runs-refresh" data-en="Refresh">刷新</button>
+            </div>
+          </section>
           <div class="stars-switch" role="group" aria-labelledby="open-workflows">
-            <button class="quiet" id="manage-workflows" aria-expanded="true" aria-controls="workflows-directory" data-en="Workflows">工作流</button>
-            <button class="quiet icon" id="new-workflow" aria-haspopup="menu"></button>
-            <button class="quiet" id="manage-profiles" aria-controls="profiles-directory profiles-panel" data-en="Roles">角色</button>
+            <button class="quiet" id="manage-workflows" aria-expanded="true" aria-controls="workflows-directory" data-en="Chains">星链</button>
+            <button class="quiet icon stars-new" id="new-workflow" aria-haspopup="menu"></button>
           </div>
           <button class="quiet" id="resume-workflow" aria-controls="workflows-panel" hidden data-en="Return to editor">返回编辑</button>
           <section id="workflows-directory" class="stars-directory" aria-labelledby="manage-workflows" hidden></section>
           <section id="profiles-directory" class="stars-directory" aria-labelledby="manage-profiles" hidden></section>
           <section id="workflow-history" aria-labelledby="runs-heading">
-            <div class="line">
-              <h2 id="runs-heading" data-en="Conversations">会话</h2>
-              <button class="quiet icon" id="runs-refresh"></button>
-            </div>
-            <input type="search" id="runs-search" autocomplete="off" spellcheck="false"
-                   aria-label="搜索已加载的群星会话" data-en-aria-label="Search loaded Stars conversations"
-                   placeholder="搜索会话、工作流或项目" data-en-placeholder="Search chats, flows or projects" />
+            <h2 id="runs-heading" data-en="Tasks">任务</h2>
             <p id="runs-notice" role="status"></p>
             <div id="runs-list"></div>
           </section>
@@ -129,6 +141,12 @@
           </div>
         </div>
         <span id="run-state" class="state" hidden></span>
+        <button type="button" id="notebook-trigger" class="quiet toolbar-action" aria-controls="task-notebook" aria-expanded="false" hidden>
+          <svg aria-hidden="true" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+            <rect x="4" y="2" width="13" height="16" rx="2"/><path d="M2 6h4M2 10h4M2 14h4M9 6h5M9 10h4"/>
+          </svg>
+          <span data-en="Task notebook">任务记录</span>
+        </button>
         <button id="activity-trigger" class="quiet icon" popovertarget="activity-panel" aria-controls="activity-panel"></button>
         <button id="command-trigger" class="quiet icon" aria-controls="command-palette" aria-haspopup="dialog" aria-keyshortcuts="Control+k Meta+k"></button>
         <button id="connection" class="quiet toolbar-action" popovertarget="details" disabled>
@@ -187,6 +205,8 @@
           <section id="workflow-live" hidden>
             <header class="line">
               <h2 id="runs-title" tabindex="-1"></h2>
+              <span id="workflow-summary" role="status" hidden></span>
+              <button type="button" id="workflow-supplement" class="quiet" aria-controls="task-notebook" aria-expanded="false" hidden></button>
               <button id="workflow-toggle" class="quiet" aria-controls="workflow-progress" aria-expanded="false"></button>
               <button id="workflow-diff" class="quiet icon" aria-controls="diff-panel"></button>
               <button id="workflow-refresh" class="quiet icon"></button>
@@ -196,17 +216,23 @@
                 <p id="workflow-follow" role="status"></p>
                 <section id="workflow-progress-body" tabindex="0" aria-label="执行图与节点进度" data-en-aria-label="Execution graph and node progress">
                   <h3 id="workflow-outcome"></h3>
+                  <p id="workflow-acceptance" hidden></p>
+                  <div id="workflow-records" hidden></div>
                   <p id="workflow-budget"></p>
                   <details id="workflow-identity">
                     <summary data-en="Instance and fixed limits">实例与冻结额度</summary>
                     <div></div>
                   </details>
-                  <div id="workflow-execution"></div>
+                  <details id="workflow-execution-details">
+                    <summary id="workflow-execution-title"></summary>
+                    <div id="workflow-execution"></div>
+                  </details>
                 </section>
               </section>
             </div>
             <footer id="workflow-progress-controls">
               <div id="workflow-blocker" hidden></div>
+              <button id="workflow-request" class="quiet" aria-controls="task-notebook" aria-expanded="false" hidden></button>
               <div id="workflow-gate" hidden>
                 <p></p>
                 <button class="quiet" data-en="Go to approval card">前往审批卡片</button>
@@ -357,6 +383,7 @@
         </section>
         <section id="status-context"></section>
       </section>
+      <section id="task-notebook" aria-labelledby="drawer-title" hidden></section>
       <section id="diff-panel" aria-label="只读项目改动" data-en-aria-label="Project changes (read-only)" hidden>
         <section id="diff-view" aria-label="Git 改动预览" data-en-aria-label="Git changes preview" tabindex="0">
           <div class="line">

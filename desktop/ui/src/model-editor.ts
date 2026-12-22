@@ -1,4 +1,5 @@
 import { t, locale } from "./i18n";
+import { budgetText, candidateText } from "./model-budget";
 import { draftFields } from "./settings-draft";
 import { config_get } from "./bridge";
 import { bindingFields } from "./binding-editor";
@@ -7,6 +8,7 @@ import { editorForm, input, label, row, select } from "./provider-editor";
 import { addModels, firstModelNotice, httpProtocol, modelBindings, offer, values, type SavedCatalog } from "./settings-choices";
 import { localModels, presetFor } from "./model-presets";
 import { element } from "./turn";
+import type { HttpModelChange } from "./provider-inspection";
 import type { ConfigOperation, ConfigView, ModelFields } from "./types";
 
 function numeric(value?: number, temperature = false) {
@@ -23,8 +25,14 @@ function capability(value?: boolean) {
   return field;
 }
 
-export function createModelEditor(id: string, key: string, view: ConfigView, catalog?: SavedCatalog,
-  discovered: readonly string[] = []) {
+export function createModelEditor(id: string, key: string, view: ConfigView, {
+  selected = key, catalog, discovered = [], saveLimits,
+}: {
+  selected?: string;
+  catalog?: SavedCatalog | undefined;
+  discovered?: readonly string[] | undefined;
+  saveLimits?: (origin: ConfigView, change: HttpModelChange) => void;
+} = {}) {
   const saved = structuredClone(view.model);
   const provider = view.provider!;
   const protocol = httpProtocol(provider);
@@ -32,9 +40,62 @@ export function createModelEditor(id: string, key: string, view: ConfigView, cat
   const responses = protocol === "openai-responses";
   const openAI = chat || responses;
   const gemini = protocol === "gemini-generate-content";
-  const form = editorForm(saved ? t("编辑模型", "Edit model") : t("新建模型", "New model"), id + "/" + key);
+  const ref = id + "/" + selected;
+  const form = editorForm(saved ? t("编辑模型", "Edit model") : t("新建模型", "New model"), ref);
   const { fields } = form;
-  const ref = id + "/" + key;
+  if (key !== selected) fields.append(element("p", t("保存到模型键 · ", "Saved under model key · ") + key, "setup-hint"));
+  const budget = element("section", "", "model-budget");
+  let displayed: ConfigView | undefined;
+  budget.hidden = true;
+  function stale() {
+    return form.hasDraft() || [text.id, numbers.contextWindow, numbers.maxTokens, numbers.context, numbers.output]
+      .some(field => field.value !== field.defaultValue);
+  }
+  function syncButtons() {
+    budget.querySelectorAll("button").forEach(button => { button.disabled = stale(); });
+  }
+  function showBudget(current?: ConfigView) {
+    if (displayed === current) return syncButtons();
+    displayed = current;
+    budget.hidden = !current?.budget;
+    budget.replaceChildren();
+    if (!current?.budget) return;
+    const heading = current.runtime_revision === current.saved_revision
+      ? t("当前生效预算（Token）", "Current budget (tokens)") : t("已保存预算预览（Token）", "Saved budget preview (tokens)");
+    budget.append(element("h3", heading), element("p", budgetText(current.budget)),
+      element("p", t("预算不含未保存的修改。单次输出是本地请求上限，实际用量和服务端限制可能不同。",
+        "Unsaved edits are excluded. The local output limit per request may differ from actual usage and service limits."), "setup-hint"));
+    if (!current.candidates?.length || !current.model) return;
+    const m = current.model;
+    const fillWindow = !m.contextWindow && !m.limit?.context;
+    const fillOutput = !m.maxTokens && !m.limit?.output;
+    const offerSave = saveLimits && (fillWindow || fillOutput);
+    budget.append(element("h3", current.budget.catalog_matched ? t("目录匹配", "Catalog match") : t("目录候选", "Catalog suggestions")));
+    if (offerSave) budget.append(element("p", t("采用后，仅把未设置的限额保存为固定值。保留手填值和限额别名，API 模型 ID 不变。",
+      "Save only unset limits as fixed values. Existing limits, limit aliases and the API model ID stay unchanged."), "setup-hint"));
+    for (const c of current.candidates) {
+      const line = element("div", "", "model-limit-choice");
+      const description = candidateText(c);
+      line.append(element("bdi", description));
+      if (offerSave && Number.isSafeInteger(Number(c.context_window)) && Number.isSafeInteger(Number(c.max_tokens))) {
+        const button = element("button", t("采用限额并保存", "Apply limits and save"), "quiet");
+        button.type = "button";
+        button.setAttribute("aria-label", button.textContent + " · " + description);
+        button.onclick = event => {
+          if (!event.isTrusted || event.detail > 1 || fields.disabled || button.disabled || displayed !== current || stale()) return;
+          const patch: ModelFields = {};
+          if (fillWindow) patch.contextWindow = Number(c.context_window);
+          if (fillOutput) patch.maxTokens = Number(c.max_tokens);
+          saveLimits(current, { provider_id: id, expected_revision: current.saved_revision,
+            ops: [{ op: "put_model", provider_id: id, model_key: key, fields: patch }] });
+        };
+        line.append(button);
+      }
+      budget.append(line);
+    }
+    syncButtons();
+  }
+  fields.append(budget);
   const enabled = provider.enabled !== false;
   async function hasKey(model_key: string) {
     const params = { provider_id: id, model_key };
@@ -50,16 +111,9 @@ export function createModelEditor(id: string, key: string, view: ConfigView, cat
   if (view.main === ref) fields.append(current);
   else if (enabled) fields.append(changeMain);
   else fields.append(element("p", t("实例已停用，重新启用后才能设为默认主模型。", "This instance is disabled. Enable it before setting it as the main model."), "setup-hint"));
-  if (saved && enabled && view.state === "editable" && view.main === key && key.startsWith(id + "/")) {
-    main.disabled = true;
-    void hasKey(key.slice(id.length + 1)).then(exact => {
-      if (exact) main.disabled = false;
-      else changeMain.replaceWith(current);
-    }, () => { changeMain.replaceWith(element("p", t("无法核对主模型，请刷新设置。", "Can’t verify the main model. Refresh settings."), "warning")); });
-  }
   const advanced = element("details");
   advanced.append(element("summary", t("高级参数 · 别名、API 模型 ID 与限额", "Advanced · Alias, API model ID and limits")));
-  if (saved?.id && saved.id !== key) {
+  if (saved?.id && saved.id !== selected) {
     advanced.append(element("p", locale === "zh-CN"
       ? `这是已配置的模型别名。保留 API 模型 ID 将继续使用 ${saved.id}。`
       : `This model is an alias. Keeping the API model ID will continue to use ${saved.id}.`, "setup-hint"));
@@ -76,6 +130,8 @@ export function createModelEditor(id: string, key: string, view: ConfigView, cat
     temperature: numeric(saved?.temperature, true), contextWindow: numeric(saved?.contextWindow), maxTokens: numeric(saved?.maxTokens),
     context: numeric(saved?.limit?.context), output: numeric(saved?.limit?.output),
   };
+  fields.addEventListener("input", syncButtons);
+  showBudget(view);
   const flags = {
     nativeCompaction: capability(saved?.nativeCompaction), imageInput: capability(saved?.imageInput),
     imageOutput: capability(saved?.imageOutput), videoInput: capability(saved?.videoInput),
@@ -108,8 +164,8 @@ export function createModelEditor(id: string, key: string, view: ConfigView, cat
   const preset = presetFor(provider);
   let keys: string[] = [];
   offer(text.id, t("API 模型 ID", "API model ID"), () =>
-    values([key, saved?.id ?? "", ...(catalog?.connection() ? keys : []), ...discovered, ...(preset ? localModels(preset) : [])],
-      t("默认 · 使用模型键", "Default · Use model key")), {
+    values([selected, saved?.id ?? "", ...(catalog?.connection() ? keys : []), ...discovered, ...(preset ? localModels(preset) : [])],
+      t("默认 · 使用引用中的模型段", "Default · Use the model part of the reference")), {
     async load(live) {
       if (!catalog) return;
       const page = await catalog.read();
@@ -242,5 +298,5 @@ export function createModelEditor(id: string, key: string, view: ConfigView, cat
       if (op.op === "set_binding" && op.slot === "main") main.disabled = true;
     }
   }
-  return { ...form, operations, stage };
+  return { ...form, operations, stage, showBudget };
 }

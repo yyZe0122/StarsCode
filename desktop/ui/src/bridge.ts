@@ -3,6 +3,7 @@ import { invoke, SERIALIZE_TO_IPC_FN, type Channel } from "@tauri-apps/api/core"
 import { validBusinessId } from "./business-id";
 import { logsErrorCodes } from "./diagnostics-types";
 import { language } from "./i18n";
+import { validLimitCandidates, validModelBudget } from "./model-budget";
 import { isFrozen } from "./edit-queue";
 import { officialEffortDriver, validThoughtLevel } from "./effort";
 import { codexModelCheck, codexModelFailureReport, inspectionErrorCodes, officialSetupPolicies } from "./inspection-types";
@@ -15,7 +16,8 @@ import {
   validNodeModel, validWorkflowModel, validWorkflowPreflightNode, workflowDiagnosticFields, workflowDiagnosticReasons, workflowErrorCodes,
 } from "./workflow-types";
 import { workflowViewErrorCodes } from "./workflow-view-types";
-import { questionDigest, supportsContinuity, supportsShared, validHandoffStart, validPage, validPermissionTier, validPrepare, validPreview, validRead, validReceipt, validUpdate } from "./shared-wire";
+import { validPermissionPlan, validWorkflowPermissions } from "./workflow-permission-wire";
+import { questionDigest, supportsContinuity, supportsShared, validHandoffStart, validNotebookPage, validNotebookQuery, validPage, validPermissionTier, validPrepare, validPreview, validRead, validReceipt, validUpdate, validWorkflowSupplement } from "./shared-wire";
 import type * as Wire from "./types";
 import { methods } from "./types";
 import { rulePage, validRuleCursor } from "./turn-rule-wire";
@@ -242,7 +244,7 @@ export async function checkpointCall<M extends keyof Wire.CheckpointResponse>(
 
 function readOnce<T>(method: WorktreeMethod | keyof Wire.CheckpointResponse | "root_history" | "get_interaction" | "media_stat" | "media_read" | "workspace_diff" | "workspace_git_summary"
   | "root_turns" | "root_turn_items" | "turn_rules" | "turn_usage" | "mcp_probe"
-  | "model_rule_get" | "model_rule_preview" | "get_turn_steers" | "read_shared_context" | "prepare_handoff" | "get_turn_handoff",
+  | "model_rule_get" | "model_rule_preview" | "get_turn_steers" | "read_task_notebook" | "read_shared_context" | "prepare_handoff" | "get_turn_handoff",
   payload: { params: string; expected_instance?: Wire.CoreId }) {
   let sent = false;
   const send = () => invoke<T>(method, {
@@ -400,8 +402,42 @@ export function withdraw_steer(write: WriteParams<Wire.WithdrawSteerParams>, rem
   return reservedWrite("withdraw_steer", write, remember);
 }
 
-export function task_history({ params }: Params<Wire.TaskHistoryParams>): Promise<Wire.TaskHistoryPage> {
-  return invoke<Wire.TaskHistoryPage>("task_history", { params });
+function validPlanetFailure(row: Wire.TaskHistoryRecord, params: Wire.TaskHistoryParams) {
+  if (!row || typeof row !== "object") return false;
+  if (!("planet_failure" in row)) return true;
+  if (!params.include_planet_failure || params.task_id === params.tree_id || row.type !== "task_end"
+      || row.state !== "failed" || "candidate" in row || !row.failure || !validRuleCursor(row.seq) || !validRuleCursor(params.head_seq)
+      || !validRuleCursor(row.admission_seq) || row.admission_seq === "0"
+      || params.admission_seq !== undefined && row.admission_seq !== params.admission_seq
+      || BigInt(row.admission_seq) >= BigInt(row.seq) || BigInt(row.seq) > BigInt(params.head_seq)) return false;
+  const f = row.planet_failure;
+  if (!f || f.version !== 1 || typeof f.check_tool_effects !== "boolean"
+      || !Object.keys(f).every(key => ["version", "reason", "check_tool_effects", "call_seq",
+        "max_output_tokens", "output_tokens", "reasoning_tokens"].includes(key))
+      || "call_seq" in f && (!validRuleCursor(f.call_seq) || BigInt(f.call_seq) <= BigInt(row.admission_seq)
+        || BigInt(f.call_seq) >= BigInt(row.seq))) return false;
+  if (f.reason === "output_truncated") {
+    return row.failure.code === "response_invalid" && !!f.call_seq
+      && (!("max_output_tokens" in f) || validRuleCursor(f.max_output_tokens) && f.max_output_tokens !== "0")
+      && (!("output_tokens" in f) || validRuleCursor(f.output_tokens))
+      && (!("reasoning_tokens" in f) || validRuleCursor(f.reasoning_tokens));
+  }
+  if ("max_output_tokens" in f || "output_tokens" in f || "reasoning_tokens" in f) return false;
+  return f.reason === "workflow_output_invalid" && row.failure.code === "response_invalid"
+    || f.reason === "task_budget_exceeded" && !("call_seq" in f) && ["turn_unknown", "driver_unknown"].includes(row.failure.code);
+}
+
+export async function task_history({ params }: Params<Wire.TaskHistoryParams>): Promise<Wire.TaskHistoryPage> {
+  if ("include_planet_failure" in params && typeof params.include_planet_failure !== "boolean") {
+    throw { code: "invalid_argument" } satisfies Wire.BridgeError;
+  }
+  const page = await invoke<Wire.TaskHistoryPage>("task_history", { params });
+  if (!page || page.tree_id !== params.tree_id || page.task_id !== params.task_id || page.head_seq !== params.head_seq
+      || page.admission_seq !== params.admission_seq || !Array.isArray(page.records)
+      || !page.records.every(row => validPlanetFailure(row, params))) {
+    throw { code: "protocol_error" } satisfies Wire.BridgeError;
+  }
+  return page;
 }
 
 export function history_input_read({ params }: Params<Wire.HistoryInputReadParams>) {
@@ -412,8 +448,28 @@ export function config_catalog({ params }: Params<Wire.ConfigCatalogParams>) {
   return invoke<Wire.CatalogPage>("config_catalog", { params });
 }
 
-export function config_get({ params }: Params<Wire.ConfigGetParams | { mcp: true }>) {
-  return invoke<Wire.MCPConfigView>("config_get", { params });
+export async function config_get({ params }: Params<Wire.ConfigGetParams | { mcp: true }>) {
+  if ("include_budget" in params && (typeof params.include_budget !== "boolean" || !params.provider_id || !params.model_key)
+      || "include_candidates" in params && typeof params.include_candidates !== "boolean"
+      || ("include_candidates" in params || "prefixed_key" in params) && (params.include_budget !== true
+        || typeof params.provider_id !== "string" || typeof params.model_key !== "string"
+        || "prefixed_key" in params && (params.prefixed_key !== true || /[/\0\r\n]/.test(params.provider_id)
+          || params.provider_id.trim() !== params.provider_id || params.model_key.trim() !== params.model_key)
+        || Object.keys(params).some(k => !["provider_id", "model_key", "include_budget", "include_candidates", "prefixed_key"].includes(k)))) {
+    throw { code: "invalid_argument" } satisfies Wire.BridgeError;
+  }
+  const budgetProvider = "include_budget" in params && params.include_budget ? params.provider_id : undefined;
+  const candidateKey = "include_candidates" in params && params.include_candidates ? params.model_key : undefined;
+  const result = await invoke<Wire.MCPConfigView>("config_get", { params });
+  if ("budget" in result && (!budgetProvider || !validModelBudget(result.budget)
+      || result.state !== "editable" || result.failure || result.diagnostic || result.restart_required || !result.model || !result.provider?.options
+      || result.provider.id !== budgetProvider || !result.provider.enabled || result.provider.driver
+      || result.runtime_revision !== null && result.runtime_revision !== result.saved_revision)
+      || "candidates" in result && (!candidateKey || "roles" in result || "mcp" in result || "mcp_probe" in result
+        || !validLimitCandidates(result, candidateKey))) {
+    throw { code: "protocol_error" } satisfies Wire.BridgeError;
+  }
+  return result;
 }
 
 export function canManageMCP(ack?: Wire.Negotiated) {
@@ -493,6 +549,7 @@ type ReservedWrites = ConfigWrites & {
   workflow_start: { params: Wire.WorkflowStartParams; requires_image_output: boolean };
   workflow_decide: Wire.WorkflowDecideParams;
   workflow_resolve_run: Wire.WorkflowResolveRunParams;
+  workflow_supplement: Wire.WorkflowSupplementParams;
   media_upload: Wire.MediaUploadParams;
   media_upload_begin: Wire.MediaUploadBeginParams;
   media_upload_chunk: Wire.MediaUploadChunkParams;
@@ -581,7 +638,7 @@ function isWorkflowWrite(method: keyof ReservedWrites) {
 }
 
 function isWorkflowControl(method: keyof ReservedWrites) {
-  return method === "workflow_decide" || method === "workflow_resolve_run";
+  return method === "workflow_decide" || method === "workflow_resolve_run" || method === "workflow_supplement";
 }
 
 function isRunWrite(method: keyof ReservedWrites) {
@@ -589,10 +646,11 @@ function isRunWrite(method: keyof ReservedWrites) {
 }
 
 export interface RunReceipt extends Wire.GetCommandReceiptParams {
-  method: "answer_question" | "answer_approval" | "cancel_run";
+  method: "answer_question" | "answer_approval" | "cancel_run" | "workflow_supplement";
 }
 
 function runRefusal(method: RunReceipt["method"], code: string) {
+  if (method === "workflow_supplement") return editRefusal(method, code) && code !== "deadline_exceeded";
   return (methods[method].errors as readonly string[]).includes(code)
     && !["storage_error", "run_unresolved", "not_found", "receipt_too_large", "invalid_result",
       "protocol_error", "request_id_conflict"].includes(code);
@@ -686,7 +744,7 @@ function handoffFields<T extends TurnRequest>({ system_prompt, subagent_model, s
 }
 
 function startAllowed(ack: Wire.Negotiated, params: ReservedParams) {
-  if (!("input" in params) || "workflow_ref" in params || "start_seq" in params) return false;
+  if (!("input" in params) || "workflow_ref" in params || "start_seq" in params || "expected_state_seq" in params) return false;
   if (!supportsMethod(ack, "start_turn") || !validTurnOverrides(params)) return false;
   const fields = methods.start_turn.conditions;
   if (params.driver === "antigravity" && ack.mode !== "persistent") return false;
@@ -859,7 +917,7 @@ async function dispatchWrite<M extends keyof ReservedWrites>(
   }, (error: unknown) => {
     const failure = error as Wire.BridgeError | null;
     if (failure?.code === "write_not_submitted" && failure.request_id === undefined) throw notSubmitted;
-    if (isRunWrite(method)) {
+    if (isRunWrite(method) || method === "workflow_supplement") {
       const code = failure?.request_id === ticket && runRefusal(method, failure.code) ? failure.code : "run_unresolved";
       throw { code, request_id: ticket } satisfies Wire.BridgeError;
     }
@@ -1500,9 +1558,16 @@ export function profile_delete(write: WriteParams<Wire.ProfileDeleteParams>) {
 }
 
 export async function profile_preflight({ params }: Params<Wire.ProfilePreflightParams>) {
-  return invoke<Wire.ProfilePreflightResult>("profile_preflight", {
+  if ("include_budget" in params && typeof params.include_budget !== "boolean") throw { code: "invalid_argument" };
+  const includeBudget = params.include_budget;
+  const result = await invoke<Wire.ProfilePreflightResult>("profile_preflight", {
     params: JSON.stringify(withPromptLanguage(params)),
   }).catch(profileFailure);
+  if ("budget" in result && (!includeBudget || !validModelBudget(result.budget) || result.state === "blocked"
+      || (result.selection ? result.selection.driver !== "native" : result.reason !== "parent_required"))) {
+    throw { code: "protocol_error" } satisfies Wire.BridgeError;
+  }
+  return result;
 }
 
 const workflowErrors = new Set<string>(workflowErrorCodes);
@@ -1565,7 +1630,11 @@ export async function workflow_start(
 ): Promise<Wire.StartTurnResult> {
   const { params } = write;
   if (!write.ack || typeof write.current !== "function" || !params?.workflow_ref || !validBusinessId(params.workflow_ref.workflow_id)
-      || Object.keys(params).some(key => !["workspace", "workflow_ref", "input", "main_model", "seed_attachment", "prompt_language"].includes(key))
+      || Object.keys(params).some(key => !["workspace", "workflow_ref", "input", "main_model", "seed_attachment", "prompt_language",
+        "permission_intents", "share_task_reports", "review_sharing", "accepted_permission_digest", "strict_acceptance"].includes(key))
+      || ("strict_acceptance" in params && typeof params.strict_acceptance !== "boolean")
+      || !validWorkflowPermissions(params)
+      || !!params.accepted_permission_digest !== !!(params.share_task_reports || params.review_sharing || params.permission_intents?.length)
       || ("seed_attachment" in params && (!params.seed_attachment
         || !validBusinessId(params.seed_attachment.port_id) || !mediaId(params.seed_attachment.media_id)))
       || Object.keys(params.workflow_ref).some(key => !["scope", "workflow_id", "revision"].includes(key))) {
@@ -1586,6 +1655,11 @@ export function workflow_resolve_run(write: WriteParams<Wire.WorkflowResolveRunP
   return reservedWrite("workflow_resolve_run", write);
 }
 
+export async function workflow_supplement(write: WriteParams<Wire.WorkflowSupplementParams>): Promise<void> {
+  if (!validWorkflowSupplement(write.params)) throw notSubmitted;
+  return reservedWrite("workflow_supplement", write);
+}
+
 export async function workflow_preflight({
   params, expected_node_ids, ack,
 }: Params<Wire.WorkflowPreflightParams> & { ack: Wire.Negotiated; expected_node_ids: readonly Wire.WorkflowId[] }) {
@@ -1594,7 +1668,8 @@ export async function workflow_preflight({
     throw { code: "unsupported_command" } satisfies Wire.BridgeError;
   }
   if (!mainModelAllowed(ack, params) || !params.workflow_ref || !validBusinessId(params.workflow_ref.workflow_id)
-      || Object.keys(params).some(k => !["workspace", "workflow_ref", "main_model", "prompt_language"].includes(k))
+      || "include_budget" in params && typeof params.include_budget !== "boolean"
+      || Object.keys(params).some(k => !["workspace", "workflow_ref", "main_model", "prompt_language", "permission_intents", "share_task_reports", "review_sharing", "include_budget"].includes(k))
       || !Array.isArray(expected_node_ids) || expected_node_ids.length < 1 || expected_node_ids.length > 64) {
     throw { code: "invalid_argument" } satisfies Wire.BridgeError;
   }
@@ -1605,23 +1680,26 @@ export async function workflow_preflight({
     }
     remaining.add(id);
   }
-  const workflow_ref = { ...params.workflow_ref };
+  if (!validWorkflowPermissions(params, remaining)) throw { code: "invalid_argument" } satisfies Wire.BridgeError;
+  const request = structuredClone(withPromptLanguage(params));
+  const { workflow_ref } = request;
   const result = await invoke<Wire.WorkflowPreflightResult>("workflow_preflight", {
-    params: JSON.stringify(withPromptLanguage({ ...params, workflow_ref })),
+    params: JSON.stringify(request),
   }).catch(workflowFailure);
   const ref = result?.workflow_ref;
   if (!ref || Object.keys(ref).length !== 3 || ref.scope !== workflow_ref.scope || ref.workflow_id !== workflow_ref.workflow_id
       || result.basis !== "running" && result.basis !== "prospective"
-      || Object.keys(result).some(k => !["workflow_ref", "basis", "nodes"].includes(k))
+      || Object.keys(result).some(k => !["workflow_ref", "basis", "nodes", "permission_plan"].includes(k))
       || ref.revision !== workflow_ref.revision || !Array.isArray(result.nodes)
       || result.nodes.length !== remaining.size) {
     throw { code: "protocol_error" } satisfies Wire.BridgeError;
   }
   for (const node of result.nodes) {
-    if (!remaining.delete(node?.node_id) || !validWorkflowPreflightNode(node)) {
+    if (!remaining.delete(node?.node_id) || !validWorkflowPreflightNode(node, request.include_budget)) {
       throw { code: "protocol_error" } satisfies Wire.BridgeError;
     }
   }
+  if (!validPermissionPlan(request, result)) throw { code: "protocol_error" } satisfies Wire.BridgeError;
   return result;
 }
 
@@ -1918,6 +1996,21 @@ async function handoffRead<T>(method: "read_shared_context" | "prepare_handoff" 
     }
     throw { code: "command_failed" } satisfies Wire.BridgeError;
   }
+}
+
+export async function read_task_notebook({ params, ack, current }: WriteParams<Wire.ReadTaskNotebookParams>) {
+  if (!current() || !supportsMethod(ack, "read_task_notebook")) throw { code: "unsupported_command" };
+  const query = { ...params };
+  if (!validNotebookQuery(query)) throw { code: "invalid_argument" };
+  const page = await readOnce<Wire.TaskNotebookPage>("read_task_notebook", {
+    expected_instance: ack.instance_id, params: JSON.stringify(query),
+  }).catch((problem: Wire.BridgeError | null) => {
+    const errors: readonly string[] = methods.read_task_notebook.errors;
+    throw { code: problem && errors.includes(problem.code) ? problem.code : "command_failed" };
+  });
+  if (!current()) throw { code: "instance_changed" };
+  if (!validNotebookPage(page, query, ack)) throw { code: "invalid_result" };
+  return page;
 }
 
 export async function read_shared_context({ params, ack, current }: WriteParams<Wire.ReadSharedContextParams>) {

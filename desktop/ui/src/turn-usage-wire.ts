@@ -79,7 +79,7 @@ function rowValid(r: TurnUsageRow, p: TurnUsagePage) {
     || utf8.encode(c.model_ref).length > 4096 || utf8.encode(c.model_id).length > 4096) return false;
   if (c.purpose === "routing") return root && aux && r.start_seq === p.start_seq && r.first_call_seq === p.start_seq && r.summary.calls === "1";
   if (BigInt(r.first_call_seq!) <= BigInt(r.start_seq)) return false;
-  return aux ? c.purpose === "compact" || root && (c.purpose === "drawing" || c.purpose === "handoff")
+  return aux ? c.purpose === "compact" || root && (c.purpose === "drawing" || c.purpose === "handoff" || c.purpose === "workflow")
     : c.model_ref === r.selection!.model_ref && c.purpose !== "handoff" && c.purpose !== "compact";
 }
 

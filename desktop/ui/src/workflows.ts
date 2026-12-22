@@ -4,7 +4,7 @@ import { openContextMenu } from "./context-menu";
 import type { createWorkflowRuns } from "./workflow-runs";
 import { workflowPresets, type WorkflowPreset } from "./workflow-presets";
 import { t } from "./i18n";
-import { workflow_get, workflow_preflight, workflows_list } from "./bridge";
+import { workflow_get, workflows_list } from "./bridge";
 import type { ThreadSession } from "./session";
 import { element } from "./turn";
 import type {
@@ -16,7 +16,7 @@ import { workflowProblem, workflowReport, type WorkflowLocation } from "./workfl
 import { openWorkflowManagement, type WorkflowAction } from "./workflow-management";
 import { openWorkflowPresets, type PresetDraft } from "./workflow-preset-library";
 import type { PresetUpgrade } from "./workflow-preset-matches";
-import type { createWorkflowStart } from "./workflow-start";
+import { savedPreflight, type createWorkflowStart } from "./workflow-start";
 import { ownsResource } from "./workflow-workspace";
 import "./workflows.css";
 
@@ -55,7 +55,7 @@ async function read(workspace: string, scope: ProfileScope | undefined, ref: Wor
 
 export function createWorkflows(session: ThreadSession, extra: WorkflowDetailActions, onStarted: () => void,
   runs: ReturnType<typeof createWorkflowRuns>, inspectRun: (id: string) => void,
-  desk?: { edit(): void; closed(): void }) {
+  desk?: { edit(): void; closed(): void; browse(): void }) {
   const entry = byId<HTMLButtonElement>("manage-workflows");
   const panel = byId("workflows-panel");
   const host = byId("workflow-presets-host");
@@ -92,6 +92,7 @@ export function createWorkflows(session: ThreadSession, extra: WorkflowDetailAct
 
   const directory = createStarsDirectory<WorkflowSummary>(session, {
     kind: "workflows", panel, direct: extra.direct, canWrite: canManage, busy: () => !!management || !!presets, switchTo,
+    beforeCreate: () => desk?.browse(),
     feedback: desk ? byId("workflows-directory") : panel,
     unfinished: runs.unfinished, loadingRuns: () => runs.loading, inspectRun,
     async page(scope, after) {
@@ -118,13 +119,16 @@ export function createWorkflows(session: ThreadSession, extra: WorkflowDetailAct
     run(row) {
       if (row.state !== "active") return;
       reset();
-      extra.direct.use({ scope: row.scope, workflow_id: row.workflow_id, revision: row.revision }, workspace, row.display_name);
+      extra.direct.use({ scope: row.scope, workflow_id: row.workflow_id, revision: row.revision },
+        row.scope === "global" ? undefined : workspace, row.display_name);
     },
     changed(row) {
       if (selected?.ref.workflow_id === row.workflow_id && selected.ref.scope === row.scope) clear();
     },
     clear,
   });
+
+  extra.direct.onCopy?.(() => void directory.reload(directory.active));
 
   function reset() {
     selected = undefined;
@@ -156,7 +160,7 @@ export function createWorkflows(session: ThreadSession, extra: WorkflowDetailAct
 
   function emptyDetail() {
     detail.replaceChildren(element("h3", t("选择星链", "Choose a chain")),
-      element("p", t("从左侧选择工作流准备任务，或从「新建」选择预设。", "Choose a workflow to prepare a task, or pick a preset under New."), "workflow-muted"));
+      element("p", t("从左侧选择星链准备任务，或点 ＋ 选择预设。", "Choose a chain on the left to prepare a task, or use + to pick a preset."), "workflow-muted"));
   }
 
   // This is the single boundary for replacing the central view. The active
@@ -219,7 +223,7 @@ export function createWorkflows(session: ThreadSession, extra: WorkflowDetailAct
       ...(copy && saved && { copy: directory.duplicate(saved.workflow.workflow_id, saved.workflow.display_name) }),
       ...(upgrade && { budget: upgrade.workflow }), authorize,
       summary: () => directory.active,
-      run: (ref, name) => extra.direct.use(ref, original, name),
+      run: (ref, name) => extra.direct.use(ref, ref.scope === "global" ? undefined : original, name),
       written(file) {
         // Reload only the sidebar. Reopening its row would discard the live canvas.
         selected = undefined;
@@ -264,11 +268,11 @@ export function createWorkflows(session: ThreadSession, extra: WorkflowDetailAct
   }
 
   function preview(item: WorkflowSelection, row: WorkflowSummary, view: ReturnType<typeof workflowDetail>) {
-    const { workspace, ref: workflow_ref } = item;
+    const { workspace } = item;
     const { hint, actions, output } = view;
     const blocked = row.state === "archived" ? t("已归档的群星系统不能预检。", "Archived workflows cannot run preflight.")
-      : row.shadowed_by ? t("此版本已被遮蔽，请在侧栏筛选中选择「当前生效及归档」。",
-        "This version is overridden. Choose Effective and archived in the sidebar.")
+      : row.shadowed_by ? t("此版本已被遮蔽，请在管理中将星链来源切回「当前生效」。",
+        "This version is overridden. Select Effective under Manage.")
       : !workspace ? t("请先打开项目，再预检有效版本。", "Open a project before running preflight on the effective version.")
       : !supports("workflows") ? t("本次连接不支持群星系统预检。", "This connection does not support workflow preflight.") : undefined;
     if (blocked !== undefined) {
@@ -291,10 +295,7 @@ export function createWorkflows(session: ThreadSession, extra: WorkflowDetailAct
         const saved = await item.effective();
         if (!current() || session.connection.status !== "connected") return;
         verified = true;
-        const result = await workflow_preflight({
-          ack: session.connection.negotiated, params: { workspace, workflow_ref },
-          expected_node_ids: saved.workflow.nodes.map(n => n.node_id),
-        });
+        const result = await savedPreflight(session, { ack: session.connection.negotiated, current }, workspace, saved);
         if (current()) output.replaceChildren(workflowReport(result, saved.workflow, item.locate));
       } catch (error) {
         if (!current()) return;
@@ -427,7 +428,7 @@ export function createWorkflows(session: ThreadSession, extra: WorkflowDetailAct
     workspace = session.workspace;
     entry.disabled = !desk && !management && !presets && !supports("workflows");
     entry.title = connection.status !== "connected" ? t("请先连接本机 Core。", "Connect to the local Core first.")
-      : !supports("workflows") ? t("本次连接不支持工作流目录或管理。", "This connection cannot browse or manage workflows.") : t("工作流", "Workflows");
+      : !supports("workflows") ? t("本次连接不支持工作流目录或管理。", "This connection cannot browse or manage workflows.") : t("星链", "Chains");
     if (panel.hidden) return;
     reset();
     directory.reset();
@@ -444,7 +445,7 @@ export function createWorkflows(session: ThreadSession, extra: WorkflowDetailAct
     if (!directory.busy) void directory.reload(management || presets ? undefined : directory.active);
   }
 
-  return { open, update, refresh,
+  return { open, update, refresh, filter: directory.filter, switchTo,
     leaveView() { if (!management && !presets) reset(); },
     get hasEditor() { return !!management || !!presets; },
     get editGeneration() { return management || presets ? undefined : editGeneration; },

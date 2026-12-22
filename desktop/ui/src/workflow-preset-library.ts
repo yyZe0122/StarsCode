@@ -6,14 +6,18 @@ import { completedConflict } from "./edit-receipt";
 import { readCatalog } from "./model-candidates";
 import { t } from "./i18n";
 import { permissionCheckHint } from "./profile-presets";
-import { layers, profileProblem, sameProfile } from "./profiles";
-import { inputProblem, type createWorkflowStart } from "./workflow-start";
+import { layers, sameProfile } from "./profiles";
+import { inputProblem, startPreflight, type createWorkflowStart } from "./workflow-start";
+import { permissionFields, presetPermissions } from "./workflow-permissions";
+import { permissionReview } from "./workflow-permission-review";
 import type { ThreadSession } from "./session";
 import { iconButton } from "./star-icons";
 import { element } from "./turn";
-import type { CatalogPage, ProfileScope, WorkflowGetResult } from "./types";
-import { workflowDetail } from "./workflow-detail";
+import type { CatalogPage, ProfileScope, WorkflowGetResult, WorkflowPreflightResult } from "./types";
+import { results } from "./workflow-preset-results";
+import { presetUpdateButton, settleUpdateStep } from "./workflow-preset-update";
 import { workflowProblem, workflowReport } from "./workflow-diagnostics";
+import { workflowBlockedReasons } from "./workflow-types";
 import { checkPresetStep, createPresetBatch, pendingPresetSteps, presetGuard, presetIssue, type PresetPlan, type Step } from "./workflow-preset-batch";
 import { field, presetEditor, presetModel, profileOf, type Task } from "./workflow-preset-editor";
 import { submitOnEnter } from "./submit-key";
@@ -22,51 +26,16 @@ import { initialReworks } from "./workflow-edges";
 import { presetOverview } from "./workflow-preset-overview";
 import { readPresetRoles } from "./workflow-preset-roles";
 import { presetBudget, type WorkflowPreset } from "./workflow-presets";
-import { ownsResource, sameWorkspace, workspaceKey } from "./workflow-workspace";
+import { ownsResource, sameWorkspace, workspaceKey, type RunFolders } from "./workflow-workspace";
 import "./workflow-preset.css";
 
 type Batch = ReturnType<typeof createPresetBatch>;
 export type PresetDraft = { scope: ProfileScope };
-const states = {
-  reused: t("复用", "Reuse"), created: t("已新建", "Created"), rejected: t("已拒绝", "Rejected"),
-  unsubmitted: t("未提交", "Not submitted"), unknown: t("结果未知", "Outcome unknown"),
-  conflict: t("原请求已完成，当前版本已变化", "Original request completed, current revision changed"),
-};
-
-function button(label: string, click: () => void) {
+function button(label: string, click: (event: MouseEvent) => void) {
   const control = element("button", label);
   control.type = "button";
   control.onclick = click;
   return control;
-}
-
-function results({ steps, saved, report, error, unresolved }: Batch["result"]) {
-  const box = element("section", "", "preset-results");
-  for (const step of steps) {
-    box.append(element("p", [states[step.state], step.kind === "workflow" ? t("群星", "Workflow") : t("角色", "Role"),
-      layers[step.scope], step.id, step.revision, step.code, step.request].filter(Boolean).join(" · ")));
-  }
-  if (unresolved) {
-    box.append(element("p", unknownWrite + " · " + unresolved.request, "workflow-impact"));
-  } else if (error?.code === "run_unresolved" && !steps.some(step => step.state === "unknown")) {
-    box.append(element("p", t("请回到原项目核实待处理的写入，切勿重提。", "Return to the original project to verify the pending write. Do not retry.")));
-  } else if (error?.code === "write_not_submitted") {
-    box.append(element("p", t("本次写入未提交，请重新核对目标和权限。", "Write not submitted. Check the target and permissions.")));
-  } else if (error && !steps.some(step => step.state === "unknown")) {
-    box.append(error.code?.startsWith("profile_") || error.code === "binding_mismatch"
-      ? element("p", profileProblem(error), "workflow-error") : workflowProblem(error));
-  }
-  if (saved) {
-    const { workflow_id, display_name, state } = saved.workflow;
-    const view = workflowDetail(saved, { scope: saved.scope, revision: saved.revision, workflow_id, display_name, state });
-    if (report) view.output.append(workflowReport(report, saved.workflow, view.locate));
-    else view.hint.textContent = t("尚未完成预检，请从有效目录核对。", "Preflight incomplete. Check the effective catalog.");
-    const detail = element("details");
-    detail.append(element("summary", t("查看工作流与预检详情", "Workflow and preflight details")), view.body);
-    detail.open = !!report?.nodes.some(row => row.state !== "allowed");
-    box.append(detail);
-  }
-  return box;
 }
 
 // On retry only carry forward exact versions, including confirmed creations.
@@ -124,9 +93,11 @@ export function openWorkflowPresets(host: HTMLElement, session: ThreadSession, s
   let dirty = false;
   let plan: PresetPlan | undefined;
   let batch: Batch | undefined;
-  let workspace = direct.targets.usable(original) ? original : "";
+  let workspace = "";
+  let folders: RunFolders | undefined;
   let task: Task = { input: "", edit: 0 };
   let displayed: ReturnType<typeof direct.draftFor> | undefined;
+  let approvals: ReturnType<typeof permissionReview> | undefined;
   function displayLaunch(shared?: typeof displayed, reset?: () => void) {
     if (displayed) delete displayed.resetPreset;
     displayed = shared;
@@ -137,7 +108,7 @@ export function openWorkflowPresets(host: HTMLElement, session: ThreadSession, s
   // Only remember the last selected scope here. The shared queue owns the input.
   const draftKey = () => JSON.stringify([mode, workspaceKey(workspace), catalog.scope, template.key]);
 
-  let local = presetEdit(template, workspace, workspace ? catalog.scope : "global", mode);
+  let local: ReturnType<typeof presetEdit>;
   function remember() {
     if (!plan || plan.existing || !dirty) return;
     const raw = presetInput(plan, task, batch?.result.steps);
@@ -178,6 +149,7 @@ export function openWorkflowPresets(host: HTMLElement, session: ThreadSession, s
         const grant = guard(pending.kind);
         if (!grant?.current()) return;
         checkPresetStep(template, pending, grant, direct.locks, outcome => {
+          if (outcome) settleUpdateStep(pending.workspace, mode === "persistent", outcome);
           if (!current() || !outcome) return;
           check.remove();
           status.textContent = [outcome.state === "conflict" ? completedConflict : outcome.state === "created" ? applied : interrupted,
@@ -186,7 +158,7 @@ export function openWorkflowPresets(host: HTMLElement, session: ThreadSession, s
       });
       target.append(status, check);
     }
-    if (!session.allows("workflow_get")) return;
+    if (!session.allows("workflow_get") || !folders) return;
     // Multiple scopes can each have an independent draft. Never substitute
     // a global draft silently for the explicitly selected project.
     for (const address of retainedTargets("workflow-preset", mode === "persistent")) {
@@ -200,12 +172,8 @@ export function openWorkflowPresets(host: HTMLElement, session: ThreadSession, s
         restoreTarget(scope);
       }));
     }
-    target.append(direct.targets.controls(workspace, content, current, path => {
+    target.append(direct.targets.controls({ ...folders, workspace }, content, current, path => {
       if (!current() || busy) return;
-      if (sameWorkspace(path, workspace)) {
-        mountTarget();
-        return;
-      }
       const saved = batch?.result.saved ?? plan?.existing;
       if (saved) {
         leave();
@@ -215,6 +183,7 @@ export function openWorkflowPresets(host: HTMLElement, session: ThreadSession, s
       const focus = path && (target.contains(document.activeElement) || document.activeElement === document.body);
       park();
       workspace = path;
+      folders!.stale = false;
       restoreTarget();
       if (focus) target.querySelector("select")?.focus();
     }));
@@ -223,6 +192,7 @@ export function openWorkflowPresets(host: HTMLElement, session: ThreadSession, s
   function copyTask(target: Task) {
     target.input = task.input;
     if (task.mainModel) target.mainModel = task.mainModel;
+    if (task.permissions) target.permissions = structuredClone(task.permissions);
     target.edit++;
   }
 
@@ -234,6 +204,7 @@ export function openWorkflowPresets(host: HTMLElement, session: ThreadSession, s
       && (!workspace || direct.targets.usable(workspace)), kind);
   }
   function release() {
+    approvals?.cancel();
     park();
     displayLaunch();
     ++epoch;
@@ -266,11 +237,11 @@ export function openWorkflowPresets(host: HTMLElement, session: ThreadSession, s
         : t("需要角色和工作流读取权限。", "Role and workflow read access required.")));
       return;
     }
-    const status = element("p", t("正在核对工作流和角色…", "Checking workflows and roles…"), "workflow-muted");
+    const status = element("p", t("正在核对星链和角色…", "Checking chains and roles…"), "workflow-muted");
     status.setAttribute("role", "status");
     content.append(status);
     try {
-      const { ids, matches, upgrades } = await findPresetGraphs(session, grant, template, workspace);
+      const { ids, matches, upgrades, updates } = await findPresetGraphs(session, grant, template, workspace);
       if (!grant.current()) return;
       const notices = upgrades.map(upgrade => {
         const { saved } = upgrade;
@@ -298,6 +269,17 @@ export function openWorkflowPresets(host: HTMLElement, session: ThreadSession, s
         }
         return notice;
       });
+      for (const update of updates) {
+        const { saved } = update;
+        const notice = element("div", "", "preset-update-offer line");
+        notice.append(element("bdi", [saved.workflow.display_name, layers[saved.scope], saved.workflow.workflow_id].join(" · ")),
+          presetUpdateButton(session, { ack: grant.ack, current: () => grant.current() && !blocked() && !content.inert },
+            workspace, update, direct, copy => {
+              leave();
+              direct.useCopy(workspace, saved, copy);
+            }));
+        notices.push(notice);
+      }
       const previous = retry ? plan : undefined;
       const last = batch?.result.steps.at(-1);
       const saved = previous?.existing;
@@ -354,7 +336,7 @@ export function openWorkflowPresets(host: HTMLElement, session: ThreadSession, s
         next = reuse(template, workspace, match);
         const shared = direct.draftFor(workspace, workflowRef(match.saved));
         if (previous && !previous.existing
-            && shared !== task && !direct.locked(shared) && !shared.input && !shared.mainModel) {
+            && shared !== task && !direct.locked(shared) && !shared.input && !shared.mainModel && !shared.permissions) {
           copyTask(shared);
           direct.changed(shared);
           local.edit.discard();
@@ -407,9 +389,17 @@ export function openWorkflowPresets(host: HTMLElement, session: ThreadSession, s
     const status = element("p", "", "preset-status");
     status.setAttribute("role", "status");
     const cost = element("span", "", "workflow-muted");
+    const notice = approvals = permissionReview(ack.mode, () => grant.current() && plan === draft && !content.inert, () => {
+      const star = profileOf(draft.roles[0]);
+      return !task.mainModel && !!(star.binding.slot || star.fallbacks?.length);
+    });
+    const controls = permissionFields(task, ack.mode, !draft.existing, () => grant.current() && !busy && !advanced.inert, change);
     const footer = element("footer");
     const enable = button(t("创建星链", "Create chain"), () => void submit(false));
-    const run = button(draft.existing ? t("启动任务 →", "Start task →") : t("创建并运行", "Create and run"), () => void submit(true));
+    const run = button(draft.existing ? t("启动任务 →", "Start task →") : t("创建并运行", "Create and run"), event => {
+      if (event?.detail > 1) return;
+      void submit(true);
+    });
     run.className = "primary";
     footer.append(cost);
     if (!draft.existing) footer.append(enable);
@@ -417,6 +407,7 @@ export function openWorkflowPresets(host: HTMLElement, session: ThreadSession, s
     let shared = draft.existing && direct.draftFor(draft.workspace, workflowRef(draft.existing));
     function change() {
       if (!grant.current()) return;
+      notice.cancel();
       task.edit++;
       dirty = !shared;
       if (shared) direct.changed(shared);
@@ -424,12 +415,16 @@ export function openWorkflowPresets(host: HTMLElement, session: ThreadSession, s
       refresh();
     }
     let advanced = presetEditor(draft, grant, page, task, change);
+    advanced.append(controls.fields);
     displayLaunch(shared, () => {
       if (!grant.current() || plan !== draft) return;
       input.value = task.input;
+      controls.strict.checked = false;
       const fields = presetEditor(draft, grant, page, task, change);
+      fields.append(controls.fields);
       advanced.replaceWith(fields);
       advanced = fields;
+      lastPreview = "";
       refresh();
     });
     const scope = element("select");
@@ -448,13 +443,64 @@ export function openWorkflowPresets(host: HTMLElement, session: ThreadSession, s
     };
     const destination = field(t("创建范围", "Create in"), scope);
     destination.hidden = !!draft.existing;
+    const nodes = () => presetPermissions(template, draft.roles.map(profileOf));
+    const request = () => controls.request(nodes());
+    let lastPreview = "";
+    let displayedPlan: WorkflowPreflightResult["permission_plan"];
+    let version = 0;
+    let blockedPreview = false;
+    function showPreview(result?: WorkflowPreflightResult) {
+      if (result) controls.review(result.permission_plan);
+      else controls.pending();
+      notice.show(result, draft.existing?.workflow);
+      displayedPlan = result?.permission_plan;
+    }
+    // Existing chains can show actual risks before the click. New chains
+    // have no effective revisions until every missing save is acknowledged.
+    function preview() {
+      const saved = draft.existing;
+      if (!saved || !direct.targets.usable(draft.workspace) || !session.allows("workflow_preflight")) return;
+      const permissions = request();
+      const model = task.mainModel?.model;
+      const key = JSON.stringify([model, permissions]);
+      if (lastPreview === key) return;
+      lastPreview = key;
+      const token = ++version;
+      blockedPreview = false;
+      showPreview();
+      const current = () => grant.current() && token === version && !busy;
+      void startPreflight(ack, draft.workspace, workflowRef(saved), saved.workflow, model, permissions).then(result => {
+        if (!current()) return;
+        showPreview(result);
+        const denied = result.nodes.find(row => row.state === "blocked");
+        if (denied) {
+          blockedPreview = run.disabled = true;
+          const retry = button(t("重新预检", "Run preflight again"), () => {
+            if (!current()) return;
+            lastPreview = "";
+            refresh();
+          });
+          notice.host.append(element("p", denied.node_id + " · " + workflowBlockedReasons[denied.reason], "workflow-start-warning"), retry);
+        } else refresh();
+      }, () => {
+        if (!current()) return;
+        controls.review();
+        blockedPreview = run.disabled = true;
+        notice.host.append(element("p", t("无法核对共享范围，请重新预检。", "Sharing scope unavailable. Run preflight again."), "workflow-muted"),
+          button(t("重新预检", "Run preflight again"), () => {
+            if (!current()) return;
+            lastPreview = "";
+            refresh();
+          }));
+      });
+    }
     function runProblem() {
       if (!direct.targets.usable(draft.workspace) || !session.allows("workflow_start")) {
         return t("可先创建星链。运行前请选择可用的工作目录。", "You can create the chain now. Choose a working folder before running.");
       }
       if (session.deleteBlocked) return t("请先核实删除结果。", "Verify the deletion first.");
-      if (!ack.capabilities.includes("workflows")) return t("缺预检权限，可仅启用。手动运行请到「我的星链」。",
-        "No preflight access. Use My chains to run manually.");
+      if (!ack.capabilities.includes("workflows")) return t("缺预检权限，可仅启用。手动运行请到「星链」。",
+        "No preflight access. Use Chains to run manually.");
       return presetModel(profileOf(draft.roles[0]), task, grant, page).problem || inputProblem(task.input);
     }
     function refresh() {
@@ -462,7 +508,8 @@ export function openWorkflowPresets(host: HTMLElement, session: ThreadSession, s
       const issue = !grant.current() ? t("请重新核对连接。", "Check the connection again.") : presetIssue(draft, ack);
       const problem = runProblem();
       const locked = shared && direct.locked(shared);
-      input.readOnly = advanced.inert = !!locked;
+      input.readOnly = advanced.inert = controls.share.inert = !!locked;
+      controls.strict.disabled = !!locked;
       enable.disabled = !!issue || !!locked;
       run.disabled = enable.disabled || !!problem;
       const checked = !draft.existing && draft.roles.every(role => profileOf(role).permission_ceiling.includes("mcp"));
@@ -474,6 +521,9 @@ export function openWorkflowPresets(host: HTMLElement, session: ThreadSession, s
       cost.textContent = automatic ? t("运行按用量计费，自动选模可能额外计费。", "Usage fees apply. Automatic selection may cost extra.")
         : t("运行按用量计费。", "Usage fees apply when running.");
       overview.replaceChildren(...presetOverview(template, draft, ack));
+      controls.update(nodes());
+      if (!issue && !locked) preview();
+      run.disabled ||= blockedPreview || controls.required();
     }
     input.oninput = () => {
       if (!grant.current()) return;
@@ -482,32 +532,39 @@ export function openWorkflowPresets(host: HTMLElement, session: ThreadSession, s
     };
     const label = field(t("本次任务", "Task for this run"), input);
     const matches = choice ? [choice] : [];
-    content.replaceChildren(overview, ...matches, destination, label, advanced, status, footer);
+    content.replaceChildren(overview, ...matches, destination, label, advanced, controls.share, controls.acceptance, status, notice.host, footer);
     run.title = run.textContent + " (Enter)";
     submitOnEnter(input, () => { if (!run.disabled) void submit(true); });
     refresh();
 
     async function submit(launch: boolean) {
       if (content.inert || busy || !grant.current() || plan !== draft || shared && direct.locked(shared)
-          || presetIssue(draft, ack) || input.value !== task.input || (launch ? runProblem() : draft.existing)) return;
+          || presetIssue(draft, ack) || input.value !== task.input || (launch ? blockedPreview || controls.required() || runProblem() : draft.existing)) return;
       // Saving a new chain copies the task into a different draft with its own edit counter.
       const submitted = task;
       const edit = submitted.edit;
       const catalogAccess = ack.capabilities.includes("profiles");
       const text = task.input;
       const modelChoice = task.mainModel;
+      const permissions = request();
+      const reviewed = displayedPlan;
+      const shareChoice = controls.explicit();
+      const strictAcceptance = controls.strict.checked;
       const model = presetModel(profileOf(draft.roles[0]), task, grant, page);
       const current = () => grant.current() && !host.closest("[hidden]") && !!host.closest('#catalog[data-view="chains"]')
-        && plan === draft && submitted.edit === edit && input.value === text
+        && plan === draft && submitted.edit === edit && input.value === text && controls.strict.checked === strictAcceptance
         && !presetIssue(draft, ack) && (!launch || catalogAccess === ack.capabilities.includes("profiles") && !session.deleteBlocked && ack.capabilities.includes("workflows") && (!modelChoice || ack.capabilities.includes("workflows")));
-      busy = target.inert = true;
-      enable.disabled = run.disabled = true;
+      ++version;
+      busy = target.inert = controls.share.inert = true;
+      enable.disabled = run.disabled = controls.strict.disabled = true;
       advanced.inert = true;
       scope.disabled = true;
       if (choice) choice.inert = true;
       status.textContent = t("正在核对…", "Checking…");
       dirty = !shared;
       const action = batch = createPresetBatch(draft, direct.locks, remember);
+      let cancelled = false;
+      let updatedPreview = false;
       remember();
       try {
         if (launch && (!await model.confirmMain(current) || !current())) {
@@ -515,13 +572,13 @@ export function openWorkflowPresets(host: HTMLElement, session: ThreadSession, s
           return;
         }
         await action.confirm({ ack, current }, modelChoice?.model, () =>
-          session.connection.status === "connected" && session.connection.negotiated === ack);
+          session.connection.status === "connected" && session.connection.negotiated === ack, permissions);
         if (action.result.steps.some(step => step.state === "created")) catalog.written();
         const { saved, report, error } = action.result;
         if (!saved) return;
         if (!shared) {
           shared = direct.draftFor(draft.workspace, workflowRef(saved), ack.mode);
-          if (direct.locked(shared) || shared.input || shared.mainModel) return;
+          if (direct.locked(shared) || shared.input || shared.mainModel || shared.permissions) return;
           copyTask(shared);
           task = shared;
           direct.changed(shared);
@@ -529,17 +586,47 @@ export function openWorkflowPresets(host: HTMLElement, session: ThreadSession, s
           catalog.drafts.delete(draftKey());
         }
         dirty = false;
-        if (!launch || error || !current() || !report || report.nodes.some(row => row.state === "blocked")) return;
+        if (!launch || !current()) return;
+        if (error || !report?.permission_plan || report.nodes.some(row => row.state === "blocked")) {
+          if (draft.existing) controls.review();
+          return;
+        }
+        // An existing chain can have a different recipient or read-only
+        // guarantee even with the same request. A pending preview counts as unseen.
+        if (draft.existing && (report.permission_plan.digest !== reviewed?.digest || report.permission_plan.share_scope !== reviewed.share_scope)) {
+          showPreview(report);
+          const message = report.permission_plan?.share_task_reports
+            ? t("请核对最新权限方案和报告接收方，再次启动。", "Review the latest permissions and report recipient, then start again.")
+            : t("请核对最新权限方案，再次启动。", "Review the latest permissions, then start again.");
+          notice.host.append(element("p", message, "workflow-start-warning"), workflowReport(report, saved.workflow));
+          updatedPreview = true;
+          return;
+        }
+        const launchEdit = shared.edit;
+        const launching = () => current() && task.edit === launchEdit && !content.inert;
+        status.textContent = !draft.existing ? t("星链已创建。取消授权会保留已保存的角色和星链。",
+          "Chain created. Cancelling keeps the saved roles and chain.") : "";
+        const approval = notice.approve(report, saved.workflow, strictAcceptance, !draft.existing);
+        if (notice.waiting()) {
+          input.readOnly = true;
+          footer.hidden = true;
+        }
+        const consent = await approval;
+        if (!consent || !launching()) {
+          cancelled = !consent && current();
+          return;
+        }
         const conditional = report.nodes.some(row => row.state === "conditional");
         status.textContent = conditional
           ? t("预检有条件，实际准入由 Core 核实。", "Conditional preflight. Core will verify admission.")
           : t("预检通过，正在启动…", "Preflight passed. Starting…");
-        if (conditional) content.append(results(action.result));
-        await direct.run(shared, draft.workspace, { ack, current }, report, model.confirmMain, () => {
+        if (conditional) content.append(results(action.result, false));
+        await direct.run(shared, draft.workspace, { ack, current: launching }, { report, permissions, consent, shareChoice, strictAcceptance }, model.confirmMain, () => {
           busy = false;
           release();
           onStarted();
         });
+        if (shared.failure?.code === "permission_escalation") controls.review();
         if (current() && shared.failure?.code === "model_route_failed") {
           busy = false;
           leave();
@@ -547,7 +634,13 @@ export function openWorkflowPresets(host: HTMLElement, session: ThreadSession, s
         }
       } finally {
         busy = target.inert = false;
-        if (!closed) review();
+        if (!closed && updatedPreview) {
+          batch = undefined;
+          scope.disabled = false;
+          if (choice) choice.inert = false;
+          refresh();
+        } else if (!closed && cancelled) void prepare(draft.scope, undefined, true);
+        else if (!closed) review();
       }
     }
   }
@@ -597,9 +690,9 @@ export function openWorkflowPresets(host: HTMLElement, session: ThreadSession, s
       const { report, saved, error } = active.result;
       if (saved && !error && !locked) {
         const blocked = report?.nodes.some(node => node.state === "blocked");
-        const note = blocked ? t("工作流已启用，预检未通过。请核对下方节点。", "Enabled, but preflight blocked the run. Check the nodes below.")
+        const note = blocked ? t("星链已启用，预检未通过。请核对下方节点。", "Enabled, but preflight blocked the run. Check the nodes below.")
           : shared?.receipts.length ? t("可在群星草稿与回执中查看已启动的会话。", "See Workflow drafts and receipts for previous runs.")
-          : t("工作流已启用，未启动任务。", "Workflow enabled. No task started.");
+          : t("星链已启用，未启动任务。", "Chain enabled. No task started.");
         content.append(element("p", note));
       }
       content.append(results(active.result));
@@ -615,11 +708,32 @@ export function openWorkflowPresets(host: HTMLElement, session: ThreadSession, s
     }));
   }
 
-  restoreTarget();
+  async function initialTarget() {
+    const token = ++epoch;
+    const { connection, generation } = session;
+    const current = () => !closed && epoch === token && session.connection === connection && generation === session.generation
+      && connection.status === "connected" && connection.negotiated.mode === mode && session.allows("workflow_get")
+      && ownsResource(original, catalog.scope, session.workspace);
+    content.replaceChildren(...presetOverview(template));
+    if (!current()) { review(); return; }
+    const data = await direct.targets.resolve(current, catalog.scope === "global" ? undefined : original);
+    if (!data || !current()) return;
+    folders = data;
+    workspace = data.workspace;
+    if (data.stale) {
+      mountTarget();
+      return;
+    }
+    restoreTarget();
+  }
+  void initialTarget();
   return {
     update() {
       if (closed) return;
+      approvals?.cancel();
+      if (!folders) return void initialTarget();
       mountTarget();
+      if (folders.stale) return;
       if (!busy && !batch) {
         void prepare(plan?.scope, undefined, true);
         return;
@@ -631,7 +745,7 @@ export function openWorkflowPresets(host: HTMLElement, session: ThreadSession, s
     },
     dismiss() {
       if (closed) return true;
-      if (busy) return false;
+      if (busy && !approvals?.waiting()) return false;
       release();
       return true;
     },

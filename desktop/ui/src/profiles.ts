@@ -3,6 +3,7 @@ import { compareBusinessIds } from "./business-id";
 import { t, locale } from "./i18n";
 import { failureCapsule, failureOf } from "./failure";
 import { profile_get, profile_preflight, profiles_list } from "./bridge";
+import { budgetText } from "./model-budget";
 import type { ProfileDraft } from "./profile-editor";
 import { openProfileManagement, type ProfileAction } from "./profile-management";
 import { existingPreset, kindNames, limits, presets } from "./profile-presets";
@@ -15,6 +16,7 @@ import type {
   ProfileScope, ProfileSummary, ProfilesListParams, ProfilesListResult, ProfileV1,
 } from "./types";
 import { presetLockKey, workflowPresets } from "./workflow-presets";
+import { nextWorkflowId } from "./workflow-fields";
 import type { createWorkflowStart } from "./workflow-start";
 import { ownsResource } from "./workflow-workspace";
 import { createStarsDirectory, type RowView } from "./stars-directory";
@@ -187,7 +189,7 @@ export function createProfileReader(session: ThreadSession, active: () => boolea
     const { ref, profile } = await get(selected);
     if (!canPreflight()) throw { code: "instance_changed" };
     const choice = watched && sameProfile(watched.ref, ref) ? watched : undefined;
-    const result = await profile_preflight({ params: { workspace, ref } }).catch((error: BridgeError) => {
+    const result = await profile_preflight({ params: { workspace, ref, include_budget: true } }).catch((error: BridgeError) => {
       if (current() && profileRejected(error?.code)) choice?.invalidate();
       throw error;
     });
@@ -328,6 +330,7 @@ export function profileReport(result: ProfilePreflightResult, profile: ProfileV1
     technical.push([t("实例 ID", "Instance ID"), selected.provider],
       [t("生效权限掩码", "Effective permission mask"), String(selected.effective_permission)]);
   }
+  if (result.budget) values.push([t("预选预算（Token）", "Preselected budget (tokens)"), budgetText(result.budget)]);
   report.append(fields(...values), technicalDetails(...technical));
   if (usesProfileCandidates(profile)) {
     report.append(element("p", t("这里只显示 Core 返回的文本预检结果。候选顺序和强度是模板声明，实际使用情况以执行记录为准。",
@@ -568,7 +571,7 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
     heading.append(title, layer, reload);
     const hint = element("p", !canManage() ? t("当前连接只能浏览。", "This connection is read-only.")
       : scope === "project" ? t("项目角色可随 Git 分享，仅供手选或群星使用。", "Project roles can be shared via Git and used manually or in workflows.")
-      : t("同名项打开原配置，停用后可恢复。", "Matching roles open their saved settings and can be restored after disabling."), "profile-hint");
+      : t("同名角色保留原配置，也可从当前预设另建角色。", "Keep saved roles with matching names or create a separate role from the current preset."), "profile-hint");
     hint.prepend(t("预设默认关闭，自动分配模型。", "Presets start disabled with automatic models. "));
     const status = element("p", "", "profile-hint");
     status.setAttribute("role", "status");
@@ -586,24 +589,25 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
         for (const preset of presets.filter(p => p.kind === kind)) {
           const row = existingPreset(preset, rows);
           const card = element("article");
-          const action = element("button", "", "quiet");
+          card.append(element("strong", preset.name), element("span", preset.prompt),
+            element("span", preset.role + " · " + (preset.permissions.length ? limits(preset.permissions) : t("只读", "Read-only"))));
           if (row) {
-            card.append(element("strong", preset.name), element("bdi", row.display_name + " · " + row.profile_id),
-              element("span", source(row)));
-            action.textContent = t("查看已有配置", "View saved role");
+            const action = element("button", t("查看已有配置", "View saved role"), "quiet");
+            card.append(element("bdi", row.display_name + " · " + row.profile_id), element("span", source(row)), action);
             action.onclick = event => {
               if (event.detail > 1 || !reader.current() || management) return;
               void inspect(row, action, "select");
             };
-          } else {
-            card.append(element("strong", preset.name), element("span", preset.prompt),
-              element("span", preset.role + " · " + (preset.permissions.length ? limits(preset.permissions) : t("只读", "Read-only"))));
-            action.textContent = t("启用预设…", "Enable preset…");
-            action.onclick = event => {
-              if (event.detail <= 1 && current()) manage("create", action, undefined, { kind, preset }, scope);
-            };
           }
-          if (row || canManage()) card.append(action);
+          if (canManage()) {
+            const action = element("button", row ? t("从预设另建…", "Create from preset…") : t("启用预设…", "Enable preset…"), "quiet");
+            action.onclick = event => {
+              if (event.detail > 1 || !current()) return;
+              const name = nextWorkflowId(preset.name, rows.map(item => item.profile_id));
+              manage("create", action, undefined, { kind, preset: { ...preset, name } }, scope);
+            };
+            card.append(action);
+          }
           grid.append(card);
         }
         section.append(heading, grid);

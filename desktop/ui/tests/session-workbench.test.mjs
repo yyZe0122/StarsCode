@@ -2848,9 +2848,9 @@ async function desktop(ctx, language = "zh", error, withPending = false) {
   document.addEventListener = window.addEventListener = () => {};
   window.inactiveView = function () {
     return Object.assign(() => {}, { update() {}, render() {}, reset() {}, clear() {}, leaveView() {}, select() {}, hide() {},
-      canNavigate: () => true, toWorkbench: run => run(), canChooseModel: () => false,
+      available: () => false, canNavigate: () => true, toWorkbench: run => run(), canChooseModel: () => false,
       updateIdle: () => true, updateCheckpoint: () => ({ generation: 0, blockers: [] }), updateBlockers: () => [],
-      open() {}, refresh() {}, onStarted() {}, rememberPosition() {}, workflowTasks() {}, workflowFinished() {},
+      open() {}, refresh() {}, filter() {}, onStarted() {}, rememberPosition() {}, workflowTasks() {}, workflowFinished() {},
       direct: { use() {} }, targets: { globalTarget: () => false } });
   };
   window.workflowStart = (_, started) => {
@@ -3818,7 +3818,7 @@ test("Stars reads every active page, keeps loaded history separate and filters b
   assert.deepEqual(ids(tasks), [lost, decision, waiting, next].map(row => row.tree_id));
   assert.equal(ids(list)[0], waiting.tree_id);
   const headings = list.querySelectorAll(".run-group");
-  assert.equal(headings.length, 3);
+  assert.equal(headings.length, 2);
   headings[0].click();
   headings[1].click();
   assert.equal(headings[0].querySelector(".run-attention").textContent, "3");
@@ -3839,7 +3839,7 @@ test("Stars reads every active page, keeps loaded history separate and filters b
   const groups = list.querySelectorAll(".run-group");
   groups[0].click();
   assert.match(starRows(list).find(button => button.value === terminated.tree_id).title, /已终止/);
-  groups.at(-1).click();
+  get("stars-archive").click();
   await settle();
   assert.deepEqual(requests("list_workflow_sessions").at(-1), { view: "archived" });
   const entry = starRows(list).find(button => button.value === archived.tree_id);

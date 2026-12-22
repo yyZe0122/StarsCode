@@ -10,6 +10,7 @@ import { supportsWorkflowSessions } from "./bridge";
 import { iconButton, iconReason, starIcon } from "./star-icons";
 import type { ConnectionState, ProfileScope, ProfileSummary } from "./types";
 import { createWorkflowRuns } from "./workflow-runs";
+import { projectLabel, workspaceKey } from "./workflow-workspace";
 import type { createWorkflowStart } from "./workflow-start";
 import { createWorkflows } from "./workflows";
 import "./workbench.css";
@@ -26,7 +27,7 @@ function byId<T extends HTMLElement = HTMLElement>(id: string) {
 export function createWorkbench(session: ThreadSession, watch: WatchProfile, starts: ReturnType<typeof createWorkflowStart>,
   inspect: (id: string, workspace?: string) => void, editProject: (event: Event) => Promise<void | null>, panelChanged: (agent: boolean) => void,
   snapshot: QuotaSnapshot, agent: { workspace: string; restore(): void }, actions: ReturnType<typeof createSessionActions>,
-  runsLoaded: () => void, workflowFinished: (tree: string) => void) {
+  runsLoaded: () => void, workflowFinished: (tree: string) => void, browseProject: (path: string) => void) {
   const main = document.querySelector("main")!;
   const heading = byId("panel-heading");
   const project = byId<HTMLButtonElement>("panel-project");
@@ -37,13 +38,26 @@ export function createWorkbench(session: ThreadSession, watch: WatchProfile, sta
   const live = byId("workflow-live");
   const overview = byId("workflow-overview");
   const back = iconButton(byId("stars-back"), "chevron", t("返回当前任务", "Back to current tasks"));
-  const create = iconButton(byId("new-workflow"), "plus", t("新建工作流或选择预设", "New workflow or preset"));
+  const create = byId<HTMLButtonElement>("new-workflow");
+  const chainHeading = document.createElement("span");
+  const search = byId<HTMLInputElement>("runs-search");
+  const manage = byId("stars-manage");
+  const options = byId("stars-options");
+  const source = byId<HTMLSelectElement>("stars-source");
+  const info = byId("stars-source-info");
+  const refresh = byId<HTMLButtonElement>("runs-refresh");
   const resume = byId("resume-workflow");
-  const runs = createWorkflowRuns(session, runsLoaded, actions.workflowActions, starts.direct.use, workflowFinished);
+  const runs = createWorkflowRuns(session, runsLoaded, actions.workflowActions, starts.direct.use, workflowFinished, archived => {
+    if (archived || search.value) expanded = true;
+    chainHeading.textContent = archived ? t("已归档星链", "Archived chains") : t("星链", "Chains");
+    workflows.filter(archived);
+    if (active === "workflow") layout();
+  });
   starts.onStarted(runs.recordStarted);
   actions.onWorkflowRefresh(() => { if (workflow) runs.reload(); });
   const profiles = createProfiles(session, watch, starts.direct, roleUsage);
   const workflows = createWorkflows(session, starts, () => show("workflow"), runs, id => inspect(id, runs.workspace(id)), {
+    browse() { if (directories.chains.hidden) select("chains"); },
     edit() { if (view !== "chains") show("workflow", false, undefined, "chains"); },
     closed() { if (active === "workflow" && view === "chains") show("workflow"); },
   });
@@ -66,19 +80,61 @@ export function createWorkbench(session: ThreadSession, watch: WatchProfile, sta
   let showModels = false;
   let liveModel = "";
   let pending = 0;
+  let sourceEpoch = 0;
+
+  function toggleOptions(open: boolean) {
+    const token = ++sourceEpoch;
+    manage.setAttribute("aria-expanded", String(open));
+    options.hidden = !open;
+    source.onchange = null;
+    source.replaceChildren();
+    info.textContent = "";
+    if (!open) return;
+    const { workspace, connection, generation } = session;
+    const current = () => token === sourceEpoch && session.connection === connection && session.generation === generation
+      && workspace === session.workspace && !navigation.hidden && session.allows("list_workspaces");
+    source.disabled = true;
+    source.append(new Option(projectName(workspace) || t("全局", "Global"), workspace));
+    if (!current()) return;
+    void starts.targets.projects(current).then(({ folders, partial }) => {
+      if (!current()) return;
+      const paths = new Map([[workspaceKey(workspace), workspace]]);
+      for (const [key, row] of folders) if (starts.targets.usable(row.workspace)) paths.set(key, row.workspace);
+      source.replaceChildren();
+      for (const [key, path] of paths) source.append(new Option(path
+        ? projectLabel(path, folders.get(key)) + " · " + path : t("全局", "Global"), path));
+      source.disabled = paths.size <= 1;
+      info.textContent = partial ? t("项目列表不完整，请刷新。", "Project list incomplete. Refresh to retry.") : "";
+      source.onchange = () => {
+        const path = source.value;
+        source.value = paths.get(workspaceKey(workspace))!;
+        if (!current() || !path || path === workspace || paths.get(workspaceKey(path)) !== path) return;
+        // Browsing another catalog is explicit. The saved Agent return location
+        // and the independent run-folder preference must both stay intact.
+        workflows.switchTo(() => {
+          if (connection === session.connection && generation === session.generation && !navigation.hidden
+              && session.allows("list_workspaces") && starts.targets.usable(path)) {
+            toggleOptions(false);
+            browseProject(path);
+          }
+        });
+      };
+    });
+  }
 
   function layout() {
     const inConsole = active === "workflow" && view === "console";
     const running = inConsole && !!session.selectedTree && session.workflowTree;
     home.hidden = active !== "workflow";
     navigation.hidden = home.hidden;
+    byId("project-links").hidden = !home.hidden;
     desk.hidden = home.hidden || view === "chains" || view === "profiles";
     catalog.hidden = home.hidden || !desk.hidden;
     catalog.dataset.view = view;
     live.hidden = !running;
     overview.hidden = desk.hidden || running || view === "prepare";
     back.hidden = home.hidden || !overview.hidden;
-    project.hidden = !home.hidden && (!overview.hidden || view === "prepare");
+    project.hidden = !home.hidden;
     byId("compose-stage").inert = active !== "agent";
     main.dataset.view = view;
     if (running && thread.parentElement !== byId("workflow-feed")) byId("workflow-feed").append(thread);
@@ -94,7 +150,7 @@ export function createWorkbench(session: ThreadSession, watch: WatchProfile, sta
     project.title = session.workspace || label;
     project.disabled = !session.supports("core");
     project.setAttribute("aria-label", t("选择项目 · ", "Choose project · ") + project.title);
-    create.hidden = !directories.chains.hidden;
+    refresh.disabled = !session.supports("workflows") && !session.supports("profiles");
     create.disabled = !session.supports("workflows");
     iconReason(create, create.disabled ? t("需要工作流权限", "Workflow access required") : "");
   }
@@ -105,6 +161,8 @@ export function createWorkbench(session: ThreadSession, watch: WatchProfile, sta
     const change = panel !== "usage" && workflow !== (panel === "workflow");
     const leavingUsage = active === "usage" && panel !== "usage";
     if (panel !== "usage") workflow = panel === "workflow";
+    toggleOptions(false);
+    if (change) runs.resetFilter();
     main.querySelectorAll<HTMLElement>(".status-panel:popover-open").forEach(item => item.hidePopover());
     groups[active].removeAttribute("aria-current");
     active = panel;
@@ -139,7 +197,7 @@ export function createWorkbench(session: ThreadSession, watch: WatchProfile, sta
       if (active !== "workflow" || view === "profiles") show("workflow");
       else layout();
       if (byId("navigation").hidden) byId("expand").click();
-      directories.chains.querySelector("input")?.focus();
+      search.focus();
       return;
     }
     const entering = active !== "workflow" || next !== view;
@@ -160,18 +218,27 @@ export function createWorkbench(session: ThreadSession, watch: WatchProfile, sta
     show("workflow");
     byId("tasks-heading").focus();
   };
-  create.onclick = () => {
-    select("chains");
-    directories.chains.querySelector<HTMLButtonElement>(".stars-new")!.click();
+  manage.onclick = () => toggleOptions(options.hidden);
+  options.onkeydown = event => {
+    if (event.key === "Escape" && !event.isComposing) {
+      event.preventDefault();
+      event.stopPropagation();
+      toggleOptions(false);
+      manage.focus();
+    }
   };
   resume.onclick = () => {
     if (!workflows.hasEditor) return;
     show("workflow", false, undefined, "chains");
     workflows.refresh();
   };
-  byId("project-refresh").addEventListener("click", () => {
-    if (workflow) void runs.reload();
-  });
+  refresh.prepend(starIcon("refresh"));
+  refresh.onclick = () => {
+    workflows.refresh();
+    if (view === "profiles") profiles.refresh();
+    runs.reload();
+    toggleOptions(true);
+  };
   const badge = byId("settings-badge");
   iconButton(byId("open-settings"), "settings", t("设置", "Settings")).append(badge);
   for (const kind of ["agent", "workflow", "usage"] as const) {
@@ -185,7 +252,8 @@ export function createWorkbench(session: ThreadSession, watch: WatchProfile, sta
       (event.key === "Home" || event.key !== "End" && kind === "workflow" ? groups.agent : groups.workflow).focus();
     };
   }
-  tabs.chains.prepend(starIcon("chevron"));
+  chainHeading.textContent = t("星链", "Chains");
+  tabs.chains.replaceChildren(starIcon("chevron"), chainHeading);
   tabs.chains.onclick = () => {
     if (directories.chains.hidden) {
       select("chains");
@@ -205,7 +273,10 @@ export function createWorkbench(session: ThreadSession, watch: WatchProfile, sta
       if (index === -1) return;
       event.preventDefault();
       const next = views[index];
-      if (!tabs[next].matches(":disabled")) { select(next); tabs[next].focus(); }
+      if (!tabs[next].matches(":disabled")) {
+        select(next);
+        if (next === "chains") tabs.chains.focus();
+      }
     };
   }
 
@@ -217,6 +288,7 @@ export function createWorkbench(session: ThreadSession, watch: WatchProfile, sta
     const count = session.caughtUp ? session.root!.pending.length : 0;
     const allowed = session.connection.status === "connected" && supportsWorkflowSessions(session.connection.negotiated);
     const reconnect = connection !== session.connection || access !== allowed;
+    if (!options.hidden && (changed || reconnect)) toggleOptions(false);
     const switched = selected !== session.selectedTree;
     const modelsChanged = showModels !== session.showSessionModels;
     showModels = session.showSessionModels;
@@ -249,6 +321,6 @@ export function createWorkbench(session: ThreadSession, watch: WatchProfile, sta
     get workflow() { return workflow; },
     agent: () => show("agent"),
     quotas() { show("usage", false, 0); },
-    focus() { (active === "workflow" && (view === "chains" || view === "profiles") ? tabs[view] : groups[active]).focus(); },
+    focus() { (active === "workflow" && view === "profiles" ? manage : active === "workflow" && view === "chains" ? tabs.chains : groups[active]).focus(); },
     removed() { if (workflow) void runs.reload(); } };
 }

@@ -257,6 +257,10 @@ test("unacknowledged source, target, auxiliary recipients, unstarted and resumed
   await tick();
   assert.match(host.textContent, /Handoff applied/);
   assert.doesNotMatch(host.textContent, /old\/vendor|Handoff unconfirmed/);
+  replies.push(page({ rows: [auxiliary("workflow", "8")], summary: missing }));
+  read.click();
+  await tick();
+  assert.match(host.textContent, /Auxiliary call · Read-only follow-up.*Call instanceother/);
 });
 
 test("interrupted official reports stay grouped and drawing stays separate even after a retry", async () => {
@@ -280,7 +284,7 @@ test("interrupted official reports stay grouped and drawing stays separate even 
     await tick();
     const groups = host.querySelectorAll("details");
     assert.equal(groups.length, 2);
-    assert.match(groups[0].textContent, /Calls 2 · Total tokens 11 \(partial\).*Official agent.*EffortHigh/);
+    assert.match(groups[0].textContent, /Calls 2 · Total tokens 11 \(partial\).*Official agent.*Efforthigh/);
     assert.match(groups[1].textContent, /Auxiliary call · Drawing.*image\/vendor\/main/);
     assert.doesNotMatch(groups[1].textContent, /Effort|general/);
     assert.match(host.querySelector(".turn-usage-summary").textContent, /Total tokens111 \/ 3/);

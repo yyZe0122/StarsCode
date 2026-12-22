@@ -95,12 +95,13 @@ function attempt(row: TurnUsageRow, page: TurnUsagePage, previous: TurnUsageRow 
   const source = taskLabel(page.tree_id, task_id, admission_seq);
   const switched = previous?.admission_seq === admission_seq && previous.start_seq !== start_seq;
   const title = element("summary");
+  const purpose = auxiliary && call?.purpose === "workflow" ? t("只读补查", "Read-only follow-up")
+    : call && (root || call.purpose !== "subtask") && purposeLabels[call.purpose];
   const stage = !start_seq ? t("已准入，未启动", "Admitted, no start")
     : !call ? t("已启动，无调用记录", "Started, no recorded calls")
       : t("调用 ", "Calls ") + number(summary.calls);
   title.append(element("strong", [source,
-    switched && t("角色候选切换", "Role candidate switch"), auxiliary && scope,
-    call && (root || call.purpose !== "subtask") && purposeLabels[call.purpose]].filter(Boolean).join(" · ")),
+    switched && t("角色候选切换", "Role candidate switch"), auxiliary && scope, purpose].filter(Boolean).join(" · ")),
     element("bdi", selection?.model_ref ?? call!.model_ref),
     element("span", stage + (call ? " · " + t("总 Token ", "Total tokens ") + reportedTotal(summary) : "")));
   const list = element("dl", "", "fields");

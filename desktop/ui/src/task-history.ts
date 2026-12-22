@@ -311,6 +311,7 @@ export function createTaskHistory(session: ThreadSession) {
       for (;;) {
         const params: TaskHistoryParams = { ...base, task_id: target.task_id, ...cursor };
         if (target.call) params.admission_seq = target.call.admission_seq;
+        if (child && session.workflowTree && session.allows("workflow_view")) params.include_planet_failure = true;
         const page = await task_history({ params });
         if (!current() || target !== location) return;
         if (!matches(page, params, target.call) || !page.next_before_seq || !page.next_after_seq) {

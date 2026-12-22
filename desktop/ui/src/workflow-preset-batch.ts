@@ -12,7 +12,8 @@ import type {
   BridgeError, GetCommandReceiptParams, Negotiated, ProfileRef, ProfileScope, ProfileV1, WorkflowGetResult, WorkflowPreflightResult, WorkflowV1,
 } from "./types";
 import { startPreflight } from "./workflow-start";
-import { sameGraph } from "./workflow-preset-matches";
+import { permissionRequest, presetPermissions, type PermissionRequest } from "./workflow-permissions";
+import { sameGraph, type SavedPreset } from "./workflow-preset-matches";
 import { presetGraph, presetLockKey, type WorkflowPreset } from "./workflow-presets";
 import { missingPermissions, roleMatch, type PresetRole } from "./workflow-preset-roles";
 import { ownsResource } from "./workflow-workspace";
@@ -27,6 +28,7 @@ export interface PresetPlan {
   occupied: Set<string>;
   workflowIds?: Set<string>;
   existing?: WorkflowGetResult;
+  update?: SavedPreset;
 }
 
 export function presetGuard(session: ThreadSession, current: () => boolean, verify?: Step["kind"]): WriteGuard | undefined {
@@ -54,6 +56,9 @@ export function presetIssue(plan: PresetPlan, ack: Negotiated) {
     if (!selected) return label + t("请选择要使用的角色。", "Choose a role.");
     const profile = selected === "new" ? draft : selected.profile;
     if (!validBusinessId(profile.profile_id)) return label + businessIdHint;
+    // Existing, version-pinned custom roles keep their own ceilings. They
+    // need not meet the defaults for creating roles from a new preset.
+    if (plan.update && selected !== "new") continue;
     if (ids.has(profile.profile_id)) return label + t("请为不同分工使用不同 ID。", "Choose distinct IDs for different roles.");
     ids.add(profile.profile_id);
     if (selected === "new") {
@@ -120,7 +125,7 @@ export function checkPresetStep(template: WorkflowPreset, original: PendingWrite
   const ticket = draft?.receipt;
   if (!ticket || ticket.request_id !== step.request || draft.raw.step !== template.key || draft.base !== "absent"
       || draft.receiptGeneration !== draft.generation || !validBusinessId(step.id)
-      || !guard.current() || !supportsMethod(guard.ack, "get_command_receipt") || edit.pending()) return;
+      || !guard.current() || !supportsMethod(guard.ack, "get_command_receipt") || edit.pending()) return done();
   edit.verify(async ctx => {
     try {
       if (!guard.current() || ctx.generation !== draft.generation || ctx.base !== "absent") return;
@@ -185,7 +190,7 @@ async function observe(workspace: string, step: Step, current: () => boolean) {
   return { physical, effective };
 }
 
-function roleContent(profile: ProfileV1) {
+export function roleContent(profile: ProfileV1) {
   return JSON.stringify([profile.kind, profile.role, profile.initial_prompt, profile.mode, profile.worktree,
     [...profile.permission_ceiling].sort(), [...profile.input_modalities].sort(), [...profile.output_modalities].sort(),
     [profile.binding, ...(profile.fallbacks ?? [])].map(b => [b.slot, b.driver, b.model, b.effort])]);
@@ -211,17 +216,25 @@ async function verifyTarget(workspace: string, step: Step, current: () => boolea
 // One confirmation owns one immutable set of writes. A subsequent attempt
 // must start from freshly read selections, never replay a failed promise.
 export function createPresetBatch(plan: PresetPlan, locks: Locks, progress?: () => void, previous?: Step[]) {
-  const { workspace, scope, id, name, template, existing } = plan;
-  const target = !workspace && scope === "global" ? { scope } as const : { workspace, scope };
+  const { workspace, scope, id, name, template, existing, update } = plan;
   const roles = plan.roles.map(({ selected, draft }) => structuredClone(
     selected && selected !== "new" ? selected : { profile: { ...draft, workflow_preset: template.key }, ref: undefined }));
-  const steps: Step[] = roles.map(({ ref, profile }) => ({
-    kind: "profile", scope: ref?.scope ?? scope, id: profile.profile_id,
+  const steps: Step[] = roles.map(({ ref, profile }, i) => ({
+    kind: "profile", scope: ref?.scope ?? update?.roles[i].ref.scope ?? scope, id: profile.profile_id,
     ...(ref ? { state: "reused", revision: ref.revision } : { state: "unsubmitted" }),
   }));
   const graph: Step = { kind: "workflow", scope, id,
     ...(existing ? { state: "reused", revision: existing.revision } : { state: "unsubmitted" }) };
   const stepsInOrder = [...steps, graph];
+  const originals: Step[] = update ? [
+    { kind: "workflow", id: update.saved.workflow.workflow_id, scope, revision: update.saved.revision, state: "reused" },
+    ...update.roles.map(({ ref }): Step => ({ kind: "profile", id: ref.profile_id, scope: ref.scope, revision: ref.revision, state: "reused" })),
+  ] : [];
+  async function verifySource(current: () => boolean) {
+    for (const [i, step] of originals.entries()) {
+      await verifyTarget(workspace, step, current, i ? update!.roles[i - 1].profile : update!.saved.workflow);
+    }
+  }
   let started = !!previous;
   const result: {
     steps: Step[]; saved?: WorkflowGetResult; report?: WorkflowPreflightResult;
@@ -273,6 +286,7 @@ export function createPresetBatch(plan: PresetPlan, locks: Locks, progress?: () 
         try {
           await verifyTarget(workspace, step, current);
           const write = { ack, current, remember };
+          const target = !workspace && step.scope === "global" ? { scope: "global" } as const : { workspace, scope: step.scope };
           const receipt = "profile_id" in value
             ? await profile_save({ ...write, params: { ...target, profile_id: step.id, profile: value, expected_revision: "absent" } })
             : await workflow_save({ ...write, params: { ...target, workflow_id: step.id, workflow: value, expected_revision: "absent" } });
@@ -309,7 +323,8 @@ export function createPresetBatch(plan: PresetPlan, locks: Locks, progress?: () 
     }
   }
 
-  async function confirm(guard: WriteGuard, mainModel?: string, connected: () => boolean = () => true) {
+  async function confirm(guard: WriteGuard, mainModel?: string, connected: () => boolean = () => true,
+    permissions: PermissionRequest = permissionRequest(presetPermissions(template, roles.map(r => r.profile)))) {
     if (started) return;
     started = true;
     const { ack } = guard;
@@ -318,7 +333,7 @@ export function createPresetBatch(plan: PresetPlan, locks: Locks, progress?: () 
       && (!creating || supportsMethod(ack, "profile_save"));
     try {
       if (!current() || presetIssue(plan, ack)) throw { code: "write_not_submitted" };
-      for (const step of stepsInOrder) {
+      for (const step of [...originals, ...stepsInOrder]) {
         const prior = locks.get(lockKey(workspace, step));
         if (prior) {
           // Global lock keys span projects. A new batch must not take over
@@ -329,12 +344,15 @@ export function createPresetBatch(plan: PresetPlan, locks: Locks, progress?: () 
         if (pendingTemplate({ workspace, ...step })) throw { code: "run_unresolved" };
       }
       // Fail before any side effect on a known conflict or incompatible model.
+      if (update) await verifySource(current);
       if (!existing) await verifyTarget(workspace, graph, current);
       for (const [i, { profile }] of roles.entries()) {
         await verifyTarget(workspace, steps[i], current, profile);
-        if (!profile.binding.slot) {
-          const evidence = [profile.binding, ...(profile.fallbacks ?? [])].map(() => ({ configured: false, listedEffort: false }));
-          if (await verifyProfile(profile, { ack, current }, evidence)) throw { code: "binding_mismatch" };
+        // For an ordered list Core checks the actual usable candidate. A
+        // disabled first entry must not veto a later authorized selection.
+        if (!profile.binding.slot && !profile.fallbacks?.length) {
+          const evidence = [{ configured: false, listedEffort: false }];
+          if (await verifyProfile(profile, { ack, current }, evidence, true)) throw { code: "binding_mismatch" };
         }
       }
       const refs: ProfileRef[] = [];
@@ -345,10 +363,19 @@ export function createPresetBatch(plan: PresetPlan, locks: Locks, progress?: () 
         }
         const step = steps[i];
         await create(step, { ack, current }, profile, () => connected() && supportsMethod(ack, "profile_get"));
-        refs.push({ scope, profile_id: step.id, revision: step.revision! });
+        refs.push({ scope: step.scope, profile_id: step.id, revision: step.revision! });
         await verifyTarget(workspace, step, current, profile);
       }
-      const workflow = presetGraph(template, scope, id, name, refs);
+      const workflow = update ? structuredClone(update.saved.workflow) : presetGraph(template, scope, id, name, refs);
+      if (update) {
+        workflow.workflow_id = id;
+        workflow.display_name = name;
+        for (const [i, ref] of refs.entries()) {
+          const nodeId = i ? template.path[i - 1] : "coordinator";
+          workflow.nodes.find(node => node.node_id === nodeId)!.profile_ref = ref;
+        }
+        await verifySource(current);
+      }
       if (!existing) {
         for (const [i, step] of steps.entries()) await verifyTarget(workspace, step, current, roles[i].profile);
         workflow.workflow_preset = template.key;
@@ -359,7 +386,7 @@ export function createPresetBatch(plan: PresetPlan, locks: Locks, progress?: () 
       result.saved = saved;
       if (workspace && current() && ack.capabilities.includes("workflows")) {
         const ref = { scope, workflow_id: id, revision: saved.revision };
-        const report = await startPreflight(ack, workspace, ref, saved.workflow, mainModel);
+        const report = await startPreflight(ack, workspace, ref, saved.workflow, mainModel, permissions);
         if (current() && ack.capabilities.includes("workflows")) result.report = report;
       }
     } catch (error) {

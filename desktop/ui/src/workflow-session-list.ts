@@ -30,13 +30,13 @@ function byId<T extends HTMLElement = HTMLElement>(id: string) {
 export function createWorkflowSessionList(session: ThreadSession,
   actions: ReturnType<typeof createSessionActions>["workflowActions"],
   prepare: (ref: WorkflowRef, workspace: string, name: string) => void,
-  refresh: () => void, more: (view: "ended" | "archived") => void) {
+  refresh: () => void, more: (view: "ended" | "archived") => void, filterChains?: (archived: boolean) => void) {
   const sidebar = byId("runs-list");
   const home = byId("tasks-list");
   const search = byId<HTMLInputElement>("runs-search");
   const filter = byId<HTMLButtonElement>("tasks-filter");
   filter.dataset.visualHint = "";
-  const refreshList = iconButton(byId("runs-refresh"), "refresh", t("刷新群星会话", "Refresh Stars conversations"));
+  const archive = iconButton(byId("stars-archive"), "archive", t("查看已归档星链和任务", "View archived chains and tasks"));
   const refreshHome = iconButton(byId("tasks-refresh"), "refresh", t("刷新任务", "Refresh tasks"));
   const badge = byId("workflow-pending");
   const seen = new Map<string, bigint>();
@@ -45,22 +45,38 @@ export function createWorkflowSessionList(session: ThreadSession,
   let origin = "";
   let local = false;
   let archived = false;
+  let loadedArchives = false;
   let query = "";
   let draw = () => {};
 
   filter.onclick = () => { local = !local; draw(); };
-  refreshList.onclick = refreshHome.onclick = refresh;
-  search.oninput = () => {
+  refreshHome.onclick = refresh;
+  function filterList() {
     query = search.value.trim().toLocaleLowerCase(locale);
     searchCollapsed.clear();
+    archive.setAttribute("aria-pressed", String(archived));
+    byId("runs-heading").textContent = archived ? t("已归档任务", "Archived tasks") : t("任务", "Tasks");
+    filterChains?.(archived);
     draw();
+  }
+  function resetFilter() {
+    if (!search.value && !archived) return;
+    search.value = "";
+    archived = false;
+    filterList();
+  }
+  archive.onclick = () => {
+    archived = !archived;
+    filterList();
+    if (archived && !loadedArchives) more("archived");
   };
+  search.oninput = filterList;
   search.onkeydown = event => {
-    if (event.key !== "Escape" || event.isComposing || !search.value) return;
+    if (event.key !== "Escape" || event.isComposing || event.keyCode === 229 || !search.value) return;
     event.preventDefault();
     event.stopPropagation();
-    search.value = query = "";
-    draw();
+    search.value = "";
+    filterList();
   };
 
   const unavailableReason = (allowed: boolean) => session.connection.status !== "connected"
@@ -68,6 +84,7 @@ export function createWorkflowSessionList(session: ThreadSession,
     : !allowed ? t("需要会话和工作流权限。", "Session and workflow access required.") : "";
 
   function notice(pages: WorkflowPages, allowed: boolean) {
+    loadedArchives = !!pages.archived.pages;
     // Refresh can begin before a new page is ready to replace the old list.
     if (pages.active.loading || !allowed) home.querySelector(".overview-empty")?.remove();
     const unavailable = unavailableReason(allowed);
@@ -78,13 +95,13 @@ export function createWorkflowSessionList(session: ThreadSession,
         items.some(page => page.partial) && t("部分记录不可读。", "Some records are unavailable."),
         items.some(page => page.loading) ? t("读取中…", "Loading…")
           : items.some(page => page.next) && t("尚未列全。", "More available."),
-        query && views.length > 1 && t("仅搜索已加载项。", "Searching loaded items only."),
+        query && views.some(view => view !== "active") && t("仅搜索已加载项。", "Searching loaded items only."),
       ].filter(Boolean).join(" ");
     };
     byId("tasks-notice").textContent = text(["active"]);
-    byId("runs-notice").textContent = text(archived ? ["active", "ended", "archived"] : ["active", "ended"]);
-    refreshList.disabled = refreshHome.disabled = search.disabled = !allowed;
-    iconReason(refreshList, unavailable);
+    byId("runs-notice").textContent = text(archived ? ["archived"] : ["active", "ended"]);
+    refreshHome.disabled = !allowed;
+    search.disabled = archive.disabled = !allowed && !session.supports("workflows");
     iconReason(refreshHome, unavailable);
   }
 
@@ -224,11 +241,12 @@ export function createWorkflowSessionList(session: ThreadSession,
       if (visible.length || !complete) return;
       const empty = element("div", "", "overview-empty");
       empty.dataset.project = String(key);
-      const browse = element("button", t("选择工作流", "Choose a workflow"), "quiet");
+      const browse = element("button", t("选择星链", "Choose a chain"), "quiet");
       browse.onclick = () => {
         if (byId("navigation").hidden) byId("expand").click();
         if (byId("workflows-directory").hidden) byId("manage-workflows").click();
-        byId("workflows-directory").querySelector("input")?.focus();
+        resetFilter();
+        search.focus();
       };
       const start = element("button", t("从预设开始", "Start from a preset"), "quiet start-from-preset");
       start.setAttribute("aria-haspopup", "menu");
@@ -244,20 +262,20 @@ export function createWorkflowSessionList(session: ThreadSession,
       const matches = all.filter(row => !query || [row.title, row.tree_id, row.workspace, row.branch, root(row),
         row.workflow_name, row.workflow_ref?.workflow_id].some(value => value?.toLocaleLowerCase(locale).includes(query)));
       for (const row of matches) {
-        if (row.archived_at) continue;
+        if (!!row.archived_at !== archived) continue;
         const key = project(row);
         if (!groups.has(key)) groups.set(key, []);
         groups.get(key)!.push(row);
       }
       sidebar.replaceChildren();
       const folded = query ? searchCollapsed : collapsed;
-      function section(title: string, rows: Row[], key?: string) {
+      function section(title: string, rows: Row[], key: string) {
         const head = element("button", "", "quiet run-group");
         head.dataset.visualHint = "";
-        const open = key ? !folded.has(key) : archived;
+        const open = !folded.has(key);
         head.setAttribute("aria-expanded", String(open));
-        head.title = key ? root(rows[0]) : title;
-        head.append(starIcon(key ? "chevron" : "archive"), element("bdi", title));
+        head.title = root(rows[0]);
+        head.append(starIcon("chevron"), element("bdi", title));
         const waiting = rows.filter(row => needsAttention(row.status)).length;
         if (waiting) {
           const mark = element("span", count(waiting), "run-attention");
@@ -271,13 +289,8 @@ export function createWorkflowSessionList(session: ThreadSession,
           const expand = list.hidden;
           list.hidden = !expand;
           head.setAttribute("aria-expanded", String(expand));
-          if (key) {
-            if (expand) folded.delete(key);
-            else folded.add(key);
-          } else {
-            archived = expand;
-            if (expand && !pages.archived.pages) more("archived");
-          }
+          if (expand) folded.delete(key);
+          else folded.add(key);
         };
         sidebar.append(head, list);
         return list;
@@ -290,15 +303,12 @@ export function createWorkflowSessionList(session: ThreadSession,
         button.onclick = () => more(view);
         host.append(button);
       }
-      for (const [key, rows] of groups) section(projectLabel(rows[0]), rows, key);
-      if (!groups.size && query) sidebar.append(element("p", t("无匹配会话", "No matching chats"), "stars-status"));
-      loadMore("ended", sidebar);
-      const archive = matches.filter(row => row.archived_at);
-      const list = section(t("已归档会话", "Archived conversations"), archive);
-      if (!archive.length && pages.archived.pages && !pages.archived.partial && !pages.archived.failed) {
-        list.append(element("li", query ? t("无匹配会话", "No matching chats") : t("暂无归档", "No archives"), "stars-status"));
+      for (const [key, rows] of groups) section(projectLabel(rows[0]), rows, JSON.stringify([archived, key]));
+      if (!groups.size && (!byId("runs-notice").textContent || query)) {
+        sidebar.append(element("p", query ? t("无匹配任务", "No matching tasks")
+          : archived ? t("暂无已归档任务", "No archived tasks") : t("暂无任务", "No tasks yet"), "stars-status"));
       }
-      loadMore("archived", list);
+      loadMore(archived ? "archived" : "ended", sidebar);
     }
 
     draw = () => {
@@ -315,9 +325,9 @@ export function createWorkflowSessionList(session: ThreadSession,
     draw();
   }
 
-  return { render, notice,
+  return { render, notice, resetFilter,
     enter(path: string) { origin = path; local = false; },
-    clear() { seen.clear(); collapsed.clear(); archived = false; search.value = query = ""; },
+    clear() { seen.clear(); collapsed.clear(); resetFilter(); },
     viewed(id: string, head: string) { seen.set(id, BigInt(head)); },
     get archived() { return archived; } };
 }

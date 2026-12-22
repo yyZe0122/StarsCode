@@ -1,1 +1,1 @@
-export type { WorkflowRedirect, WorkflowLimitChanges, WorkflowAmendment, WorkflowDecision, WorkflowDecideParams, WorkflowResolveRunParams } from "./types";
+export type { WorkflowRedirect, WorkflowLimitChanges, WorkflowAmendment, WorkflowDecision, WorkflowDecideParams, WorkflowResolveRunParams, WorkflowSupplementParams } from "./types";

@@ -1,7 +1,7 @@
 import { Channel } from "@tauri-apps/api/core";
 import { compareBusinessIds } from "./business-id";
 import { unsubscribe, workflow_applied, workflow_subscribe, workflow_view } from "./bridge";
-import { workflowResumeRejections, workflowViewErrorCodes } from "./workflow-view-types";
+import { workflowDecisionReasons, workflowResumeRejections, workflowViewErrorCodes } from "./workflow-view-types";
 import { validNodeModel } from "./workflow-types";
 import type {
   ConnectionState, CoreId, ExecutionGraph, RequestId, Sequence, WorkflowChange, WorkflowDelta, WorkflowEdgeState,
@@ -38,6 +38,10 @@ function sequence(value: Sequence) {
   return BigInt(value);
 }
 
+const stateFields = new Set(["run_id", "in_flight", "total_attempts", "remaining_attempts", "can_seed", "can_complete",
+  "complete_requested", "completed", "terminated", "can_supplement", "pending_requirements", "requirements_seq",
+  "strict_acceptance", "acceptance", "followup_attempts"]);
+
 // Rust checks each wire item, graph declarations and byte limits. Only the
 // complete candidate can establish ownership across pages or changed keys.
 function verify(view: WorkflowSnapshot) {
@@ -48,6 +52,25 @@ function verify(view: WorkflowSnapshot) {
   check(state.run_id === (star.status === "running" ? star.run_id : undefined));
   check(!state.in_flight || (state.run_id && nodes.has(state.in_flight)));
   check(!(state.completed || state.terminated) || (!state.run_id && !pending));
+  check(Object.keys(state).every(k => stateFields.has(k)));
+  if ("strict_acceptance" in state) check(typeof state.strict_acceptance === "boolean");
+  if ("acceptance" in state) {
+    const a = state.acceptance;
+    check(a && (state.complete_requested === true || state.completed === true) && !state.terminated
+      && Object.keys(a).every(key => ["verified", "unverified", "failed", "accepted_gaps"].includes(key)));
+    const total = a.verified + a.unverified + a.failed;
+    check([a.verified, a.unverified, a.failed, total].every(n => Number.isSafeInteger(n) && n >= 0) && total > 0
+      && (!("accepted_gaps" in a) || typeof a.accepted_gaps === "boolean")
+      && !!a.accepted_gaps === (!!state.strict_acceptance && a.unverified > 0 && !a.failed));
+  }
+  if ("can_supplement" in state) check(state.can_supplement === true && pending?.kind !== "lost_run"
+    && !state.complete_requested && !state.completed && !state.terminated);
+  if ("requirements_seq" in state) check(sequence(state.requirements_seq!) <= BigInt(view.state_seq));
+  if ("pending_requirements" in state) {
+    const count = state.pending_requirements!;
+    check(Number.isSafeInteger(count) && count > 0 && state.requirements_seq && BigInt(count) <= BigInt(state.requirements_seq)
+      && !state.can_complete && !state.complete_requested && !state.completed);
+  }
 
   const tasks = new Set<string>();
   let attempts = 0;
@@ -115,7 +138,9 @@ function verify(view: WorkflowSnapshot) {
       }
     }
   }
-  check(attempts === state.total_attempts);
+  // Follow-ups spend graph budget without admitting another node.
+  if ("followup_attempts" in state) check(Number.isSafeInteger(state.followup_attempts) && state.followup_attempts! > 0);
+  check(attempts + (state.followup_attempts ?? 0) === state.total_attempts);
   for (const edge of graph.edges) {
     const e = edges.get(edge.edge_id);
     check(e && e.edge_id === edge.edge_id);
@@ -128,6 +153,10 @@ function verify(view: WorkflowSnapshot) {
     }
   }
   if (!pending) return;
+  check(Object.keys(pending).every(key => ["kind", "reason", "pending_id", "run_id", "node_id", "edge_id", "attempt_no",
+    "review_seq", "actions"].includes(key)));
+  check(pending.kind === "needs_decision" ? typeof pending.reason === "string" && Object.hasOwn(workflowDecisionReasons, pending.reason)
+    : pending.kind === "lost_run" && (pending.reason === undefined || ["", "lost_run", "run_unresolved"].includes(pending.reason)));
   check(pending.run_id === star.run_id && (pending.kind === "lost_run" ? state.run_id === pending.run_id : !state.run_id));
   const edge = graph.edges.find(e => e.edge_id === pending.edge_id);
   if (pending.edge_id) check(!pending.node_id && edge?.kind === "rework");
@@ -171,8 +200,11 @@ function assemble(at: Boundary, changes: WorkflowChange[], base?: WorkflowSnapsh
   }
   check(graph && state);
   if (base && graph !== base.graph) check(JSON.stringify(graph) === JSON.stringify(base.graph));
+  if (base) check(!!state.strict_acceptance === !!base.state.strict_acceptance);
   const view = { ...at, graph, state, nodes, edges, pending };
   verify(view);
+  if (base?.state.requirements_seq) check(BigInt(state.requirements_seq ?? 0) >= BigInt(base.state.requirements_seq));
+  if (base?.state.followup_attempts) check((state.followup_attempts ?? 0) >= base.state.followup_attempts);
   return view;
 }
 
@@ -329,6 +361,7 @@ export class WorkflowStream {
     const next = assemble(at, items);
     if (this.view) {
       check(BigInt(next.state_seq) >= BigInt(this.view.state_seq) && BigInt(next.head_seq) >= BigInt(this.view.head_seq));
+      check(BigInt(next.state.requirements_seq ?? 0) >= BigInt(this.view.state.requirements_seq ?? 0));
       check(JSON.stringify(next.graph) === JSON.stringify(this.view.graph));
     }
     this.render(next, "opening");

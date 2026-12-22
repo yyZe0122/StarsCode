@@ -10,19 +10,13 @@ import type {
   WorkflowOutput, WorkflowPending, WorkflowStatus,
 } from "./types";
 import type { WorkflowSnapshot } from "./workflow-stream";
-import { workflowResumeRejections } from "./workflow-view-types";
+import { workflowDecisionReasons, workflowResumeRejections } from "./workflow-view-types";
 
 const kinds = { star: t("恒星", "Star"), planet: t("行星", "Planet"), human_gate: t("人工门", "Human gate") };
 const modalities = { text: t("文本", "Text"), image: t("图片", "Image"), video: t("视频", "Video") };
 const states: Record<WorkflowStatus, string> = {
   pending: t("未开始", "Not started"), running: t("执行中", "Running"), waiting: t("待审批", "Pending approval"), completed: t("已完成", "Completed"), failed: t("失败", "Failed"),
   cancelled: t("已取消", "Canceled"), invalidated: t("已失效", "Invalidated"), approved: t("已放行", "Approved"), changes_requested: t("要求修改", "Changes requested"),
-};
-const reasons = {
-  ...workflowResumeRejections,
-  total_attempts_exhausted: t("总尝试次数已用完", "No attempts left"), node_retries_exhausted: t("节点重试次数已用完", "No node retries left"),
-  reworks_exhausted: t("返工次数已用完", "Rework limit reached"), no_legal_next: t("没有可执行的下一步", "No valid next step"),
-  no_progress: t("本轮未取得进展", "No progress this turn"), run_cancelled: t("本轮已取消", "Turn canceled"),
 };
 const actions = {
   continue: t("继续", "Continue"), terminate: t("终止实例", "Terminate instance"), redirect: t("重定向", "Redirect"), amend: t("改参后继续", "Apply changes and continue"), resolve_run: t("处理已中断的轮次", "Resolve interrupted turn"),
@@ -34,7 +28,7 @@ function line(text: string) {
 
 export function pendingReason(pending: WorkflowPending) {
   return pending.kind === "lost_run" ? t("原执行进程已不再管理这一轮。请先核对文件和外部操作的实际结果。",
-    "The original process no longer owns this turn. Check files and external actions before deciding how to proceed.") : reasons[pending.reason];
+    "The original process no longer owns this turn. Check files and external actions before deciding how to proceed.") : workflowDecisionReasons[pending.reason];
 }
 
 export function pendingSummary(pending: WorkflowPending, shortcuts: HTMLElement, failure?: HTMLButtonElement) {
@@ -43,6 +37,13 @@ export function pendingSummary(pending: WorkflowPending, shortcuts: HTMLElement,
   const location = [pending.node_id && t("节点 ", "Node ") + pending.node_id, pending.edge_id && t("边 ", "Edge ") + pending.edge_id,
     pending.attempt_no && t("节点尝试 #", "Node attempt #") + pending.attempt_no, pending.review_seq && t("审阅 #", "Review #") + pending.review_seq];
   block.append(element("strong", reason));
+  if (pending.reason === "supervisor_request") {
+    block.append(line(t("请查看任务记录中的问题、依据和拟改范围。继续运行不会批准新的写入路线，额外调用可能计费。",
+      "Review the issue, evidence and proposed scope in the task notebook. Continuing grants no new write path. Additional calls may incur charges.")));
+  } else if (pending.reason === "write_unconfirmed") {
+    block.append(line([...location, t("请核对原请求回执、文件差异和外部操作。不要重复提交或改投其他模型。",
+      "Check the original receipt, file changes and external actions. Do not resubmit or switch models.")].filter(Boolean).join(" · ")));
+  }
   if (pending.kind === "needs_decision" && Object.hasOwn(workflowResumeRejections, pending.reason)) {
     block.append(line(t("自动续轮未启动，未扣次数。请恢复原配置后手动继续或终止实例。系统不会自动重发。",
       "The next turn did not start automatically. No attempt was used. Restore the original settings, then continue manually or terminate the instance. There is no automatic retry.")));
@@ -240,6 +241,8 @@ export function invocationHistory(view: WorkflowSnapshot, node: WorkflowNodeStat
   async function read(call: Invocation, cursor: Cursor = { after_seq: String(BigInt(call.admission_seq) - 1n) }, scroll = 0) {
     const { task_id, run_id, admission_seq } = call;
     const params: TaskHistoryParams = { workspace, tree_id, head_seq, task_id, admission_seq, ...cursor };
+    const planet = view.graph.nodes.some(n => n.kind === "planet" && view.nodes.get(n.node_id)!.task_id === task_id);
+    if (planet) params.include_planet_failure = true;
     const id = ++request;
     const current = () => section.isConnected && request === id;
     parent.hidden = !trail.length;
@@ -265,6 +268,11 @@ export function invocationHistory(view: WorkflowSnapshot, node: WorkflowNodeStat
         trail.push({ call, cursor, scroll: page.scrollTop });
         void read(child);
       });
+      if (planet && result.records.some(r => r.type === "task_end" && r.state === "failed"
+          && !r.planet_failure && r.failure?.code === "response_invalid")) {
+        rows.append(line(t("行星输出可能被截断或格式无效。请核对模型输出上限和交付端口。",
+          "The planet output may be truncated or malformed. Check the model’s output limit and required output ports.")));
+      }
       status.textContent = `#${first} – #${last}` + (result.records.length ? "" : t(" · 本页无匹配记录", " · No matching records on this page"));
       previous.disabled = BigInt(first) <= BigInt(admission_seq);
       next.disabled = last === head_seq;

@@ -64,7 +64,7 @@ export type ModelEvidence = { configured: boolean; listedEffort: boolean; effort
 
 // Read one complete saved view for the entire ordered list, including rows
 // retained from disk. A manual reference cannot bypass a closed model table.
-export async function verifyProfile(profile: ProfileV1, { ack, current }: WriteGuard, evidence: ModelEvidence[]) {
+export async function verifyProfile(profile: ProfileV1, { ack, current }: WriteGuard, evidence: ModelEvidence[], workflow = false) {
   const manage = supportsMethod(ack, "config_apply");
   const customRole = !["general", "explore", "web"].includes(profile.role);
   if (profile.binding.slot && !customRole) return;
@@ -84,7 +84,9 @@ export async function verifyProfile(profile: ProfileV1, { ack, current }: WriteG
     if (catalog && (!item || item.driver !== driver || evidence[index].configured && !item.configured)) {
       return prefix + t("已保存目录中的模型或后端已变化，请重新选择。", "The saved model or driver changed. Choose again.");
     }
-    const problem = bindingProblem(profile, ack, driver, item);
+    // Workflow preflight evaluates these candidates together with the parent
+    // and the per-node intent. A regular profile still needs its own grants.
+    const problem = workflow && (driver === "codex" || driver === "claude") ? "" : bindingProblem(profile, ack, driver, item);
     if (problem) return prefix + problem;
     const { listedEffort, effortSource } = evidence[index];
     if (effort && (effortSource

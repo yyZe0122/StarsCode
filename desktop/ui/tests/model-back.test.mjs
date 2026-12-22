@@ -502,7 +502,9 @@ for (const driver of ["codex", "claude"]) {
     assert.equal(select.value, "Obsolete.v1");
     assert.ok(select.options.at(-1).disabled && select.options.at(-1).textContent.includes("未核实"));
     assert.deepEqual(select.options.slice(1, -1).map(option => option.value), officialLevels);
-    assert.match(select.options[2].textContent, /程序默认/);
+    assert.deepEqual(select.options.slice(1, -1).map(option => option.textContent),
+      ["low", "medium · 程序默认", "high", "xhigh", "max", "ultra", "persistent", "Future.v2-A_b"]);
+    assert.match(select.options.at(-1).textContent, /Obsolete\.v1/);
     assert.equal(editor.operations(), undefined);
     select.value = officialLevels.at(-1);
     select.oninput();
@@ -532,7 +534,7 @@ for (const driver of ["codex", "claude"]) {
     choice.focus();
     const steps = menu.querySelector(".model-efforts").querySelectorAll("button");
     assert.deepEqual(steps.slice(1).map(b => b.title), officialLevels);
-    assert.deepEqual(steps.slice(1).map(b => b.textContent), ["Low", "Medium · Program default", "High", "Extra High", "Max", "Ultra", "Persistent", "Future.v2-A_b"]);
+    assert.deepEqual(steps.slice(1).map(b => b.textContent), ["low", "medium · Program default", "high", "xhigh", "max", "ultra", "persistent", "Future.v2-A_b"]);
     assert.equal(steps[0].getAttribute("aria-current"), "true");
     steps.at(-1).click();
     const input = stage.querySelector("#draft"), send = stage.querySelector(".send");
@@ -2243,6 +2245,151 @@ test("closing during a duplicate check does not create an unresolved write or bl
   assert.ok(ui.create({ ack: owner, current }, assert.fail));
   await tick();
   ui.leave();
+});
+
+test("saved model suggestions require a fresh explicit choice and only fill unset limits", async () => {
+  const { get } = settingsWindow();
+  const { createModelEditor, config_get } = await source("model-editor", "export { config_get };");
+  const params = { provider_id: "p", model_key: "custom", include_budget: true, include_candidates: true };
+  const suggestion = { basis: "alias", provider_id: "deepseek", model_id: "deepseek-flash",
+    canonical_id: "deepseek/deepseek-v4.1-flash-1214", context_window: "8192", max_tokens: "2048" };
+  const view = { state: "editable", main: "p/custom", active_file: "agent.json", saved_revision: "rev",
+    runtime_revision: null, restart_required: false, provider: { id: "p", protocol: "openai-chat",
+      enabled: true, options: { baseURL: "https://example.invalid" } }, model: { id: "deepseek-flash", limit: { context: 8192 } },
+    budget: { context_source: "limit", output_source: "fallback", catalog_matched: false,
+      context_window: "8192", max_tokens: "2048", clipped_by: "window" }, candidates: [suggestion] };
+  window.__TAURI_INTERNALS__ = { async invoke(method) { assert.equal(method, "config_get"); return view; } };
+  await assert.rejects(config_get({ params: { ...params, include_budget: false } }), { code: "invalid_argument" });
+  const fallback = { provider_id: "p", model_key: "custom", include_budget: true, prefixed_key: true };
+  for (const change of [{ prefixed_key: false }, { include_budget: false }, { model_key: " m" }]) {
+    await assert.rejects(config_get({ params: { ...fallback, ...change } }), { code: "invalid_argument" });
+  }
+  await assert.rejects(config_get({ params: { ...params, include_candidates: false } }), { code: "protocol_error" });
+  for (const rows of [[], null, [suggestion, suggestion], ...[{ extra: true }, { context_window: "16384" }, { max_tokens: "2049" },
+    { max_tokens: 2048 }, { max_tokens: "02048" }, { provider_id: "sk-example-token" }, { model_id: "another" }]
+    .map(extra => [{ ...suggestion, ...extra }])]) {
+    view.candidates = rows;
+    await assert.rejects(config_get({ params }), { code: "protocol_error" });
+  }
+  const changes = [];
+  function open() {
+    const editor = createModelEditor("p", "custom", view, { saveLimits(origin, change) {
+      assert.equal(origin, view);
+      changes.push(change);
+      editor.showBudget();
+    } });
+    get("settings-editor").replaceChildren(editor.fields);
+    return { editor, choose: editor.fields.querySelector(".model-limit-choice").querySelector("button") };
+  }
+  view.candidates = [suggestion];
+  await config_get({ params });
+  const first = open();
+  first.editor.showBudget();
+  first.choose.click();
+  const stale = open();
+  stale.editor.fields.querySelectorAll("input").find(field => field.value === "deepseek-flash").value = "other";
+  stale.choose.click();
+  const ready = open();
+  assert.equal(changes.length, 0);
+  ready.choose.click();
+  ready.choose.click();
+  assert.deepEqual(changes, [{ provider_id: "p", expected_revision: "rev",
+    ops: [{ op: "put_model", provider_id: "p", model_key: "custom", fields: { maxTokens: 2048 } }] }]);
+  view.model = { id: "deepseek-flash", maxTokens: 5000 };
+  view.budget = { ...view.budget, context_source: "fallback", output_source: "explicit", max_tokens: "5000" };
+  delete view.budget.clipped_by;
+  view.candidates = [{ ...suggestion, max_tokens: "5000" }];
+  await config_get({ params });
+  open().choose.click();
+  assert.deepEqual(changes[1].ops[0].fields, { contextWindow: 8192 });
+  view.candidates[0].context_window = "9007199254740993";
+  assert.equal(open().choose, undefined);
+});
+
+test("limits follow the selected model across alias lookup, refresh, switching and save readback", async () => {
+  const { owner, panel, get } = settingsWindow();
+  const { createSettings, createSettingsSaves } = await settingsSource();
+  owner.capabilities = ["core", "profiles"];
+  const model = "deepseek-v4-flash", key = "lab/" + model;
+  const provider = { id: "lab", protocol: "openai-chat", enabled: true,
+    options: { baseURL: "https://token.sensenova.cn/v1", apiKey: { source: "none" } } };
+  const writes = [], queries = [];
+  let shadowed = false;
+  window.__TAURI_INTERNALS__.invoke = async (method, args) => {
+    if (method === "config_catalog") return { view: "saved", basis: "saved", main: key,
+      items: [key, "lab/" + key].map(model => ({ model, provider_id: "lab", driver: "native", manual: false })) };
+    if (method === "config_get") {
+      const p = args.params;
+      const view = { state: "editable", main: key, active_file: "agent.json", runtime_revision: null,
+        saved_revision: shadowed ? "changed" : writes.length ? "saved" : "rev", restart_required: false };
+      if (p.provider_id) view.provider = provider;
+      if (!p.model_key) return view;
+      queries.push(p);
+      const via = p.prefixed_key && p.model_key === model && !shadowed;
+      if (!via && p.model_key !== key) return view;
+      view.model = writes[0]?.ops[0].fields ?? {};
+      if (!p.include_budget) return view;
+      const limits = { context_window: "1000000", max_tokens: via ? "65536" : "250000" };
+      const source = writes.length ? "explicit" : "catalog";
+      view.budget = { ...limits, context_source: source, output_source: source, catalog_matched: true };
+      view.candidates = [{ ...limits, model_id: model, ...(via ? { basis: "endpoint", provider_id: "sensenova" } : { basis: "segment" }) }];
+      return view;
+    }
+    assert.equal(method, "config_apply");
+    const call = args.__TAURI_TO_IPC_KEY__();
+    if (call.prepare) return "b".repeat(32);
+    writes.push(JSON.parse(call.params));
+    return { saved_revision: "saved", restart_required: false };
+  };
+  const ui = createSettings({ add: {}, manage: {}, state: {} }, () => {}, () => {}, () => {}, () => "workspace", createSettingsSaves());
+  ui.update({ status: "connected", negotiated: owner });
+  await tick();
+  panel.open = true;
+  ui.open(false);
+  await tick();
+  const host = get("settings-editor");
+  const button = () => host.querySelector(".model-limit-choice").querySelector("button");
+  const open = async ref => {
+    const manual = get("provider-list").querySelector("details");
+    manual.querySelector("input").value = ref;
+    manual.querySelector("button").click();
+    await tick();
+  };
+  host.querySelectorAll("button").find(b => b.textContent === "高级编辑").click();
+  await tick();
+  const original = button();
+  assert.match(original.getAttribute("aria-label"), /sensenova/);
+  get("settings-refresh").click();
+  await tick();
+  assert.equal(queries.at(-1).prefixed_key, true);
+  await open("lab/" + key);
+  assert.match(button().getAttribute("aria-label"), /250,000/);
+  original.click();
+  assert.deepEqual(writes, []);
+  await open(key);
+  const apply = button();
+  apply.click();
+  apply.click();
+  await tick();
+  assert.deepEqual(writes, [{ expected_revision: "rev", ops: [{ op: "put_model", provider_id: "lab",
+    model_key: key, fields: { contextWindow: 1000000, maxTokens: 65536 } }] }]);
+  assert.deepEqual(queries.slice(-2), [{ provider_id: "lab", model_key: key },
+    { provider_id: "lab", model_key: model, prefixed_key: true, include_budget: true, include_candidates: true }]);
+  const fields = host.querySelector(".provider-fields");
+  const input = fields.querySelectorAll("input").find(field => field.inputMode === "decimal");
+  input.value = "1e-";
+  const event = new InputEvent("input");
+  Object.defineProperties(event, { target: { value: input }, isComposing: { value: true } });
+  fields.oninput(event);
+  host.dispatchEvent(event);
+  shadowed = true;
+  get("settings-refresh").click();
+  await tick();
+  assert.equal(host.querySelector(".provider-fields"), fields);
+  assert.ok(fields.disabled && fields.querySelector(".model-budget").hidden);
+  assert.equal(input.value, "1e-");
+  apply.click();
+  assert.equal(writes.length, 1);
 });
 
 test("an unfinished numeric field reopens exactly and a corrected patch preserves explicit false", async () => {

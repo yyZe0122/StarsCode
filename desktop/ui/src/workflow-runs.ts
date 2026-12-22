@@ -16,7 +16,8 @@ export type WorkflowPages = Record<View, ReturnType<typeof pageState>>;
 
 export function createWorkflowRuns(session: ThreadSession, loaded: () => void,
   actions: ReturnType<typeof createSessionActions>["workflowActions"],
-  prepare: (ref: WorkflowRef, workspace: string, name: string) => void, onFinished?: (tree: string) => void) {
+  prepare: (ref: WorkflowRef, workspace: string, name: string) => void, onFinished?: (tree: string) => void,
+  filterChains?: (archived: boolean) => void) {
   const pages: WorkflowPages = { active: pageState(), ended: pageState(), archived: pageState() };
   const reading = new Map<View, Map<string, Row>>();
   const navigation = document.getElementById("stars-navigation")!;
@@ -30,7 +31,7 @@ export function createWorkflowRuns(session: ThreadSession, loaded: () => void,
   // before the tree is indexed or after its first terminal snapshot.
   const active = new Map<string, { workspace: string; key: string | undefined; ref: WorkflowRef }>();
   const finished = new Set<string>();
-  const list = createWorkflowSessionList(session, actions, prepare, reload, more);
+  const list = createWorkflowSessionList(session, actions, prepare, reload, more, filterChains);
   session.notifications?.onWorkflows(mergeObserved);
 
   function remember(id: string, workspace: string, ref: WorkflowRef | undefined, terminal: boolean, key?: string) {
@@ -271,7 +272,7 @@ export function createWorkflowRuns(session: ThreadSession, loaded: () => void,
       && (ref.scope === "global" || key === (run.key ?? session.directoryKey(run.workspace)))).map(([id]) => id);
   }
 
-  return { follow, waiting, reset, render, reload, recordStarted, unfinished, conversations,
+  return { follow, waiting, reset, render, reload, recordStarted, unfinished, conversations, resetFilter: list.resetFilter,
     viewed(row: Pick<Row, "tree_id" | "head_seq">) { list.viewed(row.tree_id, row.head_seq); },
     enter(workspace: string) { list.enter(workspace); render(); reload(); },
     reference: (id: string) => summaries.has(id) ? summaries.get(id)?.workflow_ref : active.get(id)?.ref,

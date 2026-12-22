@@ -12,7 +12,7 @@ import { ToolActivity, type ToolFolds } from "./tool-activity";
 import { showState } from "./tree";
 import { element, modelHint } from "./turn";
 import { workflowBlockedReasons } from "./workflow-types";
-import type { HistoryInput, HistoryInputReadParams, LineageEntry, TaskHistoryPage, TaskHistoryRecord } from "./types";
+import type { HistoryInput, HistoryInputReadParams, LineageEntry, PlanetFailure, TaskHistoryPage, TaskHistoryRecord } from "./types";
 
 export type Invocation = LineageEntry & { run_id: string };
 
@@ -74,6 +74,30 @@ function inputRow(
   return details;
 }
 
+function planetFailureSummary(f: PlanetFailure) {
+  switch (f.reason) {
+    case "output_truncated": return t("行星输出被截断，未交付完整结果。", "Planet output was truncated before delivery.");
+    case "workflow_output_invalid": return t("行星交付不符合要求。请核对格式、输出端口和审核字段。",
+      "Invalid planet delivery. Check the format, output ports and review fields.");
+    case "task_budget_exceeded": return t("行星已用完本次执行预算。", "The planet exhausted its execution budget.");
+  }
+}
+
+function planetFailureNotes(f: PlanetFailure) {
+  const notes: string[] = [];
+  if (f.call_seq) notes.push(t("模型调用 #", "Model call #") + f.call_seq);
+  if (f.reason === "output_truncated") {
+    const tokens = (value?: string) => value === undefined ? t("未上报", "not reported") : BigInt(value).toLocaleString(locale);
+    notes.push(t("输出上限 ", "Output limit ") + tokens(f.max_output_tokens) + " tokens",
+      t("输出 ", "Output ") + tokens(f.output_tokens),
+      t("其中推理 ", "Reasoning included in output ") + tokens(f.reasoning_tokens));
+  }
+  const lines = notes.length ? [element("p", notes.join(" · "), "task-note")] : [];
+  if (f.check_tool_effects) lines.push(element("p", t("本次执行有工具活动。重试前请核实哪些操作已生效。",
+    "Tools were used during this attempt. Verify their effects before retrying."), "task-note"));
+  return lines;
+}
+
 function eventRow(row: Exclude<TaskHistoryRecord, { input: HistoryInput } | { child: LineageEntry }>) {
   switch (row.type) {
     case "candidate.switched":
@@ -96,9 +120,12 @@ function eventRow(row: Exclude<TaskHistoryRecord, { input: HistoryInput } | { ch
       showState(state, row.state, row.type === "task.state" && row.state === "failed");
       if (row.state === "failed" && row.failure) {
         const group = element("div");
-        const capsule = failureCapsule(row.failure);
+        const planet = row.type === "task_end" && row.planet_failure;
+        const capsule = planet ? failureCapsule(row.failure, undefined, planetFailureSummary(planet),
+          [[t("行星失败原因", "Planet failure"), planet.reason]]) : failureCapsule(row.failure);
         capsule.querySelectorAll("button").forEach((button, i) => { button.dataset.link = "failure-" + row.seq + "-" + i; });
         group.append(state, capsule);
+        if (planet) group.append(...planetFailureNotes(planet));
         return group;
       }
       if (row.type === "task.state" && row.state === "failed" && row.reason) {

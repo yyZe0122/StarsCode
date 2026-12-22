@@ -120,30 +120,32 @@ main[data-panel="usage"] :is(#interaction-receipts, #turn-notices, #history-stat
   display: flex;
   flex-direction: column;
   justify-content: safe center;
-  gap: 0.625rem;
+  gap: 1rem;
   overflow: auto;
-  padding-block: 1rem;
+  padding-block: 1.5rem;
   scrollbar-width: thin;
-  font-size: 0.875rem;
+  font-size: .875rem;
 }
 #workflow-launch > * { width: min(100%, var(--measure)); margin-inline: auto; flex: none; }
-#workflow-launch > p:empty { display: none; }
-#workflow-launch > details, #workflow-launch summary { font-size: 0.8125rem; color: var(--muted); }
-.chain-select label { display: flex; flex: 1; gap: 0.75rem; align-items: center; min-width: 0; font-weight: 600; }
-.chain-select select { flex: 1; min-width: 0; text-overflow: ellipsis; }
+#workflow-launch > :empty { display: none; }
+#workflow-launch summary { font-size: .8125rem; color: var(--muted); }
 #workflow-launch .inline-start {
   max-height: none;
-  padding: 0.875rem;
-  border: 1px solid var(--edge);
-  border-radius: var(--radius-editor);
-  background: var(--editor);
-  box-shadow: var(--shadow-card);
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
   overflow: visible;
 }
-#workflow-launch .inline-start > footer { padding: 0.5rem 0; border: 0; }
-#workflow-launch .inline-start > details { margin-bottom: 0; }
+#workflow-launch .inline-start > footer { padding: .5rem 0 0; border: 0; }
+#workflow-launch .inline-start > details { margin-block: .75rem 0; }
+#workflow-launch .inline-start > details[open] > section { padding-block: .75rem; }
 #workflow-launch .inline-start textarea {
-  min-height: 5rem;
+  margin-top: .5rem;
+  padding: .875rem 1rem;
+  border-color: var(--control-border);
+  border-radius: var(--radius-editor);
+  box-shadow: var(--shadow-card);
   font-size: var(--text-body);
   line-height: var(--leading);
   background: var(--editor);
