@@ -3,6 +3,9 @@ package modelcatalog
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"maps"
+	"slices"
 	"sync"
 )
 
@@ -10,7 +13,7 @@ const (
 	// DefaultContextWindow is used when the user did not set contextWindow and catalog lookup misses.
 	DefaultContextWindow int64 = 32_768
 	// DefaultMaxOutput is the fallback for providers that require an output limit, such as Anthropic.
-	DefaultMaxOutput int64 = 4096
+	DefaultMaxOutput int64 = 8_192
 	// MinFoldedContains is the minimum folded query length for unique-substring match.
 	MinFoldedContains = 8
 	CacheFilename     = "models.dev.json"
@@ -34,9 +37,10 @@ type catalogModel struct {
 }
 
 type entry struct {
-	id     string
-	folded string
-	limits Limits
+	id      string
+	segment string
+	folded  string
+	limits  Limits
 }
 
 // Catalog is an immutable model index. Its zero value uses the embedded models.
@@ -75,18 +79,30 @@ func parse(raw []byte) (*index, error) {
 		id := trimLower(m.ID)
 		if id == "" {
 			id = trimLower(key)
+			m.ID = key
 		}
 		if id == "" {
 			continue
 		}
 		seg := lastSegment(id)
 		e := entry{
-			id:     id,
-			folded: fold(seg),
-			limits: Limits{Context: m.Limit.Context, Output: m.Limit.Output},
+			id:      m.ID,
+			segment: seg,
+			folded:  fold(seg),
+			limits:  Limits{Context: m.Limit.Context, Output: m.Limit.Output},
+		}
+		if old, ok := c.byID[id]; ok {
+			if old.limits != e.limits {
+				return nil, errors.New("conflicting model catalog limits")
+			}
+			e.id = min(old.id, e.id)
 		}
 		c.byID[id] = e
-		c.bySegment[seg] = append(c.bySegment[seg], e)
+	}
+	// Rank and deduplicate the full set before limiting display results.
+	for _, id := range slices.Sorted(maps.Keys(c.byID)) {
+		e := c.byID[id]
+		c.bySegment[e.segment] = append(c.bySegment[e.segment], e)
 		if e.folded != "" {
 			c.byFolded[e.folded] = append(c.byFolded[e.folded], e)
 		}

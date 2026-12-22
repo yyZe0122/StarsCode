@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/modelcatalog"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
@@ -146,18 +147,73 @@ func (in Inputs) missingReference(ref string, value CredentialView) bool {
 }
 
 func (in Inputs) Inspect(id, key string) Inspection {
-	return in.inspect(id, key, false, false)
+	return in.inspect(id, key, false, false, nil)
+}
+
+type budgetPreview struct {
+	provider, key, selected string
+	running                 *Snapshot
+	model                   *Resolved
+}
+
+// ModelDetails is a transient settings projection, never part of a binding.
+type ModelDetails struct {
+	Budget     ModelBudget
+	Candidates []modelcatalog.Candidate
+}
+
+// InspectModelBudget uses the matching runtime snapshot or the catalog loaded
+// for saved-file validation. A fallback changes only the declaration to edit.
+func (in Inputs) InspectModelBudget(id, selected string, prefixed, candidates bool, running *Snapshot) (Inspection, *ModelDetails) {
+	preview := budgetPreview{provider: id, key: selected, selected: selected, running: running}
+	if prefixed {
+		preview.key = id + "/" + selected
+	}
+	view := in.inspect(id, preview.key, false, false, &preview)
+	if view.State != "editable" || view.Model == nil || !view.Provider.Enabled || view.Failure != nil {
+		return view, nil
+	}
+	if running != nil {
+		var err error
+		preview.model, err = running.Resolve(id + "/" + selected)
+		if err != nil {
+			return view, nil
+		}
+	} else if preview.model == nil {
+		return view, nil
+	}
+	return view, preview.model.ModelDetails(*view.Model, candidates)
+}
+
+func (m *Resolved) ModelDetails(declared Model, candidates bool) *ModelDetails {
+	d := &ModelDetails{Budget: m.Budget}
+	if !candidates {
+		return d
+	}
+	for _, row := range m.Catalog.Candidates(m.BaseURL, m.ModelID) {
+		b := m.Budget
+		if !b.CatalogMatched {
+			var err error
+			b, err = resolveModelBudget(declared, m.ModelID, row.Limits, true)
+			if err != nil {
+				continue // Incompatible with an explicit limit on this model.
+			}
+		}
+		row.Context, row.Output = b.ContextWindow, b.MaxTokens
+		d.Candidates = append(d.Candidates, row)
+	}
+	return d
 }
 
 func (in Inputs) InspectRoles() Inspection {
-	return in.inspect("", "", true, false)
+	return in.inspect("", "", true, false, nil)
 }
 
 func (in Inputs) InspectMCP() Inspection {
-	return in.inspect("", "", false, true)
+	return in.inspect("", "", false, true, nil)
 }
 
-func (in Inputs) inspect(id, key string, roles, mcp bool) (result Inspection) {
+func (in Inputs) inspect(id, key string, roles, mcp bool, preview *budgetPreview) (result Inspection) {
 	defer func() {
 		if d := result.Diagnostic; d != nil {
 			result.Failure = configProblem(d.File, d.Code, d.Offset)
@@ -175,7 +231,7 @@ func (in Inputs) inspect(id, key string, roles, mcp bool) (result Inspection) {
 		return Inspection{State: "invalid", Diagnostic: &Diagnostic{in.Active, code, pos}}
 	}
 	env, envErr := parseEnv(bytes.NewReader(in.env), EnvFilename)
-	f, err := in.checkedFile(doc, nil)
+	f, err := in.checkFile(doc, nil, preview)
 	view := Inspection{State: "editable"}
 	if err != nil {
 		view.State = "invalid"
@@ -257,6 +313,11 @@ func (in Inputs) inspect(id, key string, roles, mcp bool) (result Inspection) {
 		}
 	}
 	if m, ok := p.Models[key]; ok && key != "" {
+		// A short key may have appeared since the original selection. Do not
+		// project a shadowed declaration or rebase its draft onto another key.
+		if preview != nil && modelCatalogKey(p.Models, id, preview.selected) != key {
+			return view
+		}
 		view.Model = &m
 	}
 	return view

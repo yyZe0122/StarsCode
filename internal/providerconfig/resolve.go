@@ -214,7 +214,9 @@ func resolveProvider(path, providerID, modelID string, provider Provider, modelC
 	if modelConfig.Temperature != nil && (*modelConfig.Temperature < 0 || *modelConfig.Temperature > 2) {
 		return Resolved{}, modelProblem(fmt.Errorf("model %q temperature must be between 0 and 2", modelID), "temperature")
 	}
-	if err := applyModelLimits(&modelConfig, modelID, catalog.Lookup(wireID)); err != nil {
+	limits, matched := catalog.MatchService(baseURL, wireID)
+	budget, err := resolveModelBudget(modelConfig, modelID, limits, matched)
+	if err != nil {
 		return Resolved{}, modelProblem(err)
 	}
 	reasoningEffort := strings.TrimSpace(modelConfig.ReasoningEffort)
@@ -226,6 +228,7 @@ func resolveProvider(path, providerID, modelID string, provider Provider, modelC
 	}
 	return Resolved{
 		Catalog:          catalog,
+		Budget:           budget,
 		NativeCompaction: modelConfig.NativeCompaction,
 		ImageInput:       modelConfig.ImageInput,
 		ImageOutput:      modelConfig.ImageOutput,
@@ -236,8 +239,8 @@ func resolveProvider(path, providerID, modelID string, provider Provider, modelC
 		CompletionPath:  strings.TrimSpace(provider.Options.CompletionPath),
 		ResponseFormat:  responseFormat,
 		Temperature:     modelConfig.Temperature,
-		MaxTokens:       modelConfig.MaxTokens,
-		ContextWindow:   modelConfig.ContextWindow,
+		MaxTokens:       budget.MaxTokens,
+		ContextWindow:   budget.ContextWindow,
 		ReasoningEffort: reasoningEffort,
 
 		AnthropicVersion: strings.TrimSpace(provider.Options.AnthropicVersion),
@@ -245,50 +248,55 @@ func resolveProvider(path, providerID, modelID string, provider Provider, modelC
 	}, nil
 }
 
-func applyModelLimits(modelConfig *Model, modelID string, limits modelcatalog.Limits) error {
-	explicitOutput := modelConfig.MaxTokens != 0
-	if modelConfig.MaxTokens < 0 {
-		return atField(fmt.Errorf("model %q maxTokens must not be negative", modelID), "maxTokens")
+func resolveModelBudget(m Model, modelID string, limits modelcatalog.Limits, matched bool) (ModelBudget, error) {
+	if m.MaxTokens < 0 {
+		return ModelBudget{}, atField(fmt.Errorf("model %q maxTokens must not be negative", modelID), "maxTokens")
 	}
-	if modelConfig.ContextWindow < 0 {
-		return atField(fmt.Errorf("model %q contextWindow must not be negative", modelID), "contextWindow")
+	if m.ContextWindow < 0 {
+		return ModelBudget{}, atField(fmt.Errorf("model %q contextWindow must not be negative", modelID), "contextWindow")
 	}
-	if modelConfig.Limit != nil {
-		if modelConfig.Limit.Context < 0 {
-			return atField(fmt.Errorf("model %q limit.context must not be negative", modelID), "limit", "context")
-		}
-		if modelConfig.Limit.Output < 0 {
-			return atField(fmt.Errorf("model %q limit.output must not be negative", modelID), "limit", "output")
-		}
-		if modelConfig.ContextWindow == 0 && modelConfig.Limit.Context > 0 {
-			modelConfig.ContextWindow = modelConfig.Limit.Context
-		}
-		if modelConfig.MaxTokens == 0 && modelConfig.Limit.Output > 0 {
-			modelConfig.MaxTokens = modelConfig.Limit.Output
-		}
+	var alias ModelLimit
+	if m.Limit != nil {
+		alias = *m.Limit
+	}
+	if alias.Context < 0 {
+		return ModelBudget{}, atField(fmt.Errorf("model %q limit.context must not be negative", modelID), "limit", "context")
+	}
+	if alias.Output < 0 {
+		return ModelBudget{}, atField(fmt.Errorf("model %q limit.output must not be negative", modelID), "limit", "output")
 	}
 
-	if modelConfig.ContextWindow == 0 {
-		modelConfig.ContextWindow = limits.Context
-	}
-	if modelConfig.MaxTokens == 0 {
-		output := limits.Output
-		if output <= 0 {
-			output = modelcatalog.DefaultMaxOutput
+	choose := func(explicit, limit, catalog, fallback int64) (int64, string) {
+		switch {
+		case explicit > 0:
+			return explicit, "explicit"
+		case limit > 0:
+			return limit, "limit"
+		case matched && catalog > 0:
+			return catalog, "catalog"
+		default:
+			return fallback, "fallback"
 		}
-		modelConfig.MaxTokens = min(output, 32768, max(1, modelConfig.ContextWindow/4))
 	}
-	if modelConfig.MaxTokens >= modelConfig.ContextWindow {
+	b := ModelBudget{CatalogMatched: matched}
+	b.ContextWindow, b.ContextSource = choose(m.ContextWindow, alias.Context, limits.Context, modelcatalog.DefaultContextWindow)
+	b.MaxTokens, b.OutputSource = choose(m.MaxTokens, alias.Output, limits.Output, modelcatalog.DefaultMaxOutput)
+	if b.OutputSource == "catalog" || b.OutputSource == "fallback" {
+		if window := max(1, b.ContextWindow/4); b.MaxTokens > window {
+			b.MaxTokens, b.ClippedBy = window, "window"
+		}
+	}
+	if b.MaxTokens >= b.ContextWindow {
 		err := fmt.Errorf("model %q maxTokens must be smaller than contextWindow", modelID)
-		if explicitOutput {
-			return atField(err, "maxTokens")
+		switch b.OutputSource {
+		case "explicit":
+			return ModelBudget{}, atField(err, "maxTokens")
+		case "limit":
+			return ModelBudget{}, atField(err, "limit", "output")
 		}
-		if modelConfig.Limit != nil && modelConfig.Limit.Output != 0 {
-			return atField(err, "limit", "output")
-		}
-		return atField(err, "contextWindow")
+		return ModelBudget{}, atField(err, "contextWindow")
 	}
-	return nil
+	return b, nil
 }
 
 func resolveProtocol(protocol, providerType string) (string, error) {

@@ -126,12 +126,20 @@ func TestSnapshotCatalogAndCandidateValidationUseOwnRoot(t *testing.T) {
 		t.Helper()
 		for _, ref := range []string{s.Main, "pass/" + model} {
 			got, err := s.Resolve(ref)
-			if err != nil || got.ModelID != model || got.ContextWindow != want.Context || got.MaxTokens != want.Output {
+			if err != nil || got.ModelID != model || got.ContextWindow != want.Context || got.MaxTokens != want.Output ||
+				!got.Budget.CatalogMatched || got.Budget.ContextSource != "catalog" || got.Budget.OutputSource != "catalog" {
 				t.Fatalf("%s: got %+v, %v, want limits %+v", ref, got, err, want)
 			}
 		}
 	}
 	check(first, large)
+	sameAsDefaults := modelcatalog.Limits{Context: 32768, Output: 8192}
+	writeModelCatalog(t, b, model, sameAsDefaults)
+	fresh, err := LoadSnapshot(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(fresh, sameAsDefaults)
 	check(second, small)
 }
 

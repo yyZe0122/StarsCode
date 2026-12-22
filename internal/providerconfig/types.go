@@ -243,8 +243,20 @@ type ModelLimit struct {
 	Output  int64 `json:"output,omitempty"`
 }
 
+// ModelBudget describes the ordinary Native request, before any auxiliary
+// request chooses its own smaller allowance. It contains no model or account IDs.
+type ModelBudget struct {
+	ContextWindow  int64
+	MaxTokens      int64
+	ContextSource  string
+	OutputSource   string
+	CatalogMatched bool
+	ClippedBy      string
+}
+
 type Resolved struct {
 	Catalog          modelcatalog.Catalog `json:"-"`
+	Budget           ModelBudget          `json:"-"`
 	NativeCompaction bool
 	ImageInput       bool
 	ImageOutput      bool

@@ -226,7 +226,7 @@ func downloadedModelCount(raw []byte) int {
 	if !utf8.Valid(raw) || json.Unmarshal(raw, &models) != nil {
 		return 0
 	}
-	ids := make(map[string]bool, len(models))
+	ids := make(map[string]Limits, len(models))
 	hasWindow := false
 	for key, m := range models {
 		id := trimLower(m.ID)
@@ -235,7 +235,11 @@ func downloadedModelCount(raw []byte) int {
 			return 0
 		}
 		hasWindow = hasWindow || *m.Limit.Context > 0
-		ids[id] = true
+		limits := Limits{Context: *m.Limit.Context, Output: m.Limit.Output}
+		if previous, found := ids[id]; found && previous != limits {
+			return 0
+		}
+		ids[id] = limits
 	}
 	if !hasWindow {
 		return 0

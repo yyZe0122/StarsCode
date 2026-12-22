@@ -121,6 +121,7 @@ func TestRefreshRejectsBadResponse(t *testing.T) {
 		{"missing limit", 200, `{"m":{"id":"m"},"n":{"id":"n","limit":{"context":5}}}`, "response_invalid"},
 		{"no window", 200, `{"m":{"id":"m","limit":{"context":0}}}`, "response_invalid"},
 		{"negative", 200, `{"m":{"id":"m","limit":{"context":7,"output":-1}}}`, "response_invalid"},
+		{"conflicting limits", 200, `{"m":{"id":"m","limit":{"context":7}},"n":{"id":"M","limit":{"context":8}}}`, "response_invalid"},
 		{"overflow", 200, `{"m":{"id":"m","limit":{"context":9223372036854775808}}}`, "response_invalid"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -369,13 +370,13 @@ func TestCatalogPreservesLiteralConfigDirectory(t *testing.T) {
 }
 
 func TestEmbedCountIsCached(t *testing.T) {
-	if got := embedCount(); got != 361 {
-		t.Fatalf("embedded count = %d, want 361", got)
+	if got := embedCount(); got != 734 {
+		t.Fatalf("embedded count = %d, want 734", got)
 	}
 	original := embeddedModels
 	t.Cleanup(func() { embeddedModels = original })
 	embeddedModels = []byte(`{"lab/tiny":{"id":"lab/tiny","limit":{"context":7,"output":7}}}`)
-	if got := embedCount(); got != 361 {
-		t.Fatalf("embedded count was recalculated: got %d, want 361", got)
+	if got := embedCount(); got != 734 {
+		t.Fatalf("embedded count was recalculated: got %d, want 734", got)
 	}
 }

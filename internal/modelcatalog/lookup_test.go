@@ -1,6 +1,9 @@
 package modelcatalog
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
 func TestLookupExactAndFolded(t *testing.T) {
 	c, err := parse([]byte(`{
@@ -74,11 +77,65 @@ func TestLookupDatedSuffixOnly(t *testing.T) {
 	if !ok || lim.Context != 9 {
 		t.Fatalf("dated suffix lim=%+v ok=%v", lim, ok)
 	}
+	c, err = parse([]byte(`{
+  "lab/only-dated-0731": {"id":"lab/only-dated-0731","limit":{"context":9000}},
+  "lab/only-dated-0812": {"id":"lab/only-dated-0812","limit":{"context":8000}}
+}`))
+	catalog := Catalog{index: c}
+	rows := catalog.Candidates("", "only-dated")
+	if _, ok := catalog.MatchService("", "only-dated"); err != nil || ok || len(rows) != 2 || rows[0].Basis != "date" || rows[0].Context != 9000 {
+		t.Fatalf("conflicting dates = %+v, %v", rows, err)
+	}
+}
+
+func TestServiceIdentityAndSuggestions(t *testing.T) {
+	c := Catalog{}
+	const model = "deepseek-flash"
+	for _, url := range []string{"https://proxy.invalid", "http://api.deepseek.com", "https://api.deepseek.com.evil.invalid",
+		"https://u@api.deepseek.com", "https://api.deepseek.com?service", "https://api.deepseek.com/v2", "https://api.deepseek.com:4430"} {
+		rows := c.Candidates(url, model)
+		if _, ok := c.MatchService(url, model); ok || len(rows) != 5 {
+			t.Fatalf("%s guessed a service: %+v", url, rows)
+		}
+		for i, provider := range []string{"302ai", "deepseek", "dothoosh", "ruapi", "sensenova"} {
+			if r := rows[i]; r.Basis != "alias" || r.ProviderID != provider || r.ModelID != model || r.CanonicalID == "" {
+				t.Fatalf("unexpected alias %+v", r)
+			}
+		}
+	}
+	for path, want := range map[string]int64{"/inference/openai/v1": 512000, "/inference/go/openai/v1/": 1000000} {
+		limits, ok := c.MatchService("https://opencode.ai"+path, "minimax-m3")
+		if !ok || limits.Context != want {
+			t.Fatalf("wrong service at %s: %+v", path, limits)
+		}
+	}
+	for _, query := range []string{"flash", "deepseekv4"} {
+		rows := c.Candidates("", query)
+		if _, ok := c.MatchService("", query); ok || len(rows) != MaxCandidates || !slices.Equal(rows, c.Candidates("", query)) {
+			t.Fatalf("%q must produce stable bounded suggestions: %+v", query, rows)
+		}
+	}
+	if _, ok := c.MatchService("", "beam"); ok || len(c.Candidates("", "beam")) != 2 {
+		t.Fatal("a short keyword alone must not select a service")
+	}
+	if rows := c.Candidates("", "gemini-3-flash"); len(rows) != 1 || rows[0].Basis != "alias" ||
+		rows[0].CanonicalID != "google/gemini-3-flash-preview" {
+		t.Fatalf("unambiguous alias = %+v", rows)
+	}
 }
 
 func TestLookupEmbeddedLimits(t *testing.T) {
-	if got := len(embedded().all); got != 361 || embedCount() != got {
-		t.Fatalf("embedded model count = %d, cached count = %d; want 361", got, embedCount())
+	if got := len(embedded().all); got != 734 || embedCount() != got {
+		t.Fatalf("embedded model count = %d, cached count = %d; want 734", got, embedCount())
+	}
+	zero := 0
+	for _, m := range embedded().all {
+		if m.limits.Context == 0 {
+			zero++
+		}
+	}
+	if zero != 16 {
+		t.Fatalf("expected 16 zero windows, got %d", zero)
 	}
 	for _, test := range []struct {
 		query string

@@ -1,116 +1,139 @@
 package modelcatalog
 
 import (
+	"slices"
 	"strings"
 )
 
-// Lookup returns catalog limits for a model query (selection model segment or wire id).
-// Miss or ambiguous match returns conservative defaults (32K context / 4K output).
+const MaxCandidates = 8
+
+// Candidate contains only public catalog identifiers and local limit metadata.
+type Candidate struct {
+	Basis, ProviderID, ModelID, CanonicalID string
+	Limits
+}
+
+// Lookup is the base catalog lookup, including the standalone driver fallback.
 func (c Catalog) Lookup(query string) Limits {
-	idx := c.index
-	if idx == nil {
-		idx = embedded()
-	}
-	if lim, ok := lookup(idx, query); ok {
+	if lim, ok := c.Match(query); ok {
 		return lim
 	}
 	return Limits{Context: DefaultContextWindow, Output: DefaultMaxOutput}
 }
 
+func (c Catalog) models() *index {
+	if c.index != nil {
+		return c.index
+	}
+	return embedded()
+}
+
+func (c Catalog) Match(query string) (Limits, bool) {
+	return lookup(c.models(), query)
+}
+
 func lookup(c *index, query string) (Limits, bool) {
-	if c == nil {
+	rows, ok := c.search(query, "", nil, false)
+	if !ok {
 		return Limits{}, false
 	}
-	q := trimLower(query)
-	if q == "" {
+	return rows[0].Limits, true
+}
+
+// MatchService and Candidates use the same ranking and ambiguity decision.
+// Only a requested detail view needs the additional keyword scan.
+func (c Catalog) MatchService(base, model string) (Limits, bool) {
+	rows, ok := c.models().search(model, base, services()[model], false)
+	if !ok {
 		return Limits{}, false
 	}
-	if e, ok := c.byID[q]; ok && e.limits.Context > 0 {
-		return e.limits, true
+	return rows[0].Limits, true
+}
+
+func (c Catalog) Candidates(base, model string) []Candidate {
+	rows, _ := c.models().search(model, base, services()[model], true)
+	return rows
+}
+
+func (c *index) search(model, base string, aliases []service, suggest bool) ([]Candidate, bool) {
+	q := trimLower(model)
+	if c == nil || q == "" {
+		return nil, false
 	}
-	if i := strings.IndexByte(q, '/'); i >= 0 {
-		q = q[i+1:]
-		if q == "" {
-			return Limits{}, false
+	if len(aliases) > 0 {
+		if api := endpoint(base); api != "" {
+			if rows, ok := c.serviceMatches(aliases, api, model); len(rows) > 0 {
+				return rows, ok
+			}
 		}
-		if e, ok := c.byID[q]; ok && e.limits.Context > 0 {
-			return e.limits, true
+	}
+	if e, found := c.byID[q]; found {
+		return baseMatches([]entry{e}, "exact", true)
+	}
+	if _, rest, found := strings.Cut(q, "/"); found {
+		if e, exists := c.byID[rest]; exists {
+			return baseMatches([]entry{e}, "segment", true)
 		}
+		q = rest
 	}
 	seg := lastSegment(q)
-	if hits := unique(c.bySegment[seg]); len(hits) == 1 && hits[0].limits.Context > 0 {
-		return hits[0].limits, true
+	if hits := c.bySegment[seg]; len(hits) == 1 {
+		return baseMatches(hits, "segment", true)
 	}
-	q = seg
-	if e, ok := uniquePrefix(c.bySegment, q); ok && e.limits.Context > 0 {
-		return e.limits, true
+	if len(aliases) > 0 {
+		return c.serviceMatches(aliases, "", model)
 	}
-	folded := fold(q)
+	if hits := c.bySegment[seg]; len(hits) > 1 {
+		return baseMatches(hits, "segment", false)
+	}
+	folded := fold(seg)
 	if folded == "" {
-		return Limits{}, false
+		return nil, false
 	}
-	if hits := unique(c.byFolded[folded]); len(hits) == 1 && hits[0].limits.Context > 0 {
-		return hits[0].limits, true
-	}
-	if len(folded) >= MinFoldedContains {
-		if e, ok := uniqueFoldedContains(c.all, folded); ok && e.limits.Context > 0 {
-			return e.limits, true
+	var dated, contains []entry
+	strong := len(folded) >= MinFoldedContains
+	prefix := seg + "-"
+	for _, e := range c.all {
+		if suffix, ok := strings.CutPrefix(e.segment, prefix); ok && dateSuffix(suffix) {
+			dated = append(dated, e)
+		}
+		if strong && strings.Contains(e.folded, folded) {
+			contains = append(contains, e)
 		}
 	}
-	return Limits{}, false
+	if len(dated) > 0 {
+		return baseMatches(dated, "date", strong)
+	}
+	if hits := c.byFolded[folded]; len(hits) != 0 {
+		return baseMatches(hits, "folded", strong)
+	}
+	if len(contains) > 0 {
+		return baseMatches(contains, "substring", true)
+	}
+	if suggest {
+		return baseMatches(c.keywords(seg), "keyword", false)
+	}
+	return nil, false
 }
 
-func unique(hits []entry) []entry {
-	switch len(hits) {
-	case 0, 1:
-		return hits
-	}
-	seen := map[string]entry{}
+func baseMatches(hits []entry, basis string, automatic bool) ([]Candidate, bool) {
+	var rows []Candidate
 	for _, e := range hits {
-		seen[e.id] = e
-	}
-	if len(seen) != 1 {
-		return nil
-	}
-	for _, e := range seen {
-		return []entry{e}
-	}
-	return nil
-}
-
-func uniquePrefix(bySegment map[string][]entry, q string) (entry, bool) {
-	var found entry
-	n := 0
-	prefix := q + "-"
-	for seg, hits := range bySegment {
-		if !strings.HasPrefix(seg, prefix) {
-			continue
+		if e.limits.Context > 0 {
+			rows = append(rows, Candidate{Basis: basis, ModelID: e.id, Limits: e.limits})
+			if len(rows) == MaxCandidates {
+				break
+			}
 		}
-		rest := seg[len(prefix):]
-		if !dateSuffix(rest) {
-			continue
-		}
-		uniq := unique(hits)
-		if len(uniq) != 1 {
-			return entry{}, false
-		}
-		n++
-		if n > 1 {
-			return entry{}, false
-		}
-		found = uniq[0]
 	}
-	if n == 1 {
-		return found, true
-	}
-	return entry{}, false
+	return rows, automatic && len(hits) == 1 && len(rows) == 1
 }
 
 func dateSuffix(s string) bool {
 	if len(s) < 4 {
 		return false
 	}
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		if s[i] < '0' || s[i] > '9' {
 			return false
 		}
@@ -118,26 +141,18 @@ func dateSuffix(s string) bool {
 	return true
 }
 
-func uniqueFoldedContains(all []entry, folded string) (entry, bool) {
-	var found entry
-	n := 0
-	seen := map[string]struct{}{}
-	for _, e := range all {
-		if e.folded == "" || !strings.Contains(e.folded, folded) {
-			continue
-		}
-		if _, ok := seen[e.id]; ok {
-			continue
-		}
-		seen[e.id] = struct{}{}
-		n++
-		if n > 1 {
-			return entry{}, false
-		}
-		found = e
+func (c *index) keywords(query string) []entry {
+	split := func(r rune) bool { return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9') }
+	parts := strings.FieldsFunc(query, split)
+	if !slices.ContainsFunc(parts, func(part string) bool { return len(part) > 1 }) {
+		return nil
 	}
-	if n == 1 {
-		return found, true
+	var hits []entry
+	for _, e := range c.all {
+		words := strings.FieldsFunc(e.segment, split)
+		if !slices.ContainsFunc(parts, func(part string) bool { return !slices.Contains(words, part) }) {
+			hits = append(hits, e)
+		}
 	}
-	return entry{}, false
+	return hits
 }

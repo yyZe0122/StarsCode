@@ -784,6 +784,10 @@ func validPatch(fields Fields, kind string) bool {
 // Validate the final object, including every optional slot, without resolving
 // credentials. This also allows a malformed field to be replaced in one edit.
 func (in Inputs) checkedFile(doc Fields, refs *editReferences) (File, error) {
+	return in.checkFile(doc, refs, nil)
+}
+
+func (in Inputs) checkFile(doc Fields, refs *editReferences, preview *budgetPreview) (File, error) {
 	invalid := in.invalid
 	f, err := decodeConfigFields("", in.config, doc)
 	if err != nil {
@@ -814,7 +818,7 @@ func (in Inputs) checkedFile(doc Fields, refs *editReferences) (File, error) {
 		if err := validateHTTPShape(entry); err != nil {
 			return File{}, providerapi.WithFailure(ErrInvalid, in.invalidFields(atField(err, "provider", id)))
 		}
-		if err := validateHTTP(p, id, catalog); err != nil {
+		if err := validateHTTP(p, id, catalog, preview); err != nil {
 			return File{}, providerapi.WithFailure(ErrInvalid, in.invalidFields(err))
 		}
 	}
@@ -949,7 +953,7 @@ func validateHTTPShape(entry Fields) error {
 	return nil
 }
 
-func validateHTTP(p Provider, id string, catalog modelcatalog.Catalog) error {
+func validateHTTP(p Provider, id string, catalog modelcatalog.Catalog, preview *budgetPreview) error {
 	if !validHTTPBase(p.Options.BaseURL, true) {
 		return atField(ErrInvalid, "provider", id, "options", "baseURL")
 	}
@@ -957,8 +961,20 @@ func validateHTTP(p Provider, id string, catalog modelcatalog.Catalog) error {
 		return err
 	}
 	for key, m := range p.Models {
-		if _, err := resolveProvider("", id, key, p, m, catalog); err != nil {
+		resolved, err := resolveProvider("", id, key, p, m, catalog)
+		if err != nil {
 			return err
+		}
+		if preview != nil && preview.running == nil && preview.provider == id && preview.key == key {
+			// Keep validating the literal declaration above. The same entry
+			// can also be selected by a different, shorter API model ID.
+			if preview.selected != key {
+				resolved, err = resolveProvider("", id, preview.selected, p, m, catalog)
+				if err != nil {
+					continue
+				}
+			}
+			preview.model = &resolved
 		}
 	}
 	return nil
