@@ -163,10 +163,18 @@ func runSearch(ctx context.Context, env Env, raw json.RawMessage, grep bool, max
 				return JSONResult{}, err
 			}
 			inside := pathsecurity.Contains(workspace, requested)
-			if !filepath.IsAbs(rawPath) && !inside {
-				return JSONResult{}, fmt.Errorf("search path %q is outside the workspace", rawPath)
+			lookup := requested
+			if !inside {
+				if !filepath.IsAbs(rawPath) {
+					return JSONResult{}, fmt.Errorf("search path %q is outside the workspace", rawPath)
+				}
+				// Check the prefix before resolving links. An absolute link
+				// can already resolve inside despite a different root spelling.
+				if anchored, ok := searchWorkspaceCaseAlias(workspace, requested); ok {
+					lookup, inside = anchored, true
+				}
 			}
-			resolvedInside := pathsecurity.ContainsResolved(workspace, requested)
+			resolvedInside := pathsecurity.ContainsResolved(workspace, lookup)
 			if !inside || !resolvedInside {
 				info, err := os.Stat(requested)
 				switch {
@@ -271,6 +279,21 @@ func searchPathRequiresDir(input string) bool {
 	}
 	last := filepath.Base(input)
 	return os.IsPathSeparator(input[len(input)-1]) || last == "." || last == ".."
+}
+
+func searchWorkspaceCaseAlias(workspace, requested string) (string, bool) {
+	info, err := os.Stat(workspace)
+	if err != nil {
+		return "", false
+	}
+	start, err := searchPathParts(workspace, info, requested)
+	if err != nil {
+		return "", false
+	}
+	// Only the verified prefix changes. Keep other aliases, such as
+	// NTFS short names, as explicitly selected search roots.
+	anchored := filepath.Join(workspace, filepath.Join(start.parts...))
+	return anchored, strings.EqualFold(anchored, requested)
 }
 
 func searchPathParts(workspace string, workspaceInfo fs.FileInfo, input string) (searchPath, error) {
