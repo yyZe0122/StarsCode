@@ -13,23 +13,31 @@ import (
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
-func (c *Core) profileRootCandidate(snapshot *providerconfig.Snapshot, workspace string, ref driver.ProfileRef, p agentprofile.ProfileV1, star *workflow.Node, override string, manual bool) (rootCandidate, error) {
+func (c *Core) profileRootCandidate(snapshot *providerconfig.Snapshot, workspace string, ref driver.ProfileRef, p agentprofile.ProfileV1, w *resolvedWorkflow, override string, manual bool) (rootCandidate, error) {
 	if p.Kind != agentprofile.Star || p.Worktree != agentprofile.Inherit {
 		return rootCandidate{}, selectionFailure(driver.InvalidSelection)
 	}
-	if star == nil && manual {
+	if w == nil && manual {
 		selection, err := explicitProfileSelection(snapshot, p, override)
 		if err != nil {
 			return rootCandidate{}, selectionFailure(err)
 		}
 		return rootCandidate{selection: selection, profile: recordProfile(ref, p), template: &p}, nil
 	}
-	pick, q, err := c.firstProfileCandidate(snapshot, workspace, p, "", override)
+	var star *workflow.Node
+	var intent string
+	if w != nil {
+		star, intent = &w.star, w.intents[w.star.NodeID]
+	}
+	pick, q, err := c.firstProfileCandidate(snapshot, workspace, p, "", override, intent)
 	if err != nil {
 		return rootCandidate{}, selectionFailure(err)
 	}
+	policy := workflowPolicy(recordProfile(ref, p), intent, pick.selected().Driver, false)
+	selected := pick.selection(p)
+	selected.Role, selected.RequestedMode = policy.Role, policy.Mode
 	return rootCandidate{
-		selection: pick.selection(p), profile: recordProfile(ref, p), template: &p, star: star, candidate: pick, candidates: q,
+		selection: selected, profile: policy, template: &p, star: star, candidate: pick, candidates: q,
 	}, nil
 }
 
@@ -79,9 +87,9 @@ func (c *Core) checkAutomaticTarget(ctx context.Context, snapshot *providerconfi
 	return nil
 }
 
-func rootOverride(params localipc.StartTurnParams, star *workflow.Node) string {
-	if star != nil {
-		return star.Model
+func rootOverride(params localipc.StartTurnParams, w *resolvedWorkflow) string {
+	if w != nil {
+		return w.star.Model
 	}
 	if params.Model != nil {
 		return *params.Model
@@ -91,8 +99,8 @@ func rootOverride(params localipc.StartTurnParams, star *workflow.Node) string {
 
 // Preflight may display the first admissible example. Only startTurn can
 // choose between multiple admitted models, after reserving any upload.
-func (c *Core) profileRoots(ctx context.Context, snapshot *providerconfig.Snapshot, workspace string, ref driver.ProfileRef, p agentprofile.ProfileV1, params localipc.StartTurnParams, star *workflow.Node) ([]rootChoice, *profileCandidate, error) {
-	override := rootOverride(params, star)
+func (c *Core) profileRoots(ctx context.Context, snapshot *providerconfig.Snapshot, workspace string, ref driver.ProfileRef, p agentprofile.ProfileV1, params localipc.StartTurnParams, w *resolvedWorkflow) ([]rootChoice, *profileCandidate, error) {
+	override := rootOverride(params, w)
 	var roots []rootChoice
 	var first *profileCandidate
 	var problem error
@@ -100,7 +108,7 @@ func (c *Core) profileRoots(ctx context.Context, snapshot *providerconfig.Snapsh
 		if ctx.Err() != nil {
 			return nil, nil, ctx.Err()
 		}
-		base, err := c.profileRootCandidate(snapshot, workspace, ref, p, star, model, params.Model != nil)
+		base, err := c.profileRootCandidate(snapshot, workspace, ref, p, w, model, params.Model != nil)
 		var choice rootChoice
 		if err == nil {
 			choice, err = c.admitRoot(snapshot, params, workspace, base, false)
@@ -117,6 +125,17 @@ func (c *Core) profileRoots(ctx context.Context, snapshot *providerconfig.Snapsh
 			continue
 		}
 		roots = append(roots, choice)
+		// Only retain this wider ceiling if the first one cannot cover
+		// an actual official child. workflowRoots checks the whole graph.
+		if w != nil && w.intents[w.star.NodeID] == localipc.WorkflowExecute && base.selection.Driver == driver.NativeID {
+			wider := workflowPolicy(base.profile, localipc.WorkflowExecute, driver.NativeID, true)
+			if wider != base.profile {
+				base.profile = wider
+				if expanded, err := c.admitRoot(snapshot, params, workspace, base, false); err == nil && expanded.spec.Selection.Permission != choice.spec.Selection.Permission {
+					roots = append(roots, expanded)
+				}
+			}
+		}
 	}
 	if len(roots) != 0 {
 		return roots, roots[0].evidence.Candidate, nil

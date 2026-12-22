@@ -92,7 +92,7 @@ func TestWorkflowPreflightDelegation(t *testing.T) {
 				t.Fatalf("admission %v", err)
 			}
 			root := roots[0]
-			choice, _, err := c.preflightPlanet(snapshot, root, dir, w.graph.Nodes[0], tc.planet, root.planets[0].Binding.Candidate)
+			choice, _, err := c.preflightPlanet(snapshot, root, dir, w.graph.Nodes[0], tc.planet, root.planets[0].Binding.Candidate, "")
 			if err != nil || choice.binding.selection.Permission != tc.planet.Permissions()&root.spec.Selection.Permission {
 				t.Fatalf("effective permissions %+v, %v", choice.binding.selection, err)
 			}

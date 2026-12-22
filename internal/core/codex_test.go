@@ -654,8 +654,21 @@ func TestCodexStreamIPCAndColdReplay(t *testing.T) {
 			inputs = append(inputs, row.Text)
 		}
 	}
-	if !slices.Equal(inputs, wantInputs) {
-		t.Fatalf("backend received input %q, want %q", inputs, wantInputs)
+	if len(inputs) != 2 || inputs[0] != wantInputs[0] {
+		t.Fatal("wrong number of turns or altered initial user input")
+	}
+	block, question, ok := strings.Cut(inputs[1], "\n\n")
+	var restored struct {
+		Book struct {
+			Notice string
+			Data   struct{ Items []notebookItem }
+		} `json:"task_notebook"`
+	}
+	if !ok || question != wantInputs[1] || json.Unmarshal([]byte(block), &restored) != nil ||
+		restored.Book.Notice == "" || len(restored.Book.Data.Items) != 2 ||
+		restored.Book.Data.Items[0] != (notebookItem{1, "input", "user", wantInputs[0], 1}) ||
+		restored.Book.Data.Items[1].Kind != "run" || restored.Book.Data.Items[1].Author != "core" {
+		t.Fatal("cold continuation changed its input or the recovered requirement")
 	}
 	for _, event := range readCodexTree(t, f.log, run.TreeID) {
 		line := event.Payload

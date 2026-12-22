@@ -80,6 +80,10 @@ func (c *Core) publishWorkflowResult(ctx context.Context, s *treeState, child Pa
 // recover a publication from events, partial messages or tool results.
 // Only the host may supply the current call's generated image or input video.
 func (c *Core) publishWorkflowMediaResult(ctx context.Context, s *treeState, child ParentRef, final string, media *providerapi.MediaRef) ([]workflow.Output, string, error) {
+	return c.publishPlanet(ctx, s, child, final, media, &workflowResultBody{})
+}
+
+func (c *Core) publishPlanet(ctx context.Context, s *treeState, child ParentRef, final string, media *providerapi.MediaRef, body *workflowResultBody, privateInputs ...string) ([]workflow.Output, string, error) {
 	r := s.workflow
 	if r == nil || r.InFlight == "" {
 		return nil, "", driver.TaskParentMismatch
@@ -99,23 +103,26 @@ func (c *Core) publishWorkflowMediaResult(ctx context.Context, s *treeState, chi
 	if text == "" || !utf8.ValidString(text) {
 		return nil, "", workflow.ErrInvalid
 	}
-	raw, err := workflowReplyJSON(text)
+	required := r.Graph.RequiresReview(r.InFlight)
+	raw, err := workflowReplyJSON(text, required)
 	if err != nil {
 		return nil, "", err
 	}
+	var sources []workflowOutputSource
+	var review *string
+	var report optionalJSON
+	var feedback string
+	var feedbackJSON json.RawMessage
 	if raw == nil {
 		node, _ := r.Graph.Node(r.InFlight)
 		if len(node.Outputs) != 1 || node.Outputs[0].Modality != agentprofile.Text ||
-			r.Graph.RequiresReview(r.InFlight) || len(text) > workflow.MaxPublicationBytes {
+			required || len(text) > workflow.MaxPublicationBytes {
 			return nil, "", workflow.ErrInvalid
 		}
-		source := workflowOutputSource{port: node.Outputs[0], value: text}
-		out, err := c.storeWorkflowOutputs(ctx, s, child, r.InFlight, []workflowOutputSource{source}, "", media)
-		return out, "", err
-	}
-	var sources []workflowOutputSource
-	var review *string
-	if decodeRecordFields(raw, map[string]any{"outputs": &sources}, map[string]any{"review": &review}) != nil {
+		sources = []workflowOutputSource{{port: node.Outputs[0], value: text}}
+	} else if decodeRecordFields(raw, map[string]any{"outputs": &sources},
+		map[string]any{"review": &review, "report": &report, "review_feedback": &feedbackJSON}) != nil ||
+		feedbackJSON != nil && (!driver.ValidJSONUnicode(feedbackJSON) || json.Unmarshal(feedbackJSON, &feedback) != nil) {
 		return nil, "", workflow.ErrInvalid
 	}
 	var decision string
@@ -123,18 +130,86 @@ func (c *Core) publishWorkflowMediaResult(ctx context.Context, s *treeState, chi
 		if *review != workflow.Approved && *review != workflow.ChangesRequested {
 			return nil, "", workflow.ErrInvalid
 		}
-		decision = *review
+		// Standalone findings are deliverables. An accidental return from
+		// such a node must never manufacture a blocked review decision.
+		if required || *review == workflow.Approved {
+			decision = *review
+		} else if _, err := workflowReplyJSON(text, true); err == nil {
+			// A standalone reviewer can explicitly report failure without
+			// manufacturing a rework edge. Never infer it from prose.
+			body.findingFailed = true
+		}
+	}
+	if required && (decision == workflow.ChangesRequested || feedback != "") {
+		if decision != workflow.ChangesRequested || len(feedback) > session.MaxWorkflowFeedbackBytes ||
+			strings.ContainsRune(feedback, 0) || !c.safeSharedText(feedback) {
+			return nil, "", workflow.ErrInvalid
+		}
+		body.ReviewFeedback = feedback
 	}
 	out, err := c.storeWorkflowOutputs(ctx, s, child, r.InFlight, sources, decision, media)
 	if err != nil {
 		return nil, "", err
 	}
+	if limit := s.workflowReportLimit(r.Root, r.InFlight); limit != 0 {
+		private := append(privateInputs, feedback)
+		// File values have already been resolved to immutable text. Preserve
+		// their origin even when repeated in a second port or annotation.
+		for _, source := range sources {
+			if source.file {
+				private = append(private, source.value)
+			}
+		}
+		for _, source := range sources {
+			if !source.file && !echoesPrivateText(source.value, private) && !strings.ContainsRune(source.value, 0) &&
+				!c.shouldWithholdInput(source.value) {
+				body.TextPorts = append(body.TextPorts, source.port.PortID)
+			}
+		}
+		if !c.shouldWithholdInput(final) &&
+			!slices.ContainsFunc(sources, func(o workflowOutputSource) bool { return c.shouldWithholdInput(o.value) }) {
+			body.workflowReport = c.planetAnnotation(report.RawMessage, private, limit)
+		}
+	}
 	return out, decision, nil
+}
+
+func echoesPrivateText(text string, private []string) bool {
+	for _, comment := range private {
+		if comment = strings.TrimSpace(comment); comment != "" && strings.Contains(text, comment) {
+			return true
+		}
+	}
+	return false
+}
+
+// The annotation is advice. Decode it independently of the required ports
+// and decision, and screen complete values before reserving space for gaps.
+func (c *Core) planetAnnotation(raw json.RawMessage, private []string, limit int) workflowReport {
+	var report workflowReport
+	if len(raw) == 0 || !driver.ValidJSONUnicode(raw) {
+		return report
+	}
+	if raw[0] == '{' {
+		if decodeRecordFields(raw, nil, map[string]any{
+			"summary": &report.Report, "evidence": &report.Evidence, "gaps": &report.Gaps,
+		}) != nil {
+			return workflowReport{}
+		}
+	} else if json.Unmarshal(raw, &report.Report) != nil {
+		return workflowReport{}
+	}
+	for _, value := range []string{report.Gaps, report.Evidence, report.Report} {
+		if value != "" && (!c.safeSharedText(value) || strings.ContainsRune(value, 0) || echoesPrivateText(value, private)) {
+			return workflowReport{}
+		}
+	}
+	return report.excerpt(limit)
 }
 
 // A complete JSON value must pass the original publication grammar. Only
 // unstructured text may fall back to a single text port.
-func workflowReplyJSON(text string) ([]byte, error) {
+func workflowReplyJSON(text string, requireReview bool) ([]byte, error) {
 	if raw := []byte(text); json.Valid(raw) {
 		return raw, nil
 	}
@@ -152,6 +227,10 @@ func workflowReplyJSON(text string) ([]byte, error) {
 			// reply in that case, subject to the single-port checks.
 			text = body
 		}
+	}
+	// Never extract a decision out of prose, a partial reply or an example.
+	if requireReview {
+		return nil, workflow.ErrInvalid
 	}
 	// Scan once, keeping arrays and quoted braces inside the enclosing
 	// value. Never pick one of several possible JSON publications.

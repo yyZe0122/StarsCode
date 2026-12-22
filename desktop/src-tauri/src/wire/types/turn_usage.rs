@@ -232,7 +232,7 @@ impl TurnUsageRow {
                 && self.call.as_ref().is_some_and(|call| {
                     matches!(
                         call.purpose.as_str(),
-                        "compact" | "drawing" | "handoff" | "routing"
+                        "compact" | "drawing" | "handoff" | "routing" | "workflow"
                     ) && (root || call.purpose == "compact")
                 });
         }

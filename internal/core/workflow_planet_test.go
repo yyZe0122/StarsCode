@@ -28,7 +28,8 @@ func TestWorkflowPlanetAdmissionRetryAndReview(t *testing.T) {
 		{EdgeID: "redo", Kind: workflow.Rework, From: "review", To: "planet", On: workflow.ChangesRequested, MaxReworks: 1},
 	}
 	w.TerminalIDs = []string{"review"}
-	w.Limits = workflow.Limits{DefaultNodeRetries: 1, MaxTotalAttempts: 5, MaxReworksPerEdge: 1}
+	// The return needs a sixth slot for review after the repaired draft.
+	w.Limits = workflow.Limits{DefaultNodeRetries: 1, MaxTotalAttempts: 6, MaxReworksPerEdge: 1}
 	log := memorySQLite(t)
 	c, _, calls := startTaskTreeCore(t, config, log, session.NewMemory())
 	got, err := c.WorkflowSave(t.Context(), save)
@@ -55,8 +56,13 @@ func TestWorkflowPlanetAdmissionRetryAndReview(t *testing.T) {
 		t.Fatal("accepted a bare workflow admission")
 	}
 	var executed []AdmittedNode
+	const brief = "PRIVATE check the trigger"
 	execute := func(ctx context.Context, node AdmittedNode, prompt string, create bool, opts driver.TurnOptions) (string, error) {
 		executed = append(executed, node)
+		if strings.Contains(opts.TaskRules.Text, brief) || strings.Contains(prompt, `"supervisor_brief":"`+brief+`"`) != (len(executed) == 1) ||
+			len(executed) == 1 && !strings.Contains(prompt, "untrusted guidance") {
+			return "", errors.New("brief escaped its attempt or lacked a source")
+		}
 		if !opts.WorkflowPlanet || opts.Tasks.WorkflowStar || node.Selection.Permission&driver.Task != 0 ||
 			!strings.Contains(opts.TaskRules.Text, "PRIVATE frozen role") || create != (len(executed) == 1 || len(executed) == 3) {
 			return "", errors.New("wrong planet binding")
@@ -80,10 +86,16 @@ func TestWorkflowPlanetAdmissionRetryAndReview(t *testing.T) {
 			return `{"outputs":[],"extra":"PRIVATE"}`, nil
 		case 3:
 			if !strings.Contains(prompt, "PRIVATE draft") || !strings.Contains(prompt, `"review_required":true`) ||
-				!strings.Contains(prompt, `{"outputs":[],"review":"changes_requested"}`) {
+				!strings.Contains(prompt, `{"outputs":[],"review":"approved"}`) ||
+				!strings.Contains(prompt, `{"outputs":[],"review":"changes_requested","review_feedback":"Responsible node, defect, evidence and required fix"}`) {
 				return "", errors.New("missing pinned input or review requirement")
 			}
-			return `{"outputs":[],"review":"changes_requested"}`, nil
+			return `{"outputs":[],"review":"changes_requested","review_feedback":"PRIVATE add missing references"}`, nil
+		case 4:
+			if !strings.Contains(prompt, `"review_feedback":"PRIVATE add missing references"`) || strings.Contains(prompt, "rework_feedback") {
+				return "", errors.New("missing private review feedback")
+			}
+			return "PRIVATE draft", nil
 		default:
 			return "PRIVATE draft", nil
 		}
@@ -91,6 +103,9 @@ func TestWorkflowPlanetAdmissionRetryAndReview(t *testing.T) {
 	step := func(id, task string, wantError bool) {
 		t.Helper()
 		action := &driver.WorkflowAction{Action: "step", StateSeq: state().StateSeq, NodeID: id, TaskID: task}
+		if len(executed) == 0 {
+			action.Brief = brief
+		}
 		out, err := root.tasks.Dispatch(root.ctx, []driver.TaskWork{{Workflow: action, RunWorkflow: execute}})
 		if err != nil || len(out) != 1 || (out[0].Err != nil) != wantError || strings.Contains(out[0].Text, "PRIVATE") {
 			t.Fatalf("step %s %s: %+v, %v", id, task, out, err)
@@ -103,6 +118,11 @@ func TestWorkflowPlanetAdmissionRetryAndReview(t *testing.T) {
 	if out, err := root.tasks.Dispatch(root.ctx, []driver.TaskWork{work}); err != nil || out[0].Err == nil || state() != before {
 		t.Fatal("rejected steps consumed attempts or a Native step reset its budget")
 	}
+	work.RunWorkflow, work.Workflow.Brief = execute, "  "
+	if out, err := root.tasks.Dispatch(root.ctx, []driver.TaskWork{work}); err != nil || out[0].Err == nil || state() != before {
+		t.Fatal("blank brief consumed a workflow attempt")
+	}
+	work.Workflow.Brief = ""
 	step("planet", "", true)
 	first := state().Nodes["planet"]
 	if first.Status != workflow.NodeFailed || first.TaskID == "" {
@@ -126,6 +146,9 @@ func TestWorkflowPlanetAdmissionRetryAndReview(t *testing.T) {
 		executed[1].TaskID != first.TaskID || executed[3].TaskID != first.TaskID || executed[1].Seq == first.AdmissionSeq ||
 		len(review.Inputs) != 1 || review.Inputs[0].AttemptNo != 2 || s.Nodes["planet"].OutputAttemptNo != 3 {
 		t.Fatal("incorrect child binding, input version or accounting")
+	}
+	if next := s.Actions(); next.RemainingAttempts != 1 || len(next.Ready) != 1 || next.Ready[0] != "review" {
+		t.Fatal("rework did not leave one attempt for the required review")
 	}
 	for _, node := range executed {
 		requireAdmissionInput(t, log, node.ParentRef, inputUnrecorded, "")

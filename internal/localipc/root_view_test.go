@@ -135,6 +135,11 @@ func TestRootViewStrictResult(t *testing.T) {
 		t.Fatalf("root view round trip = %#v, want %#v", got, frame)
 	}
 	payload := string(encoded[frameHeaderSize:])
+	disabled := view
+	disabled.RootView.Selection.PermissionRules.Restricted = true
+	disabled.RootView.Selection.PermissionRules.DeniedTools = "recall_context,task_notebook"
+	restricted := Result{RequestID: "view", Value: disabled}
+	requireFrameRoundTrip(t, restricted, restricted)
 	for _, field := range []string{"tree_id", "root_id", "state", "interaction", "handoff", "source", "root_view"} {
 		raw := strings.Replace(payload, `"value":{`, `"value":{"`+field+`":{},`, 1)
 		if _, err := decodeFrame([]byte(raw)); err == nil {

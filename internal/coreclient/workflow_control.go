@@ -22,6 +22,11 @@ func (c *Client) WorkflowResolveRun(ctx context.Context, p localipc.WorkflowReso
 	return c.workflowControl(ctx, localipc.WorkflowResolveRun, p)
 }
 
+// WorkflowSupplement appends a requirement against the observed graph version.
+func (c *Client) WorkflowSupplement(ctx context.Context, p localipc.WorkflowSupplementParams) (*Client, error) {
+	return c.workflowControl(ctx, localipc.WorkflowSupplement, p)
+}
+
 func (c *Client) workflowControl(ctx context.Context, method string, params any) (*Client, error) {
 	_, next, err := write[localipc.Empty](ctx, c, method, params)
 	switch err {

@@ -33,9 +33,11 @@ type scheduledCall struct {
 	meter        driver.BudgetMeter      // protected by turnTree.mu
 	image        *imageGeneration        // one invocation's private output
 
-	directory     driver.TaskDirectory // this attempt's advertised profiles, protected by turnTree.mu
-	childFinal    *sharedExcerpt       // verified terminal answer for this attempt, protected by turnTree.mu
-	recallQueries int                  // Includes empty results. Protected by turnTree.mu.
+	directory       driver.TaskDirectory // this attempt's advertised profiles, protected by turnTree.mu
+	childFinal      *sharedExcerpt       // verified terminal answer for this attempt, protected by turnTree.mu
+	recallQueries   int                  // Includes empty results. Protected by turnTree.mu.
+	notebookRead    notebookRead         // Complete requirements received by this root invocation.
+	notebookReceipt func(time.Time, sharedReadPolicy, func() error) func() error
 
 	resume            chan struct{}
 	grantedAt         time.Time

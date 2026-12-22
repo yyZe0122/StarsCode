@@ -135,7 +135,7 @@ func CommitReceipt(ctx context.Context, value any) *session.CommandResult {
 	if !ok {
 		return nil
 	}
-	if a.key.Method == WorkflowDecide {
+	if a.key.Method == WorkflowDecide || a.key.Method == WorkflowSupplement {
 		value = Empty{}
 	}
 	if a.reply != nil {

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
@@ -55,7 +56,8 @@ func (n *WorkflowNodePreflight) UnmarshalJSON(raw []byte) error {
 	o, err := parseObject(raw)
 	var node WorkflowNodePreflight
 	if err != nil || o.decode(map[string]any{"node_id": (*unicodeText)(&node.NodeID), "state": &node.State, "reason": &node.Reason},
-		map[string]any{"driver": &node.Driver, "failure": &node.Failure}) != nil ||
+		map[string]any{"driver": &node.Driver, "failure": &node.Failure, "budget": &node.Budget}) != nil ||
+		node.Budget != nil && (node.Driver != driver.NativeID || node.State == "blocked") ||
 		node.Failure != nil && node.State != "blocked" || o["driver"] != nil && !tokenPattern.MatchString(node.Driver) ||
 		!driver.ValidProfileID(node.NodeID) {
 		return errWorkflowResult
@@ -113,7 +115,8 @@ func decodeWorkflowResult(o object, frameBytes int) (any, error) {
 		return v, nil
 	case o["workflow_ref"] != nil:
 		var v WorkflowPreflightResult
-		if o.decode(map[string]any{"workflow_ref": &v.Ref, "basis": &v.Basis, "nodes": &v.Nodes}, nil) != nil ||
+		if o.decode(map[string]any{"workflow_ref": &v.Ref, "basis": &v.Basis, "nodes": &v.Nodes},
+			map[string]any{"permission_plan": &v.PermissionPlan}) != nil ||
 			v.Basis != "prospective" && v.Basis != "running" || len(v.Nodes) == 0 || len(v.Nodes) > 64 {
 			return nil, errWorkflowResult
 		}
@@ -123,6 +126,9 @@ func decodeWorkflowResult(o object, frameBytes int) (any, error) {
 				return nil, errWorkflowResult
 			}
 			seen[node.NodeID] = true
+		}
+		if v.PermissionPlan != nil && !v.PermissionPlan.valid(v.Nodes) {
+			return nil, errWorkflowResult
 		}
 		return v, nil
 	}
@@ -176,11 +182,16 @@ type workflowParams interface {
 }
 
 type workflowReply struct {
-	method string
-	ref    workflow.Ref
-	state  workflow.State
-	after  string
-	limit  int
+	intents   []WorkflowPermissionIntent
+	share     bool
+	review    bool
+	budget    bool
+	mainModel string
+	method    string
+	ref       workflow.Ref
+	state     workflow.State
+	after     string
+	limit     int
 }
 
 func (p WorkflowsListParams) reply() workflowReply {
@@ -205,7 +216,8 @@ func (p WorkflowDeleteParams) reply() workflowReply {
 }
 
 func (p WorkflowPreflightParams) reply() workflowReply {
-	return workflowReply{method: WorkflowPreflight, ref: p.Ref}
+	return workflowReply{method: WorkflowPreflight, ref: p.Ref, intents: slices.Clone(p.PermissionIntents), share: p.ShareTaskReports,
+		review: p.ReviewSharing, mainModel: p.MainModel, budget: p.IncludeBudget}
 }
 
 func (want workflowReply) matches(value any) bool {
@@ -225,7 +237,8 @@ func (want workflowReply) matches(value any) bool {
 		return want.method == WorkflowGet && v.Workflow.WorkflowID == want.ref.WorkflowID &&
 			(want.ref.Scope == v.Scope || want.ref.Scope == "" && v.Workflow.State == workflow.Active)
 	case WorkflowPreflightResult:
-		return want.method == WorkflowPreflight && v.Ref == want.ref
+		return want.method == WorkflowPreflight && v.Ref == want.ref && want.matchesPermissions(v) &&
+			(want.budget || !slices.ContainsFunc(v.Nodes, func(n WorkflowNodePreflight) bool { return n.Budget != nil }))
 	case WorkflowWriteResult:
 		r := v.WorkflowWrite
 		return workflowMethod(want.method) && Methods[want.method].Access == "write" && r.Scope == want.ref.Scope && r.WorkflowID == want.ref.WorkflowID &&

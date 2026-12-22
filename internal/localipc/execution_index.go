@@ -103,7 +103,7 @@ func (r *WorkflowRun) UnmarshalJSON(raw []byte) error {
 	if p := r.Pending; p != nil && (p.RunID != r.LastRunID || p.ReviewSeq > r.StateSeq || (p.Kind == "lost_run") != active) {
 		return errIndexPage
 	}
-	if n := r.Current; n != nil && (n.RunID != r.LastRunID || n.AdmissionSeq > r.StateSeq || n.AttemptNo > r.State.TotalAttempts ||
+	if n := r.Current; n != nil && (n.RunID != r.LastRunID || n.AdmissionSeq > r.StateSeq || n.AttemptNo > r.State.TotalAttempts-r.State.FollowupAttempts ||
 		r.State.InFlight != "" && n.NodeID != r.State.InFlight || r.State.InFlight == "" && n.Status == workflow.NodeWaiting ||
 		(r.State.InFlight == "" || n.Status == workflow.NodeWaiting) != (n.TaskID == r.TreeID)) {
 		return errIndexPage

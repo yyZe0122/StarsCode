@@ -179,7 +179,7 @@ func processText(items []localipc.TurnItem, complete bool) string {
 }
 
 func TestCoreTUIRecallContentHidden(t *testing.T) {
-	for _, name := range []string{"recall_context", "mcp__starscode__recall_context"} {
+	for _, name := range []string{"recall_context", "mcp__starscode__recall_context", "task_notebook", "mcp__starscode__task_notebook"} {
 		m := &coreModel{root: tuiRoot(tuiTreeA, tuiRun1, "running", "", 1, 317), width: 120}
 		var items []localipc.TurnItem
 		for i, kind := range []string{"tool_start", "tool_progress", "tool_end"} {

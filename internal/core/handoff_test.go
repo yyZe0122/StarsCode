@@ -298,12 +298,18 @@ func TestHandoffRoundTripAcrossBackendsAndInstances(t *testing.T) {
 	}
 	resume := handoffStart(t, peer, "codex-resume", f.nativeParams("continue Codex", &first.TreeID))
 	handoffFinish(t, c, l, resume, completed)
-	wantHistory[2] = append(wantHistory[2], "continue Codex")
 	if countMethod(f.methods(t), "thread/start") != 3 || countMethod(f.methods(t), "thread/resume") != 1 {
 		t.Fatalf("incorrect backend binding calls: %v", f.methods(t))
 	}
 	for i, selection := range official {
-		if got := f.officialHistory(t, selection); !slices.Equal(got, wantHistory[i]) {
+		got := f.officialHistory(t, selection)
+		if i == 2 && len(got) == 2 {
+			checkNotebookFrame(t, got[1], "continue Codex", "Codex request 2")
+			got = got[:1]
+		} else if i == 2 {
+			t.Fatal("missing continuation on the selected thread")
+		}
+		if !slices.Equal(got, wantHistory[i]) {
 			t.Fatalf("Codex history %d has %d entries or changed its input", i, len(got))
 		}
 	}

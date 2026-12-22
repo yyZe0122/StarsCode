@@ -166,8 +166,9 @@ func TestDriverRuleWorkflowStartRejection(t *testing.T) {
 }
 
 func TestV2RegistrationEvidence(t *testing.T) {
-	for mask := 0; mask < 32; mask++ {
+	for mask := 0; mask < 64; mask++ {
 		host := driver.HostTools{TaskRegistered: mask&1 != 0, ListModelsRegistered: mask&2 != 0, GenerateImageRegistered: mask&4 != 0, RecallRegistered: mask&8 != 0, TaskBatchRegistered: mask&16 != 0}
+		host.NotebookRegistered = mask&32 != 0
 		if host.ListModelsRegistered && !host.TaskRegistered || host.TaskBatchRegistered && !host.ListModelsRegistered {
 			if v2CodexRegistration(host, promptlang.EN) != "" {
 				t.Errorf("unexpected registration for %+v", host)
@@ -176,6 +177,11 @@ func TestV2RegistrationEvidence(t *testing.T) {
 		}
 		for _, lang := range []promptlang.Language{"", promptlang.EN, promptlang.ZH} {
 			digest := codex.ToolsSHA256(host, lang)
+			if host == (driver.HostTools{TaskRegistered: true, NotebookRegistered: true}) {
+				if got := v2CodexStarRegistration(host, lang); got == digest || got != codex.ToolsSHA256For(host, true, lang) {
+					t.Errorf("supervisor registration drift for %q", lang)
+				}
+			}
 			if v2CodexRegistration(host, lang) != digest {
 				t.Errorf("registration drift for %+v, %q: %s", host, lang, digest)
 			}
@@ -222,6 +228,69 @@ func TestTaskBatchRegistrationProof(t *testing.T) {
 	}
 }
 
+func TestNotebookCodexOpenEvidence(t *testing.T) {
+	rule := publishedV2DriverRules[codex.ID]
+	host := driver.HostTools{TaskRegistered: true, NotebookRegistered: true}
+	for _, star := range []bool{false, true} {
+		row := startRecord{InputVersion: inputVersion, Selection: selectionRecord{Driver: codex.ID, Permission: driver.Task},
+			PromptLanguage: promptlang.ZH, Binding: sessionBinding{Identity: strings.Repeat("a", 64), HostTools: host}}
+		if star {
+			row.WorkflowAttempt = &workflowAttemptRecord{}
+			row.StrictAcceptance = new(false)
+		}
+		digest := codex.ToolsSHA256For(host, star, promptlang.ZH)
+		for _, bad := range []string{"", codex.ToolsSHA256For(host, !star, promptlang.ZH), codex.ToolsSHA256For(host, star, promptlang.EN)} {
+			row.CodexToolsSHA256 = bad
+			if rule.checkRegistration(row, rootBackend{}, false) == nil {
+				t.Fatal("missing or foreign Open proof")
+			}
+		}
+		row.CodexToolsSHA256 = digest
+		if rule.checkRegistration(row, rootBackend{}, false) != nil || rule.checkRegistration(row, rootBackend{}, true) == nil {
+			t.Fatal("registration must be proven exactly at Open")
+		}
+		row.CodexToolsSHA256, row.PromptLanguage = "", promptlang.EN
+		prior := rootBackend{toolsSHA256: digest, registrationLanguage: promptlang.ZH}
+		if rule.checkRegistration(row, prior, true) != nil || rule.checkRegistration(row, rootBackend{}, true) == nil {
+			t.Fatal("resume lost the initial language or upgraded an unproven thread")
+		}
+		row.Binding.HostTools.NotebookRegistered = false
+		if rule.checkRegistration(row, prior, true) == nil || rule.checkRegistration(row, rootBackend{}, true) != nil {
+			t.Fatal("retroactively changed the committed registration")
+		}
+	}
+}
+
+func TestRetainedSupervisorRegistration(t *testing.T) {
+	host := driver.HostTools{TaskRegistered: true, NotebookRegistered: true}
+	rule := publishedV2DriverRules[codex.ID]
+	for _, lang := range []promptlang.Language{promptlang.EN, promptlang.ZH} {
+		row := startRecord{InputVersion: inputVersion, Selection: selectionRecord{Driver: codex.ID, Permission: driver.Task},
+			PromptLanguage: lang, Binding: sessionBinding{Identity: strings.Repeat("a", 64), HostTools: host}, WorkflowAttempt: &workflowAttemptRecord{}}
+		other := promptlang.ZH
+		if lang == other {
+			other = promptlang.EN
+		}
+		for _, retained := range []bool{true, false} {
+			if !retained {
+				row.StrictAcceptance = new(false)
+			}
+			want := v2CodexStarRegistrationFor(host, lang, retained)
+			for _, proof := range []string{want, "", v2CodexStarRegistrationFor(host, lang, !retained),
+				v2CodexStarRegistrationFor(host, other, retained), codex.ToolsSHA256(host, lang)} {
+				row.CodexToolsSHA256, row.PromptLanguage = proof, lang
+				if (rule.checkRegistration(row, rootBackend{}, false) == nil) != (proof == want) {
+					t.Fatal("unexpected Open proof", lang, retained, proof)
+				}
+				row.CodexToolsSHA256, row.PromptLanguage = "", other
+				if (rule.checkRegistration(row, rootBackend{registrationLanguage: lang, toolsSHA256: proof}, true) == nil) != (proof == want) {
+					t.Fatal("unexpected continuation proof", lang, retained, proof)
+				}
+			}
+		}
+	}
+}
+
 func TestV2FrozenHostTools(t *testing.T) {
 	for _, tc := range []struct {
 		id         string
@@ -230,6 +299,12 @@ func TestV2FrozenHostTools(t *testing.T) {
 		want       bool
 	}{
 		{driver.NativeID, true, true, driver.HostTools{RecallRegistered: true}, true},
+		{driver.NativeID, false, true, driver.HostTools{NotebookRegistered: true}, true},
+		{driver.NativeID, true, false, driver.HostTools{NotebookRegistered: true}, false},
+		{codex.ID, false, true, driver.HostTools{NotebookRegistered: true}, true},
+		{"claude", false, true, driver.HostTools{NotebookRegistered: true}, true},
+		{v2ACPDriver, false, true, driver.HostTools{NotebookRegistered: true}, false},
+		{v2Antigravity, false, true, driver.HostTools{NotebookRegistered: true}, false},
 		{driver.NativeID, true, true, driver.HostTools{TaskRegistered: true}, false},
 		{codex.ID, false, true, driver.HostTools{ListModelsRegistered: true}, false},
 		{codex.ID, false, true, driver.HostTools{TaskRegistered: true}, false},

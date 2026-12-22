@@ -9,8 +9,12 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 )
 
-func recallTool(name string) bool {
-	return name == "recall_context" || name == "mcp__starscode__recall_context"
+func privateContextTool(name string) bool {
+	switch name {
+	case "recall_context", "mcp__starscode__recall_context", "task_notebook", "mcp__starscode__task_notebook":
+		return true
+	}
+	return false
 }
 
 type recallItem struct {

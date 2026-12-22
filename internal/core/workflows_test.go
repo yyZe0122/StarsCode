@@ -76,6 +76,14 @@ func TestWorkflowPreflightIPC(t *testing.T) {
 		}
 	}
 	check("prospective")
+	q.IncludeBudget = true
+	withBudgets := resultWire[localipc.WorkflowPreflightResult](t, callWire(t, peer, "limits", localipc.WorkflowPreflight, q), "limits")
+	q.IncludeBudget = false
+	for _, node := range withBudgets.Nodes {
+		if (node.Budget != nil) != (node.Driver == driver.NativeID && node.State != "blocked") {
+			t.Fatalf("unexpected node budget: %+v", node)
+		}
+	}
 	if c.snapshot != nil || c.runtimeRevision != "" || c.slotLimit != 0 || len(c.workspaces) != 0 || len(c.trees) != 0 {
 		t.Fatal("preflight initialized the runtime")
 	}

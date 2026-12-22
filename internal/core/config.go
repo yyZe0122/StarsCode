@@ -86,6 +86,9 @@ func (c *Core) ConfigGet(p localipc.ConfigGetParams) (result localipc.ConfigGetR
 	if c.ephemeral {
 		return result, localipc.CommandError("unsupported_command")
 	}
+	if !p.ValidBudgetQuery() {
+		return result, localipc.CommandError("config_invalid")
+	}
 	c.configMu.Lock()
 	defer c.configMu.Unlock()
 	in, err := c.readConfigInputs()
@@ -94,6 +97,9 @@ func (c *Core) ConfigGet(p localipc.ConfigGetParams) (result localipc.ConfigGetR
 	}
 	receipt := c.configReceipt(in)
 	result.Config = localipc.ConfigView{SavedRevision: receipt.SavedRevision, RestartRequired: receipt.RestartRequired}
+	if c.runtimeRevision == receipt.SavedRevision && in.ReferencesCurrent(c.snapshot) {
+		result.Config.RuntimeRevision = new(c.runtimeRevision)
+	}
 	if p.MCP {
 		if p.ProviderID != "" || p.ModelKey != "" || p.Roles {
 			return result, localipc.CommandError("config_invalid")
@@ -109,7 +115,27 @@ func (c *Core) ConfigGet(p localipc.ConfigGetParams) (result localipc.ConfigGetR
 		}
 		result.Config.Inspection = view
 	} else {
-		result.Config.Inspection = in.Inspect(p.ProviderID, p.ModelKey)
+		var details *providerconfig.ModelDetails
+		if p.IncludeBudget {
+			var running *providerconfig.Snapshot
+			if result.Config.RuntimeRevision != nil {
+				running = c.snapshot
+			}
+			result.Config.Inspection, details = in.InspectModelBudget(p.ProviderID, p.ModelKey, p.PrefixedKey, p.IncludeCandidates, running)
+		} else {
+			result.Config.Inspection = in.Inspect(p.ProviderID, p.ModelKey)
+		}
+		if details != nil {
+			result.Config.Budget = new(localipc.ModelBudget(details.Budget))
+			for _, row := range details.Candidates {
+				candidate := localipc.ModelLimitCandidate{Basis: row.Basis, ProviderID: row.ProviderID, ModelID: row.ModelID,
+					CanonicalID: row.CanonicalID, ContextWindow: row.Context, MaxTokens: row.Output}
+				text := strings.Join([]string{row.ProviderID, row.ModelID, row.CanonicalID}, "\x00")
+				if candidate.Valid() && !c.privateSelectionLocked(text) && !sensitiveCredentialLiteral(text) && !in.ContainsDeclaredCredential(text) {
+					result.Config.Candidates = append(result.Config.Candidates, candidate)
+				}
+			}
+		}
 		if v := result.Config.Provider; v != nil && providerconfig.OfficialEffortDriver(v.Driver) {
 			var levels []string
 			for _, level := range v.ModelEfforts {
@@ -123,13 +149,19 @@ func (c *Core) ConfigGet(p localipc.ConfigGetParams) (result localipc.ConfigGetR
 			}
 		}
 	}
-	if c.runtimeRevision == receipt.SavedRevision && in.ReferencesCurrent(c.snapshot) {
-		result.Config.RuntimeRevision = new(c.runtimeRevision)
-	}
 	if in.Active != "" {
 		result.Config.ActiveFile = new(in.Active)
 	}
 	return result, nil
+}
+
+// Resolve consults only this snapshot, including for pass-through Native IDs.
+func nativeBudget(snapshot *providerconfig.Snapshot, ref string) *localipc.ModelBudget {
+	m, err := snapshot.Resolve(ref)
+	if err != nil {
+		return nil
+	}
+	return new(localipc.ModelBudget(m.Budget))
 }
 
 func (c *Core) saveConfig(expected string, init bool, edit func(providerconfig.Inputs) (providerconfig.Inputs, error)) (localipc.ConfigWriteResult, error) {

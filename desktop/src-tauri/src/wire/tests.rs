@@ -6,6 +6,7 @@ mod shared;
 mod tool_calls;
 mod turn_rules;
 mod turn_usage;
+mod workflow_supplement;
 use serde_json::{Value, json};
 use tokio::io::duplex;
 
@@ -458,6 +459,48 @@ fn media_output_is_not_a_turn_parameter() {
 }
 
 #[test]
+fn config_model_candidates_require_the_selected_detail_and_valid_limits() {
+    let params = |include: bool| serde_json::from_value::<ConfigGetParams>(json!({
+        "provider_id":"p", "model_key":"custom", "include_budget":true, "include_candidates":include
+    })).unwrap();
+    let mut request = params(true);
+    request.validate().unwrap();
+    request.include_budget = None;
+    assert!(request.validate().is_err());
+    let mut fallback = params(false);
+    fallback.prefixed_key = Some(true);
+    fallback.validate().unwrap();
+    fallback.include_budget = None;
+    assert!(fallback.validate().is_err());
+    fallback.include_budget = Some(true);
+    fallback.prefixed_key = Some(false);
+    assert!(fallback.validate().is_err());
+    let row = json!({"basis":"alias", "provider_id":"deepseek", "model_id":"deepseek-flash",
+        "canonical_id":"deepseek/deepseek-v4.1-flash-1214", "context_window":"1048576", "max_tokens":"262144"});
+    let frame = |rows: Value| parse(&json!({"kind":"result", "request_id":"get", "value":{"config":{
+        "state":"editable", "main":"p/custom", "active_file":"agent.json", "saved_revision":"r",
+        "runtime_revision":null, "restart_required":false, "model":{"id":"deepseek-flash"},
+        "provider":{"id":"p", "enabled":true, "options":{"baseURL":"https://example.invalid",
+            "url_redacted":false, "apiKey":{"source":"none", "local_set":false, "process_override":false}}},
+        "budget":{"context_window":"32768", "max_tokens":"8192", "context_source":"fallback",
+            "output_source":"fallback", "catalog_matched":false}, "candidates":rows
+    }}}));
+    let Frame::Result(_, reply) = frame(json!([row])).unwrap() else { panic!() };
+    let Reply::ConfigGet(view) = *reply else { panic!() };
+    assert!(view.matches(&params(true)));
+    assert!(!view.matches(&params(false)));
+    for bad in [json!([]), json!([row,row]), json!(null), json!([{}])] {
+        assert!(frame(bad).is_err());
+    }
+    for (key, value) in [("max_tokens", json!("262145")), ("context_window", json!(1024)),
+        ("model_id", json!("sk-example-credential")), ("url", json!("https://example.invalid"))] {
+        let mut bad = row.clone();
+        bad[key] = value;
+        assert!(frame(json!([bad])).is_err());
+    }
+}
+
+#[test]
 fn media_output_binding_round_trips_through_settings_and_catalog() {
     let target = "art/nested/draw";
     let bindings = json!({"image":target,"web":"chat/web"});
@@ -567,6 +610,50 @@ async fn zero_oversized_invalid_utf8_and_partial_length_or_body_fail() {
         tx.write_all(&bytes).await.unwrap();
         drop(tx);
         assert!(read_ready(&mut rx).await.is_err());
+    }
+}
+
+#[test]
+fn planet_failure_history_needs_both_groups_and_an_explicit_request() {
+    let mut ack = Negotiated {
+        handoff_continuity: false,
+        tool_call_sequences: false,
+        major: MAJOR,
+        minor: MINOR,
+        mode: Mode::Persistent,
+        instance_id: INSTANCE.parse().unwrap(),
+        capabilities: vec![],
+    };
+    let mut params = json!({"workspace":"/work","tree_id":TREE,"task_id":INSTANCE,"head_seq":"4"});
+    let plain = Command::TaskHistory(serde_json::from_value(params.clone()).unwrap());
+    params["include_planet_failure"] = json!(true);
+    let request = Command::TaskHistory(serde_json::from_value(params).unwrap());
+    let page = json!({"kind":"result","request_id":"history","value":{"task_history":{
+        "tree_id":TREE,"task_id":INSTANCE,"head_seq":"4","has_more":false,"next_before_seq":"1","next_after_seq":"4",
+        "records":[{"seq":"4","admission_seq":"1","at":"2026-01-02T03:04:05Z","run_id":INSTANCE,"type":"task_end","state":"failed",
+            "failure":{"category":"unclassified","code":"response_invalid","source":"http","stage":"response","retryable":false},
+            "planet_failure":{"version":1,"reason":"output_truncated","call_seq":"3","max_output_tokens":"9007199254740993",
+                "output_tokens":"0","check_tool_effects":true}}]
+    }}});
+    let frame = parse(&page).unwrap();
+    for group in [Capability::Core, Capability::Workflows] {
+        ack.capabilities = vec![group];
+        assert!(request.require_capabilities(&ack).is_err());
+        assert!(frame.check_session_status(&ack).is_err());
+    }
+    ack.capabilities = vec![Capability::Core, Capability::Workflows];
+    request.require_capabilities(&ack).unwrap();
+    frame.check_session_status(&ack).unwrap();
+    let Frame::Result(_, reply) = frame else { panic!() };
+    assert!(request.accepts(&reply));
+    assert!(!plain.accepts(&reply));
+    for (key, value) in [
+        ("call_seq", json!("4")), ("output_tokens", json!("00")), ("output_tokens", json!(null)),
+        ("reason", json!("workflow_output_invalid")), ("private", json!(true)),
+    ] {
+        let mut bad = page.clone();
+        bad["value"]["task_history"]["records"][0]["planet_failure"][key] = value;
+        assert!(parse(&bad).is_err());
     }
 }
 

@@ -33,7 +33,7 @@ func decodeProfilePreflightParams(raw json.RawMessage) (ProfilePreflightParams, 
 	var parent json.RawMessage
 	o, err := parseObject(raw)
 	if err != nil || o.decode(map[string]any{"workspace": (*unicodeText)(&p.Workspace), "ref": &p.Ref},
-		map[string]any{"parent": &parent, "prompt_language": &p.PromptLanguage}) != nil ||
+		map[string]any{"parent": &parent, "prompt_language": &p.PromptLanguage, "include_budget": &p.IncludeBudget}) != nil ||
 		strings.TrimSpace(p.Workspace) == "" || strings.ContainsRune(p.Workspace, 0) {
 		return ProfilePreflightParams{}, errProfileParams
 	}
@@ -60,7 +60,7 @@ func decodeProfilePreflightResult(o object, frameBytes int) (ProfilePreflightRes
 	var selection json.RawMessage
 	if o.decode(map[string]any{
 		"ref": &v.Ref, "basis": &v.Basis, "state": &v.State, "reason": &v.Reason, "permission_ceiling": &v.PermissionCeiling,
-	}, map[string]any{"selection": &selection, "failure": &v.Failure}) != nil {
+	}, map[string]any{"selection": &selection, "failure": &v.Failure, "budget": &v.Budget}) != nil {
 		return ProfilePreflightResult{}, errProfileResult
 	}
 	if selection != nil {
@@ -76,6 +76,9 @@ func decodeProfilePreflightResult(o object, frameBytes int) (ProfilePreflightRes
 }
 
 func (v ProfilePreflightResult) validate() error {
+	if v.Budget != nil && (!v.Budget.Valid() || v.State == "blocked" || v.Selection != nil && v.Selection.Driver != driver.NativeID) {
+		return errProfileResult
+	}
 	if v.Failure != nil && (v.State != "blocked" || !v.Failure.Valid()) || !v.Ref.Valid() || v.Basis != "running" && v.Basis != "prospective" || v.PermissionCeiling&^driver.AllEffects != 0 {
 		return errProfileResult
 	}
@@ -134,12 +137,13 @@ func profileBlockedReason(reason string) bool {
 type profileUseReply struct {
 	method string
 	ref    driver.ProfileRef
+	budget bool
 }
 
 func (want profileUseReply) matches(value any) bool {
 	switch v := value.(type) {
 	case ProfilePreflightResult:
-		return want.method == ProfilePreflight && v.Ref == want.ref
+		return want.method == ProfilePreflight && v.Ref == want.ref && (want.budget || v.Budget == nil)
 	case StartTurnResult:
 		return want.method == methodStartTurn
 	}

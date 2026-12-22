@@ -16,9 +16,11 @@ type workflowsRunHost interface {
 func decodeWorkflowStartParams(o object) (WorkflowStartParams, error) {
 	var p WorkflowStartParams
 	var seed json.RawMessage
-	if !takeWorkflowMainModel(o, &p.MainModel) || o.decode(map[string]any{
+	if !takeWorkflowMainModel(o, &p.MainModel) || !takeWorkflowPermissions(o, &p.PermissionIntents, &p.ShareTaskReports, &p.ReviewSharing) ||
+		o["accepted_permission_digest"] != nil && (o.take("accepted_permission_digest", &p.AcceptedPermissionDigest) != nil ||
+			!driver.ValidProfileRevision(p.AcceptedPermissionDigest)) || o.decode(map[string]any{
 		"workspace": (*unicodeText)(&p.Workspace), "workflow_ref": &p.Ref, "input": (*unicodeText)(&p.Input),
-	}, map[string]any{"seed_attachment": &seed, "prompt_language": &p.PromptLanguage}) != nil ||
+	}, map[string]any{"seed_attachment": &seed, "prompt_language": &p.PromptLanguage, "strict_acceptance": &p.StrictAcceptance}) != nil ||
 		strings.TrimSpace(p.Workspace) == "" || strings.ContainsRune(p.Workspace, 0) || len(p.Input) > MaxInputBytes {
 		return WorkflowStartParams{}, errWorkflowParams
 	}

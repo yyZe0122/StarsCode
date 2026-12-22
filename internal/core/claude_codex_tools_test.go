@@ -199,7 +199,7 @@ func TestClaudeCodexDrawingWithoutTask(t *testing.T) {
 			finish := finishClaudeCase(t, c, peer, run, completed)
 			rows := readTree(t, f.log, run.TreeID)
 			start := claudeRecord[startRecord](t, rows[0])
-			if start.Binding.HostTools != (driver.HostTools{GenerateImageRegistered: true, RecallRegistered: true}) ||
+			if start.Binding.HostTools != (driver.HostTools{GenerateImageRegistered: true, RecallRegistered: true, NotebookRegistered: true}) ||
 				start.Selection.Permission&driver.Task != 0 || countMethod(eventKinds(rows), taskAdmitted) != 0 ||
 				images.Load() != 1 || finish.Media == nil {
 				t.Fatalf("wrong drawing permission, dispatch or output: %+v / %+v", start.Binding, finish)
@@ -263,7 +263,7 @@ func TestClaudeCodexNoNewToolsOnOlderUUID(t *testing.T) {
 			rows := readTree(t, f.log, first.TreeID)
 			start := claudeRecord[startRecord](t, rows[0])
 			initial := start.Binding.HostTools
-			if initial != (driver.HostTools{TaskRegistered: true, ListModelsRegistered: true, TaskBatchRegistered: true, RecallRegistered: true}) {
+			if initial != (driver.HostTools{TaskRegistered: true, ListModelsRegistered: true, TaskBatchRegistered: true, RecallRegistered: true, NotebookRegistered: true}) {
 				t.Fatalf("unexpected original tool set: %+v", initial)
 			}
 			if err := hot.Close(); err != nil {
@@ -313,7 +313,7 @@ func TestClaudeCodexNoNewToolsOnOlderUUID(t *testing.T) {
 					t.Fatalf("new SDK tools on old session: %v", tools)
 				}
 			}
-			if strings.Contains(header, "task_batch") || strings.Contains(header, "list_models") || strings.Contains(header, "generate_image") || strings.Contains(header, "recall_context") || !strings.Contains(header, "task to delegate") {
+			if strings.Contains(header, "task_notebook") || strings.Contains(header, "task_batch") || strings.Contains(header, "list_models") || strings.Contains(header, "generate_image") || strings.Contains(header, "recall_context") || !strings.Contains(header, "task to delegate") {
 				t.Fatal("prompt advertised a tool that the original UUID did not provide")
 			}
 			rows = readTree(t, log, first.TreeID)

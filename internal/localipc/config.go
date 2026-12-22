@@ -26,15 +26,53 @@ type configManageHost interface {
 
 // An editable view from a peer that ignored the request must not look like
 // an empty registry. Ordinary reads must not expose the registry either.
-type configGetReply struct{ roles, mcp bool }
+type configGetReply struct {
+	roles, mcp     bool
+	budgetProvider string
+	candidateModel string
+}
+
+// A prefixed lookup still names the selected model segment. Only the
+// declaration key changes, never the default API ID checked in the reply.
+func (p ConfigGetParams) ValidBudgetQuery() bool {
+	if !p.IncludeBudget {
+		return !p.IncludeCandidates && !p.PrefixedKey
+	}
+	if p.ProviderID == "" || p.ModelKey == "" || p.Roles || p.MCP {
+		return false
+	}
+	return !p.PrefixedKey || driver.SelectionValue(p.ProviderID) && !strings.ContainsAny(p.ProviderID, "/\x00\r\n") && driver.SelectionValue(p.ModelKey)
+}
 
 func (p ConfigGetParams) configReply() configGetReply {
-	return configGetReply{roles: p.Roles, mcp: p.MCP}
+	want := configGetReply{roles: p.Roles, mcp: p.MCP}
+	if p.IncludeBudget {
+		want.budgetProvider = p.ProviderID
+		if p.IncludeCandidates {
+			want.candidateModel = p.ModelKey
+		}
+	}
+	return want
 }
 
 func (p configGetReply) matches(value any) bool {
 	r, ok := value.(ConfigGetResult)
-	return ok && r.Config.MCPProbe == nil && (!(p.roles || p.mcp) || r.Config.Provider == nil && r.Config.Model == nil) &&
+	if ok && r.Config.Candidates != nil {
+		if p.candidateModel == "" || r.Config.Model == nil || r.Config.Budget == nil {
+			return false
+		}
+		wire := strings.TrimSpace(r.Config.Model.ID)
+		if wire == "" {
+			wire = p.candidateModel
+		}
+		for _, row := range r.Config.Candidates {
+			if row.ProviderID != "" && row.ModelID != wire {
+				return false
+			}
+		}
+	}
+	return ok && r.Config.MCPProbe == nil && (r.Config.Budget == nil || p.budgetProvider != "" && r.Config.Provider != nil && r.Config.Provider.ID == p.budgetProvider) &&
+		(!(p.roles || p.mcp) || r.Config.Provider == nil && r.Config.Model == nil) &&
 		(r.Config.MCP != nil) == (p.mcp && r.Config.State == "editable") &&
 		(r.Config.Roles != nil) == (p.roles && r.Config.State == "editable")
 }
@@ -64,7 +102,7 @@ func (s PermissionRuleSummary) Valid() bool {
 		}
 		switch name {
 		case "read", "write", "edit", "glob", "grep", "shell", "mcp", "task", "list_models", "ask_user",
-			"skills_list", "skill_view", "web_search", "web_extract", "generate_image", "recall_context":
+			"skills_list", "skill_view", "web_search", "web_extract", "generate_image", "recall_context", "task_notebook":
 			last = name
 		default:
 			return false
@@ -296,7 +334,11 @@ func decodeConfigParams(method string, raw json.RawMessage) (any, error) {
 			}
 			return p, nil
 		}
-		if err := fields.decode(nil, map[string]any{"provider_id": &p.ProviderID, "model_key": &p.ModelKey}); err != nil ||
+		if err := fields.decode(nil, map[string]any{"provider_id": &p.ProviderID, "model_key": &p.ModelKey,
+			"include_budget": &p.IncludeBudget, "include_candidates": &p.IncludeCandidates, "prefixed_key": &p.PrefixedKey}); err != nil ||
+			!p.ValidBudgetQuery() || fields["prefixed_key"] != nil && !p.PrefixedKey ||
+			fields["include_candidates"] != nil && !p.IncludeBudget ||
+			fields["include_budget"] != nil && p.ModelKey == "" ||
 			fields["provider_id"] != nil && p.ProviderID == "" || fields["model_key"] != nil && (p.ModelKey == "" || p.ProviderID == "") {
 			return nil, errConfigParams
 		}
@@ -491,6 +533,11 @@ func decodeConfigResult(o object, frameBytes int) (any, error) {
 	if r.Config.SavedRevision == "" || !slices.Contains([]string{"missing", "editable", "invalid"}, r.Config.State) {
 		return nil, errConfigParams
 	}
+	if v := r.Config; v.Budget != nil && (v.State != "editable" || v.Failure != nil || v.Diagnostic != nil || v.RestartRequired || v.Model == nil ||
+		v.Provider == nil || !v.Provider.Enabled || v.Provider.Driver != "" || v.Provider.Options == nil ||
+		v.RuntimeRevision != nil && *v.RuntimeRevision != v.SavedRevision) {
+		return nil, errConfigParams
+	}
 	if f := r.Config.Failure; f != nil {
 		d := r.Config.Diagnostic
 		switch r.Config.State {
@@ -510,7 +557,7 @@ func decodeConfigResult(o object, frameBytes int) (any, error) {
 	if r.Config.Roles != nil && (r.Config.State != "editable" || r.Config.Provider != nil || r.Config.Model != nil || !slices.IsSorted(r.Config.Roles)) {
 		return nil, errConfigParams
 	}
-	if !r.Config.validMCP() {
+	if !r.Config.validMCP() || !r.Config.validCandidates() {
 		return nil, errConfigParams
 	}
 	return r, nil
@@ -539,6 +586,15 @@ func strictConfigResult(raw []byte, value any) error {
 		}
 	}
 	if _, ok := value.(*ConfigView); ok {
+		if _, err := parseObject(raw); err != nil {
+			return errConfigParams
+		}
+		if b, present := fields["budget"]; present && b == nil {
+			return errConfigParams
+		}
+		if rows, present := fields["candidates"]; present && rows == nil {
+			return errConfigParams
+		}
 		if v, present := fields["permission_rules"]; present {
 			encoded, _ := json.Marshal(v)
 			if fields["state"] != "editable" || new(PermissionRuleSummary).UnmarshalJSON(encoded) != nil {

@@ -53,6 +53,12 @@ config_request!(ConfigGetParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     model_key: Option<String>,
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    include_budget: Option<bool>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    include_candidates: Option<bool>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    prefixed_key: Option<bool>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     roles: Option<bool>,
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     mcp: Option<bool>,
@@ -372,6 +378,86 @@ wire_enum!(
     }
 );
 
+config_object!(ModelBudget {
+    context_window: super::Sequence,
+    max_tokens: super::Sequence,
+    context_source: String,
+    output_source: String,
+    catalog_matched: bool,
+} optional {
+    clipped_by: String => "clipped_by",
+});
+
+impl ModelBudget {
+    pub(super) fn valid(&self) -> bool {
+        let context = match self.context_source.as_str() {
+            "explicit" | "limit" => true,
+            "catalog" => self.catalog_matched,
+            "fallback" => !self.catalog_matched,
+            _ => false,
+        };
+        let clip = self.clipped_by.as_deref();
+        let output = match self.output_source.as_str() {
+            "explicit" | "limit" => clip.is_none(),
+            "catalog" => self.catalog_matched && matches!(clip, None | Some("window")),
+            "fallback" => matches!(clip, None | Some("window")),
+            _ => false,
+        };
+        context && output && self.max_tokens > super::Sequence::ZERO && self.max_tokens < self.context_window
+    }
+}
+
+config_object!(ModelLimitCandidate {
+    basis: String,
+    model_id: String,
+    context_window: super::Sequence,
+    max_tokens: super::Sequence,
+} optional {
+    provider_id: String => "provider_id",
+    canonical_id: String => "canonical_id",
+});
+
+fn public_catalog_id(id: &str, provider: bool) -> bool {
+    let first = if provider { id } else { id.strip_prefix(['@', '~']).unwrap_or(id) };
+    if id.len() > if provider { 64 } else { 128 }
+        || !first.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        || id.contains("//")
+        || !id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b)
+            || !provider && (b.is_ascii_uppercase() || b"~:@/".contains(&b)))
+    {
+        return false;
+    }
+    let lower = id.to_ascii_lowercase();
+    !["sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "xoxb-", "xoxa-", "xoxp-",
+        "xoxr-", "xoxs-", "sk_live_", "rk_live_", "authorization:", "cookie:", "apikey:",
+        "api-key:", "api_key:", "accesstoken:", "access-token:", "access_token:", "bearer:"]
+        .iter().any(|prefix| lower.match_indices(prefix).any(|(i, _)| {
+            i == 0 || !(lower.as_bytes()[i - 1].is_ascii_alphanumeric() || lower.as_bytes()[i - 1] == b'_')
+        }))
+}
+
+impl ModelLimitCandidate {
+    fn valid(&self, budget: &ModelBudget) -> bool {
+        let shape = match self.basis.as_str() {
+            "endpoint" | "alias" => self.provider_id.as_ref().is_some_and(|p| public_catalog_id(p, true))
+                && (self.basis == "endpoint" || self.canonical_id.is_some())
+                && self.canonical_id.as_ref().is_none_or(|id| public_catalog_id(id, false)),
+            "exact" | "segment" | "date" | "folded" | "substring" | "keyword" =>
+                self.provider_id.is_none() && self.canonical_id.is_none()
+                    && !(self.basis == "keyword" && budget.catalog_matched),
+            _ => false,
+        };
+        shape && public_catalog_id(&self.model_id, false)
+            && self.max_tokens > super::Sequence::ZERO && self.max_tokens < self.context_window
+            && (self.context_window == budget.context_window
+                || !budget.catalog_matched && budget.context_source == "fallback")
+            && (self.max_tokens == budget.max_tokens
+                || !budget.catalog_matched && budget.output_source == "fallback")
+            && (matches!(budget.output_source.as_str(), "explicit" | "limit")
+                || self.max_tokens.get() <= (self.context_window.get() / 4).max(1))
+    }
+}
+
 config_object!(ConfigView {
     state: ConfigState,
     main: String,
@@ -390,6 +476,8 @@ config_object!(ConfigView {
     mcp_probe: McpProbeReport => "mcp_probe",
     provider: ProviderView => "provider",
     model: ModelFields => "model",
+    budget: ModelBudget => "budget",
+    candidates: Vec<ModelLimitCandidate> => "candidates",
     diagnostic: ConfigDiagnostic => "diagnostic",
     failure: super::Failure => "failure",
 });
@@ -525,6 +613,13 @@ impl ConfigGetParams {
             .is_some_and(|roles| !roles || self.provider_id.is_some())
             || self.mcp.is_some_and(|mcp| !mcp || self.provider_id.is_some() || self.roles.is_some())
             || self.provider_id.as_deref() == Some("")
+            || self.include_budget.is_some() && self.model_key.is_none()
+            || self.include_candidates.is_some() && self.include_budget != Some(true)
+            || self.prefixed_key.is_some_and(|prefixed| {
+                !prefixed || self.include_budget != Some(true)
+                    || !self.provider_id.as_deref().is_some_and(provider_id)
+                    || !self.model_key.as_deref().is_some_and(selection)
+            })
             || self
                 .model_key
                 .as_ref()
@@ -1026,6 +1121,14 @@ impl ConfigView {
             .as_ref()
             .is_none_or(|p| params.provider_id.as_ref() == Some(&p.id))
             && (self.model.is_none() || params.model_key.is_some())
+            && (self.budget.is_none() || params.include_budget == Some(true))
+            && self.candidates.as_ref().is_none_or(|rows| {
+                let wire = self.model.as_ref().and_then(|m| m.id.as_deref())
+                    .map(str::trim).filter(|s| !s.is_empty()).or(params.model_key.as_deref());
+                params.include_candidates == Some(true) && rows.iter().all(|row| {
+                    row.provider_id.is_none() || Some(row.model_id.as_str()) == wire
+                })
+            })
             && self.mcp_probe.is_none()
             && self.mcp.is_some() == (params.mcp == Some(true) && self.state == ConfigState::Editable)
             && self.roles.is_some()
@@ -1052,6 +1155,18 @@ impl ConfigView {
                 .is_some_and(|(file, diagnostic)| diagnostic.valid(file)),
         };
         if !state_valid
+            || self.candidates.as_ref().is_some_and(|rows| {
+                let Some(budget) = &self.budget else { return true };
+                let mut seen = std::collections::BTreeSet::new();
+                rows.is_empty() || rows.len() > 8 || budget.catalog_matched && rows.len() != 1
+                    || rows.iter().any(|row| !row.valid(budget)
+                        || !seen.insert((&row.provider_id, &row.model_id)))
+            })
+            || self.budget.as_ref().is_some_and(|b| {
+                !b.valid() || self.state != ConfigState::Editable || self.model.is_none()
+                    || self.failure.is_some() || self.restart_required
+                    || !self.provider.as_ref().is_some_and(|p| p.driver.is_none() && p.enabled == Some(true))
+            })
             || self
                 .permission_rules
                 .as_ref()

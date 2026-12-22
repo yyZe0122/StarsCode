@@ -20,6 +20,11 @@ type workflowTurn struct {
 	access        profileAccess
 	ref           workflow.Ref
 	mainModel     string
+	intents       []localipc.WorkflowPermissionIntent
+	share         bool
+	reviewSharing bool
+	accepted      string
+	permissions   *workflowPermissions
 	seed          *localipc.SeedAttachment
 	noMediaOutput bool
 	previousRunID string
@@ -32,6 +37,8 @@ type workflowTurn struct {
 	amendment     *workflowPlanetModel
 	digest        string
 	profiles      map[driver.ProfileRef]agentprofile.ProfileV1
+	// Only the initial launch supplies this. Successors use the frozen root.
+	strictAcceptance bool
 }
 
 func (c *Core) WorkflowStart(params localipc.WorkflowStartParams) (localipc.StartTurnResult, error) {
@@ -42,7 +49,9 @@ func (h commandHost) WorkflowStart(params localipc.WorkflowStartParams) (localip
 	c := h.Core
 	return c.startTurnWithSteers(h.command, localipc.StartTurnParams{Workspace: params.Workspace, Input: params.Input, VideoInput: params.VideoInput, PromptLanguage: params.PromptLanguage},
 		&workflowTurn{access: profileAccess{noCandidates: params.NoProfileCandidates, noAntigravity: true},
-			ref: params.Ref, mainModel: params.MainModel, seed: params.SeedAttachment, noMediaOutput: !params.MediaOutput}, nil)
+			intents: params.PermissionIntents, share: params.ShareTaskReports, reviewSharing: params.ReviewSharing, accepted: params.AcceptedPermissionDigest,
+			strictAcceptance: params.StrictAcceptance,
+			ref:              params.Ref, mainModel: params.MainModel, seed: params.SeedAttachment, noMediaOutput: !params.MediaOutput}, nil)
 }
 
 // The frozen graph permits at most one non-text output per node. Only
@@ -73,6 +82,9 @@ func (c *Core) chooseWorkflowRoot(path string, wf *workflowTurn, lang promptlang
 		return nil, err
 	}
 	w.promptLanguage = lang
+	if err := w.setPermissions(wf.intents, wf.share, wf.reviewSharing); err != nil {
+		return nil, err
+	}
 	if err := w.checkAccess(wf.access); err != nil {
 		return nil, err
 	}
@@ -88,7 +100,7 @@ func (c *Core) chooseWorkflowRoot(path string, wf *workflowTurn, lang promptlang
 	}
 	star := *w.star.ProfileRef
 	snapshot, err := c.acquireSnapshot(func(snapshot *providerconfig.Snapshot) error {
-		return c.checkProfileRootModel(snapshot, w.workspace, star, *w.profiles[star], localipc.StartTurnParams{PromptLanguage: lang}, &w.star)
+		return c.checkProfileRootModel(snapshot, w.workspace, star, *w.profiles[star], localipc.StartTurnParams{PromptLanguage: lang}, &w)
 	})
 	if err != nil {
 		return nil, err
@@ -106,22 +118,43 @@ func (c *Core) chooseWorkflowRoot(path string, wf *workflowTurn, lang promptlang
 	if err != nil {
 		return nil, err
 	}
-	// Derive both representations from the exact same successful resolution.
-	// No per-profile store participates in workflow execution.
-	profiles := make(map[driver.ProfileRef]agentprofile.ProfileV1, len(w.profiles))
-	for ref, p := range w.profiles {
-		profiles[ref] = *p
-	}
-	graph, err := workflow.NewExecutionGraph(w.graph, profiles)
+	graph, profiles, err := w.execution(roots[0])
 	if err != nil {
-		return nil, workflowFailure(err)
+		return nil, err
 	}
+	if err := roots[0].grants.accept(wf.accepted); err != nil {
+		return nil, err
+	}
+	// The unshared template preview is a drift check, not a new grant.
+	// Keep the original automatic choices and resume policy in this case.
+	if w.reviewOnly {
+		for i := range roots {
+			roots[i].grants = nil
+		}
+	}
+	wf.permissions = roots[0].grants
 	digest, err := c.workflowSnapshots.Freeze(wf.ref, w.graph, profiles)
 	if err != nil {
 		return nil, errStorage
 	}
 	wf.graph, wf.digest, wf.profiles = &graph, digest, profiles
 	return roots, nil
+}
+
+// Execution copies never participate in either frozen representation.
+func (w resolvedWorkflow) execution(root rootChoice) (workflow.ExecutionGraph, map[driver.ProfileRef]agentprofile.ProfileV1, error) {
+	profiles := make(map[driver.ProfileRef]agentprofile.ProfileV1, len(w.profiles))
+	for ref, p := range w.profiles {
+		profiles[ref] = *p
+	}
+	graph, err := workflow.NewExecutionGraph(w.graph, profiles)
+	if err != nil {
+		return workflow.ExecutionGraph{}, nil, workflowFailure(err)
+	}
+	if p := root.grants; p != nil {
+		p.Digest = p.digest(w.ref, w.workspace, w.workspaceID, graph, root.evidence, root.planets)
+	}
+	return graph, profiles, nil
 }
 
 // Check at lease acquisition and again after the Native session lookup.
@@ -197,28 +230,39 @@ func (c *Core) resumeWorkflowRoot(snapshot *providerconfig.Snapshot, s *treeStat
 	if !root.adapter.caps.HostTasks || root.spec.Selection.Permission&driver.Task == 0 {
 		return rootChoice{}, selectionFailure(driver.PermissionUnsupported)
 	}
+	if p := s.workflowGrants; p != nil {
+		if p.Domain != c.workflowPermissionDomain() {
+			return rootChoice{}, selectionFailure(driver.BindingMismatch)
+		}
+		if err := p.check(graph.StarID(), root.spec.Selection, root.evidence); err != nil {
+			return rootChoice{}, selectionFailure(err)
+		}
+	}
 	if a := wf.control; a != nil && a.NodeID != "" {
 		if node, _ := graph.Node(a.NodeID); node.Kind == workflow.Planet {
 			choice, err := c.checkWorkflowPlanet(s, root, node, profiles[*node.ProfileRef], a.Model)
 			if err != nil {
 				return rootChoice{}, err
 			}
-			if a.Model != "" {
+			if a.Model != "" && s.workflowGrants == nil {
 				wf.amendment = new(planetModel(node.NodeID, choice))
 			}
 		}
 	}
 	wf.profiles = profiles
 	root.spec.WorkflowStar = true
+	root.spec.RetainedWorkflowTools = s.strictAcceptance == nil
 	return root, nil
 }
 
-func (wf *workflowTurn) bindStart(r *turn, row *startRecord) error {
+func (wf *workflowTurn) bindStart(r *turn, row *startRecord, snapshot *providerconfig.Snapshot) error {
 	s := r.tree.state
 	var attempt workflow.Attempt
 	if s.workflow == nil {
 		row.WorkflowVersion, row.WorkflowRef = workflowVersion, wf.ref
 		row.WorkflowGraph, row.WorkflowDigest, row.WorkflowModels = wf.graph, wf.digest, wf.models
+		row.WorkflowGrants = wf.permissions
+		row.StrictAcceptance = new(wf.strictAcceptance)
 		if wf.seed != nil {
 			row.SeedPortID = wf.seed.PortID
 		}
@@ -235,6 +279,10 @@ func (wf *workflowTurn) bindStart(r *turn, row *startRecord) error {
 	}
 	call := ParentRef{TreeID: r.tree.id, RunID: r.id, TaskID: r.tree.id, Seq: s.view.Seq + 1}
 	row.WorkflowAttempt = recordWorkflowAttempt(call, attempt)
+	rules := snapshot.PermissionRules
+	if row.Binding.HostTools.NotebookRegistered && mixedSupplementRules(rules.Summary()) && rules.AllowsWorkflowSupplement() {
+		row.WorkflowAttempt.SupplementRulesSHA256 = new(rules.Summary().SHA256)
+	}
 	r.workflowProfiles = wf.profiles
 	return nil
 }

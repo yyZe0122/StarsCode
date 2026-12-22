@@ -138,12 +138,13 @@ func (c *Core) candidateBudget(call *scheduledCall, path []string) (driver.TaskB
 }
 
 type candidateAttempt struct {
-	spec     driver.TurnSpec
-	adapter  driverAdapter
-	binding  driverBinding
-	evidence sessionBinding
-	handle   driver.Handle // nil for hosted Native children
-	start    int64
+	spec         driver.TurnSpec
+	adapter      driverAdapter
+	binding      driverBinding
+	evidence     sessionBinding
+	handle       driver.Handle // nil for hosted Native children
+	registration string
+	start        int64
 }
 
 func (c *Core) advanceCandidate(call *scheduledCall, q *profileCandidates, node *AdmittedNode, req NodeSpec, rejected error) (candidateAttempt, *candidateExhaustion, error) {
@@ -330,6 +331,9 @@ func (c *Core) openCandidate(call *scheduledCall, next *candidateAttempt) (err e
 		return err
 	}
 	next.spec.Selection.BackendRef = handle.Ref()
+	if opened, ok := handle.(driver.RegistrationReporter); ok && call.parent == nil && next.evidence.HostTools.NotebookRegistered {
+		next.registration = opened.RegistrationSHA256()
+	}
 	if err := c.commitCandidate(call, next); err != nil {
 		return err
 	}
@@ -355,7 +359,8 @@ func (c *Core) commitCandidate(call *scheduledCall, next *candidateAttempt) erro
 	rules := rulesRecord(next.spec.Rules.Summary())
 	row := candidateSwitchRecord{RunID: ref.RunID, TaskID: ref.TaskID, AdmissionSeq: ref.Seq,
 		Selection: selectionRecord(next.spec.Selection), Rules: &rules, Binding: next.evidence,
-		OfficialScope: next.binding.scope, ACPProfile: next.binding.profile}
+		CodexToolsSHA256: next.registration,
+		OfficialScope:    next.binding.scope, ACPProfile: next.binding.profile}
 	if err := c.commitRunning(call, candidateSwitched, row); err != nil {
 		return err
 	}

@@ -136,6 +136,11 @@ func (s *treeState) applySteerState(seq int64, id, state, target string) {
 	s.steers[id] = e
 	if state == steerApplied || state == steerUnknown {
 		s.shared.addDependency(e.RunID, e.Input)
+		kind := ""
+		if state == steerApplied {
+			kind = "steer"
+		}
+		s.notebookInput(seq, kind, e.Input)
 	}
 	if state == steerApplied {
 		s.addSharedInput(seq, "steer", *e.Input)

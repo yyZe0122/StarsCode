@@ -387,6 +387,8 @@ func decodeParams(method string, o object, raw json.RawMessage) (any, error) {
 		return decodeRootTurnItemsParams(o)
 	case ReadSharedContext:
 		return decodeReadSharedContext(o)
+	case ReadTaskNotebook:
+		return decodeReadTaskNotebook(o)
 	case UpdateSharedContext:
 		return decodeUpdateSharedContext(o)
 	case TaskHistory:
@@ -575,6 +577,10 @@ func decodeResult(o object, frameBytes int) (Frame, error) {
 	case value["shared_context"] != nil:
 		var v ReadSharedContextResult
 		err = value.decode(map[string]any{"shared_context": &v.SharedContext}, nil)
+		result.Value = v
+	case value["task_notebook"] != nil:
+		var v ReadTaskNotebookResult
+		err = value.decode(map[string]any{"task_notebook": &v.TaskNotebook}, nil)
 		result.Value = v
 	case value["source"] != nil:
 		result.Value, err = decodePreparedHandoff(value)
@@ -970,6 +976,8 @@ func executeWrite(ctx context.Context, host Host, req Request) (any, error) {
 		return Empty{}, workflowControlError(host.(workflowsControlHost).WorkflowDecide(p))
 	case WorkflowResolveRunParams:
 		return Empty{}, workflowControlError(host.(workflowsControlHost).WorkflowResolveRun(p))
+	case WorkflowSupplementParams:
+		return Empty{}, workflowControlError(host.(workflowsControlHost).WorkflowSupplement(p))
 	case StartTurnParams:
 		result, err := host.StartTurn(p)
 		if errors.Is(err, CommandError(CodeResumeUnavailable)) {

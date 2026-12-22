@@ -408,6 +408,8 @@ mod turn_usage;
 pub use turn_usage::*;
 mod shared_context;
 pub use shared_context::*;
+mod task_notebook;
+pub use task_notebook::*;
 mod steering;
 pub use steering::*;
 mod workflow_control;
@@ -779,6 +781,7 @@ impl PermissionRuleSummary {
                                 | "web_extract"
                                 | "generate_image"
                                 | "recall_context"
+                                | "task_notebook"
                         )
                     })
             })

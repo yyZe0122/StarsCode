@@ -146,6 +146,7 @@ type treeState struct {
 	handoffs           map[string]handoffAttempt
 	handoffHistory     handoffHistory
 	shared             sharedContextState
+	notebook           notebookState
 	steers             map[string]steerEntry
 	pendingSteers      []string
 	steerMedia         bool
@@ -169,6 +170,13 @@ type treeState struct {
 	workflowRef        workflow.Ref
 	workflowDigest     string
 	workflowModels     []workflowPlanetModel
+	workflowGrants     *workflowPermissions
+	strictAcceptance   *bool // nil for trees opened before supervised acceptance
+	acceptance         *workflowAcceptance
+	gapApproval        workflowGapApproval
+	mixedSupplementOK  bool
+	workflowResults    map[int64]workflowResultRef
+	workflowReworkSeq  int64
 }
 
 type startRecord struct {
@@ -198,6 +206,8 @@ type startRecord struct {
 	WorkflowDigest     string                   `json:"workflow_digest,omitempty"`
 	WorkflowGraph      *workflow.ExecutionGraph `json:"workflow_graph,omitempty"`
 	WorkflowModels     []workflowPlanetModel    `json:"workflow_models,omitempty"`
+	WorkflowGrants     *workflowPermissions     `json:"workflow_permissions,omitempty"`
+	StrictAcceptance   *bool                    `json:"strict_acceptance,omitempty"`
 	WorkflowAmendment  *workflowPlanetModel     `json:"workflow_amendment,omitempty"`
 	WorkflowAttempt    *workflowAttemptRecord   `json:"workflow_attempt,omitempty"`
 	WorkflowControl    *workflow.Control        `json:"workflow_control,omitempty"`
@@ -215,21 +225,24 @@ func (r startRecord) validIdentity() bool {
 }
 
 type outputRecord struct {
-	ContextBinding     string                `json:"binding_seq,omitempty"`
-	Failure            *providerapi.Failure  `json:"failure,omitempty"`
-	CandidateExhausted *candidateExhaustion  `json:"candidate_exhausted,omitempty"`
-	RunID              string                `json:"run_id"`
-	Event              driver.Event          `json:"event"`
-	Shared             *sharedEvidence       `json:"shared,omitempty"`
-	Selection          selectionRecord       `json:"selection,omitzero"`
-	Rules              *rulesRecord          `json:"rules,omitempty"`
-	AdmissionSeq       *int64                `json:"admission_seq,omitempty"`
-	ReclaimScope       string                `json:"reclaim_scope,omitempty"`
-	ReclaimError       string                `json:"reclaim_error,omitempty"`
-	BackendInterrupted bool                  `json:"backend_interrupted,omitempty"`
-	Outputs            []workflow.Output     `json:"outputs,omitempty"`
-	Review             string                `json:"review,omitempty"`
-	Media              *providerapi.MediaRef `json:"media,omitempty"`
+	ContextBinding     string                  `json:"binding_seq,omitempty"`
+	Failure            *providerapi.Failure    `json:"failure,omitempty"`
+	PlanetFailure      *localipc.PlanetFailure `json:"planet_failure,omitempty"`
+	CandidateExhausted *candidateExhaustion    `json:"candidate_exhausted,omitempty"`
+	RunID              string                  `json:"run_id"`
+	Event              driver.Event            `json:"event"`
+	Shared             *sharedEvidence         `json:"shared,omitempty"`
+	Selection          selectionRecord         `json:"selection,omitzero"`
+	Rules              *rulesRecord            `json:"rules,omitempty"`
+	AdmissionSeq       *int64                  `json:"admission_seq,omitempty"`
+	ReclaimScope       string                  `json:"reclaim_scope,omitempty"`
+	ReclaimError       string                  `json:"reclaim_error,omitempty"`
+	BackendInterrupted bool                    `json:"backend_interrupted,omitempty"`
+	Outputs            []workflow.Output       `json:"outputs,omitempty"`
+	Review             string                  `json:"review,omitempty"`
+	FindingFailed      bool                    `json:"finding_failed,omitempty"`
+	WorkflowResult     *workflowResultRecord   `json:"workflow_result,omitempty"`
+	Media              *providerapi.MediaRef   `json:"media,omitempty"`
 }
 
 type finishRecord struct {
@@ -377,6 +390,8 @@ func (c *Core) syncTreeChecked(ctx context.Context, t *turnTree, matchWorkspace 
 			draft := *state
 			draft.conversation = state.conversation.clone()
 			draft.shared = state.shared.clone()
+			draft.notebook = state.notebook.clone()
+			draft.workflowResults = maps.Clone(state.workflowResults)
 			draft.steers = maps.Clone(state.steers)
 			draft.pendingSteers = slices.Clone(state.pendingSteers)
 			draft.handoffHistory.recent[0].steers = slices.Clip(state.handoffHistory.recent[0].steers)
@@ -560,11 +575,20 @@ func decodeVersionedTreeRecord(row session.TreeEvent, interactions int) (any, er
 			return nil, driver.BindingMismatch
 		}
 		err := decodeRecordFields(row.Payload, map[string]any{"run_id": &r.RunID, "task_id": &r.TaskID, "admission_seq": &r.AdmissionSeq,
-			"provider_id": &r.ProviderID, "model_ref": &r.ModelRef, "model_id": &r.ModelID, "purpose": &r.Purpose, "inclusive_prompt": &r.Inclusive}, nil)
+			"provider_id": &r.ProviderID, "model_ref": &r.ModelRef, "model_id": &r.ModelID, "purpose": &r.Purpose, "inclusive_prompt": &r.Inclusive},
+			map[string]any{"budget": &r.Budget, "followup": &r.Followup})
 		return r, err
 	case modelMeasured:
 		var r modelMeasureRecord
-		err := decodeRecordFields(row.Payload, map[string]any{"call_seq": &r.CallSeq, "usage": &r.Usage}, nil)
+		err := decodeRecordFields(row.Payload, map[string]any{"call_seq": &r.CallSeq, "usage": &r.Usage},
+			map[string]any{"followup_sha256": &r.FollowupSHA256})
+		return r, err
+	case notebookUpdated:
+		var r notebookRecord
+		err := decodeRecordFields(row.Payload, map[string]any{
+			"run_id": &r.RunID, "task_id": &r.TaskID, "start_seq": &r.StartSeq, "binding_seq": &r.BindingSeq,
+			"call_seq": &r.CallSeq, "section": &r.Section, "version": &r.Version, "input": &r.Input,
+		}, nil)
 		return r, err
 	case contextRecall:
 		var record recallRecord
@@ -625,8 +649,10 @@ func decodeVersionedTreeRecord(row session.TreeEvent, interactions int) (any, er
 			"workflow_version":   &graphVersion, "workflow_ref": &record.WorkflowRef, "workflow_digest": &digest,
 			"workflow_graph": &record.WorkflowGraph, "workflow_attempt": &record.WorkflowAttempt,
 			"workflow_models": &record.WorkflowModels, "workflow_control": &record.WorkflowControl,
-			"workflow_amendment": &record.WorkflowAmendment,
-			"media":              &record.Media, "attachments": &record.Attachments, "seed_port_id": &seedPortID, "output_modality": &outputModality,
+			"workflow_permissions": &record.WorkflowGrants,
+			"strict_acceptance":    &record.StrictAcceptance,
+			"workflow_amendment":   &record.WorkflowAmendment,
+			"media":                &record.Media, "attachments": &record.Attachments, "seed_port_id": &seedPortID, "output_modality": &outputModality,
 			"input_version": &inputs, "input": &record.Input})
 		if err == nil && codexTools != nil {
 			if !ruleHashPattern.MatchString(*codexTools) {
@@ -695,10 +721,17 @@ func decodeVersionedTreeRecord(row session.TreeEvent, interactions int) (any, er
 		return record, err
 	case candidateSwitched:
 		var record candidateSwitchRecord
+		var registration *string
 		err := decodeRecordFields(row.Payload, map[string]any{
 			"run_id": &record.RunID, "task_id": &record.TaskID, "admission_seq": &record.AdmissionSeq,
 			"selection": &record.Selection, "session_binding": &record.Binding, "rules": &record.Rules,
-		}, map[string]any{"official_scope": &record.OfficialScope, "acp_profile": &record.ACPProfile})
+		}, map[string]any{"official_scope": &record.OfficialScope, "acp_profile": &record.ACPProfile, "codex_tools_sha256": &registration})
+		if registration != nil {
+			if !ruleHashPattern.MatchString(*registration) {
+				return nil, driver.BindingMismatch
+			}
+			record.CodexToolsSHA256 = *registration
+		}
 		return record, err
 	case workflowSeeded:
 		var record workflowSeedRecord
@@ -710,9 +743,58 @@ func decodeVersionedTreeRecord(row session.TreeEvent, interactions int) (any, er
 			"root": &record.Root, "edge_id": &record.EdgeID, "review_seq": &record.ReviewSeq,
 		}, nil)
 		return record, err
+	case workflowEffectStarted:
+		var r workflowEffectRecord
+		err := decodeRecordFields(row.Payload, map[string]any{"child": &r.Child, "tool_start_seq": &r.ToolStartSeq}, nil)
+		return r, err
+	case workflowDecisionRequested:
+		var r workflowDecisionRecord
+		err := decodeRecordFields(row.Payload, map[string]any{
+			"root": &r.Root, "expected_state_seq": &r.ExpectedStateSeq, "input": &r.Input,
+		}, nil)
+		return r, err
+	case workflowSupplemented:
+		var r workflowSupplementRecord
+		err := decodeRecordFields(row.Payload, map[string]any{
+			"root": &r.Root, "expected_state_seq": &r.ExpectedStateSeq, "input": &r.Input,
+		}, nil)
+		return r, err
+	case workflowFollowupSaved:
+		var r workflowFollowupRecord
+		err := decodeRecordFields(row.Payload, map[string]any{
+			"root": &r.Root, "expected_state_seq": &r.ExpectedStateSeq, "call_seq": &r.CallSeq, "input": &r.Input,
+		}, nil)
+		return r, err
+	case workflowArtifactRead:
+		var r workflowArtifactReadRecord
+		if !driver.ValidJSONUnicode(row.Payload) {
+			return nil, driver.NotebookFailed
+		}
+		err := decodeRecordFields(row.Payload, map[string]any{
+			"root": &r.Root, "binding_seq": &r.BindingSeq, "call_seq": &r.CallSeq, "result_seq": &r.ResultSeq,
+			"node_id": &r.NodeID, "attempt_no": &r.AttemptNo, "port_id": &r.PortID, "sha256": &r.SHA256,
+			"offset": &r.Offset, "end": &r.End,
+		}, nil)
+		return r, err
+	case workflowRequirementsRead, workflowRequirementsAck:
+		var r workflowAckRecord
+		fields := map[string]any{"root": &r.Root, "binding_seq": &r.BindingSeq, "call_seq": &r.CallSeq, "through_seq": &r.ThroughSeq}
+		if row.Type == workflowRequirementsRead {
+			err := decodeRecordFields(row.Payload, fields, nil)
+			return r.workflowReadRecord, err
+		}
+		fields["receipt_seq"] = &r.ReceiptSeq
+		err := decodeRecordFields(row.Payload, fields, nil)
+		return r, err
 	case workflowCompleteRequested:
 		var record workflowCompleteRecord
-		err := decodeRecordFields(row.Payload, map[string]any{"root": &record.Root}, nil)
+		if !driver.ValidJSONUnicode(row.Payload) {
+			return nil, errors.New("invalid Unicode in workflow acceptance")
+		}
+		err := decodeRecordFields(row.Payload, map[string]any{"root": &record.Root}, map[string]any{
+			"expected_state_seq": &record.ExpectedStateSeq, "checks": &record.Checks,
+			"input": &record.Input, "approval_id": &record.ApprovalID,
+		})
 		return record, err
 	case workflowResumeRejected:
 		var record workflowResumeRejectedRecord
@@ -743,10 +825,15 @@ func decodeVersionedTreeRecord(row session.TreeEvent, interactions int) (any, er
 				"binding_seq":         &record.ContextBinding,
 				"shared":              &record.Shared,
 				"candidate_exhausted": &record.CandidateExhausted, "failure": &record.Failure,
-				"outputs": &record.Outputs, "review": &review, "media": &record.Media,
+				"planet_failure": &record.PlanetFailure,
+				"finding_failed": &record.FindingFailed,
+				"outputs":        &record.Outputs, "review": &review, "media": &record.Media, "workflow_result": &record.WorkflowResult,
 				"reclaim_scope": &record.ReclaimScope, "reclaim_error": &record.ReclaimError, "backend_interrupted": &record.BackendInterrupted})
 		if record.Failure != nil && (record.Event.Type != "task_end" || record.Event.State != driver.TaskFailed) {
 			return nil, errors.New("failure requires failed child")
+		}
+		if record.PlanetFailure != nil && !record.validPlanetEnd(row.Seq) {
+			return nil, errors.New("invalid planet failure")
 		}
 		if err == nil && review != nil {
 			if *review == "" {
@@ -779,9 +866,17 @@ func decodeVersionedTreeRecord(row session.TreeEvent, interactions int) (any, er
 		return record, err
 	case interactionRequested:
 		var record interactionRequestRecord
+		var acceptance *string
 		err := decodeRecordFields(row.Payload, record.fields(), map[string]any{
 			"effects": &record.Effects, "option_count": &record.OptionCount, "multiple": &record.Multiple, "workflow_gate": &record.Gate,
+			"acceptance_sha256": &acceptance, "followup": &record.Followup,
 		})
+		if record.Followup != nil && (acceptance != nil || record.Gate != nil) {
+			return nil, driver.BindingMismatch
+		}
+		if acceptance != nil {
+			record.AcceptanceSHA256 = *acceptance
+		}
 		return record, err
 	case interactionAnswered:
 		var record interactionAnswerRecord
@@ -1033,6 +1128,10 @@ func ipcEvent(treeID string, row session.TreeEvent, record any) localipc.TreeEve
 	if change, ok := record.(contextChange); ok && change.Op == turnRewound {
 		row.Type = turnRewound
 	}
+	if row.Type == notebookUpdated || row.Type == workflowSupplemented || row.Type == workflowRequirementsRead || row.Type == workflowRequirementsAck ||
+		row.Type == workflowArtifactRead || row.Type == workflowFollowupSaved || row.Type == workflowDecisionRequested || row.Type == workflowEffectStarted {
+		row.Type = contextChanged
+	}
 	return localipc.TreeEvent{
 		TreeID: treeID, Seq: row.Seq, At: row.At, Type: row.Type, Payload: row.Payload,
 		Candidate: candidateNotice(treeID, row.Seq, record),
@@ -1070,6 +1169,9 @@ func (s *treeState) project(seq int64, record any, history v2DriverRules) (treeP
 
 func (s *treeState) projectRow(seq int64, record any, history v2DriverRules, writing bool) (treeProjection, any, error) {
 	if row, ok := record.(outputRecord); ok && s.workflow != nil {
+		if row.Review == workflow.ChangesRequested && row.WorkflowResult == nil && (writing || s.requiresModelFeedback()) {
+			return treeProjection{}, nil, errors.New("missing workflow review result")
+		}
 		safe := s.workflowEvent(row.Event)
 		if !writing && safe != row.Event {
 			return treeProjection{}, nil, errors.New("private workflow output in committed event")
@@ -1123,9 +1225,16 @@ func (s *treeState) projectView(seq int64, record any, history v2DriverRules) (l
 			return bad, driver.BindingMismatch
 		}
 	case modelMeasureRecord:
-		root := s.calls[view.TreeID]
-		if _, ok := addBackendUsage(providerapi.Usage{}, (*providerapi.Usage)(&row.Usage)); !ok || row.CallSeq <= 0 || row.CallSeq != root.handoffCall || root.state != running || s.handoffReady() {
+		if _, ok := addBackendUsage(providerapi.Usage{}, (*providerapi.Usage)(&row.Usage)); !ok || !s.validModelMeasure(row) {
 			return bad, driver.BindingMismatch
+		}
+	case workflowFollowupRecord:
+		if !s.validFollowup(seq, row) {
+			return bad, driver.BindingMismatch
+		}
+	case notebookRecord:
+		if err := s.checkNotebook(seq, row); err != nil {
+			return bad, err
 		}
 	case recallRecord:
 		if err := s.checkRecall(row); err != nil {
@@ -1178,7 +1287,12 @@ func (s *treeState) projectView(seq int64, record any, history v2DriverRules) (l
 			return bad, err
 		}
 		bound, known := s.rootBackends[identityOf(driver.Selection(row.Selection))]
-		if err := history[row.Selection.Driver].checkRegistration(row, bound, known); err != nil {
+		registration := row
+		if s.workflow != nil {
+			// Continuations cannot choose another generation of supervisor tools.
+			registration.StrictAcceptance = s.strictAcceptance
+		}
+		if err := history[row.Selection.Driver].checkRegistration(registration, bound, known); err != nil {
 			return bad, err
 		}
 		if err := s.checkRootRules(row, history); err != nil {
@@ -1474,6 +1588,10 @@ func (s *treeState) checkRunFinishDetails(row finishRecord, history v2DriverRule
 func (s *treeState) apply(view treeProjection, record any, history v2DriverRules) {
 	previous := s.workflow
 	s.view, s.workflow = view.TreeView, view.workflow
+	s.noteWorkflowDelivery(record)
+	if s.strictAcceptance != nil {
+		s.applyAcceptance(view.Seq, record)
+	}
 	switch row := record.(type) {
 	case rootStateRecord:
 		switch row.kind {
@@ -1491,12 +1609,39 @@ func (s *treeState) apply(view treeProjection, record any, history v2DriverRules
 	case modelCallRecord:
 		s.applyModelCall(view.Seq, row)
 	case modelMeasureRecord:
-		call := s.calls[view.TreeID]
-		call.handoffCall = -row.CallSeq
-		s.calls[view.TreeID] = call
+		s.applyModelMeasure(row)
+	case workflowFollowupRecord:
+		f, _ := s.followupCall(row.CallSeq)
+		f.input = *row.Input.Ref
+		s.notebook.followups[f.key()] = f
+	case notebookRecord:
+		s.applyNotebook(row)
+	case workflowReworkRecord:
+		s.workflowReworkSeq = view.Seq
+	case workflowDecisionRecord:
+		run := s.notebook.runs[row.Root.RunID]
+		run.decision = notebookEntry{ref: *row.Input.Ref, author: s.selection,
+			approval: s.rootEvidence().PermissionMode == "approval", results: s.notebookResults(run.owner)}
+		s.notebook.runs[row.Root.RunID] = run
+	case workflowEffectRecord:
+		call := s.calls[row.Child.TaskID]
+		call.workflowEffect = true
+		s.calls[row.Child.TaskID] = call
+	case workflowSupplementRecord:
+		s.notebookInput(view.Seq, "supplement", row.Input)
+	case workflowReadRecord:
+		run := s.notebook.runs[row.Root.RunID]
+		run.readThrough, run.readSeq = row.ThroughSeq, view.Seq
+		s.notebook.runs[row.Root.RunID] = run
+	case workflowArtifactReadRecord:
+		if s.notebook.artifacts == nil {
+			s.notebook.artifacts = make(map[workflowArtifactKey]int)
+		}
+		s.notebook.artifacts[workflowArtifactKey{row.ResultSeq, row.PortID}] = row.End
 	case recallRecord:
 		s.applyRecall(view.Seq, row)
 	case receivedRecord:
+		s.notebookReceived(s.shared.pendingRecalls[row.RecallSeq].Refs)
 		s.applyReceived(row.RecallSeq)
 	case compactedRecord:
 		a := s.handoffs[row.RunID]
@@ -1525,8 +1670,11 @@ func (s *treeState) apply(view treeProjection, record any, history v2DriverRules
 	case startRecord:
 		s.steerMedia = row.hasMedia()
 		s.startSteers(view.Seq, row)
+		s.mixedSupplementOK = row.WorkflowAttempt != nil && row.WorkflowAttempt.SupplementRulesSHA256 != nil
 		if row.WorkflowVersion != 0 {
 			s.workflowRef, s.workflowDigest, s.workflowModels = row.WorkflowRef, row.WorkflowDigest, row.WorkflowModels
+			s.workflowGrants = row.WorkflowGrants
+			s.strictAcceptance = row.StrictAcceptance
 		}
 		if m := row.WorkflowAmendment; m != nil {
 			s.replacePlanetModel(*m)
@@ -1580,14 +1728,19 @@ func (s *treeState) apply(view treeProjection, record any, history v2DriverRules
 		}
 		if row.Handoff == nil {
 			s.startSharedRun()
+			s.startNotebookRun(row.Input)
 		}
 	case taskAdmissionRecord:
 		s.shared.addDependency(row.RunID, row.Input)
+		if s.workflow == nil {
+			s.notebookInput(view.Seq, "", row.Input)
+		}
 		if row.WorkflowModel != nil {
 			s.replacePlanetModel(row.planetModel())
 		}
 		s.noteCandidateEffect(row.ParentID)
 		node := s.nodes[row.TaskID]
+		node.planetFailure = nil
 		if node.budget.Duration == 0 {
 			first := row.Budget
 			first.Deadline = time.Time{}
@@ -1615,9 +1768,14 @@ func (s *treeState) apply(view treeProjection, record any, history v2DriverRules
 		s.nodes[row.TaskID] = node
 		s.calls[row.TaskID] = taskCall{seq: view.Seq, parentSeq: row.ParentSeq, state: admitted, resumed: row.Op == "resume",
 			selection: driver.Selection(row.Selection), budget: row.Budget, candidateCount: row.CandidateCount,
+			oneTimeInput:    row.WorkflowAttempt != nil && hasOneTimePlanetInput(previous, row.WorkflowAttempt.NodeID),
 			requireApproval: row.Binding.PermissionMode == "approval"}
 	case candidateSwitchRecord:
 		s.applyCandidateSwitch(view.Seq, row)
+		if run, ok := s.notebook.runs[row.RunID]; ok && row.TaskID == view.TreeID {
+			run.owner = s.notebookTarget()
+			s.notebook.runs[row.RunID] = run
+		}
 	case worktreeAllocationRecord:
 		node := s.nodes[row.TaskID]
 		node.retained = row
@@ -1645,11 +1803,15 @@ func (s *treeState) apply(view treeProjection, record any, history v2DriverRules
 			}
 		}
 	case interactionRequestRecord:
+		if row.Followup != nil {
+			s.beginFollowup(*row.Followup)
+		}
 		s.noteCandidateEffect(row.TaskID)
 		call := s.calls[row.TaskID]
 		call.interaction, call.state = row.pending(), waiting
 		s.calls[row.TaskID] = call
 	case interactionAnswerRecord:
+		s.answerFollowup(row)
 		call := s.calls[row.TaskID]
 		call.state = queued
 		s.calls[row.TaskID] = call
@@ -1659,7 +1821,25 @@ func (s *treeState) apply(view treeProjection, record any, history v2DriverRules
 		}
 	case outputRecord:
 		s.applyToolCall(row.Event)
+		if previous != nil && row.Event.TaskID != "" {
+			s.applyPlanetEvidence(view.Seq, row)
+		}
+		if row.FindingFailed {
+			node := s.nodes[row.Event.TaskID]
+			node.findingFailedSeq = view.Seq
+			s.nodes[row.Event.TaskID] = node
+		}
 		s.addSharedEvidence(view.Seq, row)
+		if result := row.WorkflowResult; result != nil {
+			if s.workflowResults == nil {
+				s.workflowResults = make(map[int64]workflowResultRef)
+			}
+			s.workflowResults[view.Seq] = workflowResultRef{
+				nodeID: result.NodeID, attempt: result.AttemptNo, input: *result.Input.Ref, inline: result.Inline,
+				producer: s.calls[row.Event.TaskID].planetModel,
+				author:   s.selection, approval: s.rootEvidence().PermissionMode == "approval",
+			}
+		}
 		if row.Media != nil {
 			s.bindWorkflowMedia(previous.InFlight, *row.Media)
 		}
@@ -1740,8 +1920,12 @@ func (s *treeState) apply(view treeProjection, record any, history v2DriverRules
 		s.setRootBinding(view.Seq, attempt.target)
 		if s.allowsShared() {
 			s.applySharedDelivery(attempt.target, attempt.record.Delivery)
+			if d := attempt.record.Delivery; d != nil && d.Import == nil {
+				s.notebookReceived(d.Sent)
+			}
 		}
 		s.startSharedRun()
+		s.startNotebookRun(&s.handoffHistory.recent[0].input)
 	case finishRecord:
 		s.finishHandoff(row)
 		s.finishSteers(view.Seq, row)

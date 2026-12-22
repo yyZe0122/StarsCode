@@ -17,6 +17,7 @@ func (c *Core) workflowSessionStatus(tree indexedSession, w session.WorkflowRunW
 	}
 	root := ParentRef{TreeID: tree.TreeID, RunID: x.Run, TaskID: tree.TreeID, Seq: w.StartSeq}
 	requested, last := false, w.StartSeq
+	var settlement int64
 	var status string
 	for _, event := range w.Events {
 		if event.Seq <= last || event.Seq > tree.headSeq {
@@ -33,6 +34,7 @@ func (c *Core) workflowSessionStatus(tree indexedSession, w session.WorkflowRunW
 			}
 			requested = true
 		case finishRecord:
+			settlement = event.Seq
 			if status != "" || event.Seq != w.EndSeq || r.RunID != x.Run || r.State != x.State ||
 				r.State != completed && r.State != failed && r.State != cancelled || r.RunResolution != "" {
 				return ""
@@ -55,12 +57,17 @@ func (c *Core) workflowSessionStatus(tree indexedSession, w session.WorkflowRunW
 				status = "between_turns"
 			}
 		case workflowResumeRejectedRecord:
+			settlement = event.Seq
 			if status != "between_turns" || r.RunID != x.Run || r.InstanceID != x.Instance || !workflow.IsResumeRejection(r.Reason) {
 				return ""
 			}
 			status = "needs_decision"
+		case workflowSupplementRecord:
+			if status != "needs_decision" && status != "between_turns" || r.Root != recordWorkflowCall(root) || r.ExpectedStateSeq != last {
+				return ""
+			}
 		case workflowTerminatedRecord:
-			identity := workflow.Runtime{TreeID: tree.TreeID, StateSeq: last, NeedsDecision: &workflow.Decision{}}
+			identity := workflow.Runtime{TreeID: tree.TreeID, LastSettlementSeq: settlement, NeedsDecision: &workflow.Decision{}}
 			if status != "needs_decision" || r.Control.Action != "terminate" ||
 				r.Control.ExpectedStateSeq != last || r.Control.PendingID != identity.PendingID() {
 				return ""

@@ -76,6 +76,14 @@ impl Frame {
             }
             Reply::RootView(view) => allowed(view.archived_at.is_some(), view.pinned_at.is_some()),
             Reply::TurnUsage(_) => ack.allows("turn_usage") && ack.supports(Capability::Core),
+            Reply::TaskNotebook(page) => {
+                ack.allows("read_task_notebook")
+                    && (ack.supports(Capability::Workflows) || !page.has_workflow_items())
+            }
+            Reply::TaskHistory(page) => {
+                ack.allows("task_history")
+                    && (ack.supports(Capability::Workflows) || !page.has_planet_failure())
+            }
             _ => true,
         };
         if !valid {
@@ -290,6 +298,7 @@ pub(crate) enum Reply {
     Subscribe(SubscriptionBoundary),
     Interaction(InteractionDetail),
     SharedContext(SharedContextPage),
+    TaskNotebook(TaskNotebookPage),
     PrepareHandoff(PreparedHandoff),
     TurnHandoff(Option<TurnHandoff>),
 }
@@ -391,7 +400,10 @@ impl Command {
     }
 
     pub(crate) fn is_workflow_control(&self) -> bool {
-        matches!(self, Self::WorkflowDecide(_) | Self::WorkflowResolveRun(_))
+        matches!(
+            self,
+            Self::WorkflowDecide(_) | Self::WorkflowResolveRun(_) | Self::WorkflowSupplement(_)
+        )
     }
 
     pub(crate) fn require_capabilities(&self, ack: &Negotiated) -> BridgeResult<()> {
@@ -410,6 +422,7 @@ impl Command {
                 (Self::WorkflowStart(p), "requires_image_output") => p.requires_image_output,
                 (Self::RootHistory(p), "include_media") => p.include_media,
                 (Self::RootTurns(p), "include_media") => p.include_media,
+                (Self::TaskHistory(p), "include_planet_failure") => p.include_planet_failure,
                 (Self::ConfigInit(p), "provider.fields.model_efforts") => p.provider.fields.requires_discovery(false),
                 (Self::ConfigApply(p), "ops.fields.model_efforts") => p.ops.iter().any(|op| {
                     matches!(op, ConfigOperation::PutProvider { fields, .. } if fields.requires_discovery(ack.supports_local_command()))
@@ -532,6 +545,7 @@ impl Command {
             Self::WorkflowSubscribe(params) => params.validate(),
             Self::WorkflowDecide(params) => params.validate(),
             Self::WorkflowResolveRun(params) => params.validate(),
+            Self::WorkflowSupplement(params) => params.validate(),
             Self::RootHistory(params) => params.validate(),
             Self::TurnDiff(p) => checkpoint_target(&p.workspace, p.head_seq, p.offset),
             Self::RewindPreview(p) => checkpoint_target(&p.workspace, p.head_seq, None),
@@ -562,6 +576,7 @@ impl Command {
             Self::MediaExport(params) => params.validate(),
             Self::MediaStat(params) => validate_profile_workspace(Some(&params.workspace), None),
             Self::ReadSharedContext(params) => params.validate(),
+            Self::ReadTaskNotebook(params) => params.validate(),
             Self::UpdateSharedContext(params) => params.validate(),
             Self::PrepareHandoff(params) => params.validate(),
             Self::StartTurn(params) => params.validate(ack.is_some_and(|ack| {
@@ -636,7 +651,7 @@ impl Command {
                 let start = p.method == "start_turn";
                 let run_write = matches!(
                     p.method.as_str(),
-                    "answer_question" | "answer_approval" | "cancel_run"
+                    "answer_question" | "answer_approval" | "cancel_run" | "workflow_supplement"
                 );
                 match (&receipt.state, &receipt.reply) {
                     (CommandReceiptState::Done, Some(raw)) if raw.len() + 4 <= MAX_RECEIPT => {
@@ -681,6 +696,7 @@ impl Command {
             | (
                 Self::WorkflowDecide(_)
                 | Self::WorkflowResolveRun(_)
+                | Self::WorkflowSupplement(_)
                 | Self::CancelRun(_)
                 | Self::CancelTask(_)
                 | Self::WithdrawSteer(_)
@@ -694,6 +710,7 @@ impl Command {
             | (Self::GetTurnHandoff(_), Reply::TurnHandoff(_)) => true,
             (_, Reply::Checkpoint(page)) => page.matches(self),
             (Self::ReadSharedContext(params), Reply::SharedContext(page)) => page.matches(params),
+            (Self::ReadTaskNotebook(params), Reply::TaskNotebook(page)) => page.matches(params),
             (Self::PrepareHandoff(params), Reply::PrepareHandoff(preview)) => params.matches(preview),
             (Self::ListWorkspaces(params), Reply::ListWorkspaces(page)) => page.matches(params),
             (Self::ListSessions(params), Reply::ListSessions(page)) => page.matches(params),
@@ -761,7 +778,7 @@ impl Command {
                 receipt.matches_withdrawal(params, None)
             }
             (Self::ProfilePreflight(params), Reply::ProfilePreflight(result)) => {
-                result.profile_ref == params.profile_ref
+                result.profile_ref == params.profile_ref && (params.include_budget || result.budget.is_none())
             }
             (Self::WorkflowsList(params), Reply::WorkflowsList(page)) => page.matches(params),
             (Self::WorkflowGet(params), Reply::WorkflowGet(detail)) => detail.matches(params),
@@ -775,7 +792,7 @@ impl Command {
                 receipt.matches_withdrawal(params, None)
             }
             (Self::WorkflowPreflight(params), Reply::WorkflowPreflight(result)) => {
-                result.workflow_ref == params.workflow_ref
+                result.matches(params)
             }
             (Self::WorkflowView(params), Reply::WorkflowView(page)) => page.matches(params),
             (
@@ -1261,9 +1278,11 @@ pub(crate) fn decode(body: &[u8]) -> BridgeResult<Frame> {
             return request
                 .map(|()| Frame::Request)
                 .map_err(|err| match method.as_str() {
-                    "read_shared_context" | "update_shared_context" | "prepare_handoff" | "get_turn_handoff" => {
-                        shared_error(err.with_id(id))
-                    }
+                    "read_task_notebook"
+                    | "read_shared_context"
+                    | "update_shared_context"
+                    | "prepare_handoff"
+                    | "get_turn_handoff" => shared_error(err.with_id(id)),
                     "root_worktree_branches" | "root_worktree_create" | "root_worktree_diff"
                     | "root_worktree_clean" => root_worktree_error(err.with_id(id)),
                     "workspace_diff" | "workspace_git_summary" => workspace_diff_error(err.with_id(id)),
@@ -1296,7 +1315,7 @@ pub(crate) fn decode(body: &[u8]) -> BridgeResult<Frame> {
                         workflow_error(err.with_id(id))
                     }
                     "workflow_start" => workflow_start_error(err.with_id(id)),
-                    "workflow_decide" | "workflow_resolve_run" => {
+                    "workflow_decide" | "workflow_resolve_run" | "workflow_supplement" => {
                         workflow_control_error(err.with_id(id))
                     }
                     "workflow_view" | "workflow_subscribe" => workflow_view_error(err.with_id(id)),
@@ -1484,6 +1503,7 @@ fn decode_command(
         "workflow_subscribe" => Command::WorkflowSubscribe(decode_json(raw)?),
         "workflow_decide" => Command::WorkflowDecide(decode_json(raw)?),
         "workflow_resolve_run" => Command::WorkflowResolveRun(decode_json(raw)?),
+        "workflow_supplement" => Command::WorkflowSupplement(decode_json(raw)?),
         "media_upload" => Command::MediaUpload(decode_json(raw)?),
         "media_upload_begin" => Command::MediaUploadBegin(decode_json(raw)?),
         "media_upload_chunk" => Command::MediaUploadChunk(decode_json(raw)?),
@@ -1503,6 +1523,7 @@ fn decode_command(
         "answer_approval" => Command::AnswerApproval(decode_json(raw)?),
         "answer_question" => Command::AnswerQuestion(decode_json(raw)?),
         "read_shared_context" => Command::ReadSharedContext(decode_json(raw)?),
+        "read_task_notebook" => Command::ReadTaskNotebook(decode_json(raw)?),
         "update_shared_context" => Command::UpdateSharedContext(decode_json(raw)?),
         "prepare_handoff" => Command::PrepareHandoff(decode_json(raw)?),
         "get_turn_handoff" => Command::GetTurnHandoff(decode_json(raw)?),
@@ -1570,6 +1591,14 @@ fn decode_reply(raw: &RawValue, frame_size: usize, id: &RequestId) -> BridgeResu
             return Err(BridgeError::protocol("invalid capability version"));
         }
         return Ok(Reply::CapabilityVersion(value));
+    }
+    if fields.0.contains_key("task_notebook") {
+        let invalid = || BridgeError::protocol("invalid task notebook page");
+        let page: TaskNotebookPage = fields.take("task_notebook").map_err(|_| invalid())?;
+        if !fields.0.is_empty() || !page.valid() {
+            return Err(invalid());
+        }
+        return Ok(Reply::TaskNotebook(page));
     }
     if fields.0.contains_key("shared_context") {
         let invalid = || BridgeError::protocol("invalid shared context page");

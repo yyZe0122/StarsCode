@@ -37,10 +37,14 @@ func (r interactionRecord) pending() localipc.Pending {
 
 type interactionRequestRecord struct {
 	interactionRecord
-	Effects     *driver.Permission `json:"effects,omitempty"`
-	OptionCount *int               `json:"option_count,omitempty"`
-	Multiple    *bool              `json:"multiple,omitempty"`
-	Gate        *workflow.Gate     `json:"workflow_gate,omitempty"`
+	Effects          *driver.Permission  `json:"effects,omitempty"`
+	OptionCount      *int                `json:"option_count,omitempty"`
+	Multiple         *bool               `json:"multiple,omitempty"`
+	Gate             *workflow.Gate      `json:"workflow_gate,omitempty"`
+	AcceptanceSHA256 string              `json:"acceptance_sha256,omitempty"`
+	Followup         *workflowAskBinding `json:"followup,omitempty"`
+	askPolicy        *sharedReadPolicy
+	gapPolicy        *sharedReadPolicy
 }
 
 type interactionAnswerRecord struct {

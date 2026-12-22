@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/yyZe0122/starscode/v2/internal/agent"
+	"github.com/yyZe0122/starscode/v2/internal/diagnostics"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/session"
@@ -361,12 +362,114 @@ func TestEphemeralDoesNotAcceptManagedWrites(t *testing.T) {
 	}
 }
 
+func TestConfigModelLimitCandidates(t *testing.T) {
+	dir := configHome(t)
+	writeSelectionConfig(t, dir, `{"model":"deepseek/custom","provider":{
+		"deepseek":{"options":{"baseURL":"https://example.invalid","apiKey":"dothoosh"},
+		"models":{"custom":{"id":"deepseek-flash","limit":{"context":8192}}}}}}`)
+	c := &Core{configDir: dir, hashProvider: diagnostics.NewProviderHasher()}
+	query := localipc.ConfigGetParams{ProviderID: "deepseek", ModelKey: "custom", IncludeBudget: true}
+	view, err := c.ConfigGet(query)
+	if err != nil || view.Config.Candidates != nil || view.Config.Budget.CatalogMatched {
+		t.Fatalf("unsolicited candidate or match: %+v %v", view.Config.Candidates, err)
+	}
+	query.IncludeCandidates = true
+	for _, running := range []bool{false, true} {
+		if running {
+			c.snapshot, err = providerconfig.LoadSnapshot(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.runtimeRevision = view.Config.SavedRevision
+		}
+		result, err := c.ConfigGet(query)
+		if err != nil || (result.Config.RuntimeRevision != nil) != running || len(result.Config.Candidates) != 4 {
+			t.Fatalf("running=%v candidates=%+v, %v", running, result.Config.Candidates, err)
+		}
+		for _, row := range result.Config.Candidates {
+			if row.ProviderID == "dothoosh" || row.ModelID != "deepseek-flash" || row.ContextWindow != 8192 || row.MaxTokens != 2048 {
+				t.Fatalf("unsafe or incorrect candidate: %+v", row)
+			}
+		}
+		frame, err := localipc.EncodeFrame(localipc.Result{RequestID: "limits", Value: result})
+		if err != nil || bytes.Contains(frame, []byte("dothoosh")) {
+			t.Fatalf("invalid projection: %v", err)
+		}
+		if _, err := localipc.ReadFrame(bytes.NewReader(frame)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestConfigPrefixedModelBudget(t *testing.T) {
+	const model = "deepseek-v4-flash"
+	const key = "lab/" + model
+	dir := configHome(t)
+	write := func(models string) {
+		writeSelectionConfig(t, dir, `{"model":"lab/deepseek-v4-flash","provider":{"lab":{
+			"options":{"baseURL":"https://token.sensenova.cn/v1"},"models":{`+models+`}}}}`)
+	}
+	write(`"lab/deepseek-v4-flash":{}`)
+	l := newTestListener()
+	c := startTestCore(t, dir, l, nil, memoryFactory)
+	peer := versionedPeer(t, l, localipc.GroupProfiles)
+	read := func(selected string, prefixed bool) localipc.ConfigView {
+		t.Helper()
+		q := localipc.ConfigGetParams{ProviderID: "lab", ModelKey: selected, PrefixedKey: prefixed, IncludeBudget: true, IncludeCandidates: true}
+		return resultWire[localipc.ConfigGetResult](t, callWire(t, peer, "limits", localipc.ConfigGet, q), "limits").Config
+	}
+	for _, shadowed := range []bool{false, true} {
+		if shadowed {
+			write(`"lab/deepseek-v4-flash":{},"deepseek-v4-flash":{"limit":{"output":4321}},"lab/custom":{"id":"deepseek-flash"}`)
+		}
+		for _, running := range []bool{false, true} {
+			if running {
+				if _, err := c.loadSnapshot(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			missing := read(model, shadowed)
+			if missing.Model != nil || missing.Budget != nil || missing.Candidates != nil {
+				t.Fatalf("shadowed=%v: projected an unselected declaration", shadowed)
+			}
+			output := int64(65_536)
+			if shadowed {
+				output = 4321
+				alias := read("custom", true)
+				if len(alias.Candidates) != 1 || alias.Candidates[0].ModelID != "deepseek-flash" || alias.Candidates[0].MaxTokens != 65_536 {
+					t.Fatalf("explicit API ID ignored: %+v", alias.Candidates)
+				}
+			}
+			v := read(model, !shadowed)
+			if (v.RuntimeRevision != nil) != running || v.Budget == nil || v.Budget.MaxTokens != output ||
+				len(v.Candidates) != 1 || v.Candidates[0].ProviderID != "sensenova" || v.Candidates[0].ModelID != model || v.Candidates[0].MaxTokens != output {
+				t.Fatalf("running=%v shadowed=%v: %+v %+v", running, shadowed, v.Budget, v.Candidates)
+			}
+			double := read(key, false)
+			if (double.RuntimeRevision != nil) != running || double.Budget == nil || double.Budget.MaxTokens != 250_000 ||
+				len(double.Candidates) != 1 || double.Candidates[0].ProviderID != "" || double.Candidates[0].MaxTokens != 250_000 {
+				t.Fatalf("explicit lab/%s: %+v %+v", key, double.Budget, double.Candidates)
+			}
+		}
+	}
+}
+
 func TestConfigImageBindingProjection(t *testing.T) {
 	dir := configHome(t)
 	writeSelectionConfig(t, dir, `{"model":"art/chat","provider":{
 		"art":{"protocol":"openai-responses","options":{"baseURL":"https://example.invalid"},
 		"models":{"chat":{},"nested/draw":{"imageOutput":true}}}}}`)
-	c := startTestCore(t, dir, newTestListener(), nil, memoryFactory)
+	l := newTestListener()
+	c := startTestCore(t, dir, l, nil, memoryFactory)
+	peer := versionedPeer(t, l, localipc.GroupProfiles)
+	checkBudget := func(active bool) {
+		t.Helper()
+		query := localipc.ConfigGetParams{ProviderID: "art", ModelKey: "chat", IncludeBudget: true}
+		view := resultWire[localipc.ConfigGetResult](t, callWire(t, peer, "limits", localipc.ConfigGet, query), "limits").Config
+		if (view.RuntimeRevision != nil) != active || view.Budget == nil || view.Budget.MaxTokens != 8192 || view.Budget.OutputSource != "fallback" || view.Model.MaxTokens != 0 {
+			t.Fatalf("unexpected budget or changed declaration: %+v", view.Budget)
+		}
+	}
 	bind := func(ref string) error {
 		_, err := c.ConfigApply(localipc.ConfigApplyParams{ExpectedRevision: currentView(t, c).SavedRevision,
 			Ops: []providerconfig.Operation{{Op: "set_binding", Slot: "image", Ref: &ref}}})
@@ -377,13 +480,15 @@ func TestConfigImageBindingProjection(t *testing.T) {
 		if err := bind(ref); err != nil {
 			t.Fatal(err)
 		}
+		checkBudget(false)
 		view, err := c.ConfigGet(localipc.ConfigGetParams{ProviderID: "art", ModelKey: "nested/draw"})
-		if err != nil || view.Config.Models["image"] != ref || view.Config.Model == nil || !view.Config.Model.ImageOutput {
+		if err != nil || view.Config.Budget != nil || view.Config.Models["image"] != ref || view.Config.Model == nil || !view.Config.Model.ImageOutput {
 			t.Fatal("config_get lost drawing binding or model capability", err)
 		}
 		if _, err := c.loadSnapshot(); err != nil {
 			t.Fatal(err)
 		}
+		checkBudget(true)
 		for _, source := range []string{"saved", "running"} {
 			page, err := c.ConfigCatalog(localipc.ConfigCatalogParams{View: source})
 			if err != nil || page.Catalog.Basis != source || page.Catalog.Models["image"] != ref || page.Catalog.Main != "art/chat" {

@@ -84,6 +84,12 @@ fn turn_usage_checks_capabilities_identity_cursor_and_method() {
 
 #[test]
 fn turn_usage_rejects_invalid_shape_private_fields_and_repeated_keys() {
+    let mut followup = result();
+    let row = &mut followup["value"]["turn_usage"]["rows"][0];
+    row["scope"] = json!("auxiliary");
+    row["call"]["purpose"] = json!("workflow");
+    row.as_object_mut().unwrap().remove("selection");
+    assert!(parse(&followup).is_ok());
     for (pointer, value) in [
         ("/summary/total_tokens", json!("0")),
         ("/summary/calls", json!(1)),

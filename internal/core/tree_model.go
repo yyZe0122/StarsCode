@@ -21,14 +21,17 @@ type modelCallRecord struct {
 	TaskID       string `json:"task_id"`
 	AdmissionSeq int64  `json:"admission_seq"`
 	localipc.ModelUsageKey
-	Inclusive bool `json:"inclusive_prompt"`
+	Inclusive bool                  `json:"inclusive_prompt"`
+	Budget    *localipc.ModelBudget `json:"budget,omitempty"`
+	Followup  *workflowAskBinding   `json:"followup,omitempty"`
 }
 
 // Host-side summary requests are independent of the conversation usage
 // stream. Their receipts do not authorize or confirm a handoff.
 type modelMeasureRecord struct {
-	CallSeq int64       `json:"call_seq"`
-	Usage   strictUsage `json:"usage"`
+	CallSeq        int64       `json:"call_seq"`
+	Usage          strictUsage `json:"usage"`
+	FollowupSHA256 string      `json:"followup_sha256,omitempty"`
 }
 
 // A resume can recover usage missing from an interrupted turn. Only the
@@ -72,6 +75,12 @@ func (s *treeState) validModelCall(row modelCallRecord) bool {
 	if row.RunID == "" || row.RunID != s.active || row.AdmissionSeq != call.seq || call.state != running || !call.started || s.cancelledScope(id) || !row.ModelUsageKey.Valid() {
 		return false
 	}
+	if row.Followup != nil {
+		return s.validAskCall(row)
+	}
+	if row.Budget != nil && (row.Purpose != "workflow" || call.selection.Driver != driver.NativeID || !row.Budget.Valid()) {
+		return false
+	}
 	root := id == s.view.TreeID
 	binding := s.nodes[id].binding
 	if root {
@@ -95,6 +104,10 @@ func (s *treeState) validModelCall(row modelCallRecord) bool {
 }
 
 func (s *treeState) applyModelCall(seq int64, row modelCallRecord) {
+	if row.Followup != nil {
+		s.recordFollowupCall(seq, row)
+		return
+	}
 	call := s.calls[row.TaskID]
 	switch row.Purpose {
 	case "compact":
@@ -109,6 +122,10 @@ func (s *treeState) applyModelCall(seq int64, row modelCallRecord) {
 		call.handoffCall = seq
 	default:
 		call.mainCall = seq
+		call.mainBudget = row.Budget
+		if row.Purpose == "workflow" && row.TaskID != s.view.TreeID && call.selection.Driver == driver.NativeID {
+			call.planetModel = &row
+		}
 	}
 	s.calls[row.TaskID] = call
 }
@@ -130,6 +147,14 @@ func (c *Core) recordModelCall(call *scheduledCall, attempt int) driver.ModelCal
 		provider, key, _ := driver.SplitModelRef(model)
 		row := modelCallRecord{RunID: ref.RunID, TaskID: ref.TaskID, AdmissionSeq: ref.Seq, Inclusive: inclusive,
 			ModelUsageKey: localipc.ModelUsageKey{ProviderID: provider, ModelRef: model, ModelID: cmp.Or(modelID, key), Purpose: cmp.Or(purpose, s.modelPurpose(ref.TaskID))}}
+		// Only the ordinary Native stream uses the selected model's full
+		// allowance. Bind it to this attempt's snapshot and actual wire ID.
+		if row.Purpose == "workflow" && current.selection.Driver == driver.NativeID {
+			m, err := call.run.snapshot.Resolve(model)
+			if err == nil && m.ModelID == row.ModelID {
+				row.Budget = new(localipc.ModelBudget(m.Budget))
+			}
+		}
 		return c.commitRunning(call, modelCalled, row)
 	}
 }

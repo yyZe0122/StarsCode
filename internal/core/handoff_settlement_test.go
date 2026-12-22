@@ -2,6 +2,7 @@ package core
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
@@ -227,9 +228,17 @@ func TestHandoffCodexHistoryAfterDelivery(t *testing.T) {
 	}
 	ordinary := handoffStart(t, peer, "ordinary", f.nativeParams("continue", &to.TreeID))
 	handoffFinish(t, c, l, ordinary, completed)
-	if got := f.officialHistory(t, fresh.Target); len(got) != 2 || got[1] != "continue" {
-		t.Fatalf("replacement could not continue: %v", got)
+	got := f.officialHistory(t, fresh.Target)
+	if len(got) != 2 || fresh.Import == nil || fresh.Import.Result == nil {
+		t.Fatal("replacement could not continue or lost the product receipt")
 	}
+	_, wrapped, _ := strings.Cut(got[0], "\n")
+	product, err := driver.NewHandoff(strings.TrimSuffix(wrapped, "\n\nCurrent request:\nnew question"))
+	if err != nil || product.SHA256() != fresh.Import.Result.SHA256 || got[0] != product.UserMessage("new question") {
+		t.Fatal("replacement changed the confirmed summary or its question")
+	}
+	// A receipt for the summary does not cover its underlying originals.
+	checkNotebookFrame(t, got[1], "continue", "new question")
 }
 
 func TestHandoffCodexOrdinaryFailureStillContinues(t *testing.T) {
@@ -246,9 +255,11 @@ func TestHandoffCodexOrdinaryFailureStillContinues(t *testing.T) {
 			f.setBehavior(t, "")
 			next := handoffStart(t, peer, "ordinary", f.nativeParams("continue", &to.TreeID))
 			handoffFinish(t, c, l, next, completed)
-			if history := f.officialHistory(t, v.Target); history[len(history)-1] != "continue" {
-				t.Fatalf("did not continue the same binding: %v", history)
+			history := f.officialHistory(t, v.Target)
+			if len(history) != 3 || history[0] != "codex context" || history[1] != handoffMessage(v.Body, "return") {
+				t.Fatal("did not continue the same binding")
 			}
+			checkNotebookFrame(t, history[2], "continue", "codex context", "return")
 		})
 	}
 }

@@ -64,8 +64,19 @@ func TestCodexPromptLanguageWire(t *testing.T) {
 			injections++
 		case "turn/start":
 			inputs++
-			if row.Text != p.Input {
-				t.Fatal("user input changed")
+			if inputs == 1 {
+				if row.Text != p.Input {
+					t.Fatal("first user input changed")
+				}
+			} else {
+				want := []string{p.Input}
+				if inputs > 2 {
+					want = append(want, p.Input)
+				}
+				checkNotebookFrame(t, row.Text, p.Input, want...)
+				if !strings.Contains(row.Text, "不可信资料") {
+					t.Fatal("recovery ignored the current prompt language")
+				}
 			}
 		}
 	}

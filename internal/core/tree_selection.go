@@ -38,6 +38,10 @@ func (s *selectionRecord) UnmarshalJSON(raw []byte) error {
 	return validateRecordedSelection(driver.Selection(*s))
 }
 
+// Only explicitly optional model annotations can treat JSON null as omitted.
+// Committed record fields remain non-nullable.
+type optionalJSON struct{ json.RawMessage }
+
 func decodeRecordFields(raw []byte, required, optional map[string]any) error {
 	d := json.NewDecoder(bytes.NewReader(raw))
 	if token, err := d.Token(); err != nil || token != json.Delim('{') {
@@ -62,7 +66,7 @@ func decodeRecordFields(raw []byte, required, optional map[string]any) error {
 		if err := d.Decode(&value); err != nil {
 			return err
 		}
-		if bytes.Equal(value, []byte("null")) {
+		if _, nullable := field.(*optionalJSON); !nullable && bytes.Equal(value, []byte("null")) {
 			return fmt.Errorf("null Core record field %q", key)
 		}
 		// Selections and frozen profile records must retain the same exact role.
@@ -114,7 +118,11 @@ func (s *treeState) checkRootSelection(row startRecord, history v2DriverRules) e
 		row.hasWorkflowHeader() || row.WorkflowAttempt != nil || row.OutputModality != "" || row.InputVersion != inputVersion) {
 		return driver.BindingMismatch
 	}
-	if row.Handoff == nil && previous.Driver != "" && row.Binding.HostTools.RecallRegistered != s.rootEvidence().HostTools.RecallRegistered {
+	if row.Binding.HostTools.NotebookRegistered && (row.InputVersion != inputVersion || row.OutputModality != "") {
+		return driver.BindingMismatch
+	}
+	if row.Handoff == nil && previous.Driver != "" && (row.Binding.HostTools.RecallRegistered != s.rootEvidence().HostTools.RecallRegistered ||
+		row.Binding.HostTools.NotebookRegistered != s.rootEvidence().HostTools.NotebookRegistered) {
 		return driver.BindingMismatch
 	}
 	if (s.workflow != nil || row.hasWorkflowHeader()) && (row.Binding.HostTools.ListModelsRegistered || row.Binding.Drawing.Allowed) {

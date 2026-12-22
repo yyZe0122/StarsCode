@@ -95,6 +95,8 @@ wire_object!(
             skip_serializing_if = "Option::is_none"
         )]
         after_seq: Option<Sequence>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        include_planet_failure: bool,
     }
 );
 
@@ -168,10 +170,63 @@ wire_enum!(
     }
 );
 
+wire_enum!(
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+    pub enum PlanetFailureReason {
+        OutputTruncated => "output_truncated",
+        WorkflowOutputInvalid => "workflow_output_invalid",
+        TaskBudgetExceeded => "task_budget_exceeded",
+    }
+);
+
+wire_object!(
+    pub struct PlanetFailure {
+        version: u8,
+        reason: PlanetFailureReason,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        call_seq: Option<Sequence>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        max_output_tokens: Option<Sequence>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        output_tokens: Option<Sequence>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        reasoning_tokens: Option<Sequence>,
+        check_tool_effects: bool,
+    }
+);
+
+impl PlanetFailure {
+    fn valid_for(&self, row: &TaskHistoryRecord) -> bool {
+        use PlanetFailureReason::*;
+        if self.version != 1
+            || row.record_type != TaskHistoryRecordType::TaskEnd
+            || row.state.as_deref() != Some("failed")
+            || row.candidate.is_some()
+            || self.call_seq.is_some_and(|seq| seq <= row.admission_seq || seq >= row.seq)
+            || self.max_output_tokens == Some(Sequence::ZERO)
+        {
+            return false;
+        }
+        let code = row.failure.as_ref().map(super::Failure::code);
+        let counts = self.max_output_tokens.is_some()
+            || self.output_tokens.is_some()
+            || self.reasoning_tokens.is_some();
+        match self.reason {
+            OutputTruncated => self.call_seq.is_some() && code == Some("response_invalid"),
+            WorkflowOutputInvalid => !counts && code == Some("response_invalid"),
+            TaskBudgetExceeded => {
+                !counts && self.call_seq.is_none() && matches!(code, Some("turn_unknown" | "driver_unknown"))
+            }
+        }
+    }
+}
+
 wire_object!(
     pub struct TaskHistoryRecord {
         #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
         failure: Option<super::Failure>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        planet_failure: Option<PlanetFailure>,
         seq: Sequence,
         at: String,
         run_id: CoreId,
@@ -311,11 +366,16 @@ impl TaskHistoryPage {
         Ok(())
     }
 
+    pub(crate) fn has_planet_failure(&self) -> bool {
+        self.records.iter().any(|r| r.planet_failure.is_some())
+    }
+
     pub(crate) fn matches(&self, params: &TaskHistoryParams) -> bool {
         self.tree_id == params.tree_id
             && self.task_id == params.task_id
             && self.head_seq == params.head_seq
             && self.admission_seq == params.admission_seq
+            && (params.include_planet_failure || !self.has_planet_failure())
             && matches_history_cursors(
                 self.head_seq,
                 params.before_seq,
@@ -534,6 +594,7 @@ impl TaskHistoryRecord {
         let tool = matches!(self.record_type, ToolStart | ToolProgress | ToolEnd);
         if self.failure.is_some() && (!matches!(self.record_type, RunFinished | TaskEnd | TaskState)
             || self.state.as_deref() != Some("failed"))
+            || self.planet_failure.as_ref().is_some_and(|f| !f.valid_for(self))
             || (self.admission_seq == self.seq) != admission
             || !admission && self.record_type != SteerApplied && self.input.is_some()
             || self.steer_id.is_some() != (self.record_type == SteerApplied)

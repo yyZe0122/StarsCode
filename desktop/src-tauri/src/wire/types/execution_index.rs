@@ -264,7 +264,8 @@ impl WorkflowRun {
             && self.state_seq > Sequence::ZERO
             && self.state_seq <= self.head_seq
             && s.total_attempts > 0
-            && u32::from(s.total_attempts) + u32::from(s.remaining_attempts) <= 1024
+            && s.valid_acceptance()
+            && s.valid_attempts()
             && !(s.completed && s.terminated)
             && (!(s.completed || s.terminated) || !active && self.pending.is_none())
             && s.run_id.as_ref().is_none_or(|id| *id == self.last_run_id)
@@ -280,7 +281,7 @@ impl WorkflowRun {
                 n.run_id == self.last_run_id
                     && n.admission_seq > Sequence::ZERO
                     && n.admission_seq <= self.state_seq
-                    && n.attempt_no <= s.total_attempts
+                    && n.attempt_no <= s.total_attempts - s.followup_attempts.unwrap_or(0)
                     && (n.status == WorkflowStatus::Running && n.attempt_no > 0
                         || n.status == WorkflowStatus::Waiting && n.attempt_no == 0)
                     && s.in_flight.as_ref().is_none_or(|id| *id == n.node_id)

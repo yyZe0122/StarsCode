@@ -10,10 +10,11 @@ import (
 type taskHistoryHost interface {
 	TaskHistory(context.Context, TaskHistoryParams) (TaskHistoryResult, error)
 	HistoryInputRead(context.Context, HistoryInputReadParams) (HistoryInputReadResult, error)
+	ReadTaskNotebook(context.Context, ReadTaskNotebookParams) (ReadTaskNotebookResult, error)
 }
 
 func taskHistoryMethod(method string) bool {
-	return method == TaskHistory || method == HistoryInputRead
+	return method == TaskHistory || method == HistoryInputRead || method == ReadTaskNotebook
 }
 
 func decodeTaskHistoryParams(o object) (TaskHistoryParams, error) {
@@ -24,6 +25,7 @@ func decodeTaskHistoryParams(o object) (TaskHistoryParams, error) {
 		"head_seq": (*wireSequence)(&p.HeadSeq),
 	}, map[string]any{
 		"admission_seq": &admission, "before_seq": &before, "after_seq": &after,
+		"include_planet_failure": &p.IncludePlanetFailure,
 	}) != nil || p.Workspace == "" || !hexIDPattern.MatchString(p.TreeID) || !hexIDPattern.MatchString(p.TaskID) ||
 		admission != nil && *admission == 0 || before != nil && after != nil {
 		return TaskHistoryParams{}, errors.New("localipc: invalid task_history parameters")
@@ -42,7 +44,27 @@ func (c *serverConn) dispatchTaskHistory(ctx context.Context, req Request) error
 	if err != nil {
 		return err
 	}
+	if p, ok := params.(ReadTaskNotebookParams); ok {
+		p.AllowWorkflows = c.ack.Supports(GroupWorkflows)
+		c.readHistory(ctx, req.RequestID, p.TreeID, func(ctx context.Context) (any, error) {
+			result, err := c.server.taskHistory.ReadTaskNotebook(ctx, p)
+			if err == nil && (!result.Matches(p) || !p.AllowWorkflows && result.TaskNotebook.needsWorkflows()) {
+				return nil, CommandError("invalid_result")
+			}
+			var code CommandError
+			if errors.As(err, &code) && (code == "head_conflict" || code == "unsupported_command") {
+				return nil, code
+			}
+			return result, historyError(err)
+		})
+		return nil
+	}
 	if p, ok := params.(TaskHistoryParams); ok {
+		p.AllowWorkflows = allowsField(c.capabilities, TaskHistory, "include_planet_failure")
+		if p.IncludePlanetFailure && !p.AllowWorkflows {
+			c.reply(errorReply(req.RequestID, CodeUnsupportedCommand))
+			return nil
+		}
 		p.ModelFallbackNotice = slices.Contains(c.capabilities, GroupCore)
 		p.ProfileModelCandidates = c.profileCandidates
 		p.ToolCalls = c.toolCalls

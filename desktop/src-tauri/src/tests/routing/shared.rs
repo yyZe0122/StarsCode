@@ -1,5 +1,5 @@
 use super::*;
-use crate::{ReadSharedContextParams, UpdateSharedContextParams};
+use crate::{ReadSharedContextParams, ReadTaskNotebookParams, UpdateSharedContextParams};
 
 const CAPS: &[&str] = &[];
 
@@ -124,6 +124,67 @@ async fn context_edit_consumes_one_ticket_and_recovers_identical_receipt() {
             .code,
         "write_not_submitted"
     );
+}
+
+#[tokio::test]
+async fn task_notebook_reads_only_the_current_instance_and_page() {
+    let fixture = Fixture::new();
+    let bridge = fixture.bridge();
+    let mut server = fixture.server(true);
+    connected(&bridge, &mut server, CAPS).await;
+    let query = json!({"workspace":fixture.workspace(),"tree_id":TREE,"head_seq":"5","section":"notes","offset":0});
+    let q: ReadTaskNotebookParams = serde_json::from_value(query.clone()).unwrap();
+    let peer = async {
+        for code in ["head_conflict", "invalid_path"] {
+            let req = read_json(&mut server).await;
+            send(
+                &mut server,
+                json!({
+                    "kind":"error","request_id":req["request_id"],"code":code,"detail":"private"
+                }),
+            )
+            .await;
+        }
+        for head in ["5", "6"] {
+            let req = read_json(&mut server).await;
+            assert_eq!(req["method"], "read_task_notebook");
+            assert_eq!(req["params"], query);
+            let mut page = query.clone();
+            page["head_seq"] = json!(head);
+            page["version"] = json!("1");
+            page["items"] =
+                json!([{"seq":"4","version":"1","author":"model","kind":"notes","text":"private"}]);
+            send(
+                &mut server,
+                result(&req["request_id"], json!({"task_notebook":page})),
+            )
+            .await;
+        }
+    };
+    let calls = async {
+        let instance = FIRST.parse().unwrap();
+        let err = bridge
+            .read_task_notebook(&TREE.parse().unwrap(), q.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "instance_changed");
+        for code in ["head_conflict", "protocol_error"] {
+            let err = bridge
+                .read_task_notebook(&instance, q.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, code);
+            assert!(err.detail.is_none() && err.failure.is_none());
+        }
+        let page = bridge
+            .read_task_notebook(&instance, q.clone())
+            .await
+            .unwrap();
+        assert_eq!(page.items[0].text, "private");
+        let err = bridge.read_task_notebook(&instance, q).await.unwrap_err();
+        assert!(err.detail.is_none());
+    };
+    tokio::join!(within(calls), peer);
 }
 
 #[tokio::test]

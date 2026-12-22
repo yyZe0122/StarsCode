@@ -6,9 +6,53 @@ import (
 	"slices"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 var errTaskHistoryPage = errors.New("localipc: invalid task history page")
+
+func (f *PlanetFailure) UnmarshalJSON(raw []byte) error {
+	o, err := parseObject(raw)
+	var v PlanetFailure
+	var output, reasoning *wireSequence
+	if err != nil || o.decode(map[string]any{
+		"version": &v.Version, "reason": &v.Reason, "check_tool_effects": &v.CheckToolEffects,
+	}, map[string]any{
+		"call_seq": (*wireSequence)(&v.CallSeq), "max_output_tokens": (*wireSequence)(&v.MaxOutputTokens),
+		"output_tokens": &output, "reasoning_tokens": &reasoning,
+	}) != nil || o["call_seq"] != nil && v.CallSeq == 0 || o["max_output_tokens"] != nil && v.MaxOutputTokens == 0 {
+		return errTaskHistoryPage
+	}
+	v.OutputTokens, v.ReasoningTokens = (*int64)(output), (*int64)(reasoning)
+	if !v.valid() {
+		return errTaskHistoryPage
+	}
+	*f = v
+	return nil
+}
+
+func (f PlanetFailure) valid() bool {
+	if f.Version != 1 || f.CallSeq < 0 {
+		return false
+	}
+	if f.Reason == string(driver.OutputTruncated) {
+		return f.CallSeq > 0 && f.MaxOutputTokens >= 0 && (f.OutputTokens == nil || *f.OutputTokens >= 0) &&
+			(f.ReasoningTokens == nil || *f.ReasoningTokens >= 0)
+	}
+	return f.MaxOutputTokens == 0 && f.OutputTokens == nil && f.ReasoningTokens == nil &&
+		(f.Reason == "workflow_output_invalid" || f.Reason == string(driver.TaskBudgetExceeded) && f.CallSeq == 0)
+}
+
+// ValidFor is shared by the terminal tree event and its authorized history row.
+func (f PlanetFailure) ValidFor(admission, end int64, failure *providerapi.Failure) bool {
+	if !f.valid() || failure == nil || admission < 1 || admission >= end || f.CallSeq != 0 && (f.CallSeq <= admission || f.CallSeq >= end) {
+		return false
+	}
+	if f.Reason == string(driver.TaskBudgetExceeded) {
+		return failure.Code == "turn_unknown" || failure.Code == "driver_unknown"
+	}
+	return failure.Code == "response_invalid"
+}
 
 func (p TaskHistoryPage) MarshalJSON() ([]byte, error) {
 	if p.Records == nil {
@@ -73,6 +117,9 @@ func (r *TaskHistoryRecord) UnmarshalJSON(raw []byte) error {
 		required["child"] = &r.Child
 	case "run.finished", "task_end":
 		optional = map[string]any{"candidate": &r.Candidate, "failure": &r.Failure}
+		if r.Type == "task_end" {
+			optional["planet_failure"] = &r.PlanetFailure
+		}
 		required["state"] = &r.State
 	case "task.state":
 		required["state"] = &r.State
@@ -122,6 +169,10 @@ func (p TaskHistoryPage) validate() error {
 }
 
 func (r TaskHistoryRecord) validateContent(p TaskHistoryPage) error {
+	if r.PlanetFailure != nil && (r.Type != "task_end" || r.State != "failed" || r.Candidate != nil ||
+		!r.PlanetFailure.ValidFor(r.AdmissionSeq, r.Seq, r.Failure)) {
+		return errTaskHistoryPage
+	}
 	if r.Failure != nil && (r.State != "failed" || !r.Failure.Valid() || r.Type != "run.finished" && r.Type != "task_end" && r.Type != "task.state") {
 		return errTaskHistoryPage
 	}
@@ -184,10 +235,11 @@ func (r TaskHistoryRecord) validateContent(p TaskHistoryPage) error {
 	return nil
 }
 
-func (v TaskHistoryResult) matchesNotices(notices, candidates, steering, toolCalls bool) bool {
+func (v TaskHistoryResult) matchesNotices(p TaskHistoryParams) bool {
 	return !slices.ContainsFunc(v.TaskHistory.Records, func(r TaskHistoryRecord) bool {
-		return !steering && (r.Type == SteerApplied || r.Steered) || r.Type == driver.ModelFallback && !notices ||
-			r.Candidate != nil && !candidates || r.ToolCallSeq != 0 && !toolCalls
+		return !p.Steering && (r.Type == SteerApplied || r.Steered) || r.Type == driver.ModelFallback && !p.ModelFallbackNotice ||
+			r.Candidate != nil && !p.ProfileModelCandidates || r.ToolCallSeq != 0 && !p.ToolCalls ||
+			r.PlanetFailure != nil && !(p.IncludePlanetFailure && p.AllowWorkflows)
 	})
 }
 
@@ -200,7 +252,7 @@ func (p TaskHistoryParams) matches(value any) bool {
 func (v TaskHistoryResult) Matches(p TaskHistoryParams) bool {
 	page := v.TaskHistory
 	if page.TreeID != p.TreeID || page.TaskID != p.TaskID || page.HeadSeq != p.HeadSeq ||
-		!v.matchesNotices(p.ModelFallbackNotice, p.ProfileModelCandidates, p.Steering, p.ToolCalls) ||
+		!v.matchesNotices(p) ||
 		p.BeforeSeq != nil && *p.BeforeSeq > p.HeadSeq ||
 		(page.AdmissionSeq == nil) != (p.AdmissionSeq == nil) ||
 		p.AdmissionSeq != nil && *page.AdmissionSeq != *p.AdmissionSeq {

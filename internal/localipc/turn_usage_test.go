@@ -69,6 +69,14 @@ func TestTurnUsageStrictFrames(t *testing.T) {
 	if _, err := decodeFrame([]byte(fits + " ")); err == nil {
 		t.Fatal("accepted frame without longest-id budget")
 	}
+	row := &result.TurnUsage.Rows[0]
+	row.Scope, row.Selection, row.Call.Purpose = "auxiliary", nil, "workflow"
+	requireFrameRoundTrip(t, Result{"a", result}, Result{"a", result})
+	row.TaskID, row.AdmissionSeq, row.StartSeq = otherTree, 2, 3
+	row.ParentTaskID, row.ParentAdmissionSeq = testTree, 1
+	if row.valid(testTree, 1, p.HeadSeq) {
+		t.Fatal("accepted a planet's call as a supervisor follow-up")
+	}
 }
 
 type testTurnUsageHost struct {

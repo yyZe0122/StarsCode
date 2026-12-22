@@ -15,6 +15,12 @@ func (s *treeState) checkWorkflowControlModel(c workflow.Control) error {
 	if c.Model == "" {
 		return nil
 	}
+	if s.workflow.PendingRequirements() > 0 && c.NodeID == s.workflow.Graph.StarID() && c.Model != s.firstRoot.Model {
+		return driver.BindingMismatch
+	}
+	if s.workflowGrants != nil && s.workflowGrants.grant(c.NodeID).Selection.Model != c.Model {
+		return driver.BindingMismatch
+	}
 	n, _ := s.workflow.Graph.Node(c.NodeID)
 	p := s.workflow.Graph.Profile(c.NodeID)
 	if n.Model != "" || !p.DefaultSlot || p.Kind == workflow.Star && s.selection.Driver != driver.NativeID ||

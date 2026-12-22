@@ -159,6 +159,12 @@ func TestConfigStrictShapesAndPrivateReceipts(t *testing.T) {
 	}
 	for _, tc := range []struct{ method, raw string }{
 		{ConfigGet, `{"model_key":"x"}`}, {ConfigGet, `{"Provider_ID":"x"}`},
+		{ConfigGet, `{"provider_id":"p","include_budget":true}`}, {ConfigGet, `{"roles":true,"include_budget":true}`},
+		{ConfigGet, `{"provider_id":"p","model_key":"m","include_candidates":true}`},
+		{ConfigGet, `{"provider_id":"p","model_key":"m","include_budget":false,"include_candidates":true}`},
+		{ConfigGet, `{"provider_id":"p","model_key":"m","prefixed_key":true}`},
+		{ConfigGet, `{"provider_id":"p","model_key":"m","include_budget":true,"prefixed_key":false}`},
+		{ConfigGet, `{"provider_id":"p","model_key":" m","include_budget":true,"prefixed_key":true}`},
 		{ConfigCatalog, `{"view":"full"}`}, {ConfigCatalog, `{"view":"saved","view":"running"}`},
 		{ConfigApply, `{"expected_revision":"r","ops":[{"op":"drop_all"}]}`},
 		{ConfigApply, `{"expected_revision":"r","ops":[{"op":"set_permissions","fields":{"deny":null}}]}`},
@@ -195,5 +201,30 @@ func TestConfigStrictShapesAndPrivateReceipts(t *testing.T) {
 	r := storedWrite(t, s, id)
 	if h.calls.Load() != 1 || len(r.bytes) > 1024 || bytes.Contains(r.bytes, []byte("secret-sentinel")) || r.detailedBytes != nil {
 		t.Fatal("duplicate execution or unsafe receipt")
+	}
+}
+
+func TestConfigCandidateValidation(t *testing.T) {
+	const row = `{"basis":"alias","provider_id":"deepseek","model_id":"deepseek-flash","canonical_id":"deepseek/deepseek-v4.1-flash","context_window":"1048576","max_tokens":"262144"}`
+	decode := func(rows string) (any, error) {
+		raw := `{"state":"editable","main":"p/custom","saved_revision":"rev","model":{"id":"deepseek-flash"},"provider":{"id":"p","enabled":true,"options":{}},"budget":{"context_window":"32768","max_tokens":"8192","context_source":"fallback","output_source":"fallback","catalog_matched":false},"candidates":` + rows + `}`
+		return decodeConfigResult(object{"config": []byte(raw)}, len(raw))
+	}
+	valid := "[" + row + "]"
+	got, err := decode(valid)
+	p := ConfigGetParams{ProviderID: "p", ModelKey: "custom", IncludeBudget: true}
+	if err != nil || p.configReply().matches(got) {
+		t.Fatalf("unexpected candidate reply: %v", err)
+	}
+	p.IncludeCandidates = true
+	if !p.configReply().matches(got) {
+		t.Fatal("candidate opt-in ignored")
+	}
+	for _, bad := range []string{"null", "[]", "[null]", "[" + row + "," + row + "]",
+		strings.Replace(valid, "262144", "262145", 1), strings.Replace(valid, `"1048576"`, `1048576`, 1),
+		strings.Replace(valid, "deepseek-flash", "sk-example-credential", 1), strings.Replace(valid, `"basis"`, `"url":"extra","basis"`, 1)} {
+		if _, err := decode(bad); err == nil {
+			t.Fatal("accepted malformed candidates", bad)
+		}
 	}
 }

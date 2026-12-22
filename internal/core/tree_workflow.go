@@ -39,6 +39,7 @@ func (r *workflowCallRecord) UnmarshalJSON(raw []byte) error {
 type workflowAttemptRecord struct {
 	Call workflowCallRecord `json:"call"`
 	workflow.Attempt
+	SupplementRulesSHA256 *string `json:"supplement_rules_sha256,omitempty"`
 }
 
 func recordWorkflowAttempt(call ParentRef, a workflow.Attempt) *workflowAttemptRecord {
@@ -48,7 +49,7 @@ func recordWorkflowAttempt(call ParentRef, a workflow.Attempt) *workflowAttemptR
 func (r *workflowAttemptRecord) UnmarshalJSON(raw []byte) error {
 	return decodeRecordFields(raw, map[string]any{
 		"call": &r.Call, "workflow_node_id": &r.NodeID, "attempt_no": &r.AttemptNo,
-	}, map[string]any{"inputs": &r.Inputs})
+	}, map[string]any{"inputs": &r.Inputs, "supplement_rules_sha256": &r.SupplementRulesSHA256})
 }
 
 type workflowSeedRecord struct {
@@ -63,7 +64,11 @@ type workflowReworkRecord struct {
 }
 
 type workflowCompleteRecord struct {
-	Root workflowCallRecord `json:"root"`
+	Root             workflowCallRecord    `json:"root"`
+	ExpectedStateSeq int64                 `json:"expected_state_seq,omitempty"`
+	Checks           []workflowCheckRecord `json:"checks,omitempty"`
+	Input            *inputRecord          `json:"input,omitempty"`
+	ApprovalID       string                `json:"approval_id,omitempty"`
 }
 
 type workflowResumeRejectedRecord struct {
@@ -76,7 +81,7 @@ type workflowResumeRejectedRecord struct {
 // Only the last settled supervisor in the same generation can auto-resume.
 func (s *treeState) canResumeWorkflow(instanceID, runID string) bool {
 	return s.workflow != nil && s.instance == instanceID && s.active == "" && s.lastRun == runID &&
-		s.runEnds[runID] == s.workflow.StateSeq && s.rootEvidence().Identity != "" &&
+		s.runEnds[runID] == s.workflow.LastSettlementSeq && s.rootEvidence().Identity != "" &&
 		!s.workflow.Completed && !s.workflow.Terminated && s.workflow.NeedsDecision == nil
 }
 
@@ -135,6 +140,9 @@ func (row taskAdmissionRecord) planetModel() workflowPlanetModel {
 }
 
 func (s *treeState) checkStepBinding(n workflow.Node, row taskAdmissionRecord) error {
+	if err := s.workflowGrants.check(n.NodeID, driver.Selection(row.Selection), row.Binding); err != nil {
+		return err
+	}
 	if row.WorkflowModel != nil {
 		m := row.planetModel()
 		prior := s.planetCandidate(n.NodeID)
@@ -208,13 +216,14 @@ func (row startRecord) checkWorkflowModels() error {
 }
 
 func (row startRecord) hasWorkflowHeader() bool {
-	return row.WorkflowVersion != 0 || row.WorkflowRef != (workflow.Ref{}) || row.WorkflowDigest != "" || row.WorkflowGraph != nil || row.WorkflowModels != nil
+	return row.WorkflowVersion != 0 || row.WorkflowRef != (workflow.Ref{}) || row.WorkflowDigest != "" || row.WorkflowGraph != nil || row.WorkflowModels != nil || row.WorkflowGrants != nil || row.StrictAcceptance != nil
 }
 
 func (s *treeState) projectWorkflowStart(seq int64, row startRecord) (*workflow.Runtime, error) {
 	r := s.workflow
+	permissions := s.workflowGrants
 	control, amendment := row.WorkflowControl, row.WorkflowAmendment
-	if r != nil && row.Binding.Identity != "" && control != nil && control.Model != "" && control.NodeID != r.Graph.StarID() {
+	if r != nil && permissions == nil && row.Binding.Identity != "" && control != nil && control.Model != "" && control.NodeID != r.Graph.StarID() {
 		if amendment == nil || amendment.NodeID != control.NodeID || amendment.Model != control.Model ||
 			!driver.SelectionValue(amendment.Driver) || amendment.Driver == v2Antigravity || amendment.Binding.Identity == "" ||
 			!amendment.validCandidate("amend") {
@@ -233,8 +242,15 @@ func (s *treeState) projectWorkflowStart(seq int64, row startRecord) (*workflow.
 		if err != nil {
 			return nil, err
 		}
+		r.Supervised = row.StrictAcceptance != nil
 		if err := row.checkWorkflowModels(); err != nil {
 			return nil, err
+		}
+		permissions = row.WorkflowGrants
+		if permissions != nil {
+			if err := permissions.validate(row); err != nil {
+				return nil, err
+			}
 		}
 	}
 	a := row.WorkflowAttempt
@@ -243,8 +259,19 @@ func (s *treeState) projectWorkflowStart(seq int64, row startRecord) (*workflow.
 	}
 	if r == nil || a == nil ||
 		row.Handoff != nil || row.InteractionVersion != interactionVersion || row.InputVersion != inputVersion ||
-		row.Selection.Permission&driver.Task == 0 || row.Profile != workflowProfileRecord(r.Graph.Profile(r.Graph.StarID())) {
+		row.Selection.Permission&driver.Task == 0 || row.Profile != permissions.profile(r.Graph, r.Graph.StarID()) {
 		return nil, errors.New("invalid workflow root admission")
+	}
+	if digest := a.SupplementRulesSHA256; digest != nil && (!row.Binding.HostTools.NotebookRegistered ||
+		!mixedSupplementRules(row.Selection.PermissionRules) || *digest != row.Selection.PermissionRules.SHA256) {
+		return nil, driver.BindingMismatch
+	}
+	if err := permissions.check(r.Graph.StarID(), driver.Selection(row.Selection), row.Binding); err != nil {
+		return nil, err
+	}
+	if r.PendingRequirements() > 0 && (row.Selection.Model != s.firstRoot.Model ||
+		row.Selection.BackendRef != s.firstRoot.BackendRef || s.firstBinding.check(row.Binding) != nil) {
+		return nil, driver.BindingMismatch
 	}
 	if row.WorkflowControl != nil {
 		return r.StartControlled(seq, row.RunID, a.Attempt, *row.WorkflowControl)
@@ -291,14 +318,19 @@ func (s *treeState) projectWorkflow(seq int64, record any) (*workflow.Runtime, e
 	switch row := record.(type) {
 	case startRecord:
 		return s.projectWorkflowStart(seq, row)
+	case modelCallRecord:
+		if row.Followup != nil {
+			return r.ReserveFollowup(seq, r.Root)
+		}
 	case taskAdmissionRecord:
 		a := row.WorkflowAttempt
 		if r == nil && a == nil && row.WorkflowModel == nil {
 			return nil, nil
 		}
 		root := workflowCallRecord{s.view.TreeID, row.RunID, row.ParentID, row.ParentSeq}
-		if !s.workflowRootReady(root) || a == nil || a.Call != (workflowCallRecord{s.view.TreeID, row.RunID, row.TaskID, seq}) ||
-			row.Profile != workflowProfileRecord(r.Graph.Profile(a.NodeID)) {
+		if !s.workflowRootReady(root) || a == nil || a.SupplementRulesSHA256 != nil ||
+			a.Call != (workflowCallRecord{s.view.TreeID, row.RunID, row.TaskID, seq}) ||
+			row.Profile != s.workflowGrants.profile(r.Graph, a.NodeID) {
 			return nil, errors.New("invalid workflow child admission")
 		}
 		node, _ := r.Graph.Node(a.NodeID)
@@ -315,6 +347,28 @@ func (s *treeState) projectWorkflow(seq int64, record any) (*workflow.Runtime, e
 			}
 		}
 		return r.Admit(seq, ParentRef(root), row.TaskID, a.Attempt)
+	case workflowSupplementRecord:
+		return s.projectSupplement(seq, row)
+	case workflowDecisionRecord:
+		return s.projectDecisionRequest(seq, row)
+	case workflowEffectRecord:
+		if !s.validWorkflowEffect(row) {
+			return nil, driver.BindingMismatch
+		}
+	case workflowArtifactReadRecord:
+		if !s.validArtifactRead(row) {
+			return nil, driver.NotebookFailed
+		}
+	case workflowReadRecord:
+		if !s.validWorkflowRead(row) || row.ThroughSeq <= s.notebook.runs[row.Root.RunID].readThrough {
+			return nil, driver.NotebookFailed
+		}
+	case workflowAckRecord:
+		run := s.notebook.runs[row.Root.RunID]
+		if !s.validWorkflowRead(row.workflowReadRecord) || row.ReceiptSeq != run.readSeq || row.ThroughSeq > run.readThrough {
+			return nil, driver.NotebookFailed
+		}
+		return r.AckRequirements(seq, ParentRef(row.Root), row.ThroughSeq)
 	case workflowResumeRejectedRecord:
 		if !s.canResumeWorkflow(row.InstanceID, row.RunID) {
 			return nil, workflow.ErrConflict
@@ -342,14 +396,26 @@ func (s *treeState) projectWorkflow(seq int64, record any) (*workflow.Runtime, e
 		if !s.workflowRootReady(row.Root) {
 			return nil, driver.TaskParentMismatch
 		}
+		if !s.validAcceptance(seq, row) {
+			return nil, errors.New("invalid workflow acceptance")
+		}
 		return r.Complete(seq, ParentRef(row.Root))
 	case outputRecord:
 		e := row.Event
-		if (row.Outputs != nil || row.Review != "" || row.Media != nil) && (r == nil || e.Type != "task_end" || e.State != driver.TaskCompleted) {
+		if row.PlanetFailure != nil && !s.validPlanetFailure(seq, row) {
+			return nil, errors.New("invalid planet failure binding")
+		}
+		if (row.Outputs != nil || row.Review != "" || row.Media != nil || row.WorkflowResult != nil || row.FindingFailed) && (r == nil || e.Type != "task_end" || e.State != driver.TaskCompleted) {
 			return nil, errors.New("unexpected workflow publication")
 		}
 		if r != nil && e.Type == "task_end" {
 			if e.State == driver.TaskCompleted {
+				if row.FindingFailed && (row.Review != "" || r.Graph.RequiresReview(r.InFlight)) {
+					return nil, errors.New("standalone finding cannot change a workflow review")
+				}
+				if row.WorkflowResult != nil && !s.validWorkflowResult(seq, row) {
+					return nil, errors.New("invalid planet result binding")
+				}
 				if !s.rulesReady(e.TaskID) {
 					return nil, errors.New("workflow result requires confirmed rules")
 				}
@@ -358,6 +424,13 @@ func (s *treeState) projectWorkflow(seq int64, record any) (*workflow.Runtime, e
 				}
 			}
 			child := ParentRef{TreeID: r.TreeID, RunID: row.RunID, TaskID: e.TaskID, Seq: *row.AdmissionSeq}
+			if e.State != driver.TaskCompleted && s.workflowWritePossible(e.TaskID, row.Failure) {
+				var err error
+				r, err = r.HoldWrite(child)
+				if err != nil {
+					return nil, err
+				}
+			}
 			return r.End(seq, child, string(e.State), row.Outputs, row.Review)
 		}
 	case taskStateRecord:
@@ -371,6 +444,12 @@ func (s *treeState) projectWorkflow(seq int64, record any) (*workflow.Runtime, e
 			return r.Cancel(seq, ParentRef{TreeID: r.TreeID, RunID: row.RunID, TaskID: row.TaskID, Seq: row.Seq})
 		}
 	case interactionRequestRecord:
+		if row.Followup != nil && !s.validFollowupRequest(row) {
+			return nil, driver.BindingMismatch
+		}
+		if row.AcceptanceSHA256 != "" && !s.validGapRequest(row) {
+			return nil, errors.New("invalid workflow acceptance approval")
+		}
 		if row.Gate != nil {
 			root := workflowCallRecord{s.view.TreeID, row.RunID, row.TaskID, s.calls[row.TaskID].seq}
 			if !s.workflowRootReady(root) || row.Kind != localipc.ApprovalKind || *row.Effects != 0 {
@@ -390,7 +469,21 @@ func (s *treeState) projectWorkflow(seq int64, record any) (*workflow.Runtime, e
 		}
 	case finishRecord:
 		if r != nil {
+			if row.State != completed && s.workflowWritePossible(r.TreeID, row.Failure) {
+				var err error
+				r, err = r.HoldWrite(r.Root)
+				if err != nil {
+					return nil, err
+				}
+			}
 			if row.WorkflowResolution != nil {
+				if child := r.Nodes[r.InFlight]; child.Status == workflow.NodeRunning && s.workflowWritePossible(child.TaskID, nil) {
+					var err error
+					r, err = r.HoldWrite(ParentRef{TreeID: r.TreeID, RunID: child.RunID, TaskID: child.TaskID, Seq: child.AdmissionSeq})
+					if err != nil {
+						return nil, err
+					}
+				}
 				return r.ResolveRun(seq, s.instance, row.RunID, row.State, *row.WorkflowResolution)
 			}
 			return r.Finish(seq, row.RunID, row.State)

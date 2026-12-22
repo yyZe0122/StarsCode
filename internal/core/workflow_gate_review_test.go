@@ -394,8 +394,24 @@ func testWorkflowGateReview(t *testing.T, ephemeral bool) {
 	requireCode(t, c.AnswerWorkflowGate(answer), errInteractionNotPending)
 	r := state()
 	action := driver.WorkflowAction{Action: "rework", StateSeq: r.StateSeq, EdgeID: "redo-side", ReviewSeq: r.Nodes["gate"].ReviewSeq}
+	if !ephemeral {
+		// One attempt covers planet, but side invalidates both producers.
+		a := r.Actions()
+		if a.RemainingAttempts != 1 || len(a.Reworks) != 1 || a.Reworks[0].EdgeID != "redo-planet" {
+			t.Fatal("wrong funded return routes", a)
+		}
+		check(dispatchTaskResults(root.tasks, root.ctx, []driver.TaskWork{{Workflow: &action}}), true)
+		if state().StateSeq != r.StateSeq {
+			t.Fatal("unfunded return consumed the review")
+		}
+		restart(7)
+		r = state()
+		if r.Nodes["gate"].ReviewSeq != action.ReviewSeq {
+			t.Fatal("original review lost on restart")
+		}
+		action.StateSeq, action.ReviewSeq = r.StateSeq, r.Nodes["gate"].ReviewSeq
+	}
 	check(dispatchTaskResults(root.tasks, root.ctx, []driver.TaskWork{{Workflow: &action}}), false)
-	restart(6)
 	step("side", true, true)
 	restart(10)
 	step("side", false, false)

@@ -403,7 +403,8 @@ func (b *coreOutputBlock) label() string {
 }
 
 func recallTool(name string) bool {
-	return name == "recall_context" || name == "mcp__starscode__recall_context"
+	return name == "recall_context" || name == "mcp__starscode__recall_context" ||
+		name == "task_notebook" || name == "mcp__starscode__task_notebook"
 }
 
 func hideToolText(kind, name string) bool {

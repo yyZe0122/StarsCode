@@ -135,11 +135,18 @@ func (c *Core) replayWorkflowPage(ctx context.Context, t *turnTree, head int64) 
 
 type workflowSnapshot struct {
 	*workflow.Runtime
-	lostID string
+	lostID           string
+	canSupplement    bool
+	strictAcceptance bool
+	acceptance       *localipc.WorkflowAcceptance
 }
 
 func (c *Core) workflowSnapshot(t *turnTree, s *treeState) workflowSnapshot {
-	v := workflowSnapshot{Runtime: s.workflow}
+	v := workflowSnapshot{Runtime: s.workflow, canSupplement: c.canSupplement(t, s)}
+	v.strictAcceptance = s.strictAcceptance != nil && *s.strictAcceptance
+	if s.acceptance != nil {
+		v.acceptance = new(s.acceptance.counts)
+	}
 	if s.active != "" && s.instance != c.instance && t.lease.Load() == nil {
 		v.lostID = s.workflow.LostPendingID(s.instance)
 	}
@@ -183,8 +190,11 @@ func (v workflowSnapshot) status() (workflow.Actions, localipc.WorkflowState, *l
 		a = r.DecisionActions()
 	}
 	return a, localipc.WorkflowState{
-		RunID: r.Root.RunID, InFlight: r.InFlight, TotalAttempts: r.TotalAttempts, RemainingAttempts: remaining,
+		RunID: r.Root.RunID, InFlight: r.InFlight, TotalAttempts: r.TotalAttempts,
+		FollowupAttempts: r.FollowupAttempts, RemainingAttempts: remaining,
 		CanSeed: a.CanSeed, CanComplete: a.CanComplete, CompleteRequested: r.CompleteRequested,
+		CanSupplement: v.canSupplement, PendingRequirements: r.PendingRequirements(), RequirementsSeq: r.RequirementsSeq,
+		StrictAcceptance: v.strictAcceptance, Acceptance: v.acceptance,
 		Completed: r.Completed, Terminated: r.Terminated,
 	}, v.pending(a, remaining)
 }

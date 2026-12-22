@@ -170,7 +170,9 @@ func TestHandoffUsesThreadLocalUsageAndRegistrationWithTreeWideChildren(t *testi
 			t.Fatalf("wrong session-local usage for run %d: %+v", i, usage)
 		}
 	}
-	if history := f.officialHistory(t, newBinding); !slices.Equal(history, []string{handoffMessage("new context", "second official"), "ordinary resume"}) {
+	history := f.officialHistory(t, newBinding)
+	if len(history) != 2 || history[0] != handoffMessage("new context", "second official") {
 		t.Fatal("ordinary resume or history used the obsolete official thread")
 	}
+	checkNotebookFrame(t, history[1], "ordinary resume", "second official")
 }

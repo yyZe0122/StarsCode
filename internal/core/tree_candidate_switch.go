@@ -9,14 +9,15 @@ import (
 // A switch starts a new rule delivery within the original admission. It
 // carries neither a second user input nor a second task start.
 type candidateSwitchRecord struct {
-	RunID         string            `json:"run_id"`
-	TaskID        string            `json:"task_id"`
-	AdmissionSeq  int64             `json:"admission_seq"`
-	Selection     selectionRecord   `json:"selection"`
-	Binding       sessionBinding    `json:"session_binding"`
-	Rules         *rulesRecord      `json:"rules"`
-	OfficialScope officialScope     `json:"official_scope,omitempty"`
-	ACPProfile    *acpProfileRecord `json:"acp_profile,omitempty"`
+	RunID            string            `json:"run_id"`
+	TaskID           string            `json:"task_id"`
+	AdmissionSeq     int64             `json:"admission_seq"`
+	Selection        selectionRecord   `json:"selection"`
+	Binding          sessionBinding    `json:"session_binding"`
+	Rules            *rulesRecord      `json:"rules"`
+	OfficialScope    officialScope     `json:"official_scope,omitempty"`
+	ACPProfile       *acpProfileRecord `json:"acp_profile,omitempty"`
+	CodexToolsSHA256 string            `json:"codex_tools_sha256,omitempty"`
 }
 
 type candidateExhaustion struct {
@@ -164,6 +165,14 @@ func (s *treeState) checkCandidateSwitch(row candidateSwitchRecord, history v2Dr
 	start := startRecord{Selection: row.Selection, Profile: profile, Binding: row.Binding,
 		OfficialScope: row.OfficialScope, ACPProfile: row.ACPProfile, Rules: row.Rules}
 	bound, reused := s.rootBackends[identityOf(next)]
+	if root {
+		start.PromptLanguage, start.InputVersion, start.CodexToolsSHA256 = s.promptLanguage, s.inputVersion, row.CodexToolsSHA256
+		if err := rule.checkRegistration(start, bound, reused); err != nil {
+			return err
+		}
+	} else if row.CodexToolsSHA256 != "" {
+		return driver.BindingMismatch
+	}
 	if err := rule.checkOfficialStart(start, bound, reused); err != nil {
 		return err
 	}
@@ -182,6 +191,7 @@ func (s *treeState) applyCandidateSwitch(seq int64, row candidateSwitchRecord) {
 	}
 	call.rejectedTargets = append(call.rejectedTargets, prior.candidateTarget())
 	call.mainCall, call.compactCall, call.drawingCall = 0, 0, 0
+	call.mainBudget, call.planetUsage = nil, nil
 	call.selection = driver.Selection(row.Selection)
 	call.requireApproval = row.Binding.PermissionMode == "approval"
 	// Lower only this invocation's ceiling. The Native request already
@@ -194,8 +204,9 @@ func (s *treeState) applyCandidateSwitch(seq int64, row candidateSwitchRecord) {
 	s.calls[row.TaskID] = call
 	if row.TaskID == s.view.TreeID {
 		s.rememberRootBackend(call.selection, startRecord{
-			PromptLanguage: s.promptLanguage,
-			Binding:        row.Binding, OfficialScope: row.OfficialScope, ACPProfile: row.ACPProfile, Rules: row.Rules,
+			PromptLanguage:   s.promptLanguage,
+			CodexToolsSHA256: row.CodexToolsSHA256,
+			Binding:          row.Binding, OfficialScope: row.OfficialScope, ACPProfile: row.ACPProfile, Rules: row.Rules,
 		})
 		s.setRootBinding(seq, call.selection)
 		if ids := s.rootMediaIDs[old.BackendRef]; len(ids) != 0 {

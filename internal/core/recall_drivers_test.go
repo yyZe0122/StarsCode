@@ -123,7 +123,7 @@ func TestRecallCodexDeltaAndWithdrawal(t *testing.T) {
 	handoffFinish(t, c, l, b, completed)
 	rows := readTree(t, f.log, tree)
 	start := claudeRecord[startRecord](t, rows[v.BaseSeq])
-	if start.Binding.HostTools != (driver.HostTools{RecallRegistered: true}) || start.CodexToolsSHA256 != codex.ToolsSHA256(start.Binding.HostTools, start.PromptLanguage) {
+	if start.Binding.HostTools != (driver.HostTools{RecallRegistered: true, NotebookRegistered: true}) || start.CodexToolsSHA256 != codex.ToolsSHA256(start.Binding.HostTools, start.PromptLanguage) {
 		t.Fatal("missing initial standalone registration")
 	}
 	var recalled []string
@@ -158,6 +158,29 @@ func TestRecallCodexDeltaAndWithdrawal(t *testing.T) {
 		}
 	}
 	check()
+	func() {
+		projection := c.tree(tree)
+		defer c.releaseTree(projection)
+		projection.mu.Lock()
+		defer projection.mu.Unlock()
+		found := map[string]bool{}
+		for offset := 0; ; {
+			page, err := c.readNotebook(t.Context(), projection.state, "requirements", offset)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, item := range page.Items {
+				found[item.Text] = true
+			}
+			if page.NextOffset == 0 {
+				break
+			}
+			offset = page.NextOffset
+		}
+		if !found["archive entry 01"] || found["archive entry 02"] || found["archive entry 03"] || !found["review"] {
+			t.Fatal("notebook confuses signed, unacknowledged and excluded sources", found["archive entry 01"], found["archive entry 02"], found["archive entry 03"], found["review"])
+		}
+	}()
 	back := f.switchParams(tree, driver.NativeID, "test/vendor/native", nil)
 	back.Context = contextQuestion("back")
 	a := sharedPreview(t, peer, back, "resume", "")
@@ -228,7 +251,7 @@ func TestRecallClaudeExactEcho(t *testing.T) {
 	handoffFinish(t, c, l, run, completed)
 	rows := readTree(t, f.log, first.TreeID)
 	initial := claudeRecord[startRecord](t, rows[0])
-	if initial.Selection.Driver != claude.ID || initial.Binding.HostTools != (driver.HostTools{RecallRegistered: true}) ||
+	if initial.Selection.Driver != claude.ID || initial.Binding.HostTools != (driver.HostTools{RecallRegistered: true, NotebookRegistered: true}) ||
 		countMethod(eventKinds(rows), contextRecall) != 2 || countMethod(eventKinds(rows), contextReceived) != 1 {
 		t.Fatal("incorrect Claude registration or acknowledgment", eventKinds(rows))
 	}

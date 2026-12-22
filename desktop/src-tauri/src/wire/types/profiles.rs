@@ -152,6 +152,8 @@ profile_object!(ProfileArchiveParams {
 pub type ProfileDeleteParams = ProfileArchiveParams;
 
 profile_object!(ProfilePreflightParams {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    include_budget: bool,
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     prompt_language: Option<super::PromptLanguage>,
     workspace: String,
@@ -484,6 +486,8 @@ impl ProfileSelection {
 
 profile_object!(ProfilePreflightResult {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    budget: Option<super::ModelBudget>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     failure: Option<super::Failure>,
     #[serde(rename = "ref")]
     profile_ref: ProfileRef,
@@ -507,6 +511,10 @@ impl ProfilePreflightResult {
             _ => false,
         };
         if !valid_reason
+            || self.budget.as_ref().is_some_and(|b| {
+                !b.valid() || matches!(self.state, Blocked)
+                    || self.selection.as_ref().is_some_and(|s| s.driver != "native")
+            })
             || self.failure.is_some() && !matches!(self.state, Blocked)
             || self.permission_ceiling & !0b1111 != 0
             || self

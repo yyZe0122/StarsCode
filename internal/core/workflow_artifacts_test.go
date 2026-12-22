@@ -139,13 +139,27 @@ func TestWorkflowArtifactPublication(t *testing.T) {
 	if got, err := c.readWorkflowInputs(ctx, child.TreeID, []workflow.Input{wrong}); got != nil || !errors.Is(err, errStorage) {
 		t.Fatal("crossed attempt boundary")
 	}
-	for _, reply := range []string{`approved`, `{"outputs":[]}`, `{"outputs":[],"review":"approved"}{}`, `{"outputs":[],"review":"approved","review":"changes_requested"}`} {
+	for _, reply := range []string{
+		`approved`, `{"outputs":[]}`, `{"outputs":[],"review":"approved"}{}`, `{"outputs":[],"review":"approved","review":"changes_requested"}`,
+		`{"outputs":[],"review":"changes_requested"}`,
+		`{"outputs":[],"review":"changes_requested","report":"only a summary"}`,
+		`{"outputs":[],"review":"changes_requested","review_feedback":""}`,
+		`{"outputs":[],"review":"changes_requested","review_feedback":"   \t\n　"}`,
+		`{"outputs":[],"review":"changes_requested","review_feedback":"\ud800"}`,
+		`{"outputs":[],"review":"changes_requested","review_feedback":"PRIVATE\u0000"}`,
+		`{"outputs":[],"review":"changes_requested","review_feedback":"` + strings.Repeat("x", session.MaxWorkflowFeedbackBytes+1) + `"}`,
+		`{"outputs":[],"review":"approved","review_feedback":"PRIVATE"}`,
+	} {
 		if _, _, err := c.publishWorkflowResult(ctx, s, reviewer, reply); err == nil {
 			t.Fatal("accepted missing or ambiguous review")
 		}
 	}
 	for _, decision := range []string{workflow.Approved, workflow.ChangesRequested} {
-		if _, got, err := c.publishWorkflowResult(ctx, s, reviewer, `{"outputs":[],"review":"`+decision+`"}`); err != nil || got != decision {
+		reply := `{"outputs":[],"review":"` + decision + `"}`
+		if decision == workflow.ChangesRequested {
+			reply = `{"outputs":[],"review":"changes_requested","review_feedback":"PRIVATE fix the missing section"}`
+		}
+		if _, got, err := c.publishWorkflowResult(ctx, s, reviewer, reply); err != nil || got != decision {
 			t.Fatalf("lost structured review: %v", err)
 		}
 	}
@@ -168,10 +182,14 @@ func TestWorkflowArtifactReplyForms(t *testing.T) {
 	encoded, _ := json.Marshal(content)
 	reply := `{"outputs":[` + artifactDoc + `"text":` + string(encoded) + `}]}`
 	for name, final := range map[string]string{
-		"fenced":           "```json\r\n" + reply + "\r\n```",
-		"bare fence":       "```\n" + reply + "\n```",
-		"surrounding text": "Completed. " + reply + "\nDone.",
-		"plain":            "  " + content + "\n",
+		"fenced":                    "```json\r\n" + reply + "\r\n```",
+		"bare fence":                "```\n" + reply + "\n```",
+		"surrounding text":          "Completed. " + reply + "\nDone.",
+		"plain":                     "  " + content + "\n",
+		"null report":               strings.Replace(reply, `]}`, `],"report":null}`, 1),
+		"number report":             strings.Replace(reply, `]}`, `],"report":42}`, 1),
+		"optional fields":           strings.Replace(reply, `]}`, `],"report":{"summary":false}}`, 1),
+		"invalid unicode in report": strings.Replace(reply, `]}`, `],"report":"\ud800"}`, 1),
 	} {
 		t.Run(name, func(t *testing.T) {
 			c, s, child := artifactFixture(t, false)
@@ -217,6 +235,8 @@ func TestWorkflowArtifactRejectsInvalidReplies(t *testing.T) {
 		strings.Replace(valid, `"text":"PRIVATE"`, `"text":null`, 1),
 		strings.Replace(valid, `"text":"PRIVATE"`, `"PRIVATE":42`, 1),
 		strings.Replace(valid, `]}`, `],"review":""}`, 1),
+		strings.Replace(valid, `]}`, `],"report":null,"report":"again"}`, 1),
+		strings.Replace(valid, `]}`, `],"summary":"unknown field"}`, 1),
 	} {
 		check(raw, workflow.ErrInvalid)
 	}

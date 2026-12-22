@@ -93,7 +93,8 @@ func (e *testEngine) Run(ctx context.Context, id, input string, options agent.Ru
 	}
 	return e.run(ctx, driver.TurnRequest{SessionID: id, Input: input}, driver.TurnOptions{
 		PromptLanguage: options.PromptLanguage,
-		Emit:           options.Emit, Tasks: options.Tasks, RecallContext: options.RecallContext, CommitProgress: options.CommitProgress,
+		Notebook:       options.Notebook, NotebookContext: options.NotebookContext, ModelCall: options.ModelCall,
+		Emit: options.Emit, Tasks: options.Tasks, RecallContext: options.RecallContext, CommitProgress: options.CommitProgress,
 	})
 }
 

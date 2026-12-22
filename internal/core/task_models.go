@@ -28,6 +28,7 @@ type taskModel struct {
 }
 
 type taskModelPage struct {
+	workflowRequirements
 	Models      []taskModel           `json:"models"`
 	NextOffset  int                   `json:"next_offset,omitempty"`
 	StateSeq    int64                 `json:"state_seq,omitempty,string"`
@@ -198,6 +199,7 @@ func (c *Core) listPlanetModels(ctx context.Context, call *scheduledCall, parent
 	var preferred string
 	if node != nil {
 		page.StateSeq, page.NodeID = s.workflow.StateSeq, node.NodeID
+		page.workflowRequirements = s.requirementStatus()
 		preferred = s.workflowPlanetSpec(*node, "").Selection.Model
 		need, err := node.MediaRequirements()
 		if err != nil {

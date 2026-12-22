@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -95,8 +96,13 @@ func TestWorkflowStartClientRecoversSameGenerationOnly(t *testing.T) {
 			t.Fatal(err)
 		}
 		capture := &capturedWrites{}
+		launch := startWorkflow
+		launch.PermissionIntents = []localipc.WorkflowPermissionIntent{{NodeID: "planet", Intent: localipc.WorkflowPreferReadOnly}}
+		launch.AcceptedPermissionDigest, launch.ShareTaskReports = treeA+treeA, true
 		h := coreclient.Handshake{OptionalCapabilities: caps}
 		c, err := coreclient.Open(ctx, receiptPipe(t, ctx, server, capture, true), h, func(ctx context.Context) (net.Conn, error) {
+			// Changing an editor draft during recovery cannot change this receipt.
+			launch.PermissionIntents[0].Intent = localipc.WorkflowExecute
 			if tc.generation == "" {
 				return nil, errors.New("private dial detail")
 			}
@@ -114,7 +120,7 @@ func TestWorkflowStartClientRecoversSameGenerationOnly(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer c.Close()
-		v, next, err := c.WorkflowStart(ctx, startWorkflow)
+		v, next, err := c.WorkflowStart(ctx, launch)
 		if next != nil {
 			defer next.Close()
 		}
@@ -122,7 +128,8 @@ func TestWorkflowStartClientRecoversSameGenerationOnly(t *testing.T) {
 			t.Fatal("expected exactly one workflow start")
 		}
 		req := mustSessionRequest(t, capture.requests[0])
-		if req.Method != localipc.WorkflowStart || req.Params != startWorkflow {
+		launch.PermissionIntents[0].Intent = localipc.WorkflowPreferReadOnly
+		if req.Method != localipc.WorkflowStart || !reflect.DeepEqual(req.Params, launch) {
 			t.Fatal("wrong workflow request")
 		}
 		if tc.code != "" {

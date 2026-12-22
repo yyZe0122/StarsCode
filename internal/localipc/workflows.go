@@ -89,6 +89,9 @@ func checkWorkflowParams(method string, params any) error {
 		})
 	case WorkflowPreflight:
 		return checkTypedRequestParams(params, func(p WorkflowPreflightParams) error {
+			if err := checkWorkflowIntentStrings(p.PermissionIntents); err != nil {
+				return err
+			}
 			return checkFrameStrings(p.Workspace, string(p.Ref.Scope), p.Ref.WorkflowID, p.Ref.Revision, p.MainModel)
 		})
 	}
@@ -113,8 +116,8 @@ func decodeWorkflowParams(method string, raw json.RawMessage) (workflowParams, e
 	switch method {
 	case WorkflowPreflight:
 		p := WorkflowPreflightParams{Workspace: workspace}
-		if !takeWorkflowMainModel(o, &p.MainModel) ||
-			o.decode(map[string]any{"workflow_ref": &p.Ref}, map[string]any{"prompt_language": &p.PromptLanguage}) != nil {
+		if !takeWorkflowMainModel(o, &p.MainModel) || !takeWorkflowPermissions(o, &p.PermissionIntents, &p.ShareTaskReports, &p.ReviewSharing) ||
+			o.decode(map[string]any{"workflow_ref": &p.Ref}, map[string]any{"prompt_language": &p.PromptLanguage, "include_budget": &p.IncludeBudget}) != nil {
 			return nil, errWorkflowParams
 		}
 		return p, nil

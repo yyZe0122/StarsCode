@@ -134,7 +134,7 @@ func (s *treeState) childEvidence(id string, answer sharedExcerpt) *sharedEviden
 
 func (s *treeState) checkSharedEvidence(seq int64, row outputRecord) error {
 	e := row.Shared
-	if row.Event.ToolEvidence != nil || recallTool(row.Event.Tool) && (row.Event.Text != "" || e != nil) {
+	if row.Event.ToolEvidence != nil || privateContextTool(row.Event.Tool) && (row.Event.Text != "" || e != nil) {
 		return errInvalidShared
 	}
 	if e == nil {

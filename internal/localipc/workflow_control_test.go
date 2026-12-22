@@ -32,7 +32,7 @@ func TestWorkflowControlGatesAndReceipts(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, method := range []string{WorkflowDecide, WorkflowResolveRun} {
+		for _, method := range []string{WorkflowDecide, WorkflowResolveRun, WorkflowSupplement} {
 			if c.Send("a", method, nil) != (Error{RequestID: "a", Code: "unsupported_command"}) {
 				t.Fatal("control capability bypassed")
 			}

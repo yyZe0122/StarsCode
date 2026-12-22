@@ -47,7 +47,11 @@ func (c *Core) runBoundChild(child childDispatch, node *AdmittedNode, work drive
 	call := child.call
 	selected, adapter := node.Selection, call.adapter
 	official := adapter.kind == officialDriver
-	rules, err := c.resolveProfileRules(call.run.promptLanguage, node.Workspace, selected, adapter.kind, child.profileRef, child.initialPrompt)
+	ruleTarget := selected
+	if child.planet != nil {
+		ruleTarget.Role = call.run.workflowProfiles[child.profileRef].Role
+	}
+	rules, err := c.resolveProfileRules(call.run.promptLanguage, node.Workspace, ruleTarget, adapter.kind, child.profileRef, child.initialPrompt)
 	if err != nil {
 		return "", nil, err
 	}

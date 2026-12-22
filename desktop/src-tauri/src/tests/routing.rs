@@ -1,6 +1,7 @@
 use super::*;
 
 mod shared;
+mod workflow_supplement;
 use crate::{
     ApprovalDecision, ApprovalParams, ConnectionState, HandoffConfirmation, PrepareHandoffParams,
     QuestionParams, RootHistoryParams, Sequence, SubscribeParams, SubscriptionFrame,

@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 )
 
 type treeInputKey struct{}
@@ -22,11 +24,75 @@ func (r TreeInputRef) validForAppend(id string, expected int64, typ string, payl
 	if !r.Valid() || r.TreeID != id || r.AdmissionSeq-1 != expected {
 		return false
 	}
+	var workflowKind string
+	var limit int
+	switch typ {
+	case "workflow.supplemented":
+		workflowKind, limit = "supplement", 128<<10
+	case "workflow.complete_requested":
+		workflowKind, limit = "acceptance", MaxTreeInputBytes
+	case "workflow.followup":
+		workflowKind, limit = "followup", 8<<10
+	case "workflow.decision_requested":
+		workflowKind, limit = "decision_request", 8<<10
+	}
+	if workflowKind != "" {
+		var row struct {
+			Root struct {
+				TreeID string `json:"tree_id"`
+				RunID  string `json:"run_id"`
+				TaskID string `json:"task_id"`
+				Seq    int64  `json:"admission_seq"`
+			} `json:"root"`
+			ExpectedStateSeq int64 `json:"expected_state_seq"`
+			CallSeq          int64 `json:"call_seq"`
+			Input            struct {
+				Kind  string       `json:"kind"`
+				State string       `json:"state"`
+				Ref   TreeInputRef `json:"ref"`
+			} `json:"input"`
+		}
+		return r.TaskID == id && r.Bytes <= limit && json.Unmarshal(payload, &row) == nil &&
+			row.Root.TreeID == id && row.Root.TaskID == id && row.Root.RunID == r.RunID &&
+			row.Root.Seq > 0 && row.Root.Seq <= row.ExpectedStateSeq && row.ExpectedStateSeq <= expected &&
+			(typ != "workflow.followup" || row.CallSeq > row.Root.Seq && row.CallSeq <= expected) &&
+			row.Input.Kind == workflowKind && row.Input.State == "recorded" && row.Input.Ref == r
+	}
+	if typ == "notebook.updated" {
+		var row struct {
+			RunID      string `json:"run_id"`
+			TaskID     string `json:"task_id"`
+			StartSeq   int64  `json:"start_seq"`
+			BindingSeq int64  `json:"binding_seq"`
+			CallSeq    int64  `json:"call_seq"`
+			Input      struct {
+				Kind  string       `json:"kind"`
+				State string       `json:"state"`
+				Ref   TreeInputRef `json:"ref"`
+			} `json:"input"`
+		}
+		return r.TaskID == id && r.Bytes <= 8<<10 && json.Unmarshal(payload, &row) == nil &&
+			row.RunID == r.RunID && row.TaskID == id && row.StartSeq > 0 && row.StartSeq <= row.BindingSeq &&
+			row.BindingSeq <= expected && row.CallSeq > row.StartSeq && row.CallSeq <= expected &&
+			row.Input.Kind == "notebook" && row.Input.State == "recorded" && row.Input.Ref == r
+	}
 	if typ == "driver.event" || typ == "context.changed" {
 		return expected > 0 && r.validSharedRow(typ, payload)
 	}
-	return (typ == "run.started" || typ == "steer.queued" && expected > 0) && r.TaskID == id ||
-		typ == "task.admitted" && expected > 0 && r.TaskID != id
+	// A root input and a private write can have the same tree/run/task
+	// tuple. An admission cannot be used to publish a typed settlement.
+	var admission struct {
+		WorkflowResult json.RawMessage `json:"workflow_result"`
+		Input          struct {
+			Kind string `json:"kind"`
+		} `json:"input"`
+	}
+	if json.Unmarshal(payload, &admission) != nil || admission.WorkflowResult != nil {
+		return false
+	}
+	kind := admission.Input.Kind
+	return (typ == "run.started" || typ == "steer.queued" && expected > 0) && r.TaskID == id && (kind == "" || kind == "user") ||
+		typ == "task.admitted" && expected > 0 && r.TaskID != id && (kind == "" || kind == "delegation")
 }
 
 // Only settlements and user corrections can carry additional private text.
@@ -38,24 +104,47 @@ func (r TreeInputRef) validSharedRow(typ string, payload json.RawMessage) bool {
 		Ref   TreeInputRef `json:"ref"`
 	}
 	var row struct {
-		RunID  string `json:"run_id"`
-		TaskID string `json:"task_id"`
-		Op     string `json:"op"`
-		Input  input  `json:"input"`
-		Event  struct {
+		RunID          string `json:"run_id"`
+		TaskID         string `json:"task_id"`
+		AdmissionSeq   int64  `json:"admission_seq"`
+		Review         string `json:"review"`
+		WorkflowResult *struct {
+			NodeID    string `json:"node_id"`
+			AttemptNo int    `json:"attempt_no"`
+			ReviewSeq int64  `json:"review_seq"`
+			Input     input  `json:"input"`
+		} `json:"workflow_result"`
+		Op    string `json:"op"`
+		Input input  `json:"input"`
+		Event struct {
 			Type   string `json:"type"`
 			TaskID string `json:"task_id"`
 			State  string `json:"state"`
 		} `json:"event"`
-		Shared struct {
+		Shared *struct {
 			Input input `json:"input"`
 		} `json:"shared"`
 	}
-	if r.Bytes > 4096 || json.Unmarshal(payload, &row) != nil || row.RunID != r.RunID {
+	if json.Unmarshal(payload, &row) != nil || row.RunID != r.RunID {
+		return false
+	}
+	if result := row.WorkflowResult; result != nil {
+		return typ == "driver.event" && row.Shared == nil && r.TaskID != r.TreeID &&
+			row.Event.Type == "task_end" && row.Event.TaskID == r.TaskID && row.Event.State == "completed" &&
+			row.AdmissionSeq > 1 && row.AdmissionSeq < r.AdmissionSeq &&
+			driver.ValidProfileID(result.NodeID) && result.AttemptNo > 0 &&
+			(row.Review == "changes_requested" && result.ReviewSeq == r.AdmissionSeq ||
+				(row.Review == "" || row.Review == "approved") && result.ReviewSeq == 0) &&
+			result.Input == (input{"workflow_result", "recorded", r})
+	}
+	if r.Bytes > 4096 {
 		return false
 	}
 	if typ == "context.changed" {
 		return row.Op == "correct" && row.TaskID == r.TaskID && row.Input == (input{"correct", "recorded", r})
+	}
+	if row.Shared == nil {
+		return false
 	}
 	if r.TaskID == r.TreeID {
 		return row.Event.Type == "tool_end" && (row.Event.TaskID == "" || row.Event.TaskID == r.TaskID) &&

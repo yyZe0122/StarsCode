@@ -87,6 +87,7 @@
     "allow-workflow-applied",
     "allow-workflow-decide",
     "allow-workflow-resolve-run",
+    "allow-workflow-supplement",
     "allow-subscribe-open",
     "allow-subscribe-applied",
     "allow-unsubscribe",
@@ -111,6 +112,7 @@
     "allow-answer-approval",
     "allow-answer-question",
     "allow-read-shared-context",
+    "allow-read-task-notebook",
     "allow-update-shared-context",
     "allow-prepare-handoff",
     "allow-get-turn-handoff"

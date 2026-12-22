@@ -124,7 +124,7 @@ func (c *Core) planChild(ctx context.Context, snapshot *providerconfig.Snapshot,
 		// Omission accepts the first legal preference, just as in preflight.
 		// This only examines local options before a single admission.
 		var choice childChoice
-		_, err := c.preflightPlanetCandidate(ctx, snapshot, parent.workspace, *profile, parent.selection.Model, "", func(pick *profileCandidate) error {
+		_, err := c.preflightPlanetCandidate(ctx, snapshot, parent.workspace, *profile, parent.selection.Model, "", "", func(pick *profileCandidate) error {
 			parent.candidate = pick
 			var err error
 			choice, err = c.planSelectedChild(ctx, snapshot, parent, req, first, id, profile)
@@ -181,7 +181,7 @@ func (c *Core) planSelectedChild(ctx context.Context, snapshot *providerconfig.S
 			}
 			var q *profileCandidates
 			var err error
-			pick, q, err = c.firstProfileCandidate(snapshot, parent.workspace, *profile, parentModel, override)
+			pick, q, err = c.firstProfileCandidate(snapshot, parent.workspace, *profile, parentModel, override, "")
 			if err != nil {
 				return none, err
 			}

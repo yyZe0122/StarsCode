@@ -104,6 +104,10 @@ func TestWorkflowStartFrozenSuccessor(t *testing.T) {
 	}
 	first := start()
 	one, page := next()
+	if one.opts.Notebook == nil || one.opts.NotebookContext == nil || one.opts.ModelCall("", "", "", true) != nil {
+		t.Fatal("supervisor did not receive a registered notebook")
+	}
+	notebookWrite(t, driverCall{ctx: t.Context(), book: one.opts.Notebook}, "plan", 0, "private-supervisor-plan")
 	if !page.CanSeed || page.Input != q.Input || len(page.Ready) != 0 || !slices.Equal(page.SeedOutputs, port) {
 		t.Fatalf("wrong initial state: %s", one.input)
 	}
@@ -153,6 +157,16 @@ func TestWorkflowStartFrozenSuccessor(t *testing.T) {
 	}
 	close(one.done)
 	two, page := next()
+	if two.opts.Notebook == nil || two.opts.NotebookContext == nil || two.opts.ModelCall("", "", "", true) != nil {
+		t.Fatal("successor lost supervisor notebook")
+	}
+	if _, err := one.opts.Notebook(t.Context(), driver.NotebookArgs{Action: "read", Section: "plan"}); err == nil {
+		t.Fatal("stale supervisor read the successor's notebook")
+	}
+	recovery, err := two.opts.NotebookContext(t.Context(), 4096)
+	if err != nil || !strings.Contains(recovery, "private-supervisor-plan") || !strings.Contains(recovery, q.Input) || strings.Contains(two.input, "private-supervisor-plan") {
+		t.Fatalf("bad supervisor recovery: %v", err)
+	}
 	if len(probe.check) != 0 {
 		t.Fatal("successor did not verify its boundary")
 	}

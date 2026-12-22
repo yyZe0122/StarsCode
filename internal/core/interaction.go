@@ -27,6 +27,9 @@ type interactionWait struct {
 	deadline     time.Time
 	taskDeadline time.Time // approval cutoff for one child, never the parent's wall deadline
 	detail       localipc.InteractionDetail
+	gapPolicy    *sharedReadPolicy
+	askPolicy    *sharedReadPolicy
+	followup     *workflowAskBinding
 	ready        chan struct{}
 	answers      []string
 }
@@ -203,6 +206,8 @@ func (c *Core) requestInteraction(ctx context.Context, call *scheduledCall, row 
 		preSample, preMetered = call.sampleMeter()
 	}
 	wait := &interactionWait{ctx: ctx, deadline: deadline, taskDeadline: taskDeadline, ready: make(chan struct{})}
+	wait.gapPolicy = row.gapPolicy
+	wait.askPolicy, wait.followup = row.askPolicy, row.Followup
 	c.mu.Lock()
 	call.wait = wait
 	if preMetered {
@@ -396,8 +401,18 @@ func interactionCancellation(call *scheduledCall) error {
 
 func (c *Core) GetInteraction(p localipc.InteractionParams) (localipc.InteractionResult, error) {
 	var out localipc.InteractionResult
-	err := c.withPendingInteraction(p, false, func(_ *scheduledCall, wait *interactionWait) error {
+	err := c.withPendingInteraction(p, false, func(call *scheduledCall, wait *interactionWait) error {
 		out.Interaction = wait.detail
+		if wait.followup != nil && (call.run.tree.state.workflow.StateSeq != wait.followup.ExpectedStateSeq ||
+			!wait.askPolicy.matches(c.sharedReadPolicy()) || c.shouldWithholdInput(wait.detail.Summary)) {
+			out.Interaction.Summary = call.run.tree.state.promptLanguage.Text(
+				"补查请求已失效，请拒绝。", "This follow-up request is stale. Deny it.")
+		}
+		if wait.gapPolicy != nil && (call.run.tree.state.gapApproval.id != p.ID || !wait.gapPolicy.matches(c.sharedReadPolicy())) {
+			out.Interaction.Summary = call.run.tree.state.promptLanguage.Text(
+				"验收内容已失效。请拒绝并重新核对，允许本次也不会放行。",
+				"This acceptance request is stale. Deny and recheck. Allowing it cannot authorize completion.")
+		}
 		out.Interaction.Lineage = slices.Clone(wait.detail.Lineage)
 		out.Interaction.Media = slices.Clone(wait.detail.Media)
 		out.Interaction.Options = slices.Clone(wait.detail.Options)

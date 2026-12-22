@@ -21,11 +21,16 @@ func (h *workflowControlReceiptHost) WorkflowResolveRun(localipc.WorkflowResolve
 	return h.execute()
 }
 
+func (h *workflowControlReceiptHost) WorkflowSupplement(localipc.WorkflowSupplementParams) error {
+	return h.execute()
+}
+
 func TestWorkflowControlClientRecoversSameGenerationOnly(t *testing.T) {
 	caps := []string{localipc.GroupWorkflows}
 	for _, tc := range []struct{ method, generation, code string }{
 		{localipc.WorkflowDecide, instance, ""}, {localipc.WorkflowResolveRun, instance, ""},
 		{localipc.WorkflowDecide, nextInstance, "instance_changed"}, {localipc.WorkflowResolveRun, "", "run_unresolved"},
+		{localipc.WorkflowSupplement, instance, "run_unresolved"},
 	} {
 		ctx := testContext(t)
 		host := &workflowControlReceiptHost{}
@@ -56,7 +61,11 @@ func TestWorkflowControlClientRecoversSameGenerationOnly(t *testing.T) {
 		}
 		defer c.Close()
 		var next *coreclient.Client
-		if tc.method == localipc.WorkflowDecide {
+		if tc.method == localipc.WorkflowSupplement {
+			next, err = c.WorkflowSupplement(ctx, localipc.WorkflowSupplementParams{
+				Workspace: "/w", TreeID: treeA, ExpectedStateSeq: 12, Input: "private",
+			})
+		} else if tc.method == localipc.WorkflowDecide {
 			next, err = c.WorkflowDecide(ctx, localipc.WorkflowDecideParams{
 				Workspace: "/w", TreeID: treeA, PendingID: treeB, ExpectedStateSeq: 12, Action: "amend", Args: args,
 			})

@@ -334,6 +334,15 @@ func (c *Core) startTurnWithOverrides(command context.Context, params localipc.S
 	var checkedSeq int64
 	if !fresh {
 		state := t.state
+		if wf != nil && wf.previousRunID != "" {
+			// The automatic lease still admits supplements. Pin the head
+			// and immutable graph while checking the unchanged bindings
+			// outside the lock. Revalidate against the live tree below.
+			t.mu.Lock()
+			before := *t.state
+			t.mu.Unlock()
+			state = &before
+		}
 		checkedSeq = state.view.Seq
 		if block := state.reuseBlock(state.selection); payload == nil && block != "" {
 			return noRun, block
@@ -519,7 +528,12 @@ func (c *Core) startTurnWithOverrides(command context.Context, params localipc.S
 		if state.archivedAt != "" {
 			return noRun, errSessionArchived
 		}
-		if state.view.Seq != head || state.active != "" {
+		// Automatic supervision constructs its input after admission. A
+		// supplement received while Resume was opening is still for this
+		// successor. Explicit decisions retain their original head check.
+		supplemented := wf != nil && wf.previousRunID != "" && state.canResumeWorkflow(c.instance, wf.previousRunID) &&
+			state.workflow.RequirementsSeq == state.view.Seq
+		if state.view.Seq != head && !supplemented || state.active != "" {
 			return noRun, errHeadConflict
 		}
 		if err != nil {
@@ -595,7 +609,7 @@ func (c *Core) startTurnWithOverrides(command context.Context, params localipc.S
 		started.Route = new(route)
 	}
 	r.progress = wf == nil && profile == (profileRecord{}) && adapter.caps.ProgressProof
-	if r.progress && (fresh || handoff != nil && handoff.Action != "resume") {
+	if (r.progress || binding.HostTools.NotebookRegistered) && (fresh || handoff != nil && handoff.Action != "resume") {
 		if opened, ok := handle.(driver.RegistrationReporter); ok {
 			started.CodexToolsSHA256 = opened.RegistrationSHA256()
 		}
@@ -605,7 +619,7 @@ func (c *Core) startTurnWithOverrides(command context.Context, params localipc.S
 	}
 	executionInput := params.Input
 	if wf != nil {
-		if err := wf.bindStart(r, &started); err != nil {
+		if err := wf.bindStart(r, &started, snapshot); err != nil {
 			return noRun, err
 		}
 		if wf.controlInput != "" {

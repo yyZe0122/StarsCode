@@ -39,13 +39,19 @@ func (c *Client) workflowSnapshot(ctx context.Context, workspace, treeID string)
 			view.Items[item.Key] = item
 		}
 		if page.NextAfterKey == "" {
-			if view.Items["graph"].Graph == nil || view.Items["state"].State == nil {
+			if view.Items["graph"].Graph == nil || view.Items["state"].State == nil || view.lostCanSupplement() {
 				return WorkflowSnapshot{}, localipc.Error{Code: "protocol_error"}
 			}
 			return view, nil
 		}
 		p.HeadSeq, p.AfterKey = view.HeadSeq, page.NextAfterKey
 	}
+}
+
+// A pending item and the state it constrains may arrive on different pages.
+func (v WorkflowSnapshot) lostCanSupplement() bool {
+	pending := v.Items["pending"].Pending
+	return pending != nil && pending.Kind == "lost_run" && v.Items["state"].State.CanSupplement
 }
 
 func (v WorkflowSnapshot) updated(d localipc.WorkflowDelta) WorkflowSnapshot {
@@ -98,6 +104,9 @@ func (c *Client) WatchWorkflow(ctx context.Context, workspace, treeID string, ap
 			err = active.followWorkflow(ctx, p, func(d localipc.WorkflowDelta) error {
 				// Next has matched the predecessor against the applied cursor.
 				next := view.updated(d)
+				if next.lostCanSupplement() || next.Items["state"].State.RequirementsSeq < view.Items["state"].State.RequirementsSeq {
+					return localipc.Error{Code: "protocol_error"}
+				}
 				rejected = apply(next)
 				if rejected == nil {
 					view = next

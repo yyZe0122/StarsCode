@@ -1382,6 +1382,15 @@ impl Bridge {
             .await
     }
 
+    pub async fn workflow_supplement(
+        &self,
+        ticket: RequestId,
+        params: WorkflowSupplementParams,
+    ) -> BridgeResult<()> {
+        self.workflow_control(ticket, Command::WorkflowSupplement(params))
+            .await
+    }
+
     async fn workflow_control(&self, ticket: RequestId, command: Command) -> BridgeResult<()> {
         let Reply::Empty = self
             .submit_write(ticket, command, workflow_control_error)
@@ -1654,7 +1663,7 @@ impl Bridge {
         Ok(())
     }
 
-    async fn handoff_query(&self, instance: &CoreId, command: Command) -> BridgeResult<Reply> {
+    async fn private_query(&self, instance: &CoreId, command: Command) -> BridgeResult<Reply> {
         let client = self.inner.current().map_err(shared_error)?;
         if &client.negotiated.instance_id != instance {
             return Err(shared_error(BridgeError::local("instance_changed", "")));
@@ -1672,7 +1681,21 @@ impl Bridge {
         params: ReadSharedContextParams,
     ) -> BridgeResult<SharedContextPage> {
         let Reply::SharedContext(page) = self
-            .handoff_query(instance, Command::ReadSharedContext(params))
+            .private_query(instance, Command::ReadSharedContext(params))
+            .await?
+        else {
+            unreachable!()
+        };
+        Ok(page)
+    }
+
+    pub async fn read_task_notebook(
+        &self,
+        instance: &CoreId,
+        params: ReadTaskNotebookParams,
+    ) -> BridgeResult<TaskNotebookPage> {
+        let Reply::TaskNotebook(page) = self
+            .private_query(instance, Command::ReadTaskNotebook(params))
             .await?
         else {
             unreachable!()
@@ -1686,7 +1709,7 @@ impl Bridge {
         params: PrepareHandoffParams,
     ) -> BridgeResult<PreparedHandoff> {
         let Reply::PrepareHandoff(result) = self
-            .handoff_query(instance, Command::PrepareHandoff(params))
+            .private_query(instance, Command::PrepareHandoff(params))
             .await?
         else {
             unreachable!()
@@ -1700,7 +1723,7 @@ impl Bridge {
         params: RunParams,
     ) -> BridgeResult<Option<TurnHandoff>> {
         let Reply::TurnHandoff(result) = self
-            .handoff_query(instance, Command::GetTurnHandoff(params))
+            .private_query(instance, Command::GetTurnHandoff(params))
             .await?
         else {
             unreachable!()
@@ -1780,6 +1803,7 @@ impl Bridge {
                     | Command::ModelRuleSave(_)
                     | Command::ProfileSave(_)
                     | Command::WorkflowSave(_)
+                    | Command::WorkflowSupplement(_)
                     | Command::RenameRoot(_)
                     | Command::SteerTurn(_)
                     | Command::WithdrawSteer(_)

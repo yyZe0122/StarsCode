@@ -285,12 +285,15 @@ func checkRequestParams(method string, params any) error {
 		})
 	case WorkflowStart:
 		return checkTypedRequestParams(params, func(p WorkflowStartParams) error {
+			if err := checkWorkflowIntentStrings(p.PermissionIntents); err != nil {
+				return err
+			}
 			if a := p.SeedAttachment; a != nil {
 				if err := checkFrameStrings(a.PortID, a.MediaID); err != nil {
 					return err
 				}
 			}
-			return checkFrameStrings(p.Workspace, string(p.Ref.Scope), p.Ref.WorkflowID, p.Ref.Revision, p.Input, p.MainModel)
+			return checkFrameStrings(p.Workspace, string(p.Ref.Scope), p.Ref.WorkflowID, p.Ref.Revision, p.Input, p.MainModel, p.AcceptedPermissionDigest)
 		})
 	case WorkflowDecide:
 		return checkTypedRequestParams(params, func(p WorkflowDecideParams) error {
@@ -307,6 +310,10 @@ func checkRequestParams(method string, params any) error {
 	case WorkflowResolveRun:
 		return checkTypedRequestParams(params, func(p WorkflowResolveRunParams) error {
 			return checkFrameStrings(p.Workspace, p.TreeID, p.RunID, p.PendingID, p.State)
+		})
+	case WorkflowSupplement:
+		return checkTypedRequestParams(params, func(p WorkflowSupplementParams) error {
+			return checkFrameStrings(p.Workspace, p.TreeID, p.Input)
 		})
 	case ProfilePreflight:
 		return checkTypedRequestParams(params, func(p ProfilePreflightParams) error {
@@ -452,6 +459,10 @@ func checkRequestParams(method string, params any) error {
 	case UpdateSharedContext:
 		return checkTypedRequestParams(params, func(p UpdateSharedContextParams) error {
 			return checkFrameStrings(p.Workspace, p.TreeID, p.Ref, p.Op, p.Text)
+		})
+	case ReadTaskNotebook:
+		return checkTypedRequestParams(params, func(p ReadTaskNotebookParams) error {
+			return checkFrameStrings(p.Workspace, p.TreeID, p.Section)
 		})
 	case TaskHistory:
 		return checkTypedRequestParams(params, func(p TaskHistoryParams) error {
@@ -971,6 +982,12 @@ func checkResultValue(value any) error {
 	case RootHistoryResult:
 		return v.RootHistory.validate()
 	case *RootHistoryResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
+	case ReadTaskNotebookResult:
+		return v.TaskNotebook.validate()
+	case *ReadTaskNotebookResult:
 		if v != nil {
 			return checkResultValue(*v)
 		}

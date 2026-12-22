@@ -22,6 +22,76 @@ fn query() -> Value {
 }
 
 #[test]
+fn task_notebook_checks_scope_source_and_cursors() {
+    let q = json!({"workspace":"work","tree_id":TREE,"head_seq":"9","section":"plan","offset":0});
+    let read = |q| Command::ReadTaskNotebook(serde_json::from_value(q).unwrap());
+    let mut page = q.clone();
+    page["version"] = json!("1");
+    page["items"] =
+        json!([{"seq":"7","kind":"plan","author":"model","text":"private","version":"1"}]);
+    page["next_offset"] = json!(1);
+    let frame = |page: &Value| result(json!({"task_notebook":page}));
+    let Frame::Result(_, reply) = parse(&frame(&page)).unwrap() else {
+        panic!()
+    };
+    assert!(!format!("{reply:?}").contains("private"));
+    assert!(read(q.clone()).accepts(&reply));
+    for (key, value) in [
+        ("workspace", json!("other")),
+        ("tree_id", json!(INSTANCE)),
+        ("head_seq", json!("10")),
+        ("section", json!("notes")),
+        ("offset", json!(1)),
+    ] {
+        let mut other = q.clone();
+        other[key] = value;
+        assert!(!read(other).accepts(&reply));
+    }
+    for (key, value) in [
+        ("head_seq", json!(9)),
+        ("version", json!("2")),
+        ("next_offset", json!(0)),
+        ("next_offset", json!(null)),
+        ("next_offset", json!(2)),
+        ("path", json!("private")),
+    ] {
+        let mut bad = page.clone();
+        bad[key] = value;
+        assert!(parse(&frame(&bad)).is_err());
+    }
+    for (key, value) in [
+        ("seq", "10"),
+        ("seq", "07"),
+        ("author", "user"),
+        ("kind", "notes"),
+        ("version", "0"),
+    ] {
+        let mut bad = page.clone();
+        bad["items"][0][key] = json!(value);
+        assert!(parse(&frame(&bad)).is_err());
+    }
+    page["section"] = json!("progress");
+    page["version"] = json!("9");
+    for (kind, author) in [
+        ("node", "core"),
+        ("acceptance", "core"),
+        ("followup", "model"),
+        ("decision_request", "model"),
+    ] {
+        page["items"] =
+            json!([{"seq":"7","kind":kind,"author":author,"text":"done","version":"8"}]);
+        assert!(
+            parse(&frame(&page))
+                .unwrap()
+                .check_session_status(&ack())
+                .is_err()
+        );
+        page["items"][0]["author"] = json!("user");
+        assert!(parse(&frame(&page)).is_err());
+    }
+}
+
+#[test]
 fn context_target_requires_only_the_requested_mode() {
     let mut page = query();
     for mode in ["agent", "plan"] {
@@ -278,6 +348,12 @@ fn strict_plan_probe_and_delivery_reason() {
         "driver":"codex","model":"test/a/b","context":context("q")}))
         .unwrap();
     let v = preview();
+    let mut disabled = v.clone();
+    let rules = json!({"sha256":"a".repeat(64),"restricted":true,"denied_tools":"recall_context,task_notebook"});
+    disabled["source"]["selection"]["permission_rules"] = rules.clone();
+    assert!(parse(&result(disabled.clone())).is_err());
+    disabled["target"]["permission_rules"] = rules;
+    assert!(parse(&result(disabled)).is_ok());
     let Frame::Result(_, reply) = parse(&result(v.clone())).unwrap() else {
         panic!()
     };

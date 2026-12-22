@@ -12,10 +12,11 @@ import (
 type workflowsControlHost interface {
 	WorkflowDecide(WorkflowDecideParams) error
 	WorkflowResolveRun(WorkflowResolveRunParams) error
+	WorkflowSupplement(WorkflowSupplementParams) error
 }
 
 func workflowControlMethod(method string) bool {
-	return method == WorkflowDecide || method == WorkflowResolveRun
+	return method == WorkflowDecide || method == WorkflowResolveRun || method == WorkflowSupplement
 }
 
 func decodeWorkflowControlParams(method string, raw json.RawMessage) (any, error) {
@@ -24,8 +25,18 @@ func decodeWorkflowControlParams(method string, raw json.RawMessage) (any, error
 	if err != nil || o.take("workspace", (*unicodeText)(&p.Workspace)) != nil ||
 		strings.TrimSpace(p.Workspace) == "" || strings.ContainsRune(p.Workspace, 0) ||
 		o.take("tree_id", &p.TreeID) != nil || !hexIDPattern.MatchString(p.TreeID) ||
-		o.take("pending_id", &p.PendingID) != nil || !hexIDPattern.MatchString(p.PendingID) ||
 		o.take("expected_state_seq", (*wireSequence)(&p.ExpectedStateSeq)) != nil || p.ExpectedStateSeq <= 0 {
+		return nil, errWorkflowParams
+	}
+	if method == WorkflowSupplement {
+		s := WorkflowSupplementParams{Workspace: p.Workspace, TreeID: p.TreeID, ExpectedStateSeq: p.ExpectedStateSeq}
+		if o.decode(map[string]any{"input": (*unicodeText)(&s.Input)}, nil) != nil ||
+			strings.TrimSpace(s.Input) == "" || strings.ContainsRune(s.Input, 0) || len(s.Input) > workflow.MaxPublicationBytes {
+			return nil, errWorkflowParams
+		}
+		return s, nil
+	}
+	if o.take("pending_id", &p.PendingID) != nil || !hexIDPattern.MatchString(p.PendingID) {
 		return nil, errWorkflowParams
 	}
 	switch method {

@@ -219,6 +219,8 @@ pub(crate) enum Command {
     ProviderProbe(ProviderProbeParams),
     #[serde(rename = "read_shared_context")]
     ReadSharedContext(ReadSharedContextParams),
+    #[serde(rename = "read_task_notebook")]
+    ReadTaskNotebook(ReadTaskNotebookParams),
     #[serde(rename = "rename_root")]
     RenameRoot(RenameRootParams),
     #[serde(rename = "resolve_root_run")]
@@ -289,6 +291,8 @@ pub(crate) enum Command {
     WorkflowStart(WorkflowStartParams),
     #[serde(rename = "workflow_subscribe")]
     WorkflowSubscribe(WorkflowSubscribeParams),
+    #[serde(rename = "workflow_supplement")]
+    WorkflowSupplement(WorkflowSupplementParams),
     #[serde(rename = "workflow_view")]
     WorkflowView(WorkflowViewParams),
     #[serde(rename = "workflows_list")]
@@ -357,6 +361,7 @@ impl Command {
             Self::ProviderModelsDiscover(_) => "provider_models_discover",
             Self::ProviderProbe(_) => "provider_probe",
             Self::ReadSharedContext(_) => "read_shared_context",
+            Self::ReadTaskNotebook(_) => "read_task_notebook",
             Self::RenameRoot(_) => "rename_root",
             Self::ResolveRootRun(_) => "resolve_root_run",
             Self::RewindApply(_) => "rewind_apply",
@@ -392,6 +397,7 @@ impl Command {
             Self::WorkflowSave(_) => "workflow_save",
             Self::WorkflowStart(_) => "workflow_start",
             Self::WorkflowSubscribe(_) => "workflow_subscribe",
+            Self::WorkflowSupplement(_) => "workflow_supplement",
             Self::WorkflowView(_) => "workflow_view",
             Self::WorkflowsList(_) => "workflows_list",
             Self::WorkspaceDiff(_) => "workspace_diff",
@@ -717,6 +723,11 @@ pub fn ipc_method(name: &str) -> Option<MethodSpec> {
             conditions: &[], subscription_methods: &[],
             errors: &["approval_unavailable","auth_required","binding_mismatch","cancelled","command_failed","config_error","config_invalid","config_io_error","config_unsafe","context_withdrawn","core_closing","credential_unavailable","deadline_exceeded","engine_error","handoff_context_overflow","handoff_delivery_unconfirmed","handoff_resume_unverified","handoff_unsupported","head_conflict","idempotency_full","instance_changed","invalid_cursor","invalid_handoff","invalid_input","invalid_path","invalid_result","invalid_selection","invalid_shared_context","invalid_timeout","invalid_workspace","media_not_found","modality_unsupported","model_route_failed","model_unavailable","not_found","official_permission_unavailable","permission_denied","permission_escalation","permission_unsupported","profile_candidates_exhausted","profile_conflict","profile_invalid","profile_io_error","profile_unsafe","protocol_error","receipt_too_large","request_id_conflict","resume_unsupported","rules_error","run_busy","run_unresolved","runtime_directory_error","session_archived","session_binding_missing","session_connection_changed","steer_full","steer_not_withdrawable","steer_stale","step_limit_unsupported","storage_error","strict_plan_unsupported","task_budget_exceeded","task_parent_mismatch","tree_depth_limit","tree_node_limit","unknown_driver","unknown_model","unknown_provider","unknown_role","unknown_session","unsupported_command","unsupported_session","workspace_mismatch","worktree_binding_mismatch","worktree_checkout_failed","worktree_cleaned","worktree_invalid_base","worktree_invalid_repository","worktree_invalid_root","worktree_nested_forbidden","worktree_requires_persistent_host","worktree_unavailable","worktree_unresolved"],
         },
+        "read_task_notebook" => MethodSpec {
+            group: Capability::Core, write: false, ephemeral: true, connection: "main",
+            conditions: &[], subscription_methods: &[],
+            errors: &["cancelled","command_failed","core_closing","head_conflict","instance_changed","invalid_cursor","invalid_result","invalid_workspace","not_found","protocol_error","receipt_too_large","run_unresolved","storage_error","unsupported_command","unsupported_session"],
+        },
         "rename_root" => MethodSpec {
             group: Capability::Core, write: true, ephemeral: true, connection: "main",
             conditions: &[], subscription_methods: &[],
@@ -809,7 +820,7 @@ pub fn ipc_method(name: &str) -> Option<MethodSpec> {
         },
         "task_history" => MethodSpec {
             group: Capability::Core, write: false, ephemeral: true, connection: "main",
-            conditions: &[], subscription_methods: &[],
+            conditions: &[("include_planet_failure", Capability::Workflows),], subscription_methods: &[],
             errors: &["cancelled","command_failed","core_closing","instance_changed","invalid_cursor","invalid_result","invalid_workspace","not_found","protocol_error","receipt_too_large","run_unresolved","storage_error","unsupported_command","unsupported_session"],
         },
         "turn_diff" => MethodSpec {
@@ -896,6 +907,11 @@ pub fn ipc_method(name: &str) -> Option<MethodSpec> {
             group: Capability::Workflows, write: false, ephemeral: true, connection: "main",
             conditions: &[], subscription_methods: &[],
             errors: &["cancelled","command_failed","core_closing","cursor_ahead","cursor_expired","idempotency_full","instance_changed","invalid_cursor","invalid_result","invalid_workspace","not_found","profile_conflict","protocol_error","receipt_too_large","request_id_conflict","run_unresolved","storage_error","subscription_closed","unsupported_command","workflow_conflict","workflow_decision_conflict","workflow_invalid","workflow_io_error","workflow_unsafe"],
+        },
+        "workflow_supplement" => MethodSpec {
+            group: Capability::Workflows, write: true, ephemeral: true, connection: "main",
+            conditions: &[], subscription_methods: &[],
+            errors: &["approval_unavailable","auth_required","binding_mismatch","cancelled","command_failed","config_error","config_invalid","config_io_error","config_unsafe","context_withdrawn","core_closing","credential_unavailable","deadline_exceeded","engine_error","handoff_context_overflow","handoff_delivery_unconfirmed","handoff_resume_unverified","handoff_unsupported","idempotency_full","instance_changed","invalid_handoff","invalid_input","invalid_result","invalid_selection","invalid_shared_context","invalid_timeout","invalid_workspace","media_not_found","modality_unsupported","model_route_failed","model_unavailable","not_found","official_permission_unavailable","permission_escalation","permission_unsupported","profile_candidates_exhausted","profile_conflict","profile_invalid","profile_io_error","profile_unsafe","protocol_error","receipt_too_large","request_id_conflict","resume_unsupported","rules_error","run_busy","run_unresolved","runtime_directory_error","session_archived","session_binding_missing","session_connection_changed","step_limit_unsupported","storage_error","strict_plan_unsupported","task_budget_exceeded","task_parent_mismatch","tree_depth_limit","tree_node_limit","unknown_driver","unknown_model","unknown_provider","unknown_role","unknown_session","unsupported_command","unsupported_session","workflow_conflict","workflow_decision_conflict","workflow_invalid","workflow_io_error","workflow_unsafe","workspace_mismatch","worktree_binding_mismatch","worktree_checkout_failed","worktree_cleaned","worktree_invalid_base","worktree_invalid_repository","worktree_invalid_root","worktree_nested_forbidden","worktree_requires_persistent_host","worktree_unavailable","worktree_unresolved"],
         },
         "workflow_view" => MethodSpec {
             group: Capability::Workflows, write: false, ephemeral: true, connection: "main",

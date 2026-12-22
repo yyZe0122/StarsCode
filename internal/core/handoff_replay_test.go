@@ -73,10 +73,11 @@ func TestHandoffColdReplayAndCorruptCommitBoundaries(t *testing.T) {
 	f.setBehavior(t, "")
 	newResume := handoffStart(t, peer, "new-resume", f.nativeParams("resume accepted target", &source.TreeID))
 	handoffFinish(t, c, l, newResume, completed)
-	if got := f.officialHistory(t, cancelledView.Target); !slices.Equal(got,
-		[]string{handoffMessage(handoffSentinel, "accepted delivery"), "resume accepted target"}) {
+	got := f.officialHistory(t, cancelledView.Target)
+	if len(got) != 2 || got[0] != handoffMessage(handoffSentinel, "accepted delivery") {
 		t.Fatal("cold continuation of an applied then cancelled handoff used the wrong UUID")
 	}
+	checkNotebookFrame(t, got[1], "resume accepted target", "accepted delivery")
 
 	for _, name := range []string{
 		"source anchor", "base sequence", "target model", "target reference", "historical reference",

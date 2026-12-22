@@ -9,6 +9,7 @@ import (
 
 // TaskHistory returns one page of the requested node's committed history.
 func (c *Client) TaskHistory(ctx context.Context, p localipc.TaskHistoryParams) (localipc.TaskHistoryResult, error) {
+	p.AllowWorkflows = c.Negotiated().Supports(localipc.GroupWorkflows)
 	p.Steering = c.Negotiated().Supports(localipc.GroupCore)
 	p.ModelFallbackNotice = c.Negotiated().Supports(localipc.GroupCore)
 	p.ProfileModelCandidates = c.Negotiated().Supports(localipc.GroupProfiles)
@@ -25,6 +26,18 @@ func (c *Client) HistoryInputRead(ctx context.Context, p localipc.HistoryInputRe
 	result, _, err := query[localipc.HistoryInputReadResult](ctx, c, localipc.HistoryInputRead, p)
 	if err == nil && !result.Matches(p) {
 		return localipc.HistoryInputReadResult{}, localipc.Error{Code: "protocol_error"}
+	}
+	return result, historyError(err)
+}
+
+// ReadTaskNotebook returns only the current root binding's visible fragments.
+func (c *Client) ReadTaskNotebook(ctx context.Context, p localipc.ReadTaskNotebookParams) (localipc.ReadTaskNotebookResult, error) {
+	result, _, err := query[localipc.ReadTaskNotebookResult](ctx, c, localipc.ReadTaskNotebook, p)
+	if err == nil && !result.Matches(p) {
+		return localipc.ReadTaskNotebookResult{}, localipc.Error{Code: "protocol_error"}
+	}
+	if e, ok := err.(localipc.Error); ok && e.Code == "head_conflict" {
+		return localipc.ReadTaskNotebookResult{}, localipc.Error{RequestID: e.RequestID, Code: e.Code}
 	}
 	return result, historyError(err)
 }

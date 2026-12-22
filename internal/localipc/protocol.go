@@ -558,7 +558,7 @@ func (c *serverConn) dispatch(ctx context.Context, req Request) error {
 		p.NoAntigravity = c.server.mode == ModeEphemeral
 		c.readCommand(req.RequestID, func() (any, error) {
 			v, err := c.server.host.(profileUseHost).ProfilePreflight(ctx, p)
-			if err == nil && v.Ref != p.Ref {
+			if err == nil && (v.Ref != p.Ref || !p.IncludeBudget && v.Budget != nil) {
 				return nil, CommandError("invalid_result")
 			}
 			return v, profileUseError(err)
@@ -873,7 +873,7 @@ func (c *serverConn) dispatch(ctx context.Context, req Request) error {
 		})
 	case methodStartTurn, UpdateSharedContext, methodCancelRun, CancelTask, RenameRoot, DeleteRoot, SetRootArchived, SetRootPinned, ResolveRootRun, methodApproval, methodQuestion,
 		ProfileSave, ProfileArchive, ProfileDelete, WorkflowSave, WorkflowArchive, WorkflowDelete, WorkflowStart,
-		WorkflowDecide, WorkflowResolveRun, MediaUpload, MediaUploadBegin, MediaUploadChunk, MediaUploadCommit, MediaExport:
+		WorkflowDecide, WorkflowResolveRun, WorkflowSupplement, MediaUpload, MediaUploadBegin, MediaUploadChunk, MediaUploadCommit, MediaExport:
 		if p, ok := req.Params.(StartTurnParams); ok {
 			p.Continuity = c.continuity
 			p.VideoInput = c.videoInput
@@ -1395,6 +1395,10 @@ func (c *Client) Send(id, method string, params any) error {
 		if err := checkTypedRequestParams(params, func(p TaskHistoryParams) error {
 			taskHistory = p
 			taskHistory.Workspace = ""
+			taskHistory.AllowWorkflows = allowsField(c.ack.Capabilities, method, "include_planet_failure")
+			if p.IncludePlanetFailure && !taskHistory.AllowWorkflows {
+				return Error{RequestID: id, Code: CodeUnsupportedCommand}
+			}
 			taskHistory.Steering = true
 			taskHistory.ModelFallbackNotice = true
 			taskHistory.ProfileModelCandidates = c.ack.Supports(GroupProfiles)
@@ -1488,7 +1492,7 @@ func (c *Client) Send(id, method string, params any) error {
 	var use profileUseReply
 	if method == ProfilePreflight {
 		if err := checkTypedRequestParams(params, func(p ProfilePreflightParams) error {
-			use = profileUseReply{method: method, ref: p.Ref}
+			use = profileUseReply{method: method, ref: p.Ref, budget: p.IncludeBudget}
 			return nil
 		}); err != nil {
 			return err
@@ -1582,6 +1586,8 @@ func (c *Client) Send(id, method string, params any) error {
 		c.privateRequests.Store(id, history)
 	} else if method == TaskHistory {
 		c.privateRequests.Store(id, taskHistory)
+	} else if method == ReadTaskNotebook {
+		c.privateRequests.Store(id, notebookReply(signature(Request{Method: method, Params: params})))
 	} else if shared.method != "" {
 		shared.continuity = c.continuity.Load()
 		c.privateRequests.Store(id, shared)
@@ -1823,6 +1829,9 @@ func (c *Client) Read() (Frame, error) {
 				if !want.matches(f.Value) || containsVideo(f.Value) && !c.ack.Supports(GroupMedia) {
 					return Error{RequestID: f.RequestID, Code: "protocol_error"}, nil
 				}
+				if v, ok := f.Value.(ReadTaskNotebookResult); ok && !c.ack.Supports(GroupWorkflows) && v.TaskNotebook.needsWorkflows() {
+					return Error{RequestID: f.RequestID, Code: "protocol_error"}, nil
+				}
 				if v, ok := f.Value.(ProfileGetResult); ok && !c.ack.Supports(GroupProfiles) && v.Profile.UsesModelCandidates() {
 					return Error{RequestID: f.RequestID, Code: "unsupported_command"}, nil
 				}
@@ -1834,7 +1843,7 @@ func (c *Client) Read() (Frame, error) {
 				}
 				return f, nil
 			}
-			if method == WorkflowDecide || method == WorkflowResolveRun {
+			if name, ok := method.(string); ok && workflowControlMethod(name) {
 				if _, ok := f.Value.(Empty); !ok || frameBytes > maxReceiptBytes {
 					return Error{RequestID: f.RequestID, Code: "protocol_error"}, nil
 				}
@@ -1851,7 +1860,7 @@ func (c *Client) Read() (Frame, error) {
 				WorkflowViewResult, WorkflowSubscribeResult, UsagePage, ModelUsagePage, WorkflowRunsPage, WorkflowSessionsPage, MediaUploadResult, MediaUploadBeginResult, MediaUploadChunkResult,
 				CheckpointResult, RootWorktreeBranchesResult, RootWorktreeCreateResult, RootWorktreeDiffResult, RootWorktreeCleanResult,
 				MediaUploadCommitResult, MediaStatResult, MediaReadResult, MediaExportResult, WorkspaceDiffResult, WorkspaceGitSummaryResult,
-				RootTurnsResult, RootTurnItemsResult, TurnUsageResult, TaskHistoryResult, ReadSharedContextResult, SteerTurnResult, TurnSteersResult:
+				RootTurnsResult, RootTurnItemsResult, TurnUsageResult, TaskHistoryResult, ReadSharedContextResult, ReadTaskNotebookResult, SteerTurnResult, TurnSteersResult:
 				// Private replies belong to their outstanding requests.
 				return Error{RequestID: f.RequestID, Code: "protocol_error"}, nil
 			case HistoryInputReadResult:
@@ -1944,6 +1953,11 @@ func (c *Client) Read() (Frame, error) {
 			case RootTurnsParams, RootTurnItemsParams:
 				f.Failure = nil
 				method = RootTurns
+			case notebookReply:
+				if !slices.Contains(Methods[ReadTaskNotebook].Errors, f.Code) {
+					return Error{RequestID: f.RequestID, Code: CodeProtocolError}, nil
+				}
+				return Error{RequestID: f.RequestID, Code: f.Code}, nil
 			case TurnUsageParams:
 				if !slices.Contains(Methods[TurnUsage].Errors, f.Code) {
 					return Error{RequestID: f.RequestID, Code: CodeProtocolError}, nil
@@ -1983,7 +1997,7 @@ func (c *Client) Read() (Frame, error) {
 				f = SafeProfileUseError(f)
 			} else if _, ok := method.(InteractionParams); ok {
 				f = SafeProfileUseError(f)
-			} else if method == WorkflowStart || method == WorkflowDecide || method == WorkflowResolveRun {
+			} else if name, ok := method.(string); ok && (name == WorkflowStart || workflowControlMethod(name)) {
 				if frameBytes > maxReceiptBytes {
 					return Error{RequestID: f.RequestID, Code: "protocol_error"}, nil
 				}

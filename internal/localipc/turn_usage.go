@@ -261,7 +261,7 @@ func (r TurnUsageRow) valid(tree string, start, head int64) bool {
 		return false
 	}
 	if r.Scope == "auxiliary" {
-		return k.Purpose == "compact" || root && (k.Purpose == "handoff" || k.Purpose == "drawing")
+		return k.Purpose == "compact" || root && (k.Purpose == "handoff" || k.Purpose == "drawing" || k.Purpose == "workflow")
 	}
 	return k.ModelRef == r.Selection.ModelRef && k.Purpose != "handoff" && k.Purpose != "compact"
 }

@@ -366,8 +366,14 @@ func TestSharedHandoffDeltasAcrossRestart(t *testing.T) {
 	}
 	fourth := handoffStart(t, peer, "again", sharedConfirmation(to, resumed, "review again"))
 	handoffFinish(t, c, l, fourth, completed)
-	if got := f.officialHistory(t, b); !slices.Equal(got, []string{handoffMessage(v.Body, "review now"), "follow-up review", handoffMessage(resumed.Body, "review again")}) {
-		t.Fatalf("Codex inputs: %q", got)
+	got := f.officialHistory(t, b)
+	if len(got) != 3 || got[0] != handoffMessage(v.Body, "review now") || got[2] != handoffMessage(resumed.Body, "review again") {
+		t.Fatal("notebook context changed an approved handoff product")
+	}
+	block, question, ok := strings.Cut(got[1], "\n\n")
+	if !ok || question != "follow-up review" || !json.Valid([]byte(block)) || !strings.HasPrefix(block, `{"task_notebook":`) ||
+		!strings.Contains(block, "first native request") || !strings.Contains(block, "review now") || strings.Contains(block, "local fixture reply") {
+		t.Fatal("ordinary continuation did not recover just the received requirements")
 	}
 	if got := f.methods(t); countMethod(got, "thread/start") != 1 || countMethod(got, "thread/resume") != 2 || countMethod(got, "thread/turns/list") != 4 {
 		t.Fatalf("resume methods %v", got)

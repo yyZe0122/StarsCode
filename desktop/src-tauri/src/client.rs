@@ -730,9 +730,15 @@ impl Router {
         if let Frame::Result(id, reply) = &frame
             && matches!(
                 reply.as_ref(),
-                Reply::Checkpoint(_) | Reply::PrepareHandoff(_) | Reply::SharedContext(_) | Reply::TurnHandoff(_)
-                | Reply::RootWorktreeBranches(_) | Reply::RootWorktreeCreate(_)
-                | Reply::RootWorktreeDiff(_) | Reply::RootWorktreeClean(_)
+                Reply::Checkpoint(_)
+                    | Reply::PrepareHandoff(_)
+                    | Reply::SharedContext(_)
+                    | Reply::TurnHandoff(_)
+                    | Reply::TaskNotebook(_)
+                    | Reply::RootWorktreeBranches(_)
+                    | Reply::RootWorktreeCreate(_)
+                    | Reply::RootWorktreeDiff(_)
+                    | Reply::RootWorktreeClean(_)
             )
             && !routes.replies.get(id).is_some_and(|waiter| waiter.command.accepts(reply))
         {
@@ -963,6 +969,15 @@ impl Router {
                         waiter.command.method()
                     ))
                     .with_id(id.clone()))
+                }
+                Err(err) if matches!(waiter.command.as_ref(), Command::ReadTaskNotebook(_)) => {
+                    // Only the code and the local request ID may leave this private read.
+                    let code = if allowed(&err) {
+                        err.code.as_str()
+                    } else {
+                        "protocol_error"
+                    };
+                    Err(BridgeError::local(code, "").with_id(local_id))
                 }
                 Err(err) if matches!(waiter.command.as_ref(), Command::RootWorktreeBranches(_) | Command::RootWorktreeDiff(_)) => {
                     if wire::fits_longest_id(frame_size, &local_id) {

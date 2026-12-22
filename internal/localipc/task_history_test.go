@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 type taskHistoryTestHost struct {
@@ -101,6 +103,7 @@ func TestHistoryStrictWireRequests(t *testing.T) {
 			`{` + task + `,"before_seq":null}`, `{` + task + `,"before_seq":"5","after_seq":"0"}`, `{` + task + `,"after_seq":0}`,
 			`{` + task + `,"after_seq":"9223372036854775808"}`, `{` + task + `,"include_input":true}`,
 			`{` + task + `,"model_fallback_notice":true}`,
+			`{` + task + `,"include_planet_failure":null}`, `{` + task + `,"include_planet_failure":1}`, `{` + task + `,"allow_workflows":true}`,
 			`{` + task + `,"head_seq":"7"}`, `{` + task + `,"run_id":"` + testInstance + `"}`,
 			strings.Replace(`{`+task+`}`, otherTree, "bad", 1), strings.Replace(`{`+task+`}`, "/工作区", `\ud800`, 1),
 		},
@@ -191,6 +194,54 @@ func TestModelFallbackHistoryWire(t *testing.T) {
 	sendClient(t, c, "b", TaskHistory, TaskHistoryParams{Workspace: "/work", TreeID: testTree, TaskID: otherTree, HeadSeq: 2})
 	if got := mustClientRead(t, c); !reflect.DeepEqual(got, Result{"b", task}) {
 		t.Fatal(got)
+	}
+}
+
+func TestPlanetFailureHistoryWire(t *testing.T) {
+	p := TaskHistoryParams{Workspace: "/work", TreeID: testTree, TaskID: otherTree, HeadSeq: 4, IncludePlanetFailure: true}
+	host := &taskHistoryTestHost{}
+	c, peer := inspectionClient(t, testServer(t, host, GroupCore), GroupCore)
+	if err := c.TaskHistory("a", p); err != (Error{RequestID: "a", Code: "unsupported_command"}) {
+		t.Fatal(err)
+	}
+	writePeer(t, peer, mustEncode(t, Request{testInstance, "a", TaskHistory, p}))
+	mustError(t, readPeer(t, peer), "a", "unsupported_command")
+	if host.calls.Load() != 0 {
+		t.Fatal("ungranted request reached host")
+	}
+	page := TaskHistoryResult{TaskHistoryPage{
+		TreeID: testTree, TaskID: otherTree, HeadSeq: 4, NextBeforeSeq: 1, NextAfterSeq: 4,
+		Records: []TaskHistoryRecord{{Seq: 4, At: testAt, RunID: testInstance, AdmissionSeq: 1, Type: "task_end",
+			State: "failed", Failure: providerapi.NewFailure("response_invalid"), PlanetFailure: &PlanetFailure{
+				Version: 1, Reason: "output_truncated", CallSeq: 3, MaxOutputTokens: 9007199254740993,
+				OutputTokens: new(int64), CheckToolEffects: true,
+			}}},
+	}}
+	for _, grant := range []bool{false, true} {
+		for _, request := range []bool{false, true} {
+			p.AllowWorkflows, p.IncludePlanetFailure = grant, request
+			if page.Matches(p) != (grant && request) {
+				t.Fatal("incorrect history projection gate", grant, request)
+			}
+		}
+	}
+	frame := Result{"a", page}
+	raw := mustEncode(t, frame)
+	if !reflect.DeepEqual(mustRead(t, bytes.NewReader(raw)), frame) {
+		t.Fatal("lost a sequence or reported zero")
+	}
+	for _, change := range [][2]string{
+		{`"version":1`, `"version":2`}, {`"check_tool_effects":true`, `"path":"private"`},
+		{`"call_seq":"3"`, `"call_seq":"1"`}, {`"call_seq":"3"`, `"call_seq":"4"`},
+		{`"output_tokens":"0"`, `"output_tokens":0`}, {`"output_tokens":"0"`, `"output_tokens":"00"`},
+		{`"output_tokens":"0"`, `"output_tokens":"9223372036854775808"`}, {`"output_tokens":"0"`, `"output_tokens":null`},
+		{`"9007199254740993"`, `"0"`}, {"output_truncated", "workflow_output_invalid"}, {"output_truncated", "task_budget_exceeded"},
+		{"task_end", "run.finished"}, {"failed", "cancelled"},
+	} {
+		bad := strings.Replace(string(raw[frameHeaderSize:]), change[0], change[1], 1)
+		if _, err := decodeFrame([]byte(bad)); err == nil {
+			t.Fatal("accepted invalid planet failure", change)
+		}
 	}
 }
 

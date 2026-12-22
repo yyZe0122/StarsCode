@@ -26,6 +26,7 @@ type rootChoice struct {
 	template   *agentprofile.ProfileV1
 	candidates *profileCandidates
 	planets    []workflowPlanetModel
+	grants     *workflowPermissions
 }
 
 func checkRootSelection(p localipc.StartTurnParams) error {
@@ -101,11 +102,11 @@ func (c *Core) chooseRoot(params localipc.StartTurnParams, workspace string, pre
 
 // Called under configMu only when the main model is unavailable. A usable
 // candidate can still run without a main-model request.
-func (c *Core) checkProfileRootModel(snapshot *providerconfig.Snapshot, workspace string, ref driver.ProfileRef, p agentprofile.ProfileV1, params localipc.StartTurnParams, star *workflow.Node) error {
-	override := rootOverride(params, star)
+func (c *Core) checkProfileRootModel(snapshot *providerconfig.Snapshot, workspace string, ref driver.ProfileRef, p agentprofile.ProfileV1, params localipc.StartTurnParams, w *resolvedWorkflow) error {
+	override := rootOverride(params, w)
 	var problem error
 	for _, model := range profileTargets(snapshot, p, "", override) {
-		base, err := c.profileRootCandidate(snapshot, workspace, ref, p, star, model, params.Model != nil)
+		base, err := c.profileRootCandidate(snapshot, workspace, ref, p, w, model, params.Model != nil)
 		if err == nil {
 			err = c.checkRootModel(snapshot, params, base, false)
 		}
@@ -400,20 +401,26 @@ func (c *Core) admitRoot(snapshot *providerconfig.Snapshot, params localipc.Star
 	if base.template != nil {
 		prompt = base.template.InitialPrompt
 	}
-	rules, err := c.resolveProfileRules(params.PromptLanguage, workspace, selected, adapter.kind, base.profile.Ref, prompt)
+	ruleTarget := selected
+	if base.star != nil {
+		ruleTarget.Role = base.template.Role
+	}
+	rules, err := c.resolveProfileRules(params.PromptLanguage, workspace, ruleTarget, adapter.kind, base.profile.Ref, prompt)
 	if err != nil {
 		return rootChoice{}, selectionFailure(err)
 	}
 	choice.evidence.HostTools = newHostTools(adapter, selected, base.star != nil)
 	allowRecall := params.AllowRecall && adapter.caps.ContextRecall && choice.evidence.Identity != "" &&
 		base.star == nil && base.template == nil && base.profile == (profileRecord{})
+	allowNotebook := adapter.caps.TaskNotebook && choice.evidence.Identity != ""
 	if resuming {
 		choice.evidence.HostTools = base.prior.HostTools
-		if choice.evidence.HostTools.RecallRegistered && !allowRecall {
+		if choice.evidence.HostTools.RecallRegistered && !allowRecall || choice.evidence.HostTools.NotebookRegistered && !allowNotebook {
 			return rootChoice{}, selectionFailure(driver.PermissionUnsupported)
 		}
 	} else {
 		choice.evidence.HostTools.RecallRegistered = allowRecall
+		choice.evidence.HostTools.NotebookRegistered = allowNotebook
 	}
 	if err := c.bindDrawing(&choice, base, params.MediaOutput, handoff); err != nil {
 		return rootChoice{}, selectionFailure(err)

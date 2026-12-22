@@ -95,11 +95,13 @@ type taskNode struct {
 	scope                  officialScope
 	binding                sessionBinding
 	profile                profileRecord
-	budget                 budgetRecord      // first ceiling, with only the first explicit deadline
-	started                bool              // a task_start was confirmed in some run
-	nativeStarted          bool              // a Native shell remains owned after switching to an official backend
-	previousCandidateModel string            // last rejected Native model, if the switch interrupted a private shell update
-	usage                  providerapi.Usage // usage of this node's confirmed official binding
+	budget                 budgetRecord          // first ceiling, with only the first explicit deadline
+	started                bool                  // a task_start was confirmed in some run
+	nativeStarted          bool                  // a Native shell remains owned after switching to an official backend
+	previousCandidateModel string                // last rejected Native model, if the switch interrupted a private shell update
+	usage                  providerapi.Usage     // usage of this node's confirmed official binding
+	planetFailure          *planetFailureReceipt // latest admission only, retained across supervisor runs
+	findingFailedSeq       int64                 // standalone review's successful task_end
 	worktreeOwner          string
 	worktree               worktreeBinding
 	retained               worktreeAllocationRecord
@@ -107,6 +109,12 @@ type taskNode struct {
 
 type taskCall struct {
 	mainCall, compactCall, drawingCall, handoffCall int64 // model.called sequence numbers
+	mainBudget                                      *localipc.ModelBudget
+	planetModel                                     *modelCallRecord
+	planetUsage                                     *planetUsageReceipt
+	toolActivity                                    bool // observed on this admission, not proof of an effect
+	workflowEffect                                  bool // a Native mutating handler was authorized to run
+	oneTimeInput                                    bool // consumed a control input or review on admission
 
 	requireApproval bool
 	seq             int64
@@ -532,6 +540,9 @@ func (c *Core) admitLocked(t *turnTree, r *turn, parent ParentRef, work driver.T
 			}
 		}
 		record, initialPrompt = recordProfile(ref, *profile), profile.InitialPrompt
+		if planet != nil {
+			record = s.workflowGrants.profile(s.workflow.Graph, planet.node.NodeID)
+		}
 	}
 	if !c.canExecute(owner) {
 		return none, selectionFailure(driver.TaskParentMismatch)

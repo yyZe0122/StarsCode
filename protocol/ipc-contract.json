@@ -925,6 +925,21 @@
       "tsReply": "SharedContextPage"
     },
     {
+      "name": "read_task_notebook",
+      "go": "ReadTaskNotebook",
+      "request": "ReadTaskNotebookParams",
+      "reply": "ReadTaskNotebookResult",
+      "access": "read",
+      "group": "core",
+      "conditions": {},
+      "connection": "main",
+      "ephemeral": true,
+      "errors": ["cancelled", "command_failed", "core_closing", "head_conflict", "instance_changed", "invalid_cursor", "invalid_result", "invalid_workspace", "not_found", "protocol_error", "receipt_too_large", "run_unresolved", "storage_error", "unsupported_command", "unsupported_session"],
+      "rust": "ReadTaskNotebook",
+      "rustRequest": "ReadTaskNotebookParams",
+      "tsReply": "TaskNotebookPage"
+    },
+    {
       "name": "rename_root",
       "go": "RenameRoot",
       "request": "RenameRootParams",
@@ -1201,7 +1216,9 @@
       "reply": "TaskHistoryResult",
       "access": "read",
       "group": "core",
-      "conditions": {},
+      "conditions": {
+        "include_planet_failure": "workflows"
+      },
       "connection": "main",
       "ephemeral": true,
       "errors": ["cancelled", "command_failed", "core_closing", "instance_changed", "invalid_cursor", "invalid_result", "invalid_workspace", "not_found", "protocol_error", "receipt_too_large", "run_unresolved", "storage_error", "unsupported_command", "unsupported_session"],
@@ -1461,6 +1478,20 @@
       "rust": "WorkflowSubscribe",
       "rustRequest": "WorkflowSubscribeParams",
       "tsReply": "WorkflowSubscription"
+    },
+    {
+      "name": "workflow_supplement",
+      "go": "WorkflowSupplement",
+      "request": "WorkflowSupplementParams",
+      "reply": "Empty",
+      "access": "write",
+      "group": "workflows",
+      "conditions": {},
+      "connection": "main",
+      "ephemeral": true,
+      "errors": ["approval_unavailable", "auth_required", "binding_mismatch", "cancelled", "command_failed", "config_error", "config_invalid", "config_io_error", "config_unsafe", "context_withdrawn", "core_closing", "credential_unavailable", "deadline_exceeded", "engine_error", "handoff_context_overflow", "handoff_delivery_unconfirmed", "handoff_resume_unverified", "handoff_unsupported", "idempotency_full", "instance_changed", "invalid_handoff", "invalid_input", "invalid_result", "invalid_selection", "invalid_shared_context", "invalid_timeout", "invalid_workspace", "media_not_found", "modality_unsupported", "model_route_failed", "model_unavailable", "not_found", "official_permission_unavailable", "permission_escalation", "permission_unsupported", "profile_candidates_exhausted", "profile_conflict", "profile_invalid", "profile_io_error", "profile_unsafe", "protocol_error", "receipt_too_large", "request_id_conflict", "resume_unsupported", "rules_error", "run_busy", "run_unresolved", "runtime_directory_error", "session_archived", "session_binding_missing", "session_connection_changed", "step_limit_unsupported", "storage_error", "strict_plan_unsupported", "task_budget_exceeded", "task_parent_mismatch", "tree_depth_limit", "tree_node_limit", "unknown_driver", "unknown_model", "unknown_provider", "unknown_role", "unknown_session", "unsupported_command", "unsupported_session", "workflow_conflict", "workflow_decision_conflict", "workflow_invalid", "workflow_io_error", "workflow_unsafe", "workspace_mismatch", "worktree_binding_mismatch", "worktree_checkout_failed", "worktree_cleaned", "worktree_invalid_base", "worktree_invalid_repository", "worktree_invalid_root", "worktree_nested_forbidden", "worktree_requires_persistent_host", "worktree_unavailable", "worktree_unresolved"],
+      "rust": "WorkflowSupplement",
+      "rustRequest": "WorkflowSupplementParams"
     },
     {
       "name": "workflow_view",
@@ -2198,11 +2229,14 @@
       "fields": [
         {"name": "ProviderID", "type": "string", "json": "provider_id,omitempty"},
         {"name": "ModelKey", "type": "string", "json": "model_key,omitempty"},
+        {"name": "IncludeBudget", "type": "bool", "json": "include_budget,omitempty"},
+        {"name": "IncludeCandidates", "type": "bool", "json": "include_candidates,omitempty"},
+        {"name": "PrefixedKey", "type": "bool", "json": "prefixed_key,omitempty"},
         {"name": "Roles", "type": "bool", "json": "roles,omitempty"},
         {"name": "MCP", "type": "bool", "json": "mcp,omitempty"}
       ],
       "view": {
-        "type": "| { provider_id?: never; model_key?: never; roles?: true }\n  | { provider_id: string; model_key?: string; roles?: never }"
+        "type": "| { provider_id?: never; model_key?: never; roles?: true; include_budget?: never; include_candidates?: never; prefixed_key?: never }\n  | { provider_id: string; model_key?: string; roles?: never; include_budget?: never; include_candidates?: never; prefixed_key?: never }\n  | { provider_id: string; model_key: string; roles?: never; include_budget: boolean; include_candidates?: never; prefixed_key?: never }\n  | { provider_id: string; model_key: string; roles?: never; include_budget: true; include_candidates?: boolean; prefixed_key?: true }"
       }
     },
     {
@@ -2344,6 +2378,8 @@
         {
           "type": "providerconfig.Inspection"
         },
+        {"name": "Budget", "type": "*ModelBudget", "json": "budget,omitempty"},
+        {"name": "Candidates", "type": "[]ModelLimitCandidate", "json": "candidates,omitempty"},
         {"name": "MCPProbe", "type": "*MCPProbeReport", "json": "mcp_probe,omitempty"},
         {"name": "ActiveFile", "type": "*string", "json": "active_file"},
         {"name": "SavedRevision", "type": "string", "json": "saved_revision"},
@@ -2364,10 +2400,42 @@
           "roles?": "string[]",
           "provider?": "ProviderView",
           "model?": "ModelFields",
+          "budget?": "ModelBudget",
+          "candidates?": "ModelLimitCandidate[]",
           "diagnostic?": "ConfigDiagnostic",
           "failure?": "Failure"
         }
       }
+    },
+    {
+      "name": "ModelLimitCandidate",
+      "doc": "Opt-in config_get detail only. A public catalog match or suggestion with the effective limits if adopted.",
+      "fields": [
+        {"name": "Basis", "type": "string", "json": "basis", "ts": "\"endpoint\" | \"exact\" | \"segment\" | \"alias\" | \"date\" | \"folded\" | \"substring\" | \"keyword\""},
+        {"name": "ProviderID", "type": "string", "json": "provider_id,omitempty", "ts": "string"},
+        {"name": "ModelID", "type": "string", "json": "model_id", "ts": "string"},
+        {"name": "CanonicalID", "type": "string", "json": "canonical_id,omitempty", "ts": "string"},
+        {"name": "ContextWindow", "type": "int64", "json": "context_window,string", "ts": "string"},
+        {"name": "MaxTokens", "type": "int64", "json": "max_tokens,string", "ts": "string"}
+      ],
+      "view": {"wire": true}
+    },
+    {
+      "name": "ModelBudget",
+      "doc": "Local Native request limits, independent of usage, remote capacity and authorization.",
+      "fields": [
+        {"name": "ContextWindow", "type": "int64", "json": "context_window,string", "ts": "string"},
+        {"name": "MaxTokens", "type": "int64", "json": "max_tokens,string", "ts": "string"},
+        {"name": "ContextSource", "type": "string", "json": "context_source", "ts": "BudgetSource"},
+        {"name": "OutputSource", "type": "string", "json": "output_source", "ts": "BudgetSource"},
+        {"name": "CatalogMatched", "type": "bool", "json": "catalog_matched", "ts": "boolean"},
+        {"name": "ClippedBy", "type": "string", "json": "clipped_by,omitempty", "ts": "\"window\""}
+      ],
+      "view": {"wire": true}
+    },
+    {
+      "name": "BudgetSource",
+      "view": {"type": "\"explicit\" | \"limit\" | \"catalog\" | \"fallback\""}
     },
     {
       "name": "PermissionRuleSummary",
@@ -4111,6 +4179,7 @@
       "name": "ProfilePreflightParams",
       "fields": [
         {"name": "PromptLanguage", "type": "promptlang.Language", "json": "prompt_language,omitempty"},
+        {"name": "IncludeBudget", "type": "bool", "json": "include_budget,omitempty"},
         {"name": "Workspace", "type": "string", "json": "workspace"},
         {"name": "Ref", "type": "driver.ProfileRef", "json": "ref"},
         {"name": "Parent", "type": "*ProfilePreflightParent", "json": "parent,omitempty"},
@@ -4123,6 +4192,7 @@
         ],
         "fields": {
           "workspace": "string",
+          "include_budget?": "boolean",
           "ref": "ProfileRef"
         }
       }
@@ -4147,10 +4217,11 @@
         {"name": "State", "type": "string", "json": "state"},
         {"name": "Reason", "type": "string", "json": "reason"},
         {"name": "PermissionCeiling", "type": "driver.Permission", "json": "permission_ceiling"},
+        {"name": "Budget", "type": "*ModelBudget", "json": "budget,omitempty"},
         {"name": "Selection", "type": "*HandoffSelection", "json": "selection,omitempty"}
       ],
       "view": {
-        "type": "{\n  failure?: Failure;\n  ref: ProfileRef;\n  basis: \"running\" | \"prospective\";\n  // Declared permission mask before admission narrows it.\n  permission_ceiling: number;\n} & (\n  | { state: \"allowed\"; reason: \"supported\"; selection: ProfileSelection }\n  | { state: \"conditional\"; reason: \"parent_required\"; selection?: ProfileSelection }\n  | { state: \"conditional\"; reason: \"worktree_checkout_required\"; selection: ProfileSelection }\n  | { state: \"blocked\"; reason: ProfileBlockedReason; selection?: ProfileSelection }\n)"
+        "type": "{\n  failure?: Failure;\n  ref: ProfileRef;\n  basis: \"running\" | \"prospective\";\n  budget?: ModelBudget;\n  // Declared permission mask before admission narrows it.\n  permission_ceiling: number;\n} & (\n  | { state: \"allowed\"; reason: \"supported\"; selection: ProfileSelection }\n  | { state: \"conditional\"; reason: \"parent_required\"; selection?: ProfileSelection }\n  | { state: \"conditional\"; reason: \"worktree_checkout_required\"; selection: ProfileSelection }\n  | { state: \"blocked\"; reason: ProfileBlockedReason; selection?: ProfileSelection }\n)"
       }
     },
     {
@@ -5101,6 +5172,55 @@
       }
     },
     {
+      "name": "ReadTaskNotebookParams",
+      "fields": [
+        {"name": "Workspace", "type": "string", "json": "workspace", "ts": "string"},
+        {"name": "TreeID", "type": "string", "json": "tree_id", "ts": "CoreId"},
+        {"name": "HeadSeq", "type": "int64", "json": "head_seq,string", "ts": "Sequence"},
+        {"name": "Section", "type": "string", "json": "section", "ts": "\"overview\" | \"requirements\" | \"progress\" | \"notes\" | \"plan\" | \"data\""},
+        {"name": "Offset", "type": "int", "json": "offset", "ts": "number"},
+        {"name": "AllowWorkflows", "type": "bool", "json": "-"}
+      ],
+      "view": {
+        "wire": true
+      }
+    },
+    {
+      "name": "ReadTaskNotebookResult",
+      "fields": [
+        {"name": "TaskNotebook", "type": "TaskNotebookPage", "json": "task_notebook"}
+      ]
+    },
+    {
+      "name": "TaskNotebookPage",
+      "fields": [
+        {"name": "Workspace", "type": "string", "json": "workspace", "ts": "string"},
+        {"name": "TreeID", "type": "string", "json": "tree_id", "ts": "CoreId"},
+        {"name": "HeadSeq", "type": "int64", "json": "head_seq,string", "ts": "Sequence"},
+        {"name": "Section", "type": "string", "json": "section", "ts": "ReadTaskNotebookParams[\"section\"]"},
+        {"name": "Offset", "type": "int", "json": "offset", "ts": "number"},
+        {"name": "Version", "type": "int64", "json": "version,string", "ts": "Sequence"},
+        {"name": "Items", "type": "[]TaskNotebookItem", "json": "items", "ts": "TaskNotebookItem[]"},
+        {"name": "NextOffset", "type": "int", "json": "next_offset,omitempty", "ts": "number"}
+      ],
+      "view": {
+        "wire": true
+      }
+    },
+    {
+      "name": "TaskNotebookItem",
+      "fields": [
+        {"name": "Seq", "type": "int64", "json": "seq,string", "ts": "Sequence"},
+        {"name": "Kind", "type": "string", "json": "kind", "ts": "\"input\" | \"steer\" | \"supplement\" | \"run\" | \"tool\" | \"child\" | \"decision\" | \"node\" | \"report\" | \"acceptance\" | \"followup\" | \"decision_request\" | \"notes\" | \"plan\" | \"data\""},
+        {"name": "Author", "type": "string", "json": "author", "ts": "\"user\" | \"core\" | \"model\""},
+        {"name": "Text", "type": "string", "json": "text", "ts": "string"},
+        {"name": "Version", "type": "int64", "json": "version,string", "ts": "Sequence"}
+      ],
+      "view": {
+        "wire": true
+      }
+    },
+    {
       "name": "ReadSharedContextParams",
       "fields": [
         {"name": "Continuity", "type": "bool", "json": "-"},
@@ -5461,13 +5581,15 @@
         {"name": "AdmissionSeq", "type": "*int64", "json": "admission_seq,string,omitempty"},
         {"name": "BeforeSeq", "type": "*int64", "json": "before_seq,string,omitempty"},
         {"name": "AfterSeq", "type": "*int64", "json": "after_seq,string,omitempty"},
+        {"name": "IncludePlanetFailure", "type": "bool", "json": "include_planet_failure,omitempty"},
+        {"name": "AllowWorkflows", "type": "bool", "json": "-"},
         {"name": "ModelFallbackNotice", "type": "bool", "json": "-"},
         {"name": "ProfileModelCandidates", "type": "bool", "json": "-"},
         {"name": "ToolCalls", "type": "bool", "json": "-"},
         {"name": "Steering", "type": "bool", "json": "-"}
       ],
       "view": {
-        "type": "RootViewParams & {\n  task_id: CoreId;\n  head_seq: Sequence;\n  admission_seq?: Sequence;\n} & HistoryCursor"
+        "type": "RootViewParams & {\n  task_id: CoreId;\n  head_seq: Sequence;\n  admission_seq?: Sequence;\n  include_planet_failure?: boolean;\n} & HistoryCursor"
       }
     },
     {
@@ -5493,10 +5615,25 @@
       }
     },
     {
+      "name": "PlanetFailure",
+      "doc": "Committed workflow failure. Counts refer only to the identified Native call and may be absent.",
+      "fields": [
+        {"name": "Version", "type": "int", "json": "version", "ts": "1"},
+        {"name": "Reason", "type": "string", "json": "reason", "ts": "\"output_truncated\" | \"workflow_output_invalid\" | \"task_budget_exceeded\""},
+        {"name": "CallSeq", "type": "int64", "json": "call_seq,string,omitempty", "ts": "Sequence"},
+        {"name": "MaxOutputTokens", "type": "int64", "json": "max_output_tokens,string,omitempty", "ts": "string"},
+        {"name": "OutputTokens", "type": "*int64", "json": "output_tokens,string,omitempty", "ts": "string"},
+        {"name": "ReasoningTokens", "type": "*int64", "json": "reasoning_tokens,string,omitempty", "ts": "string"},
+        {"name": "CheckToolEffects", "type": "bool", "json": "check_tool_effects", "ts": "boolean"}
+      ],
+      "view": {"wire": true}
+    },
+    {
       "name": "TaskHistoryRecord",
       "doc": "AdmissionSeq always identifies the invocation of the page's task. On child.admitted, Child identifies the direct child in the same RunID.",
       "fields": [
         {"name": "Failure", "type": "*providerapi.Failure", "json": "failure,omitempty"},
+        {"name": "PlanetFailure", "type": "*PlanetFailure", "json": "planet_failure,omitempty"},
         {"name": "SteerID", "type": "string", "json": "steer_id,omitempty"},
         {"name": "Steered", "type": "bool", "json": "steered,omitempty"},
         {"name": "Seq", "type": "int64", "json": "seq,string"},
@@ -5514,7 +5651,7 @@
         {"name": "Tool", "type": "string", "json": "tool,omitempty"}
       ],
       "view": {
-        "type": "{\n  seq: Sequence;\n  at: string;\n  run_id: CoreId;\n  // Always the invocation of the page's task. A child link has its own admission.\n  admission_seq: Sequence;\n} & (\n  | { type: \"run.started\"; steered?: true; input: HistoryInput & { kind: \"user\" }; candidate?: CandidateNotice }\n  | { type: \"steer.applied\"; steer_id: RequestId; input: HistoryInput & { kind: \"user\" } }\n  | { type: \"task.admitted\"; input: HistoryInput & { kind: \"delegation\" }; candidate?: CandidateNotice }\n  | { type: \"candidate.switched\"; candidate: CandidateNotice }\n  | { type: \"child.admitted\"; child: LineageEntry }\n  | { type: \"task_start\" }\n  | { type: \"task.state\"; state: \"running\" | \"waiting\" | \"cancelled\" }\n  | {\n      type: \"task.state\";\n      state: \"failed\";\n      failure?: Failure;\n      reason?: \"runtime_directory_error\" | \"official_permission_unavailable\" | \"config_error\"\n        | \"rules_error\" | \"deadline_exceeded\" | \"task_budget_exceeded\" | \"binding_mismatch\" | \"task_start_failed\"\n        | \"worktree_unresolved\" | \"worktree_checkout_failed\" | \"worktree_unavailable\" | \"worktree_invalid_root\";\n    }\n  | {\n      type: \"task.cancel_requested\";\n      reason: \"cancel_run\" | \"core_closing\" | \"cancel_subtree\" | \"deadline\" | \"failed\" | \"backend_interrupted\";\n    }\n  | { type: \"run.finished\" | \"task_end\"; state: Exclude<RunState, \"running\">; candidate?: CandidateNotice; failure?: Failure }\n  | { type: \"delta\" | \"thinking\" | \"assistant_end\"; text?: string }\n  | ModelFallback\n  | { type: \"tool_start\" | \"tool_progress\" | \"tool_end\"; tool?: string; tool_call_seq?: Sequence; text?: string }\n)"
+        "type": "{\n  seq: Sequence;\n  at: string;\n  run_id: CoreId;\n  // Always the invocation of the page's task. A child link has its own admission.\n  admission_seq: Sequence;\n} & (\n  | { type: \"run.started\"; steered?: true; input: HistoryInput & { kind: \"user\" }; candidate?: CandidateNotice }\n  | { type: \"steer.applied\"; steer_id: RequestId; input: HistoryInput & { kind: \"user\" } }\n  | { type: \"task.admitted\"; input: HistoryInput & { kind: \"delegation\" }; candidate?: CandidateNotice }\n  | { type: \"candidate.switched\"; candidate: CandidateNotice }\n  | { type: \"child.admitted\"; child: LineageEntry }\n  | { type: \"task_start\" }\n  | { type: \"task.state\"; state: \"running\" | \"waiting\" | \"cancelled\" }\n  | {\n      type: \"task.state\";\n      state: \"failed\";\n      failure?: Failure;\n      reason?: \"runtime_directory_error\" | \"official_permission_unavailable\" | \"config_error\"\n        | \"rules_error\" | \"deadline_exceeded\" | \"task_budget_exceeded\" | \"binding_mismatch\" | \"task_start_failed\"\n        | \"worktree_unresolved\" | \"worktree_checkout_failed\" | \"worktree_unavailable\" | \"worktree_invalid_root\";\n    }\n  | {\n      type: \"task.cancel_requested\";\n      reason: \"cancel_run\" | \"core_closing\" | \"cancel_subtree\" | \"deadline\" | \"failed\" | \"backend_interrupted\";\n    }\n  | { type: \"run.finished\"; state: Exclude<RunState, \"running\">; candidate?: CandidateNotice; failure?: Failure }\n  | { type: \"task_end\"; state: Exclude<RunState, \"running\">; candidate?: CandidateNotice; failure?: Failure; planet_failure?: PlanetFailure }\n  | { type: \"delta\" | \"thinking\" | \"assistant_end\"; text?: string }\n  | ModelFallback\n  | { type: \"tool_start\" | \"tool_progress\" | \"tool_end\"; tool?: string; tool_call_seq?: Sequence; text?: string }\n)"
       }
     },
     {
@@ -5580,6 +5717,11 @@
         {"name": "Ref", "type": "workflow.Ref", "json": "workflow_ref"},
         {"name": "Input", "type": "string", "json": "input"},
         {"name": "MainModel", "type": "string", "json": "main_model,omitempty"},
+        {"name": "PermissionIntents", "type": "[]WorkflowPermissionIntent", "json": "permission_intents,omitempty"},
+        {"name": "ShareTaskReports", "type": "bool", "json": "share_task_reports,omitempty"},
+        {"name": "ReviewSharing", "type": "bool", "json": "review_sharing,omitempty"},
+        {"name": "StrictAcceptance", "type": "bool", "json": "strict_acceptance,omitempty"},
+        {"name": "AcceptedPermissionDigest", "type": "string", "json": "accepted_permission_digest,omitempty"},
         {"name": "SeedAttachment", "type": "*SeedAttachment", "json": "seed_attachment,omitempty"},
         {"name": "MediaOutput", "type": "bool", "json": "-"},
         {"name": "VideoInput", "type": "bool", "json": "-"},
@@ -5638,6 +5780,24 @@
         ],
         "fields": {
           "after_state_seq": "Sequence"
+        }
+      }
+    },
+    {
+      "name": "WorkflowSupplementParams",
+      "fields": [
+        {"name": "Workspace", "type": "string", "json": "workspace"},
+        {"name": "TreeID", "type": "string", "json": "tree_id"},
+        {"name": "ExpectedStateSeq", "type": "int64", "json": "expected_state_seq,string"},
+        {"name": "Input", "type": "string", "json": "input"}
+      ],
+      "view": {
+        "extends": [
+          "WorkflowTarget"
+        ],
+        "fields": {
+          "expected_state_seq": "Sequence",
+          "input": "string"
         }
       }
     },
@@ -5702,15 +5862,33 @@
         {"name": "RunID", "type": "string", "json": "run_id,omitempty"},
         {"name": "InFlight", "type": "string", "json": "in_flight,omitempty"},
         {"name": "TotalAttempts", "type": "int", "json": "total_attempts"},
+        {"name": "FollowupAttempts", "type": "int", "json": "followup_attempts,omitempty"},
         {"name": "RemainingAttempts", "type": "int", "json": "remaining_attempts"},
         {"name": "CanSeed", "type": "bool", "json": "can_seed"},
         {"name": "CanComplete", "type": "bool", "json": "can_complete"},
+        {"name": "CanSupplement", "type": "bool", "json": "can_supplement,omitempty"},
+        {"name": "PendingRequirements", "type": "int", "json": "pending_requirements,omitempty"},
+        {"name": "RequirementsSeq", "type": "int64", "json": "requirements_seq,omitempty,string"},
+        {"name": "StrictAcceptance", "type": "bool", "json": "strict_acceptance,omitempty"},
+        {"name": "Acceptance", "type": "*WorkflowAcceptance", "json": "acceptance,omitempty"},
         {"name": "CompleteRequested", "type": "bool", "json": "complete_requested"},
         {"name": "Completed", "type": "bool", "json": "completed"},
         {"name": "Terminated", "type": "bool", "json": "terminated"}
       ],
       "view": {
         "type": "ProfileState"
+      }
+    },
+    {
+      "name": "WorkflowAcceptance",
+      "fields": [
+        {"name": "Verified", "type": "int", "json": "verified", "ts": "number"},
+        {"name": "Unverified", "type": "int", "json": "unverified", "ts": "number"},
+        {"name": "Failed", "type": "int", "json": "failed", "ts": "number"},
+        {"name": "AcceptedGaps", "type": "bool", "json": "accepted_gaps,omitempty", "ts": "boolean"}
+      ],
+      "view": {
+        "wire": true
       }
     },
     {
@@ -5843,9 +6021,13 @@
       "name": "WorkflowPreflightParams",
       "fields": [
         {"name": "PromptLanguage", "type": "promptlang.Language", "json": "prompt_language,omitempty"},
+        {"name": "IncludeBudget", "type": "bool", "json": "include_budget,omitempty"},
         {"name": "Workspace", "type": "string", "json": "workspace"},
         {"name": "Ref", "type": "workflow.Ref", "json": "workflow_ref"},
         {"name": "MainModel", "type": "string", "json": "main_model,omitempty"},
+        {"name": "PermissionIntents", "type": "[]WorkflowPermissionIntent", "json": "permission_intents,omitempty"},
+        {"name": "ShareTaskReports", "type": "bool", "json": "share_task_reports,omitempty"},
+        {"name": "ReviewSharing", "type": "bool", "json": "review_sharing,omitempty"},
         {"name": "NoProfileCandidates", "type": "bool", "json": "-"}
       ],
       "view": {
@@ -5855,9 +6037,46 @@
         "fields": {
           "workspace": "string",
           "workflow_ref": "WorkflowRef",
-          "main_model?": "string"
+          "include_budget?": "boolean",
+          "main_model?": "string",
+          "permission_intents?": "WorkflowPermissionIntent[]",
+          "review_sharing?": "boolean",
+          "share_task_reports?": "boolean"
         }
       }
+    },
+    {
+      "name": "WorkflowPermissionIntent",
+      "fields": [
+        {"name": "NodeID", "type": "string", "json": "node_id", "ts": "WorkflowId"},
+        {"name": "Intent", "type": "string", "json": "intent", "ts": "\"strict_read_only\" | \"prefer_read_only\" | \"execute\""}
+      ],
+      "view": {"wire": true}
+    },
+    {
+      "name": "WorkflowPermissionPlan",
+      "fields": [
+        {"name": "Digest", "type": "string", "json": "digest", "ts": "string"},
+        {"name": "ShareScope", "type": "string", "json": "share_scope", "ts": "string"},
+        {"name": "RequiresConfirmation", "type": "bool", "json": "requires_confirmation", "ts": "boolean"},
+        {"name": "ShareTaskReports", "type": "bool", "json": "share_task_reports", "ts": "boolean"},
+        {"name": "Nodes", "type": "[]WorkflowNodePermission", "json": "nodes", "ts": "WorkflowNodePermission[]"}
+      ],
+      "view": {"wire": true}
+    },
+    {
+      "name": "WorkflowNodePermission",
+      "fields": [
+        {"name": "NodeID", "type": "string", "json": "node_id", "ts": "WorkflowId"},
+        {"name": "Intent", "type": "string", "json": "intent,omitempty", "ts": "WorkflowPermissionIntent[\"intent\"]"},
+        {"name": "Driver", "type": "string", "json": "driver", "ts": "string"},
+        {"name": "Model", "type": "string", "json": "model", "ts": "string"},
+        {"name": "Mode", "type": "string", "json": "mode", "ts": "ProfileMode"},
+        {"name": "Permissions", "type": "[]string", "json": "permissions", "ts": "ProfilePermission[]"},
+        {"name": "AddedPermissions", "type": "[]string", "json": "added_permissions", "ts": "ProfilePermission[]"},
+        {"name": "ReadOnly", "type": "string", "json": "read_only", "ts": "\"enforced\" | \"instruction\" | \"none\""}
+      ],
+      "view": {"wire": true}
     },
     {
       "name": "WorkflowsListResult",
@@ -5930,7 +6149,8 @@
       "fields": [
         {"name": "Ref", "type": "workflow.Ref", "json": "workflow_ref", "ts": "WorkflowRef"},
         {"name": "Basis", "type": "string", "json": "basis", "ts": "\"running\" | \"prospective\""},
-        {"name": "Nodes", "type": "[]WorkflowNodePreflight", "json": "nodes", "ts": "WorkflowNodePreflight[]"}
+        {"name": "Nodes", "type": "[]WorkflowNodePreflight", "json": "nodes", "ts": "WorkflowNodePreflight[]"},
+        {"name": "PermissionPlan", "type": "*WorkflowPermissionPlan", "json": "permission_plan,omitempty", "ts": "WorkflowPermissionPlan"}
       ],
       "view": {
         "wire": true
@@ -5940,13 +6160,14 @@
       "name": "WorkflowNodePreflight",
       "fields": [
         {"name": "Failure", "type": "*providerapi.Failure", "json": "failure,omitempty"},
+        {"name": "Budget", "type": "*ModelBudget", "json": "budget,omitempty"},
         {"name": "NodeID", "type": "string", "json": "node_id"},
         {"name": "Driver", "type": "string", "json": "driver,omitempty"},
         {"name": "State", "type": "string", "json": "state"},
         {"name": "Reason", "type": "string", "json": "reason"}
       ],
       "view": {
-        "type": "{ node_id: WorkflowId; failure?: Failure } & (\n  | { state: \"allowed\"; reason: \"supported\"; driver: string }\n  | { state: \"conditional\"; reason: \"human_approval_required\"; driver?: never }\n  | { state: \"conditional\"; reason: \"parent_call_required\" | \"worktree_check_required\" | \"parent_permission_narrowed\"; driver?: string }\n  | { state: \"blocked\"; reason: WorkflowBlockedReason; driver?: string }\n)"
+        "type": "{ node_id: WorkflowId; failure?: Failure; budget?: ModelBudget } & (\n  | { state: \"allowed\"; reason: \"supported\"; driver: string }\n  | { state: \"conditional\"; reason: \"human_approval_required\"; driver?: never }\n  | { state: \"conditional\"; reason: \"parent_call_required\" | \"worktree_check_required\" | \"parent_permission_narrowed\"; driver?: string }\n  | { state: \"blocked\"; reason: WorkflowBlockedReason; driver?: string }\n)"
       }
     },
     {
@@ -7182,9 +7403,11 @@
       "name": "WorkflowStart",
       "view": {
         "extends": [
-          "WorkflowPreflightParams"
+          "Omit<WorkflowPreflightParams, \"include_budget\">"
         ],
         "fields": {
+          "accepted_permission_digest?": "string",
+          "strict_acceptance?": "boolean",
           "input": "string"
         }
       }
@@ -7336,9 +7559,15 @@
           "run_id?": "CoreId",
           "in_flight?": "WorkflowId",
           "total_attempts": "number",
+          "followup_attempts?": "number",
           "remaining_attempts": "number",
           "can_seed": "boolean",
           "can_complete": "boolean",
+          "can_supplement?": "boolean",
+          "pending_requirements?": "number",
+          "requirements_seq?": "Sequence",
+          "strict_acceptance?": "boolean",
+          "acceptance?": "WorkflowAcceptance",
           "complete_requested": "boolean",
           "completed": "boolean",
           "terminated": "boolean"
@@ -7433,7 +7662,7 @@
     {
       "name": "WorkflowDecisionReason",
       "view": {
-        "type": "\"runtime_directory_error\" | \"official_permission_unavailable\" | \"session_connection_changed\" | \"config_error\" | \"credential_unavailable\" | \"model_unavailable\" | \"unknown_provider\" | \"unknown_model\" | \"unknown_role\" | \"permission_unsupported\" | \"step_limit_unsupported\" | \"total_attempts_exhausted\" | \"node_retries_exhausted\"\n  | \"reworks_exhausted\" | \"no_legal_next\" | \"no_progress\" | \"run_cancelled\""
+        "type": "\"runtime_directory_error\" | \"official_permission_unavailable\" | \"session_connection_changed\" | \"config_error\" | \"credential_unavailable\" | \"model_unavailable\" | \"unknown_provider\" | \"unknown_model\" | \"unknown_role\" | \"permission_unsupported\" | \"step_limit_unsupported\" | \"total_attempts_exhausted\" | \"node_retries_exhausted\"\n  | \"reworks_exhausted\" | \"no_legal_next\" | \"no_progress\" | \"run_cancelled\" | \"supervisor_request\" | \"write_unconfirmed\""
       }
     },
     {

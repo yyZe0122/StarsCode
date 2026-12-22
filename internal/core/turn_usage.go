@@ -149,12 +149,13 @@ type usageAttempt struct {
 // Only the call slots and samples are needed from the model usage replay.
 // Repeated admissions replace the active slot but keep the old attempt.
 type turnMeter struct {
-	page     localipc.TurnUsagePage
-	slots    treeState
-	samples  modelSamples
-	attempts []*usageAttempt
-	active   map[string]*usageAttempt
-	handoff  *handoffAttempt
+	page      localipc.TurnUsagePage
+	slots     treeState
+	samples   modelSamples
+	attempts  []*usageAttempt
+	active    map[string]*usageAttempt
+	handoff   *handoffAttempt
+	followups map[int64]bool
 }
 
 func newTurnMeter(p localipc.TurnUsageParams, start int64) *turnMeter {
@@ -245,6 +246,13 @@ func (b *turnMeter) observe(event session.TreeEvent, record any) error {
 			return errStorage
 		}
 		a.calls = append(a.calls, seq)
+		if r.Followup != nil {
+			if b.followups == nil {
+				b.followups = make(map[int64]bool)
+			}
+			b.followups[seq] = true
+			break
+		}
 		b.slots.applyModelCall(seq, r)
 	case handoffReceiptRecord:
 		if b.handoff == nil || r.RunID != b.page.RunID || r.TaskID != root || r.StartSeq != b.page.StartSeq || r.BackendRef != b.handoff.target.BackendRef {
@@ -310,18 +318,26 @@ func compareUsageRows(a, b localipc.TurnUsageRow) int {
 
 func (b *turnMeter) summarize(ctx context.Context) error {
 	var total turnUsageTotals
+	type groupKey struct {
+		localipc.ModelUsageKey
+		followup bool
+	}
 	for _, a := range b.attempts {
-		groups := make(map[localipc.ModelUsageKey]*turnUsageGroup)
+		groups := make(map[groupKey]*turnUsageGroup)
 		hasMain := false
 		for _, seq := range a.calls {
 			if err := context.Cause(ctx); err != nil {
 				return err
 			}
 			s := b.samples[seq]
-			g := groups[s.key]
+			key := groupKey{s.key, b.followups[seq]}
+			g := groups[key]
 			if g == nil {
 				row := a.row
 				row.Call, row.FirstCallSeq = new(s.key), seq
+				if key.followup {
+					row.Scope, row.Selection = "auxiliary", nil
+				}
 				switch s.key.Purpose {
 				case "compact", "handoff", "routing":
 					row.Scope, row.Selection = "auxiliary", nil
@@ -332,7 +348,7 @@ func (b *turnMeter) summarize(ctx context.Context) error {
 				}
 				hasMain = hasMain || row.Selection != nil
 				g = &turnUsageGroup{row: row}
-				groups[s.key] = g
+				groups[key] = g
 			}
 			summary := s.summary()
 			summary.CostsMicros = nil

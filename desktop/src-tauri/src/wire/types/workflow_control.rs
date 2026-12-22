@@ -136,6 +136,27 @@ impl WorkflowResolveRunParams {
     }
 }
 
+profile_object!(WorkflowSupplementParams {
+    workspace: String,
+    tree_id: CoreId,
+    expected_state_seq: Sequence,
+    input: String,
+});
+
+impl WorkflowSupplementParams {
+    pub(crate) fn validate(&self) -> BridgeResult<()> {
+        validate_profile_workspace(Some(&self.workspace), None)?;
+        if self.expected_state_seq == Sequence::ZERO
+            || self.input.trim().is_empty()
+            || self.input.contains('\0')
+            || self.input.len() > 128 << 10
+        {
+            return Err(BridgeError::invalid("invalid workflow supplement"));
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn workflow_control_receipt_error(error: &BridgeError, frame_size: usize) -> bool {
     workflow_start_receipt_error(error, frame_size)
         || (error.code == "workflow_decision_conflict"

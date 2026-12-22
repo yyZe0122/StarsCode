@@ -327,6 +327,9 @@ func (c *Core) projectTaskHistory(ctx context.Context, q *taskHistoryQuery, row 
 			if e.Type == "task_end" {
 				r.Failure = v.Failure
 				r.State = taskEndState(e)
+				if q.IncludePlanetFailure && q.AllowWorkflows {
+					r.PlanetFailure = v.PlanetFailure
+				}
 			}
 		default:
 			var visible bool

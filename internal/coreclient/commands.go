@@ -270,9 +270,9 @@ func writeChecked[T any](ctx context.Context, c *Client, method string, params a
 		}
 		return value, c, nil
 	}
-	if question, ok := params.(localipc.QuestionParams); ok && question.Answers != nil {
-		// A group is sent once. Recovery must query the original receipt
-		// without disclosing the answers to a second connection.
+	if question, ok := params.(localipc.QuestionParams); method == localipc.WorkflowSupplement || ok && question.Answers != nil {
+		// Group answers and supplements are sent once. Recovery must query
+		// the original receipt without sending the text again.
 		return zero, nil, localipc.Error{RequestID: id, Code: "run_unresolved"}
 	}
 	before := c.Negotiated()

@@ -85,6 +85,7 @@ type profileCandidates struct {
 	template agentprofile.ProfileV1
 	items    []agentprofile.Binding
 	source   string
+	intent   string // workflow only, applied independently to each candidate
 	seen     map[candidateKey]int
 	steps    []candidateStep
 }
@@ -132,11 +133,12 @@ func newProfileCandidates(snapshot *providerconfig.Snapshot, p agentprofile.Prof
 	return q, nil
 }
 
-func (c *Core) firstProfileCandidate(snapshot *providerconfig.Snapshot, workspace string, p agentprofile.ProfileV1, parentModel, override string) (*profileCandidate, *profileCandidates, error) {
+func (c *Core) firstProfileCandidate(snapshot *providerconfig.Snapshot, workspace string, p agentprofile.ProfileV1, parentModel, override, intent string) (*profileCandidate, *profileCandidates, error) {
 	q, err := newProfileCandidates(snapshot, p, parentModel, override)
 	if err != nil {
 		return nil, nil, err
 	}
+	q.intent = intent
 	pick, err := q.next(c, workspace, nil)
 	return pick, q, err
 }
@@ -178,7 +180,7 @@ func (q *profileCandidates) next(c *Core, workspace string, rejected error) (*pr
 		if step.Reason != "" {
 			// Even a missing instance cannot turn an ineligible driver
 			// into a way around the template's own restrictions.
-			p, adapter := q.template, c.drivers[step.Driver]
+			p, adapter := workflowExecutionProfile(q.template, q.intent, step.Driver), c.drivers[step.Driver]
 			if p.Kind == agentprofile.Planet && (step.Driver == v2ACPDriver || !adapter.caps.CanBeChild) ||
 				p.Worktree == agentprofile.Isolated && adapter.kind != nativeDriver {
 				return nil, driver.PermissionUnsupported

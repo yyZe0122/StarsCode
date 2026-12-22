@@ -538,6 +538,25 @@ async fn real_go_core_cold_election_framing_snapshot_history_and_write_receipts(
     assert_eq!(waiting.run_id, target.run_id);
     assert!(waiting.root_reply.text.starts_with("中文"));
     assert!(waiting.head_seq.get() > early.head_seq.get() + 64);
+    // A second desktop connection can inspect this tree's original request
+    // even with delegation disabled. The subscription below still starts
+    // at this connection's earlier view and must end at the unchanged head.
+    let requests = within(b.read_task_notebook(
+        &ack.instance_id,
+        crate::ReadTaskNotebookParams {
+            workspace: workspace.workspace(),
+            tree_id: target.tree_id.clone(),
+            head_seq: waiting.head_seq,
+            section: "requirements".into(),
+            offset: 0,
+        },
+    ))
+    .await
+    .unwrap();
+    assert_eq!(requests.items.len(), 1);
+    assert_eq!(requests.items[0].author, "user");
+    assert_eq!(requests.items[0].kind, "input");
+    assert_eq!(requests.items[0].text, "中文问题");
     within(verify_go_turns(&a, &workspace, &waiting, &reply)).await;
     let mut rules = crate::TurnRulesParams {
         tree_id: target.tree_id.clone(),

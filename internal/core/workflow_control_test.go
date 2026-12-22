@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"maps"
 	"strings"
@@ -15,6 +16,11 @@ import (
 )
 
 func TestWorkflowControlRetry(t *testing.T) {
+	t.Run("template", func(t *testing.T) { workflowControlRetry(t, false) })
+	t.Run("frozen permissions", func(t *testing.T) { workflowControlRetry(t, true) })
+}
+
+func workflowControlRetry(t *testing.T, restricted bool) {
 	config, dir := t.TempDir(), t.TempDir()
 	writeCoreConfigTask(t, config, "https://example.invalid", true)
 	save := workflowForCore(t, config, treeProfileTemplate(workflow.Star, ""), treeProfileTemplate(workflow.Planet, ""))
@@ -28,7 +34,15 @@ func TestWorkflowControlRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	ref := workflow.Ref{Scope: save.Scope, WorkflowID: save.WorkflowID, Revision: saved.WorkflowWrite.Revision}
-	run, err := c.WorkflowStart(localipc.WorkflowStartParams{Workspace: dir, Ref: ref, Input: "start", PromptLanguage: "zh"})
+	start := localipc.WorkflowStartParams{Workspace: dir, Ref: ref, Input: "start", PromptLanguage: "zh"}
+	if restricted {
+		start.PermissionIntents = []localipc.WorkflowPermissionIntent{{NodeID: "planet", Intent: localipc.WorkflowPreferReadOnly}}
+		start.ShareTaskReports = true
+		start.AcceptedPermissionDigest = permissionReport(t, c, localipc.WorkflowPreflightParams{
+			Workspace: dir, Ref: ref, PermissionIntents: start.PermissionIntents, ShareTaskReports: true, PromptLanguage: "zh",
+		}).Digest
+	}
+	run, err := c.WorkflowStart(start)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,7 +53,10 @@ func TestWorkflowControlRetry(t *testing.T) {
 		}
 		a := driver.WorkflowAction{Action: "step", StateSeq: root.tasks.Parent.Seq, NodeID: "planet"}
 		out, err := root.tasks.Dispatch(root.ctx, []driver.TaskWork{{Workflow: &a,
-			RunWorkflow: func(_ context.Context, _ AdmittedNode, prompt string, create bool, opts driver.TurnOptions) (string, error) {
+			RunWorkflow: func(_ context.Context, node AdmittedNode, prompt string, create bool, opts driver.TurnOptions) (string, error) {
+				if restricted && (node.Selection.Mode != driver.Plan || node.Selection.Permission != 0) {
+					t.Error("retry escaped frozen read-only grant")
+				}
 				if opts.PromptLanguage != root.lang {
 					t.Error("planet did not inherit the current supervisor language")
 				}
@@ -84,6 +101,13 @@ func TestWorkflowControlRetry(t *testing.T) {
 	}
 	second := <-calls
 	defer close(second.finish)
+	tree.mu.Lock()
+	previous := tree.state.canShareTaskReport(first.tasks.Parent, "planet", "")
+	current := tree.state.canShareTaskReport(second.tasks.Parent, "planet", "")
+	tree.mu.Unlock()
+	if previous || current != restricted {
+		t.Fatal("cold retry changed sharing scope or retained a superseded recipient")
+	}
 	requireCode(t, c.WorkflowDecide(p), errWorkflowDecisionConflict)
 	if strings.Contains(second.request.Input, "SENSITIVE") || second.tasks.Parent.Seq != r.HeadSeq+1 {
 		t.Fatal("private child input or separate decision row reached the supervisor")
@@ -107,7 +131,7 @@ func TestWorkflowControlRetry(t *testing.T) {
 
 func TestWorkflowControlModelAndTerminate(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
-	writeSelectionConfig(t, config, `{"model":"test/model","provider":{"test":{"protocol":"openai-chat","options":{"baseURL":"https://example.invalid"},"models":{"model":{},"next":{}}}},"chat":{"skills":{"enabled":false},"web":{"enabled":false},"compaction":{"enabled":false}},"mcp":{"enabled":false}}`)
+	writeSelectionConfig(t, config, `{"model":"test/model","provider":{"test":{"protocol":"openai-chat","options":{"baseURL":"https://example.invalid"},"models":{"model":{},"next":{"id":"wire-next","contextWindow":8192}}}},"chat":{"skills":{"enabled":false},"web":{"enabled":false},"compaction":{"enabled":false}},"mcp":{"enabled":false}}`)
 	w := workflowForCore(t, config, treeProfileTemplate(workflow.Star, ""), treeProfileTemplate(workflow.Planet, "")).Workflow
 	raw, err := w.MarshalJSON()
 	if err != nil {
@@ -127,6 +151,10 @@ func TestWorkflowControlModelAndTerminate(t *testing.T) {
 	defer conn.Close()
 	calls := make(chan driverCall, 1)
 	c.factory = registryTestEngine(calls)
+	preview, err := c.WorkflowPreflight(t.Context(), localipc.WorkflowPreflightParams{Workspace: dir, Ref: ref, MainModel: "test/model", IncludeBudget: true})
+	if err != nil || len(preview.Nodes) != 3 || preview.Nodes[2].Budget == nil || preview.Nodes[2].Budget.MaxTokens != 8192 {
+		t.Fatalf("unexpected preselection: %+v, %v", preview, err)
+	}
 	run, err := c.WorkflowStart(localipc.WorkflowStartParams{Workspace: dir, Ref: ref, Input: "start", MainModel: "test/model"})
 	if err != nil {
 		t.Fatal(err)
@@ -136,6 +164,13 @@ func TestWorkflowControlModelAndTerminate(t *testing.T) {
 	finish := func(private bool, model string) localipc.WorkflowDecideParams {
 		t.Helper()
 		call := <-calls
+		wireID := map[string]string{"test/model": "model", "test/next": "wire-next"}[model]
+		if err := call.model(model, wireID, "", true); err != nil {
+			t.Fatal(err)
+		}
+		if err := call.model(model, wireID, "compact", true); err != nil {
+			t.Fatal(err)
+		}
 		close(call.finish)
 		waitTaskLease(t, c, run)
 		r := tree.state.workflow
@@ -166,6 +201,38 @@ func TestWorkflowControlModelAndTerminate(t *testing.T) {
 		t.Fatal(err)
 	}
 	p = finish(false, "test/model")
+	var outputs []int64
+	head := executionHead{TreeSummary: session.TreeSummary{TreeID: run.TreeID}, seq: tree.state.view.Seq}
+	_, err = c.replayExecution(t.Context(), head, func(s *treeState, event session.TreeEvent, record any) error {
+		row, ok := record.(modelCallRecord)
+		if !ok {
+			return nil
+		}
+		if row.Purpose == "compact" {
+			if row.Budget != nil {
+				t.Fatal("compact inherited the chat allowance")
+			}
+			return nil
+		}
+		if row.Budget == nil {
+			t.Fatal("missing actual workflow budget")
+		}
+		outputs = append(outputs, row.Budget.MaxTokens)
+		row.Budget = nil
+		legacy, err := json.Marshal(row)
+		if err != nil {
+			return err
+		}
+		event.Payload = legacy
+		old, err := decodeTreeRecord(event)
+		if err != nil || old.(modelCallRecord).Budget != nil || !s.validModelCall(old.(modelCallRecord)) {
+			t.Fatal("old call must keep an unknown budget", err)
+		}
+		return nil
+	})
+	if err != nil || len(outputs) != 2 || outputs[0] != 2048 || outputs[1] != 8192 {
+		t.Fatalf("wrong budgets after supervisor model switch: %v, %v", outputs, err)
+	}
 	p.Action = "terminate"
 	if err := c.WorkflowDecide(p); err != nil {
 		t.Fatal(err)

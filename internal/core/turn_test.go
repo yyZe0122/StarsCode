@@ -34,6 +34,9 @@ type driverCall struct {
 	emit     func(driver.Event)
 	tasks    driver.TaskHooks
 	recall   driver.RecallContext
+	book     driver.Notebook
+	render   driver.NotebookContext
+	model    driver.ModelCall
 	progress func(driver.ResumePoint) error
 	finish   chan error
 }
@@ -42,6 +45,7 @@ func controlledRunner(calls chan<- driverCall) func(context.Context, driver.Turn
 	return func(ctx context.Context, request driver.TurnRequest, options driver.TurnOptions) (string, error) {
 		finish := make(chan error, 1)
 		calls <- driverCall{ctx: ctx, lang: options.PromptLanguage, request: request, emit: options.Emit, tasks: options.Tasks,
+			book: options.Notebook, render: options.NotebookContext, model: options.ModelCall,
 			recall: options.RecallContext, progress: options.CommitProgress, finish: finish}
 		return "", <-finish
 	}

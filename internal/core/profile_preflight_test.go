@@ -81,7 +81,7 @@ func TestProfilePreflightIPC(t *testing.T) {
 			requireIndexError(t, err, "profile_conflict")
 			q.Ref = ref
 			preview := requirePreflight(t, client, q, "allowed", "supported")
-			if preview.Basis != "prospective" || preview.Selection.Model != "test/vendor/first" || preview.PermissionCeiling != 0 ||
+			if preview.Budget != nil || preview.Basis != "prospective" || preview.Selection.Model != "test/vendor/first" || preview.PermissionCeiling != 0 ||
 				preview.Selection.Mode != "plan" || c.snapshot != nil || c.runtimeRevision != "" || c.slotLimit != 0 ||
 				len(c.workspaces) != 0 || len(c.trees) != 0 || len(calls) != 0 {
 				t.Fatalf("unexpected preview or runtime initialization: %+v", preview)
@@ -98,8 +98,9 @@ func TestProfilePreflightIPC(t *testing.T) {
 			requireStatus(t, c, localipc.RunParams(run), completed)
 			selected := *(<-calls).Selection
 			selected.BackendRef = ""
+			q.IncludeBudget = true
 			running := requirePreflight(t, client, q, "allowed", "supported")
-			if running.Basis != "running" || running.Selection.Model != "test/model" || *running.Selection != handoffSelection(selected) {
+			if running.Budget == nil || running.Budget.MaxTokens != 8192 || running.Basis != "running" || running.Selection.Model != "test/model" || *running.Selection != handoffSelection(selected) {
 				t.Fatalf("preview diverged from the running binding: %+v", running)
 			}
 			writeSelectionConfig(t, config, initial)

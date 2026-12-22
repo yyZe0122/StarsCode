@@ -130,11 +130,7 @@ fn valid_items(items: &[WorkflowItem], tree: &CoreId, seq: Sequence, delta: bool
                 item.deleted,
             ) {
                 (Some(g), None, None, None, None, None) => key == "graph" && g.valid(),
-                (None, Some(s), None, None, None, None) => {
-                    key == "state"
-                        && u32::from(s.total_attempts) + u32::from(s.remaining_attempts) <= 1024
-                        && !(s.completed && s.terminated)
-                }
+                (None, Some(s), None, None, None, None) => key == "state" && s.valid(seq, items),
                 (None, None, Some(n), None, None, None) => {
                     key.strip_prefix("node/") == Some(n.node_id.as_str()) && n.valid(tree, seq)
                 }
@@ -334,19 +330,81 @@ impl ExecutionGraph {
     }
 }
 
+profile_object!(WorkflowAcceptance {
+    verified: u64,
+    unverified: u64,
+    failed: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    accepted_gaps: bool,
+});
+
 profile_object!(WorkflowRunState {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     run_id: Option<CoreId>,
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     in_flight: Option<WorkflowId>,
     total_attempts: u16,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    followup_attempts: Option<u16>,
     remaining_attempts: u16,
     can_seed: bool,
     can_complete: bool,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    can_supplement: Option<bool>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pending_requirements: Option<u64>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    requirements_seq: Option<Sequence>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    strict_acceptance: bool,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    acceptance: Option<WorkflowAcceptance>,
     complete_requested: bool,
     completed: bool,
     terminated: bool,
 });
+
+impl WorkflowRunState {
+    pub(super) fn valid_attempts(&self) -> bool {
+        u32::from(self.total_attempts) + u32::from(self.remaining_attempts) <= 1024
+            && self
+                .followup_attempts
+                .is_none_or(|n| n > 0 && n < self.total_attempts)
+    }
+
+    pub(super) fn valid_acceptance(&self) -> bool {
+        self.acceptance.as_ref().is_none_or(|a| {
+            let count = u128::from(a.verified) + u128::from(a.unverified) + u128::from(a.failed);
+            (self.complete_requested || self.completed)
+                && !self.terminated
+                && (1..=9_007_199_254_740_991).contains(&count)
+                && a.accepted_gaps == (self.strict_acceptance && a.unverified > 0 && a.failed == 0)
+        })
+    }
+
+    fn valid(&self, seq: Sequence, items: &[WorkflowItem]) -> bool {
+        self.valid_attempts()
+            && self.valid_acceptance()
+            && !(self.completed && self.terminated)
+            && self
+                .requirements_seq
+                .is_none_or(|s| s > Sequence::ZERO && s <= seq)
+            && self.pending_requirements.is_none_or(|n| {
+                (1..=9_007_199_254_740_991).contains(&n)
+                    && self.requirements_seq.is_some_and(|s| n <= s.get())
+                    && !(self.can_complete || self.complete_requested || self.completed)
+            })
+            && self.can_supplement.is_none_or(|enabled| {
+                enabled
+                    && !(self.complete_requested || self.completed || self.terminated)
+                    && !items.iter().any(|i| {
+                        i.pending
+                            .as_ref()
+                            .is_some_and(|p| p.kind == WorkflowPendingKind::LostRun)
+                    })
+            })
+    }
+}
 
 wire_enum!(
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -578,6 +636,8 @@ impl WorkflowPending {
                             | "no_legal_next"
                             | "no_progress"
                             | "run_cancelled"
+                            | "supervisor_request"
+                            | "write_unconfirmed"
                     )
                 ) && (1..=4).contains(&self.actions.len())
                     && !self.actions.contains(&ResolveRun)

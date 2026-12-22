@@ -26,6 +26,12 @@ func TestWorkflowPreflightResultReasons(t *testing.T) {
 			return false
 		}
 		request := WorkflowPreflightParams{Ref: ref}
+		if len(nodes) > 0 && nodes[0].Budget != nil {
+			if request.reply().matches(result) {
+				t.Fatal("accepted unsolicited budget")
+			}
+			request.IncludeBudget = true
+		}
 		if !request.reply().matches(result) {
 			t.Fatal("rejected matching reference")
 		}
@@ -51,5 +57,18 @@ func TestWorkflowPreflightResultReasons(t *testing.T) {
 	}
 	if accepts() || accepts(WorkflowNodePreflight{NodeID: "bad", State: "blocked", Reason: "unknown_reason"}) {
 		t.Fatal("accepted empty or unknown preflight")
+	}
+	node := WorkflowNodePreflight{NodeID: "star", State: "allowed", Reason: "supported", Driver: "native",
+		Budget: &ModelBudget{ContextWindow: 1<<54 + 1, MaxTokens: 8192, ContextSource: "explicit", OutputSource: "fallback"}}
+	if !accepts(node) {
+		t.Fatal("rejected Native budget")
+	}
+	node.Driver = "codex"
+	if accepts(node) {
+		t.Fatal("accepted a budget from an official driver")
+	}
+	node.Driver, node.Budget.OutputSource = "native", "catalog"
+	if accepts(node) {
+		t.Fatal("catalog source without a match")
 	}
 }

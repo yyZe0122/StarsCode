@@ -12,6 +12,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/diagnostics"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/session"
+	"github.com/yyZe0122/starscode/v2/internal/workflow"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
@@ -46,9 +47,8 @@ func (c *Core) runScheduledRoot(root *scheduledCall, ready <-chan struct{}, hand
 		runErr = c.markRunning(root)
 		if runErr == nil && r.workflowProfiles != nil {
 			t.mu.Lock()
-			projection := t.state.workflow
+			input, runErr = t.state.workflowRootInput(input, r.snapshot.PermissionRules, handle)
 			t.mu.Unlock()
-			input, runErr = workflowRootInput(projection, input)
 		}
 		if runErr == nil && r.rootCandidates != nil && root.adapter.kind == nativeDriver {
 			handle, exhausted, runErr = c.runCandidateRoot(root, handle, input)
@@ -331,6 +331,10 @@ func (c *Core) optionsWithDirectory(call *scheduledCall, directory *driver.TaskD
 		opts.Tasks.Directory = c.taskDirectory(call.ctx, r.snapshot, r.profileAccess, parent)
 	}
 	t.mu.Lock()
+	opts.Tasks.RetainedWorkflowTools = opts.Tasks.WorkflowStar && t.state.strictAcceptance == nil
+	if t.state.strictAcceptance != nil && call.parent != nil && call.adapter.kind == nativeDriver {
+		opts.Tasks.BeforeWorkflowEffect = func(start int64) error { return c.recordWorkflowEffect(call, start) }
+	}
 	attempt := len(t.state.calls[ref.TaskID].rejectedTargets)
 	opts.ModelCall = c.recordModelCall(call, attempt)
 	if call.adapter.kind == nativeDriver {
@@ -358,6 +362,9 @@ func (c *Core) optionsWithDirectory(call *scheduledCall, directory *driver.TaskD
 	}
 	opts.Emit = func(event driver.Event) { c.emitAttempt(call, attempt, event) }
 	call.directory = opts.Tasks.Directory
+	if call == r.root && call.parent == nil && call.adapter.caps.TaskNotebook && opts.WriteImage == nil {
+		opts.Notebook, opts.NotebookContext = c.taskNotebook(call)
+	}
 	if call == r.root && call.parent == nil && call.adapter.caps.ContextRecall && t.state.allowsShared() && opts.WriteImage == nil {
 		opts.RecallContext = c.recallContext(call)
 	}
@@ -438,7 +445,7 @@ func (c *Core) emitAttempt(call *scheduledCall, attempt int, event driver.Event)
 	if call.adapter.kind == nativeDriver && (privateQuestionEvent(event) || c.withholdNativeArguments(event)) {
 		event.Text = ""
 	}
-	if recallTool(event.Tool) {
+	if privateContextTool(event.Tool) {
 		event.Text, event.ToolEvidence = "", nil
 	}
 	evidence := event.ToolEvidence
@@ -1004,8 +1011,12 @@ func (c *Core) finishChildResult(call *scheduledCall, state string, out driver.T
 			if planet && state == completed {
 				if t.state.cancelledScope(ref.TaskID) {
 					state, out.Err = cancelled, context.Canceled
+				} else if result := publication.WorkflowResult; result != nil && result.bind(ref, t.state.view.Seq+1, publication.Review) != nil {
+					state, out.Err = failed, workflow.ErrInvalid
 				} else {
 					end.Outputs, end.Review, end.Media = publication.Outputs, publication.Review, publication.Media
+					end.FindingFailed = publication.FindingFailed
+					end.WorkflowResult = result
 				}
 			}
 			end.Failure = terminalFailure(state, call.adapter, out.Err)
@@ -1021,6 +1032,10 @@ func (c *Core) finishChildResult(call *scheduledCall, state string, out driver.T
 				if end.CandidateExhausted != nil {
 					end.Event.Text = string(errCandidatesExhausted)
 				}
+			}
+			if planet && state == failed && (call.reason == "" ||
+				call.reason == cancelFailure && errors.Is(context.Cause(call.ctx), driver.TaskBudgetExceeded)) {
+				end.PlanetFailure = t.state.planetFailure(end, out.Err)
 			}
 			if !planet && state == completed && out.Err == nil && out.Executed && !t.state.cancelledScope(ref.TaskID) &&
 				call.childFinal != nil && call.childFinal.text != "" && t.state.canShareChild(ref.TaskID) {
@@ -1046,6 +1061,16 @@ func (c *Core) finishChildResult(call *scheduledCall, state string, out driver.T
 		}
 		if expired && !errors.Is(out.Err, context.DeadlineExceeded) {
 			out.Err = errors.Join(out.Err, context.DeadlineExceeded)
+		}
+		// An unconfirmed terminal event or a cancellation takes precedence
+		// over the driver's provisional failure.
+		if planet && state != completed {
+			switch {
+			case err != nil:
+				out.Err = err
+			case call.reason != "" && errors.Is(out.Err, driver.OutputTruncated):
+				out.Err = context.Cause(call.ctx)
+			}
 		}
 		if err != nil {
 			stop := err != errAppendDeadline || finish.BackendInterrupted

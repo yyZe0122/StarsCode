@@ -60,7 +60,13 @@ func (c *Core) dispatchWorkflow(ctx context.Context, root *scheduledCall, batch 
 
 	work := batch[0]
 	action := work.Workflow
+	if s.strictAcceptance == nil && action.RequiresSupervision() {
+		return rejectWorkflowBatch(batch)
+	}
 	var after, models string
+	var producer ParentRef
+	var answer *workflowPageFollowup
+	var policy sharedReadPolicy
 	var err error
 	switch {
 	case !work.Deadline.IsZero() && !time.Now().Before(work.Deadline):
@@ -77,8 +83,13 @@ func (c *Core) dispatchWorkflow(ctx context.Context, root *scheduledCall, batch 
 		after = action.AfterID
 	case action.StateSeq != s.workflow.StateSeq:
 		err = workflow.ErrConflict
+	case s.workflow.Paused():
+		err = workflow.ErrConflict
+	case action.Action == "ask":
+		policy = c.sharedReadPolicy()
+		answer, err = c.askWorkflow(ctx, root, work, policy)
 	default:
-		err = c.applyWorkflowAction(ctx, root, work)
+		err = c.applyWorkflowAction(ctx, root, work, &producer)
 		if action.Action == "step" && errors.Is(err, workflow.ErrConflict) && action.StateSeq == s.workflow.StateSeq {
 			err = workflowNotReady(s.workflow, action)
 		}
@@ -95,22 +106,146 @@ func (c *Core) dispatchWorkflow(ctx context.Context, root *scheduledCall, batch 
 	if err == nil && models != "" {
 		return []driver.TaskResult{{Text: models}}, nil
 	}
-	// Even a rejected choice (including premature completion) returns the
-	// current frontier. Never pass a planet reply or an approval to the star.
-	page, pageErr := workflowStatePage(s.workflow, after)
+	// Only the successful step that produced this version gets a private
+	// report. Rejected choices and ordinary state pages carry references.
+	s = t.state
+	hints := workflowPage{}
+	allowed, taskAsk := root.run.snapshot.PermissionRules.WorkflowToolAccess("task")
+	automatic := allowed && !taskAsk && !work.TaskApprovalRequired && !work.NotebookApprovalRequired &&
+		root.notebookReceipt != nil && root.run.snapshot.PermissionRules.AllowsNotebookContext() &&
+		root.run.snapshot.PermissionRules.Summary() == s.selection.PermissionRules
+	stepErr := workflowStepError(err)
+	switch {
+	case s.workflow.Paused():
+		hints.NextAction = "end_turn_and_wait_for_user"
+		if s.workflow.Actions().Blocked.Reason == workflow.WriteUnconfirmed {
+			hints.Supervision = s.promptLanguage.Text(
+				"原尝试可能已写入。保留原请求，说明已知情况并结束本轮，等待用户核对实际影响。不要重试、改投或返工。",
+				"The original attempt may have made changes. Preserve the request, report what is known and end this turn for the user to verify effects. Do not retry, redirect or rework.")
+		} else {
+			hints.Supervision = s.promptLanguage.Text(
+				"已记录请求。请用户在任务记录的进度页核对问题、依据、拟改范围和费用风险。不要复述私有内容，结束本轮等待决定。继续不授予额外写入权限。",
+				"Request recorded. Direct the user to notebook progress for the issue, basis, proposed scope and possible charges. Omit private details and end this turn. Continuing grants no additional write permission.")
+		}
+	case s.workflow.CompleteRequested:
+		hints.Supervision = s.promptLanguage.Text("完成申请已获准。停止调用工具，立即给出最终答复和局限。恒星正常结束后才确认完成。",
+			"The completion request was accepted. Stop using tools and give the final answer and limitations now. Completion is confirmed after a normal supervisor finish.")
+		if a := s.acceptance; a != nil {
+			hints.Supervision += fmt.Sprintf(s.promptLanguage.Text(
+				"正在汇总。已核实 %d 项，有待验证 %d 项，未通过 %d 项。逐项说明，接受缺口不代表已核实。",
+				" Finalizing. Verified %d, unverified %d, failed %d. Report each outcome. Accepted gaps remain unverified."),
+				a.counts.Verified, a.counts.Unverified, a.counts.Failed)
+		}
+	case action.Action == "ask":
+		hints.Supervision = s.followupHint(err)
+		if errors.Is(err, workflow.ErrConflict) {
+			hints.NextAction = "state"
+		}
+		if answer != nil && automatic {
+			hints.step = &workflowStepDelivery{followup: answer, tokens: work.WorkflowResultTokens}
+		}
+	case action.Action == "complete" && (err == gapDenied || err == driver.ApprovalUnavailable):
+		hints.NextAction = "end_turn_and_wait_for_user"
+		hints.Supervision = s.promptLanguage.Text(
+			"严格验收缺口未获同意。未申请完成。说明缺口，先补证或等待用户，不要重复请求。",
+			"Strict acceptance gaps were not approved. Completion was not requested. Explain the gaps and gather evidence or wait for the user. Do not repeat the request.")
+	case action.Action == "complete" && err != nil && !errors.Is(err, workflow.ErrConflict):
+		hints.NextAction = "state"
+		hints.Supervision = s.promptLanguage.Text(
+			"未提交验收。重新核对要求序号、依据和当前产物版本与签收。缺证标为 unverified，明确失败保留 failed。",
+			"Acceptance was not committed. Check requirement sequences, basis and delivery of the current artifact version. Mark gaps unverified and keep failures failed.")
+	case action.Action == "request_decision" && err != nil && !errors.Is(err, workflow.ErrConflict):
+		hints.Supervision = s.promptLanguage.Text(
+			"未提交决定请求。检查任务记录权限和三项非空短文本，移除敏感内容。禁止自行改写或重复提交原请求。",
+			"Decision request not recorded. Check notebook access and all three short nonblank fields. Omit sensitive content. Do not write or repeat the same request.")
+	case s.strictAcceptance != nil && action.Action == "rework" && action.StateSeq == s.workflow.StateSeq && errors.Is(err, workflow.ErrConflict):
+		hints.NextAction = "state"
+		hints.Supervision = s.promptLanguage.Text(
+			"未返工。核对 reworks 中可用的 edge_id 和 review_seq，额度须覆盖返工和后续必经行星。没有合适路线时先请用户决定。",
+			"No rework started. Check edge_id and review_seq in reworks. The budget must cover the return path and remaining required planets. Request a user decision if no suitable route is available.")
+	case errors.Is(err, workflow.ErrConflict):
+		hints.NextAction = "state"
+		hints.Supervision = s.promptLanguage.Text(
+			"状态冲突。用 {\"action\":\"state\"} 从头重读，核对已生效的操作和最新 state_seq 后再决定。",
+			"State conflict. Reread from {\"action\":\"state\"} and check prior effects and the latest state_seq before deciding.")
+	case action.Action == "state" && action.NodeID != "" && (err == driver.BindingMismatch || err == driver.InvalidSelection):
+		hints.NextAction = "state"
+		hints.Supervision = s.promptLanguage.Text(
+			"先查 state。仅查询 ready 中 auto_model 行星的候选时带 node_id，续页保留它并照录 next_after_id。",
+			"Check state first. Use node_id only for a ready auto_model planet. Keep it when paging with next_after_id.")
+	case action.Action == "step" && stepErr == driver.OutputTruncated:
+		if receipt, ok := err.(*planetFailureReceipt); ok {
+			hints.Supervision = s.planetTruncationHint(&receipt.detail)
+		} else {
+			stepErr = driver.SelectionError("task_failed")
+		}
+	}
+	if err == nil && action.Action == "step" && automatic && s.notebookReady(root.ref, false) {
+		id, ok := s.workflow.NodeForTask(producer.TaskID)
+		state := s.workflow.Nodes[id]
+		if ok && producer.TreeID == root.ref.TreeID && producer.RunID == root.ref.RunID &&
+			state.AdmissionSeq == producer.Seq && s.workflow.ResultSeq(id) > action.StateSeq {
+			policy = c.sharedReadPolicy()
+			report, pages, readErr := c.notebookReader(ctx, s).planetDelivery(id)
+			if s.strictAcceptance == nil {
+				pages = nil // Keep the originally registered report-only step.
+			}
+			if readErr == nil && (len(pages) != 0 || report != nil) {
+				hints.step = &workflowStepDelivery{pages: pages, report: report, tokens: work.WorkflowResultTokens}
+			}
+		}
+	}
+	ask := workflowApprovals{work.TaskApprovalRequired, work.NotebookApprovalRequired}
+	page, pageErr := s.encodeWorkflowPage(after, hints, root.run.snapshot.PermissionRules, ask)
 	if pageErr == driver.InvalidSelection && after != "" {
-		err = pageErr
-		page, pageErr = workflowStatePage(s.workflow, "")
+		stepErr = pageErr
+		if !s.workflow.CompleteRequested {
+			hints.Supervision = s.promptLanguage.Text("after_id 无效。请从本页开始，照录 next_after_id 续页。", "Invalid after_id. Start here and page using the exact next_after_id.")
+		}
+		page, pageErr = s.encodeWorkflowPage("", hints, root.run.snapshot.PermissionRules, ask)
 	}
 	if pageErr != nil {
 		return nil, pageErr
 	}
-	return []driver.TaskResult{{Text: page, Err: workflowStepError(err)}}, nil
+	result := driver.TaskResult{Text: page, Err: stepErr}
+	if d := hints.step; d != nil {
+		if !policy.matches(c.sharedReadPolicy()) || ctx.Err() != nil || !c.canExecute(root) ||
+			!work.Deadline.IsZero() && !time.Now().Before(work.Deadline) {
+			hints.step = nil
+			result.Text, pageErr = s.encodeWorkflowPage(after, hints, root.run.snapshot.PermissionRules, ask)
+			if pageErr != nil {
+				return nil, pageErr
+			}
+		} else if len(d.included) > 0 {
+			result.TrackWorkflowDelivery(c.artifactReceipt(root, work.Deadline, policy, d.included))
+		}
+	}
+	return []driver.TaskResult{result}, nil
+}
+
+func (s *treeState) planetTruncationHint(cut *localipc.PlanetFailure) string {
+	lang := s.promptLanguage
+	text := fmt.Sprintf(lang.Text("行星末次模型调用 #%d 的输出被截断，未交付完整结果。", "The planet's last model call #%d ended with truncated output. No complete result was delivered."), cut.CallSeq)
+	if cut.MaxOutputTokens > 0 {
+		text += fmt.Sprintf(lang.Text("请求输出预算 %d tokens。", " Requested output budget %d tokens."), cut.MaxOutputTokens)
+	}
+	if cut.OutputTokens != nil {
+		text += fmt.Sprintf(lang.Text("本次上报输出 %d tokens。", " Reported output %d tokens."), *cut.OutputTokens)
+	}
+	if cut.ReasoningTokens != nil {
+		text += fmt.Sprintf(lang.Text("本次上报推理 %d tokens，不与输出相加。", " Reported reasoning %d tokens. Do not add this to output."), *cut.ReasoningTokens)
+	}
+	if cut.CheckToolEffects {
+		text += lang.Text("先核对可能已生效的工具操作。", " Check prior tool effects first.")
+	}
+	return text + lang.Text(
+		"请告知用户截断、已知数值和未完成项。仅当节点仍在 ready、剩余额度允许且能精简交付时才再次 step。若 blocked，说明 human_actions 并停下等待用户。可建议拆分任务或检查输出预算。",
+		" Tell the user about the truncation, known figures and unfinished work. Retry with step only if the node is ready, budgets allow it and the delivery can be shortened. If blocked, explain human_actions and wait for the user. Suggest splitting the task or reviewing the output budget.")
 }
 
 // The tree lock covers both the caller's state_seq check and publication.
 // Child admission checks the same choice again under its own lock.
-func (c *Core) applyWorkflowAction(ctx context.Context, root *scheduledCall, work driver.TaskWork) error {
+func (c *Core) applyWorkflowAction(ctx context.Context, root *scheduledCall, work driver.TaskWork, producer *ParentRef) error {
 	t, a := root.run.tree, work.Workflow
 	s := t.state
 	r := s.workflow
@@ -128,8 +263,16 @@ func (c *Core) applyWorkflowAction(ctx context.Context, root *scheduledCall, wor
 				return err
 			}
 			child := results[0]
+			*producer = child.Node.ParentRef
 			if child.StartReason != "" && providerapi.FailureOf(child.Err) == nil {
 				return child.ForTool().Err
+			}
+			// The tree lock was released during dispatch. Only the receipt
+			// of this child can explain the step that just returned.
+			if receipt := t.state.nodes[child.Node.TaskID].planetFailure; receipt != nil &&
+				receipt.call == child.Node.ParentRef && receipt.endSeq > a.StateSeq &&
+				workflowStepError(child.Err) == driver.SelectionError(receipt.detail.Reason) {
+				return receipt
 			}
 			return child.Err
 		}
@@ -156,12 +299,11 @@ func (c *Core) applyWorkflowAction(ctx context.Context, root *scheduledCall, wor
 		}
 		return c.commitRunning(root, workflowReworked, workflowReworkRecord{Root: call, EdgeID: a.EdgeID, ReviewSeq: a.ReviewSeq})
 	case "complete":
-		if _, err := r.Complete(r.HeadSeq+1, root.ref); err != nil {
-			return err
-		}
-		return c.commitRunning(root, workflowCompleteRequested, workflowCompleteRecord{Root: call})
+		return c.requestWorkflowCompletion(ctx, root, a)
+	case "request_decision":
+		return c.requestWorkflowDecision(ctx, root, a)
 	case "step":
-		if a.TaskID != "" || a.Model != "" {
+		if a.TaskID != "" || a.Model != "" || a.Brief != "" {
 			return driver.TaskParentMismatch
 		}
 		if c.bindInteractions == nil {

@@ -172,6 +172,9 @@ func (r handoffRecord) forBinding(scope officialScope, b sessionBinding) handoff
 		if b.HostTools.RecallRegistered {
 			r.ConfirmationSHA256 = bindingHash(r.ConfirmationSHA256, "recall_context", "true")
 		}
+		if b.HostTools.NotebookRegistered {
+			r.ConfirmationSHA256 = bindingHash(r.ConfirmationSHA256, "task_notebook", "true")
+		}
 		if b.HostTools.TaskBatchRegistered {
 			r.ConfirmationSHA256 = bindingHash(r.ConfirmationSHA256, "task_batch", "true")
 		}

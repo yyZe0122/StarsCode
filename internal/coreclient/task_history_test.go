@@ -46,8 +46,49 @@ func TestHistoryClientGatesBeforeWriting(t *testing.T) {
 	checkCode(t, err, "unsupported_command")
 	_, err = client.HistoryInputRead(ctx, localipc.HistoryInputReadParams{Offset: -1})
 	checkCode(t, err, "unsupported_command")
+	_, err = client.ReadTaskNotebook(ctx, localipc.ReadTaskNotebookParams{Offset: -1})
+	checkCode(t, err, "unsupported_command")
 	_ = client.Close()
 	expectPipeClosed(t, peer)
+}
+
+func TestReadTaskNotebookBoundRepliesAndPrivateErrors(t *testing.T) {
+	ctx := testContext(t)
+	c, peer := openHistoryPeer(t, ctx, localipc.GroupCore)
+	p := localipc.ReadTaskNotebookParams{Workspace: "/work", TreeID: treeA, HeadSeq: 8, Section: "overview", Offset: 1}
+	query := func() (localipc.ReadTaskNotebookResult, error) { return c.ReadTaskNotebook(ctx, p) }
+	page := localipc.TaskNotebookPage{Workspace: p.Workspace, TreeID: treeA, HeadSeq: 8, Section: "overview", Offset: 1,
+		Version: 8, Items: []localipc.TaskNotebookItem{{Seq: 4, Kind: "input", Author: "user", Version: 4, Text: "private"}}}
+	for _, change := range []string{"valid", "offset", "workflow", "withdraw"} {
+		done := async(query)
+		req := readRequest(t, peer, localipc.ReadTaskNotebook)
+		if req.Params != p {
+			t.Fatal("wrong notebook query")
+		}
+		if change == "withdraw" {
+			sendFrame(t, peer, localipc.Error{RequestID: req.RequestID, Code: "head_conflict", Detail: "private"})
+			if got := wait(t, ctx, done); got.err != (localipc.Error{RequestID: req.RequestID, Code: "head_conflict"}) {
+				t.Fatal("unsafe notebook error")
+			}
+			continue
+		}
+		reply := page
+		if change == "offset" {
+			reply.Offset++
+		}
+		if change == "workflow" {
+			reply.Items = []localipc.TaskNotebookItem{{Seq: 4, Kind: "supplement", Author: "user", Version: 4, Text: "private"}}
+		}
+		sendFrame(t, peer, localipc.Result{RequestID: req.RequestID, Value: localipc.ReadTaskNotebookResult{TaskNotebook: reply}})
+		got := wait(t, ctx, done)
+		if change == "valid" {
+			if got.err != nil || !reflect.DeepEqual(got.value.TaskNotebook, page) {
+				t.Fatal("lost valid notebook page")
+			}
+		} else if checkCode(t, got.err, "protocol_error").Detail != "" || len(got.value.TaskNotebook.Items) != 0 {
+			t.Fatal("exposed an unrelated notebook page")
+		}
+	}
 }
 
 func TestHistoryClientConcurrentQueriesAndResponseBinding(t *testing.T) {

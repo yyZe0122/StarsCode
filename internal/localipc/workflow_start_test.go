@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -28,7 +29,7 @@ func (h *workflowStartTestHost) WorkflowStart(p WorkflowStartParams) (StartTurnR
 	h.calls.Add(1)
 	want := workflowStartTarget()
 	want.NoProfileCandidates = true
-	if p != want {
+	if !reflect.DeepEqual(p, want) {
 		return StartTurnResult{}, CommandError("invalid_input")
 	}
 	return StartTurnResult{TreeID: testTree, RunID: otherTree}, h.failure
@@ -73,10 +74,14 @@ func TestWorkflowStartStrictParams(t *testing.T) {
 	p := workflowStartTarget()
 	req := Request{testInstance, "a", WorkflowStart, &p}
 	raw := mustEncode(t, req)
-	if got := mustRead(t, bytes.NewReader(raw)).(Request); got.Method != "workflow_start" || got.Params != p {
+	if got := mustRead(t, bytes.NewReader(raw)).(Request); got.Method != "workflow_start" || !reflect.DeepEqual(got.Params, p) {
 		t.Fatal("lost exact workflow reference or input")
 	}
 	mapped := p
+	mapped.StrictAcceptance = true
+	strict := Request{testInstance, "a", WorkflowStart, mapped}
+	requireFrameRoundTrip(t, strict, strict)
+	mapped = p
 	mapped.Ref.WorkflowID = "../demo"
 	frame := Request{testInstance, "a", WorkflowStart, mapped}
 	requireFrameRoundTrip(t, frame, frame)
@@ -86,7 +91,7 @@ func TestWorkflowStartStrictParams(t *testing.T) {
 		p = workflowStartTarget()
 	}
 	p.Input = strings.Repeat("&", MaxInputBytes)
-	if got := mustRead(t, bytes.NewReader(mustEncode(t, req))).(Request); got.Params != p {
+	if got := mustRead(t, bytes.NewReader(mustEncode(t, req))).(Request); !reflect.DeepEqual(got.Params, p) {
 		t.Fatal("escaped workflow input did not round trip")
 	}
 	p.Input += "x"
@@ -105,6 +110,7 @@ func TestWorkflowStartStrictParams(t *testing.T) {
 	for _, bad := range []string{
 		prefix + "}", prefix + `,"input":null}`, prefix + `,"input":"a","\u0069nput":"b"}`,
 		prefix + `,"input":"task","session_id":"s"}`, prefix + `,"input":"\ud800"}`,
+		prefix + `,"input":"task","strict_acceptance":"true"}`, prefix + `,"input":"task","strict_acceptance":null}`,
 		strings.Replace(valid, "/w", `\udfff`, 1), strings.Replace(valid, "/w", `\u0000`, 1),
 		strings.Replace(valid, indexKey, "absent", 1), strings.Replace(valid, "demo", `../demo\u0000`, 1),
 		strings.Replace(valid, "project", "unknown", 1), strings.Replace(valid, `"scope"`, `"scope":"global","scope"`, 1),
@@ -134,12 +140,15 @@ func TestWorkflowStartSharesWriteReceipts(t *testing.T) {
 		t.Fatalf("wrong start result: %#v", got)
 	}
 	c, _ = inspectionClient(t, s, GroupCore, GroupWorkflows)
-	variants := []WorkflowStartParams{p, p, p, p, p}
+	variants := []WorkflowStartParams{p, p, p, p, p, p, p, p}
 	variants[0].Workspace += "x"
 	variants[1].Input += "x"
 	variants[2].Ref.Scope = driver.GlobalScope
 	variants[3].Ref.WorkflowID = "other"
 	variants[4].Ref.Revision = indexOther
+	variants[5].PermissionIntents = []WorkflowPermissionIntent{{NodeID: "star", Intent: WorkflowPreferReadOnly}}
+	variants[6].ShareTaskReports = true
+	variants[7].AcceptedPermissionDigest = indexOther
 	for _, changed := range variants {
 		sendClient(t, c, "same", WorkflowStart, changed)
 		mustError(t, mustClientRead(t, c), "same", "request_id_conflict")

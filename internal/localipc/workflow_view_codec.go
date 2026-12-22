@@ -48,8 +48,13 @@ func decodeWorkflowDelta(o object) (Frame, error) {
 
 func validWorkflowItems(items []WorkflowItem, treeID string, seq int64, delta bool) bool {
 	var last string
+	var lost bool
 	for _, item := range items {
+		if item.Pending != nil {
+			lost = item.Pending.Kind == "lost_run"
+		}
 		if item.Key <= last || item.Deleted && !delta ||
+			item.State != nil && (item.State.RequirementsSeq > seq || lost && item.State.CanSupplement) ||
 			item.Node != nil && (item.Node.AdmissionSeq > seq || item.Node.ReviewSeq > seq) ||
 			item.Edge != nil && item.Edge.ReviewSeq > seq || item.Pending != nil && item.Pending.ReviewSeq > seq {
 			return false
@@ -115,18 +120,57 @@ func (i *WorkflowItem) UnmarshalJSON(raw []byte) error {
 }
 
 func (s *WorkflowState) UnmarshalJSON(raw []byte) error {
+	*s = WorkflowState{}
 	o, err := parseObject(raw)
 	if err != nil || o.decode(map[string]any{
 		"total_attempts": &s.TotalAttempts, "remaining_attempts": &s.RemainingAttempts,
 		"can_seed": &s.CanSeed, "can_complete": &s.CanComplete, "complete_requested": &s.CompleteRequested,
 		"completed": &s.Completed, "terminated": &s.Terminated,
-	}, map[string]any{"run_id": &s.RunID, "in_flight": (*unicodeText)(&s.InFlight)}) != nil ||
+	}, map[string]any{
+		"run_id": &s.RunID, "in_flight": (*unicodeText)(&s.InFlight), "can_supplement": &s.CanSupplement,
+		"pending_requirements": &s.PendingRequirements, "requirements_seq": (*wireSequence)(&s.RequirementsSeq),
+		"followup_attempts": &s.FollowupAttempts,
+		"strict_acceptance": &s.StrictAcceptance, "acceptance": &s.Acceptance,
+	}) != nil ||
 		o["run_id"] != nil && !hexIDPattern.MatchString(s.RunID) || o["in_flight"] != nil && !driver.ValidProfileID(s.InFlight) ||
+		o["can_supplement"] != nil && (!s.CanSupplement || s.CompleteRequested || s.Completed || s.Terminated) ||
+		o["requirements_seq"] != nil && s.RequirementsSeq == 0 ||
+		o["pending_requirements"] != nil && (s.PendingRequirements <= 0 || int64(s.PendingRequirements) > s.RequirementsSeq ||
+			int64(s.PendingRequirements) > 1<<53-1 || s.CanComplete || s.CompleteRequested || s.Completed) ||
 		s.TotalAttempts < 0 || s.TotalAttempts > 1024 || s.RemainingAttempts < 0 || s.RemainingAttempts > 1024-s.TotalAttempts ||
-		s.Completed && s.Terminated {
+		o["followup_attempts"] != nil && (s.FollowupAttempts <= 0 || s.FollowupAttempts >= s.TotalAttempts) ||
+		s.Completed && s.Terminated || s.Acceptance != nil && !s.Acceptance.validFor(*s) {
 		return errWorkflowResult
 	}
 	return nil
+}
+
+// Public workflow frames carry counts only. The notebook owns the evidence.
+func (a *WorkflowAcceptance) UnmarshalJSON(raw []byte) error {
+	var counts WorkflowAcceptance
+	o, err := parseObject(raw)
+	if err != nil || o.decode(map[string]any{
+		"verified": &counts.Verified, "unverified": &counts.Unverified, "failed": &counts.Failed,
+	}, map[string]any{"accepted_gaps": &counts.AcceptedGaps}) != nil {
+		return errWorkflowResult
+	}
+	*a = counts
+	return nil
+}
+
+func (a WorkflowAcceptance) validFor(s WorkflowState) bool {
+	if !(s.CompleteRequested || s.Completed) || s.Terminated ||
+		a.AcceptedGaps != (s.StrictAcceptance && a.Unverified > 0 && a.Failed == 0) {
+		return false
+	}
+	var total int64
+	for _, n := range []int{a.Verified, a.Unverified, a.Failed} {
+		if n < 0 || int64(n) > 1<<53-1 {
+			return false
+		}
+		total += int64(n)
+	}
+	return total > 0 && total <= 1<<53-1
 }
 
 func (n *WorkflowNode) UnmarshalJSON(raw []byte) error {
@@ -214,7 +258,7 @@ func (p *WorkflowPending) UnmarshalJSON(raw []byte) error {
 	}
 	switch p.Reason {
 	case workflow.TotalAttemptsExhausted, workflow.NodeRetriesExhausted, workflow.ReworksExhausted,
-		workflow.NoLegalNext, workflow.NoProgress, workflow.RunCancelled:
+		workflow.NoLegalNext, workflow.NoProgress, workflow.RunCancelled, workflow.SupervisorRequest, workflow.WriteUnconfirmed:
 	default:
 		return errWorkflowResult
 	}

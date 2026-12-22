@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/yyZe0122/starscode/v2/internal/agentprofile"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
@@ -17,6 +18,13 @@ import (
 
 type resolvedWorkflow struct {
 	workspace      string
+	workspaceID    string
+	ref            workflow.Ref
+	mainModel      string
+	intents        map[string]string
+	share          bool
+	reviewOnly     bool // preview an unshared template without freezing its automatic router
+	includeBudget  bool // read-only projection, outside the permission plan
 	promptLanguage promptlang.Language
 	graph          workflow.WorkflowV1
 	star           workflow.Node
@@ -48,7 +56,7 @@ func (c *Core) resolveWorkflow(ctx context.Context, workspace string, ref workfl
 	if err != nil {
 		return resolvedWorkflow{}, workflowFailure(err)
 	}
-	w := resolvedWorkflow{workspace: workspace, graph: graph, profiles: make(map[driver.ProfileRef]*agentprofile.ProfileV1)}
+	w := resolvedWorkflow{workspace: workspace, graph: graph, ref: ref, mainModel: mainModel, profiles: make(map[driver.ProfileRef]*agentprofile.ProfileV1)}
 	var conflict error
 	for _, n := range graph.Nodes {
 		if err := c.templateReadError(ctx, nil); err != nil {
@@ -95,16 +103,28 @@ func (c *Core) WorkflowPreflight(ctx context.Context, params localipc.WorkflowPr
 	defer c.endActivity()
 	w, err := c.resolveWorkflow(ctx, params.Workspace, params.Ref, params.MainModel)
 	w.promptLanguage = params.PromptLanguage
+	w.includeBudget = params.IncludeBudget
 	if err != nil && !errors.Is(err, driver.ProfileConflict) {
+		return result, err
+	}
+	if err := w.setPermissions(params.PermissionIntents, params.ShareTaskReports, params.ReviewSharing); err != nil {
 		return result, err
 	}
 	if err := w.checkAccess(profileAccess{noCandidates: params.NoProfileCandidates, noAntigravity: true}); err != nil {
 		return result, err
 	}
 	snapshot, basis, configErr := c.preflightInputs()
-	_, result.Nodes, err = c.workflowRoots(ctx, snapshot, w)
+	roots, nodes, err := c.workflowRoots(ctx, snapshot, w)
+	result.Nodes = nodes
 	if err != nil && result.Nodes == nil {
 		return localipc.WorkflowPreflightResult{}, err
+	}
+	if len(roots) > 0 && roots[0].grants != nil {
+		graph, _, err := w.execution(roots[0])
+		if err != nil {
+			return localipc.WorkflowPreflightResult{}, err
+		}
+		result.PermissionPlan = roots[0].grants.plan(w, graph, roots[0])
 	}
 	if f := knownFailure(configErr); f != nil {
 		for i := range result.Nodes {
@@ -126,7 +146,7 @@ func (c *Core) workflowRoots(ctx context.Context, snapshot *providerconfig.Snaps
 	var rootErr error
 	starRef := *w.star.ProfileRef
 	if p := w.profiles[starRef]; p != nil && snapshot != nil {
-		roots, starPick, rootErr = c.profileRoots(ctx, snapshot, w.workspace, starRef, *p, localipc.StartTurnParams{PromptLanguage: w.promptLanguage}, &w.star)
+		roots, starPick, rootErr = c.profileRoots(ctx, snapshot, w.workspace, starRef, *p, localipc.StartTurnParams{PromptLanguage: w.promptLanguage}, &w)
 	}
 	if len(roots) == 0 {
 		// Still diagnose independent nodes when the star cannot be admitted.
@@ -136,6 +156,9 @@ func (c *Core) workflowRoots(ctx context.Context, snapshot *providerconfig.Snaps
 	var report []localipc.WorkflowNodePreflight
 	var failure error
 	for _, root := range roots {
+		if w.intents != nil {
+			root.grants = &workflowPermissions{Version: workflowPermissionVersion, Domain: c.workflowPermissionDomain(), MainModel: w.mainModel, Share: w.share}
+		}
 		rows, models, err := c.workflowNodes(ctx, snapshot, w, root, starPick, rootErr)
 		if rows == nil {
 			return nil, nil, err
@@ -144,11 +167,26 @@ func (c *Core) workflowRoots(ctx context.Context, snapshot *providerconfig.Snaps
 			report, failure = rows, err
 		}
 		if err == nil {
+			root.planets = models
+			root.spec.WorkflowStar = true
+			if root.grants != nil && !w.reviewOnly {
+				if root.spec.Selection.Driver == driver.NativeID &&
+					workflowDelta(recordProfile(starRef, *w.profiles[starRef]), root.spec.Selection.Permission) != 0 &&
+					!slices.ContainsFunc(models, func(m workflowPlanetModel) bool { return workflowOfficial(m.Driver) }) {
+					continue
+				}
+				// Bind the one displayed combination. The router and its
+				// fallback must not change the recipients after confirmation.
+				if !root.grants.expands() {
+					return []rootChoice{root}, rows, nil
+				}
+				if len(valid) != 0 {
+					continue
+				}
+			}
 			if len(valid) == 0 {
 				report = rows
 			}
-			root.planets = models
-			root.spec.WorkflowStar = true
 			valid = append(valid, root)
 		}
 	}
@@ -191,6 +229,7 @@ func (c *Core) workflowNodes(ctx context.Context, snapshot *providerconfig.Snaps
 			case snapshot == nil:
 				check = localipc.CommandError("config_error")
 			case n.Kind == workflow.Star:
+				root.grants.add(n, *p, w.intents[n.NodeID], root.spec.Selection, root.evidence)
 				row.State, row.Reason, check = "allowed", "supported", rootErr
 				pick = starPick
 				if check == nil && (!root.adapter.caps.HostTasks || root.spec.Selection.Permission&driver.Task == 0) {
@@ -198,17 +237,14 @@ func (c *Core) workflowNodes(ctx context.Context, snapshot *providerconfig.Snaps
 				}
 			case root.spec.Selection.Driver == "":
 				row.State, row.Reason = "conditional", "parent_call_required"
-				pick, check = c.checkUnparentedProfile(ctx, snapshot, w.workspace, *p, parentModel, &n)
+				pick, check = c.checkUnparentedProfile(ctx, snapshot, w.workspace, *p, parentModel, &n, w.intents[n.NodeID])
 			default:
 				row.State = "conditional"
 				var choice childChoice
-				pick, check = c.preflightPlanetCandidate(ctx, snapshot, w.workspace, *p, parentModel, n.Model, func(candidate *profileCandidate) error {
-					var err error
-					choice, row.Reason, err = c.preflightPlanet(snapshot, root, w.workspace, n, *p, candidate)
-					return err
-				})
+				pick, choice, row.Reason, check = c.workflowPlanetCandidate(ctx, snapshot, w, root, n, *p)
 				if check == nil {
 					models = append(models, planetModel(n.NodeID, choice))
+					root.grants.add(n, *p, w.intents[n.NodeID], choice.binding.selection, choice.evidence)
 				}
 			}
 			if pick != nil {
@@ -229,7 +265,7 @@ func (c *Core) workflowNodes(ctx context.Context, snapshot *providerconfig.Snaps
 				if n.Kind == workflow.Planet && delegation != "" && pick != nil {
 					switch driver.SelectionError(code) {
 					case driver.PermissionEscalation, driver.TreeDepthLimit, driver.TreeNodeLimit:
-						row.Reason = c.blockedPlanetReason(snapshot, root, n, *p, pick)
+						row.Reason = c.blockedPlanetReason(snapshot, root, n, workflowExecutionProfile(*p, w.intents[n.NodeID], pick.selected().Driver), pick)
 					}
 				}
 				if failure == nil {
@@ -240,6 +276,9 @@ func (c *Core) workflowNodes(ctx context.Context, snapshot *providerconfig.Snaps
 			// admission. Explain it here without changing failure.
 			if n.Kind == workflow.Star && delegation != "" {
 				row.State, row.Reason = "blocked", delegation
+			}
+			if w.includeBudget && row.State != "blocked" {
+				row.Budget = candidateBudget(snapshot, pick)
 			}
 		}
 		rows = append(rows, row)
@@ -304,7 +343,31 @@ func (c *Core) workflowDriver(snapshot *providerconfig.Snapshot, p agentprofile.
 	return c.drivers[p.Binding.Driver].id
 }
 
-func (c *Core) preflightPlanet(snapshot *providerconfig.Snapshot, root rootChoice, workspace string, n workflow.Node, p agentprofile.ProfileV1, candidate *profileCandidate) (childChoice, string, error) {
+func (c *Core) workflowPlanetCandidate(ctx context.Context, snapshot *providerconfig.Snapshot, w resolvedWorkflow, root rootChoice, n workflow.Node, p agentprofile.ProfileV1) (*profileCandidate, childChoice, string, error) {
+	var choice, fallback childChoice
+	var reason, fallbackReason string
+	intent := w.intents[n.NodeID]
+	pick, err := c.preflightPlanetCandidate(ctx, snapshot, w.workspace, p, root.spec.Selection.Model, n.Model, intent, func(candidate *profileCandidate) error {
+		var err error
+		choice, reason, err = c.preflightPlanet(snapshot, root, w.workspace, n, p, candidate, intent)
+		if err == nil && intent != "" && n.Model == "" && p.Binding.Slot == agentprofile.DefaultSlot &&
+			workflowDelta(recordProfile(*n.ProfileRef, p), choice.binding.selection.Permission) != 0 {
+			if fallback.evidence.Candidate == nil {
+				fallback, fallbackReason = choice, reason
+			}
+			// Continue in preference order looking for an in-scope target.
+			return driver.PermissionEscalation
+		}
+		return err
+	})
+	if err != nil && fallback.evidence.Candidate != nil && ctx.Err() == nil {
+		return fallback.evidence.Candidate, fallback, fallbackReason, nil
+	}
+	return pick, choice, reason, err
+}
+
+func (c *Core) preflightPlanet(snapshot *providerconfig.Snapshot, root rootChoice, workspace string, n workflow.Node, original agentprofile.ProfileV1, candidate *profileCandidate, intent string) (childChoice, string, error) {
+	p := workflowExecutionProfile(original, intent, candidate.selected().Driver)
 	// Check one new edge against the admitted root ceiling. Actual rule
 	// delivery and a live parent lease are still required at dispatch.
 	parent := childParent{
@@ -347,6 +410,7 @@ func (c *Core) preflightPlanet(snapshot *providerconfig.Snapshot, root rootChoic
 		requested &^= driver.WorktreeForbiddenEffects
 		reason = "worktree_check_required"
 	} else {
+		selected.Role = original.Role
 		_, err = c.resolveProfileRules(root.spec.PromptLanguage, workspace, selected, choice.adapter.kind, *n.ProfileRef, p.InitialPrompt)
 	}
 	if requested&^parent.selection.Permission != 0 {

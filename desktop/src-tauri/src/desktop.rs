@@ -507,6 +507,18 @@ async fn read_shared_context(desktop: State<'_, Desktop>, request: Request<'_>) 
 }
 
 #[tauri::command]
+async fn read_task_notebook(
+    desktop: State<'_, Desktop>,
+    request: Request<'_>,
+) -> BridgeResult<TaskNotebookPage> {
+    let (instance, params) = private_query(request)?;
+    desktop
+        .bridge()?
+        .read_task_notebook(&instance, params)
+        .await
+}
+
+#[tauri::command]
 async fn prepare_handoff(desktop: State<'_, Desktop>, request: Request<'_>) -> BridgeResult<PreparedHandoff> {
     let (instance, params) = private_query(request)?;
     desktop.bridge()?.prepare_handoff(&instance, params).await
@@ -645,6 +657,12 @@ strict_write_command!(
 strict_write_command!(
     workflow_resolve_run,
     WorkflowResolveRunParams,
+    reserve_workflow_control,
+    ()
+);
+strict_write_command!(
+    workflow_supplement,
+    WorkflowSupplementParams,
     reserve_workflow_control,
     ()
 );
@@ -1443,6 +1461,7 @@ pub fn run(
             workflow::workflow_applied,
             workflow_decide,
             workflow_resolve_run,
+            workflow_supplement,
             subscribe_open,
             subscribe_applied,
             unsubscribe,
@@ -1467,6 +1486,7 @@ pub fn run(
             answer_approval,
             answer_question,
             read_shared_context,
+            read_task_notebook,
             update_shared_context,
             prepare_handoff,
             get_turn_handoff,

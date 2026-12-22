@@ -6,7 +6,7 @@ import (
 )
 
 type historyReply struct {
-	head        int64 // Shared excerpts must also be current at send admission.
+	head        int64 // Private excerpts must also be current at send admission.
 	id          string
 	tree        *tree
 	removedCode string
@@ -36,8 +36,12 @@ func (c *serverConn) readHistory(ctx context.Context, id, treeID string, run fun
 func (c *serverConn) readTreeReply(ctx context.Context, id, treeID, removedCode string, run func(context.Context) (any, error)) {
 	c.readProjection(ctx, id, treeID, removedCode, func(ctx context.Context, h *historyReply) (any, error) {
 		value, err := run(ctx)
-		if page, ok := value.(ReadSharedContextResult); ok {
+		switch page := value.(type) {
+		case ReadSharedContextResult:
 			h.head = page.SharedContext.HeadSeq
+			h.removedCode = "head_conflict"
+		case ReadTaskNotebookResult:
+			h.head = page.TaskNotebook.HeadSeq
 			h.removedCode = "head_conflict"
 		}
 		// Standalone history hosts may have no trees. A server that can

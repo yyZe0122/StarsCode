@@ -89,8 +89,10 @@ export interface ConfigCatalogParams {
   cursor?: string;
 }
 
-export type ConfigGetParams = | { provider_id?: never; model_key?: never; roles?: true }
-  | { provider_id: string; model_key?: string; roles?: never };
+export type ConfigGetParams = | { provider_id?: never; model_key?: never; roles?: true; include_budget?: never; include_candidates?: never; prefixed_key?: never }
+  | { provider_id: string; model_key?: string; roles?: never; include_budget?: never; include_candidates?: never; prefixed_key?: never }
+  | { provider_id: string; model_key: string; roles?: never; include_budget: boolean; include_candidates?: never; prefixed_key?: never }
+  | { provider_id: string; model_key: string; roles?: never; include_budget: true; include_candidates?: boolean; prefixed_key?: true };
 
 export interface ConfigApplyParams {
   expected_revision: string;
@@ -143,6 +145,8 @@ export interface CatalogCapabilities {
 
 export interface ConfigView extends ConfigWriteReceipt {
   active_file: ConfigFile | null;
+  budget?: ModelBudget;
+  candidates?: ModelLimitCandidate[];
   diagnostic?: ConfigDiagnostic;
   failure?: Failure;
   main: string;
@@ -154,6 +158,26 @@ export interface ConfigView extends ConfigWriteReceipt {
   runtime_revision: string | null;
   state: "missing" | "editable" | "invalid";
 }
+
+export interface ModelLimitCandidate {
+  basis: "endpoint" | "exact" | "segment" | "alias" | "date" | "folded" | "substring" | "keyword";
+  provider_id?: string;
+  model_id: string;
+  canonical_id?: string;
+  context_window: string;
+  max_tokens: string;
+}
+
+export interface ModelBudget {
+  context_window: string;
+  max_tokens: string;
+  context_source: BudgetSource;
+  output_source: BudgetSource;
+  catalog_matched: boolean;
+  clipped_by?: "window";
+}
+
+export type BudgetSource = "explicit" | "limit" | "catalog" | "fallback";
 
 export interface PermissionRuleSummary {
   denied_tools?: string;
@@ -873,6 +897,7 @@ export interface ModelUsagePage {
 }
 
 export interface ProfilePreflightParams extends PromptParams {
+  include_budget?: boolean;
   ref: ProfileRef;
   workspace: string;
 }
@@ -881,6 +906,7 @@ export type ProfilePreflightResult = {
   failure?: Failure;
   ref: ProfileRef;
   basis: "running" | "prospective";
+  budget?: ModelBudget;
   // Declared permission mask before admission narrows it.
   permission_ceiling: number;
 } & (
@@ -1238,6 +1264,33 @@ export interface SharedContextTarget {
   mode: HandoffSelection["requested_mode"];
 }
 
+export interface ReadTaskNotebookParams {
+  workspace: string;
+  tree_id: CoreId;
+  head_seq: Sequence;
+  section: "overview" | "requirements" | "progress" | "notes" | "plan" | "data";
+  offset: number;
+}
+
+export interface TaskNotebookPage {
+  workspace: string;
+  tree_id: CoreId;
+  head_seq: Sequence;
+  section: ReadTaskNotebookParams["section"];
+  offset: number;
+  version: Sequence;
+  items: TaskNotebookItem[];
+  next_offset?: number;
+}
+
+export interface TaskNotebookItem {
+  seq: Sequence;
+  kind: "input" | "steer" | "supplement" | "run" | "tool" | "child" | "decision" | "node" | "report" | "acceptance" | "followup" | "decision_request" | "notes" | "plan" | "data";
+  author: "user" | "core" | "model";
+  text: string;
+  version: Sequence;
+}
+
 export interface ReadSharedContextParams extends RootViewParams, PromptParams {
   cursor?: string;
   head_seq: Sequence;
@@ -1382,6 +1435,7 @@ export type TaskHistoryParams = RootViewParams & {
   task_id: CoreId;
   head_seq: Sequence;
   admission_seq?: Sequence;
+  include_planet_failure?: boolean;
 } & HistoryCursor;
 
 export interface TaskHistoryPage {
@@ -1393,6 +1447,16 @@ export interface TaskHistoryPage {
   has_more: boolean;
   next_before_seq?: Sequence;
   next_after_seq?: Sequence;
+}
+
+export interface PlanetFailure {
+  version: 1;
+  reason: "output_truncated" | "workflow_output_invalid" | "task_budget_exceeded";
+  call_seq?: Sequence;
+  max_output_tokens?: string;
+  output_tokens?: string;
+  reasoning_tokens?: string;
+  check_tool_effects: boolean;
 }
 
 export type TaskHistoryRecord = {
@@ -1421,7 +1485,8 @@ export type TaskHistoryRecord = {
       type: "task.cancel_requested";
       reason: "cancel_run" | "core_closing" | "cancel_subtree" | "deadline" | "failed" | "backend_interrupted";
     }
-  | { type: "run.finished" | "task_end"; state: Exclude<RunState, "running">; candidate?: CandidateNotice; failure?: Failure }
+  | { type: "run.finished"; state: Exclude<RunState, "running">; candidate?: CandidateNotice; failure?: Failure }
+  | { type: "task_end"; state: Exclude<RunState, "running">; candidate?: CandidateNotice; failure?: Failure; planet_failure?: PlanetFailure }
   | { type: "delta" | "thinking" | "assistant_end"; text?: string }
   | ModelFallback
   | { type: "tool_start" | "tool_progress" | "tool_end"; tool?: string; tool_call_seq?: Sequence; text?: string }
@@ -1457,6 +1522,11 @@ export interface WorkflowSubscribeParams extends WorkflowTarget {
   after_state_seq: Sequence;
 }
 
+export interface WorkflowSupplementParams extends WorkflowTarget {
+  expected_state_seq: Sequence;
+  input: string;
+}
+
 export interface WorkflowSubscription {
   subscription_id: RequestId;
   tree_id: CoreId;
@@ -1479,6 +1549,13 @@ export type WorkflowItem = { deleted?: never } & (
 );
 
 export type WorkflowState = ProfileState;
+
+export interface WorkflowAcceptance {
+  verified: number;
+  unverified: number;
+  failed: number;
+  accepted_gaps?: boolean;
+}
 
 export interface WorkflowNode {
   inputs?: WorkflowPort[];
@@ -1532,9 +1609,37 @@ export type WorkflowArchiveParams = WorkflowWriteTarget & {
 export type WorkflowDeleteParams = WorkflowArchiveParams;
 
 export interface WorkflowPreflightParams extends PromptParams {
+  include_budget?: boolean;
   main_model?: string;
+  permission_intents?: WorkflowPermissionIntent[];
+  review_sharing?: boolean;
+  share_task_reports?: boolean;
   workflow_ref: WorkflowRef;
   workspace: string;
+}
+
+export interface WorkflowPermissionIntent {
+  node_id: WorkflowId;
+  intent: "strict_read_only" | "prefer_read_only" | "execute";
+}
+
+export interface WorkflowPermissionPlan {
+  digest: string;
+  share_scope: string;
+  requires_confirmation: boolean;
+  share_task_reports: boolean;
+  nodes: WorkflowNodePermission[];
+}
+
+export interface WorkflowNodePermission {
+  node_id: WorkflowId;
+  intent?: WorkflowPermissionIntent["intent"];
+  driver: string;
+  model: string;
+  mode: ProfileMode;
+  permissions: ProfilePermission[];
+  added_permissions: ProfilePermission[];
+  read_only: "enforced" | "instruction" | "none";
 }
 
 export type WorkflowsListResult = { workflows: WorkflowSummary[] } & (
@@ -1563,9 +1668,10 @@ export interface WorkflowPreflightResult {
   workflow_ref: WorkflowRef;
   basis: "running" | "prospective";
   nodes: WorkflowNodePreflight[];
+  permission_plan?: WorkflowPermissionPlan;
 }
 
-export type WorkflowNodePreflight = { node_id: WorkflowId; failure?: Failure } & (
+export type WorkflowNodePreflight = { node_id: WorkflowId; failure?: Failure; budget?: ModelBudget } & (
   | { state: "allowed"; reason: "supported"; driver: string }
   | { state: "conditional"; reason: "human_approval_required"; driver?: never }
   | { state: "conditional"; reason: "parent_call_required" | "worktree_check_required" | "parent_permission_narrowed"; driver?: string }
@@ -2245,8 +2351,10 @@ export type WorkflowDeleteReceipt = {
   state?: never;
 };
 
-export interface WorkflowStart extends WorkflowPreflightParams {
+export interface WorkflowStart extends Omit<WorkflowPreflightParams, "include_budget"> {
+  accepted_permission_digest?: string;
   input: string;
+  strict_acceptance?: boolean;
 }
 
 export type WorkflowBlockedReason = ProfileBlockedReason | "profile_conflict" | "star_task_missing" | "task_disabled"
@@ -2340,13 +2448,19 @@ export interface ExecutionGraph {
 }
 
 export interface WorkflowRunState {
+  acceptance?: WorkflowAcceptance;
   can_complete: boolean;
   can_seed: boolean;
+  can_supplement?: boolean;
   complete_requested: boolean;
   completed: boolean;
+  followup_attempts?: number;
   in_flight?: WorkflowId;
+  pending_requirements?: number;
   remaining_attempts: number;
+  requirements_seq?: Sequence;
   run_id?: CoreId;
+  strict_acceptance?: boolean;
   terminated: boolean;
   total_attempts: number;
 }
@@ -2404,7 +2518,7 @@ export interface WorkflowEdgeState {
 }
 
 export type WorkflowDecisionReason = "runtime_directory_error" | "official_permission_unavailable" | "session_connection_changed" | "config_error" | "credential_unavailable" | "model_unavailable" | "unknown_provider" | "unknown_model" | "unknown_role" | "permission_unsupported" | "step_limit_unsupported" | "total_attempts_exhausted" | "node_retries_exhausted"
-  | "reworks_exhausted" | "no_legal_next" | "no_progress" | "run_cancelled";
+  | "reworks_exhausted" | "no_legal_next" | "no_progress" | "run_cancelled" | "supervisor_request" | "write_unconfirmed";
 
 export type WorkflowDecisionAction = "continue" | "redirect" | "amend" | "terminate";
 
@@ -2544,6 +2658,7 @@ export interface MethodParams {
   provider_models_discover: ProviderModelsDiscoverParams;
   provider_probe: ProviderProbeParams;
   read_shared_context: ReadSharedContextParams;
+  read_task_notebook: ReadTaskNotebookParams;
   rename_root: RenameRootParams;
   resolve_root_run: ResolveRootRunParams;
   rewind_apply: RewindApplyParams;
@@ -2580,6 +2695,7 @@ export interface MethodParams {
   workflow_save: WorkflowSaveParams;
   workflow_start: WorkflowStartParams;
   workflow_subscribe: WorkflowSubscribeParams;
+  workflow_supplement: WorkflowSupplementParams;
   workflow_view: WorkflowViewParams;
   workflows_list: WorkflowsListParams;
   workspace_diff: WorkspaceDiffParams;
@@ -2648,6 +2764,7 @@ export interface MethodReplies {
   provider_models_discover: ProviderModelsDiscoverReport;
   provider_probe: ProviderProbeReport;
   read_shared_context: SharedContextPage;
+  read_task_notebook: TaskNotebookPage;
   rename_root: Empty;
   resolve_root_run: Empty;
   rewind_apply: CheckpointResponse["rewind_apply"];
@@ -2684,6 +2801,7 @@ export interface MethodReplies {
   workflow_save: WorkflowWriteReceipt;
   workflow_start: StartTurnResult;
   workflow_subscribe: WorkflowSubscription;
+  workflow_supplement: Empty;
   workflow_view: WorkflowPage;
   workflows_list: WorkflowsListResult;
   workspace_diff: WorkspaceDiffPage;
@@ -2753,6 +2871,7 @@ export const methods = {
   provider_models_discover: { group: "inspection", access: "read", connection: "main", ephemeral: false, conditions: {}, errors: ["auth_required","cancelled","command_failed","config_conflict","config_invalid","config_io_error","config_unsafe","core_closing","credential_unavailable","deadline_exceeded","executable_missing","executable_unknown","executable_unsafe","forbidden","inspection_busy","instance_changed","invalid_result","invalid_workspace","protocol_error","rate_limited","receipt_too_large","redirect_blocked","remote_unavailable","request_id_conflict","response_invalid","response_too_large","run_unresolved","unknown_provider","unsupported","unsupported_command","unsupported_driver","unsupported_profile"] },
   provider_probe: { group: "inspection", access: "read", connection: "main", ephemeral: false, conditions: {}, errors: ["auth_required","cancelled","command_failed","config_conflict","config_invalid","config_io_error","config_unsafe","core_closing","credential_unavailable","deadline_exceeded","executable_missing","executable_unknown","executable_unsafe","forbidden","inspection_busy","instance_changed","invalid_result","invalid_workspace","protocol_error","rate_limited","receipt_too_large","redirect_blocked","remote_unavailable","request_id_conflict","response_invalid","response_too_large","run_unresolved","unknown_provider","unsupported","unsupported_command","unsupported_driver","unsupported_profile"] },
   read_shared_context: { group: "core", access: "read", connection: "main", ephemeral: true, conditions: {}, errors: ["approval_unavailable","auth_required","binding_mismatch","cancelled","command_failed","config_error","config_invalid","config_io_error","config_unsafe","context_withdrawn","core_closing","credential_unavailable","deadline_exceeded","engine_error","handoff_context_overflow","handoff_delivery_unconfirmed","handoff_resume_unverified","handoff_unsupported","head_conflict","idempotency_full","instance_changed","invalid_cursor","invalid_handoff","invalid_input","invalid_path","invalid_result","invalid_selection","invalid_shared_context","invalid_timeout","invalid_workspace","media_not_found","modality_unsupported","model_route_failed","model_unavailable","not_found","official_permission_unavailable","permission_denied","permission_escalation","permission_unsupported","profile_candidates_exhausted","profile_conflict","profile_invalid","profile_io_error","profile_unsafe","protocol_error","receipt_too_large","request_id_conflict","resume_unsupported","rules_error","run_busy","run_unresolved","runtime_directory_error","session_archived","session_binding_missing","session_connection_changed","steer_full","steer_not_withdrawable","steer_stale","step_limit_unsupported","storage_error","strict_plan_unsupported","task_budget_exceeded","task_parent_mismatch","tree_depth_limit","tree_node_limit","unknown_driver","unknown_model","unknown_provider","unknown_role","unknown_session","unsupported_command","unsupported_session","workspace_mismatch","worktree_binding_mismatch","worktree_checkout_failed","worktree_cleaned","worktree_invalid_base","worktree_invalid_repository","worktree_invalid_root","worktree_nested_forbidden","worktree_requires_persistent_host","worktree_unavailable","worktree_unresolved"] },
+  read_task_notebook: { group: "core", access: "read", connection: "main", ephemeral: true, conditions: {}, errors: ["cancelled","command_failed","core_closing","head_conflict","instance_changed","invalid_cursor","invalid_result","invalid_workspace","not_found","protocol_error","receipt_too_large","run_unresolved","storage_error","unsupported_command","unsupported_session"] },
   rename_root: { group: "core", access: "write", connection: "main", ephemeral: true, conditions: {}, errors: ["cancelled","command_failed","core_closing","delete_incomplete","head_conflict","idempotency_full","instance_changed","invalid_result","invalid_title","invalid_workspace","not_archived","not_found","protocol_error","receipt_too_large","request_id_conflict","run_busy","run_unresolved","session_archived","storage_error","unsupported_command"] },
   resolve_root_run: { group: "core", access: "write", connection: "main", ephemeral: true, conditions: {}, errors: ["cancelled","command_failed","core_closing","delete_incomplete","head_conflict","idempotency_full","instance_changed","invalid_result","invalid_title","invalid_workspace","not_archived","not_found","protocol_error","receipt_too_large","request_id_conflict","run_busy","run_unresolved","session_archived","storage_error","unsupported_command"] },
   rewind_apply: { group: "core", access: "write", connection: "main", ephemeral: false, conditions: {}, errors: ["cancelled","checkpoint_unavailable","command_failed","core_closing","handoff_delivery_unconfirmed","head_conflict","idempotency_full","instance_changed","interaction_not_pending","invalid_cursor","invalid_decision","invalid_input","invalid_result","invalid_workspace","not_found","protocol_error","receipt_too_large","request_id_conflict","rewind_conflict","run_busy","run_unresolved","storage_error","unsupported_command"] },
@@ -2771,7 +2890,7 @@ export const methods = {
   status: { group: "core", access: "read", connection: "main", ephemeral: true, conditions: {}, errors: ["cancelled","command_failed","core_closing","instance_changed","invalid_cursor","invalid_result","invalid_workspace","not_found","protocol_error","receipt_too_large","run_unresolved","storage_error","unsupported_command","unsupported_session"] },
   steer_turn: { group: "core", access: "write", connection: "main", ephemeral: true, conditions: {}, errors: ["approval_unavailable","auth_required","binding_mismatch","cancelled","command_failed","config_error","config_invalid","config_io_error","config_unsafe","context_withdrawn","core_closing","credential_unavailable","deadline_exceeded","engine_error","handoff_context_overflow","handoff_delivery_unconfirmed","handoff_resume_unverified","handoff_unsupported","head_conflict","idempotency_full","instance_changed","invalid_cursor","invalid_handoff","invalid_input","invalid_path","invalid_result","invalid_selection","invalid_shared_context","invalid_timeout","invalid_workspace","media_not_found","modality_unsupported","model_route_failed","model_unavailable","not_found","official_permission_unavailable","permission_denied","permission_escalation","permission_unsupported","profile_candidates_exhausted","profile_conflict","profile_invalid","profile_io_error","profile_unsafe","protocol_error","receipt_too_large","request_id_conflict","resume_unsupported","rules_error","run_busy","run_unresolved","runtime_directory_error","session_archived","session_binding_missing","session_connection_changed","steer_full","steer_not_withdrawable","steer_stale","step_limit_unsupported","storage_error","strict_plan_unsupported","task_budget_exceeded","task_parent_mismatch","tree_depth_limit","tree_node_limit","unknown_driver","unknown_model","unknown_provider","unknown_role","unknown_session","unsupported_command","unsupported_session","workspace_mismatch","worktree_binding_mismatch","worktree_checkout_failed","worktree_cleaned","worktree_invalid_base","worktree_invalid_repository","worktree_invalid_root","worktree_nested_forbidden","worktree_requires_persistent_host","worktree_unavailable","worktree_unresolved"] },
   subscribe: { group: "core", access: "read", connection: "main", ephemeral: true, conditions: {}, errors: ["cancelled","command_failed","core_closing","cursor_ahead","cursor_expired","idempotency_full","instance_changed","invalid_result","invalid_workspace","not_found","protocol_error","receipt_too_large","request_id_conflict","slow_consumer","storage_error","tree_not_found","unsupported_command"] },
-  task_history: { group: "core", access: "read", connection: "main", ephemeral: true, conditions: {}, errors: ["cancelled","command_failed","core_closing","instance_changed","invalid_cursor","invalid_result","invalid_workspace","not_found","protocol_error","receipt_too_large","run_unresolved","storage_error","unsupported_command","unsupported_session"] },
+  task_history: { group: "core", access: "read", connection: "main", ephemeral: true, conditions: {"include_planet_failure":"workflows"}, errors: ["cancelled","command_failed","core_closing","instance_changed","invalid_cursor","invalid_result","invalid_workspace","not_found","protocol_error","receipt_too_large","run_unresolved","storage_error","unsupported_command","unsupported_session"] },
   turn_diff: { group: "core", access: "read", connection: "main", ephemeral: false, conditions: {}, errors: ["cancelled","checkpoint_unavailable","command_failed","core_closing","handoff_delivery_unconfirmed","head_conflict","instance_changed","interaction_not_pending","invalid_cursor","invalid_decision","invalid_input","invalid_result","invalid_workspace","not_found","protocol_error","receipt_too_large","rewind_conflict","run_busy","storage_error","unsupported_command"] },
   turn_rules: { group: "core", access: "read", connection: "main", ephemeral: true, conditions: {}, errors: ["approval_unavailable","auth_required","binding_mismatch","cancelled","command_failed","config_error","config_invalid","config_io_error","config_unsafe","context_withdrawn","core_closing","credential_unavailable","deadline_exceeded","engine_error","handoff_context_overflow","handoff_delivery_unconfirmed","handoff_resume_unverified","handoff_unsupported","head_conflict","idempotency_full","instance_changed","invalid_cursor","invalid_handoff","invalid_input","invalid_path","invalid_result","invalid_selection","invalid_shared_context","invalid_timeout","invalid_workspace","media_not_found","modality_unsupported","model_route_failed","model_unavailable","not_found","official_permission_unavailable","permission_denied","permission_escalation","permission_unsupported","profile_candidates_exhausted","profile_conflict","profile_invalid","profile_io_error","profile_unsafe","protocol_error","receipt_too_large","request_id_conflict","resume_unsupported","rules_error","run_busy","run_unresolved","runtime_directory_error","session_archived","session_binding_missing","session_connection_changed","steer_full","steer_not_withdrawable","steer_stale","step_limit_unsupported","storage_error","strict_plan_unsupported","task_budget_exceeded","task_parent_mismatch","tree_depth_limit","tree_node_limit","unknown_driver","unknown_model","unknown_provider","unknown_role","unknown_session","unsupported_command","unsupported_session","workspace_mismatch","worktree_binding_mismatch","worktree_checkout_failed","worktree_cleaned","worktree_invalid_base","worktree_invalid_repository","worktree_invalid_root","worktree_nested_forbidden","worktree_requires_persistent_host","worktree_unavailable","worktree_unresolved"] },
   turn_usage: { group: "profiles", access: "read", connection: "main", ephemeral: true, conditions: {"tree_id":"core"}, errors: ["cancelled","command_failed","core_closing","instance_changed","invalid_cursor","invalid_result","invalid_workspace","not_found","protocol_error","receipt_too_large","run_unresolved","storage_error","unsupported_command","unsupported_session"] },
@@ -2789,6 +2908,7 @@ export const methods = {
   workflow_save: { group: "workflows", access: "write", connection: "main", ephemeral: false, conditions: {}, errors: ["cancelled","command_failed","core_closing","idempotency_full","instance_changed","invalid_result","invalid_workspace","not_found","profile_conflict","protocol_error","receipt_too_large","request_id_conflict","run_unresolved","storage_error","unsupported_command","workflow_conflict","workflow_decision_conflict","workflow_invalid","workflow_io_error","workflow_unsafe"] },
   workflow_start: { group: "workflows", access: "write", connection: "main", ephemeral: true, conditions: {"requires_image_output":"media","seed_attachment":"media"}, errors: ["approval_unavailable","auth_required","binding_mismatch","cancelled","command_failed","config_error","config_invalid","config_io_error","config_unsafe","context_withdrawn","core_closing","credential_unavailable","deadline_exceeded","engine_error","handoff_context_overflow","handoff_delivery_unconfirmed","handoff_resume_unverified","handoff_unsupported","idempotency_full","instance_changed","invalid_handoff","invalid_input","invalid_media","invalid_result","invalid_selection","invalid_shared_context","invalid_timeout","invalid_workspace","media_not_found","modality_unsupported","model_route_failed","model_unavailable","not_found","official_permission_unavailable","permission_escalation","permission_unsupported","profile_candidates_exhausted","profile_conflict","profile_invalid","profile_io_error","profile_unsafe","protocol_error","receipt_too_large","request_id_conflict","resume_unsupported","rules_error","run_busy","run_unresolved","runtime_directory_error","session_archived","session_binding_missing","session_connection_changed","step_limit_unsupported","storage_error","strict_plan_unsupported","task_budget_exceeded","task_parent_mismatch","tree_depth_limit","tree_node_limit","unknown_driver","unknown_model","unknown_provider","unknown_role","unknown_session","unsupported_command","unsupported_session","workflow_conflict","workflow_invalid","workflow_io_error","workflow_unsafe","workspace_mismatch","worktree_binding_mismatch","worktree_checkout_failed","worktree_cleaned","worktree_invalid_base","worktree_invalid_repository","worktree_invalid_root","worktree_nested_forbidden","worktree_requires_persistent_host","worktree_unavailable","worktree_unresolved"] },
   workflow_subscribe: { group: "workflows", access: "read", connection: "main", ephemeral: true, conditions: {}, errors: ["cancelled","command_failed","core_closing","cursor_ahead","cursor_expired","idempotency_full","instance_changed","invalid_cursor","invalid_result","invalid_workspace","not_found","profile_conflict","protocol_error","receipt_too_large","request_id_conflict","run_unresolved","storage_error","subscription_closed","unsupported_command","workflow_conflict","workflow_decision_conflict","workflow_invalid","workflow_io_error","workflow_unsafe"] },
+  workflow_supplement: { group: "workflows", access: "write", connection: "main", ephemeral: true, conditions: {}, errors: ["approval_unavailable","auth_required","binding_mismatch","cancelled","command_failed","config_error","config_invalid","config_io_error","config_unsafe","context_withdrawn","core_closing","credential_unavailable","deadline_exceeded","engine_error","handoff_context_overflow","handoff_delivery_unconfirmed","handoff_resume_unverified","handoff_unsupported","idempotency_full","instance_changed","invalid_handoff","invalid_input","invalid_result","invalid_selection","invalid_shared_context","invalid_timeout","invalid_workspace","media_not_found","modality_unsupported","model_route_failed","model_unavailable","not_found","official_permission_unavailable","permission_escalation","permission_unsupported","profile_candidates_exhausted","profile_conflict","profile_invalid","profile_io_error","profile_unsafe","protocol_error","receipt_too_large","request_id_conflict","resume_unsupported","rules_error","run_busy","run_unresolved","runtime_directory_error","session_archived","session_binding_missing","session_connection_changed","step_limit_unsupported","storage_error","strict_plan_unsupported","task_budget_exceeded","task_parent_mismatch","tree_depth_limit","tree_node_limit","unknown_driver","unknown_model","unknown_provider","unknown_role","unknown_session","unsupported_command","unsupported_session","workflow_conflict","workflow_decision_conflict","workflow_invalid","workflow_io_error","workflow_unsafe","workspace_mismatch","worktree_binding_mismatch","worktree_checkout_failed","worktree_cleaned","worktree_invalid_base","worktree_invalid_repository","worktree_invalid_root","worktree_nested_forbidden","worktree_requires_persistent_host","worktree_unavailable","worktree_unresolved"] },
   workflow_view: { group: "workflows", access: "read", connection: "main", ephemeral: true, conditions: {}, errors: ["cancelled","command_failed","core_closing","cursor_ahead","cursor_expired","idempotency_full","instance_changed","invalid_cursor","invalid_result","invalid_workspace","not_found","profile_conflict","protocol_error","receipt_too_large","request_id_conflict","run_unresolved","storage_error","subscription_closed","unsupported_command","workflow_conflict","workflow_decision_conflict","workflow_invalid","workflow_io_error","workflow_unsafe"] },
   workflows_list: { group: "workflows", access: "read", connection: "main", ephemeral: true, conditions: {}, errors: ["cancelled","command_failed","core_closing","idempotency_full","instance_changed","invalid_result","invalid_workspace","not_found","profile_conflict","protocol_error","receipt_too_large","request_id_conflict","run_unresolved","storage_error","unsupported_command","workflow_conflict","workflow_decision_conflict","workflow_invalid","workflow_io_error","workflow_unsafe"] },
   workspace_diff: { group: "inspection", access: "read", connection: "main", ephemeral: false, conditions: {}, errors: ["cancelled","command_failed","core_closing","deadline_exceeded","diff_stale","git_failed","git_unavailable","instance_changed","invalid_result","invalid_workspace","not_git_root","protocol_error","receipt_too_large","unsafe_repository","unsupported_command"] },

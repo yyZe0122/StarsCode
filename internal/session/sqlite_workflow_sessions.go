@@ -41,7 +41,8 @@ func (s *SQLiteStore) WorkflowRunWindows(ctx context.Context, heads []WorkflowRu
 		JOIN events first ON first.tree_id=w.tree_id AND first.seq=r.start_seq AND first.kind='run.started'
 		JOIN events head ON head.tree_id=w.tree_id AND head.seq=w.head
 		LEFT JOIN events e ON e.tree_id=w.tree_id AND e.seq BETWEEN r.start_seq AND w.head
-			AND e.kind IN ('run.finished','workflow.complete_requested','workflow.resume_rejected','workflow.terminated')
+			AND (e.kind IN ('run.finished','workflow.complete_requested','workflow.resume_rejected','workflow.terminated')
+				OR (e.kind='workflow.supplemented' AND e.seq>r.end_seq))
 		ORDER BY w.tree_id,e.seq`, args...)
 	if err != nil {
 		return nil, err

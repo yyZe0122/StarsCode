@@ -140,6 +140,22 @@ func checkedTreePayload(view treeProjection, typ string, original any, raw json.
 		expected, raw = modelCalled, json.RawMessage("{}")
 	case modelMeasureRecord:
 		expected, raw = modelMeasured, json.RawMessage("{}")
+	case notebookRecord:
+		expected, input, record = notebookUpdated, row.Input, struct{}{}
+	case workflowSupplementRecord:
+		expected, input, record = workflowSupplemented, row.Input, struct{}{}
+	case workflowDecisionRecord:
+		expected, input, record = workflowDecisionRequested, row.Input, struct{}{}
+	case workflowEffectRecord:
+		expected, raw = workflowEffectStarted, json.RawMessage("{}")
+	case workflowFollowupRecord:
+		expected, input, record = workflowFollowupSaved, row.Input, struct{}{}
+	case workflowReadRecord:
+		expected, raw = workflowRequirementsRead, json.RawMessage("{}")
+	case workflowArtifactReadRecord:
+		expected, raw = workflowArtifactRead, json.RawMessage("{}")
+	case workflowAckRecord:
+		expected, raw = workflowRequirementsAck, json.RawMessage("{}")
 	case recallRecord:
 		expected, raw = contextRecall, json.RawMessage(`{}`)
 	case receivedRecord:
@@ -186,6 +202,8 @@ func checkedTreePayload(view treeProjection, typ string, original any, raw json.
 		row.WorkflowVersion, row.WorkflowRef, row.WorkflowDigest = 0, workflow.Ref{}, ""
 		row.WorkflowGraph, row.WorkflowAttempt, row.WorkflowControl = nil, nil, nil
 		row.WorkflowModels = nil
+		row.WorkflowGrants = nil
+		row.StrictAcceptance = nil
 		row.WorkflowAmendment = nil
 		record = struct {
 			startRecord
@@ -209,7 +227,14 @@ func checkedTreePayload(view treeProjection, typ string, original any, raw json.
 			TaskID string `json:"task_id"`
 		}{row.RunID, row.TaskID}
 	case outputRecord:
-		expected, encode = driverOutput, row.Outputs != nil || row.Review != "" || row.Media != nil
+		expected, encode = driverOutput, row.Outputs != nil || row.Review != "" || row.Media != nil || row.FindingFailed
+		row.FindingFailed = false
+		if row.PlanetFailure != nil {
+			encode, row.PlanetFailure = true, nil
+		}
+		if row.WorkflowResult != nil {
+			encode, input, row.WorkflowResult = true, row.WorkflowResult.Input, nil
+		}
 		if row.Shared != nil {
 			encode, input, row.Shared = true, row.Shared.Input, nil
 		}
@@ -227,8 +252,10 @@ func checkedTreePayload(view treeProjection, typ string, original any, raw json.
 		row.Outputs, row.Review, row.Media = nil, "", nil
 		record = row
 	case interactionRequestRecord:
-		expected, encode = interactionRequested, row.Gate != nil
+		expected, encode = interactionRequested, row.Gate != nil || row.AcceptanceSHA256 != "" || row.Followup != nil
+		row.Followup = nil
 		row.Gate = nil
+		row.AcceptanceSHA256 = ""
 		record = row
 	case finishRecord:
 		expected, encode = runFinished, row.RunResolution != "" || row.NeedsDecision != nil || row.WorkflowResolution != nil || row.Media != nil || row.AgyConversationID != "" || row.CandidateExhausted != nil
@@ -249,7 +276,7 @@ func checkedTreePayload(view treeProjection, typ string, original any, raw json.
 	case workflowReworkRecord:
 		expected, raw = workflowReworked, json.RawMessage(`{}`)
 	case workflowCompleteRecord:
-		expected, raw = workflowCompleteRequested, json.RawMessage(`{}`)
+		expected, input, record, encode = workflowCompleteRequested, row.Input, struct{}{}, true
 	case workflowResumeRejectedRecord:
 		expected, raw = workflowResumeRejected, json.RawMessage(`{}`)
 	case workflowTerminatedRecord:

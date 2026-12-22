@@ -37,6 +37,7 @@ type v2DriverRule struct {
 	hostTasks          bool
 	drawing            bool
 	contextRecall      bool
+	taskNotebook       bool
 	handoff            bool
 	nativeResume       bool // Published ordinary continuation path, independent of progress evidence.
 	requireInteraction bool
@@ -66,20 +67,20 @@ var publishedV2DriverRules = v2DriverRules{
 	driver.NativeID: {
 		nativeResume:  true,
 		extensions:    driver.Capabilities{ImageInput: true, MaxImagesPerTurn: providerapi.MaxImagesPerTurn, MaxImageBytes: providerapi.MaxInputImageBytes, VideoInput: true, ContextUsage: true},
-		validProgress: driver.ResumePoint.NativeEvidence, name: "Native", canBeChild: true, hostTasks: true, drawing: true, contextRecall: true, handoff: true, validRef: idPattern.MatchString,
+		validProgress: driver.ResumePoint.NativeEvidence, name: "Native", canBeChild: true, hostTasks: true, drawing: true, contextRecall: true, taskNotebook: true, handoff: true, validRef: idPattern.MatchString,
 	},
 	"codex": {
 		nativeResume:  true,
 		extensions:    driver.Capabilities{ImageInput: true, MaxImagesPerTurn: 16, MaxImageBytes: 10 << 20, ContextUsage: true},
 		validProgress: driver.ResumePoint.CodexEvidence, registration: v2CodexRegistration,
-		name: "Codex", official: true, canBeChild: true, hostTasks: true, drawing: true, contextRecall: true, handoff: true,
+		name: "Codex", official: true, canBeChild: true, hostTasks: true, drawing: true, contextRecall: true, taskNotebook: true, handoff: true,
 		validRef: v2OfficialRef.MatchString, checkSelection: checkV2OfficialSelection, usage: v2AdditiveUsage,
 	},
 	"claude": {
 		nativeResume: true,
 		extensions: driver.Capabilities{ImageInput: true, MaxImagesPerTurn: 16, MaxImageBytes: 5 << 20, MaxImageRequestBytes: 20 << 20,
 			ContextUsage: true, Notifications: true},
-		name: "Claude Code", official: true, canBeChild: true, hostTasks: true, drawing: true, contextRecall: true, handoff: true, requireInteraction: true,
+		name: "Claude Code", official: true, canBeChild: true, hostTasks: true, drawing: true, contextRecall: true, taskNotebook: true, handoff: true, requireInteraction: true,
 		validRef: v2OfficialRef.MatchString, checkSelection: checkV2OfficialSelection, usage: v2InterruptedUsage,
 	},
 	v2ACPDriver: {
@@ -267,7 +268,8 @@ func (r v2DriverRule) validHostTools(b sessionBinding, selected driver.Selection
 		return true
 	}
 	if b.Identity == "" || tools.TaskBatchRegistered && (!tools.TaskRegistered || !tools.ListModelsRegistered) ||
-		tools.RecallRegistered && (!root || !r.contextRecall || b.Candidate != nil) {
+		tools.RecallRegistered && (!root || !r.contextRecall || b.Candidate != nil) ||
+		tools.NotebookRegistered && (!root || !r.taskNotebook) {
 		return false
 	}
 	if selected.Driver == driver.NativeID {
@@ -285,6 +287,38 @@ func v2CodexRegistration(host driver.HostTools, lang promptlang.Language) string
 		return ""
 	}
 	switch host {
+	case driver.HostTools{NotebookRegistered: true}:
+		return lang.Text("ed6cf0b10d179e9f466197c86462b4c20388ef5b22b9317540018be8e856ac69", "c4bc5fb8e3d7ea0366f89418ca2a338c5056f0b73b923a7d1b327bc7142e0d05")
+	case driver.HostTools{TaskRegistered: true, NotebookRegistered: true}:
+		return lang.Text("89e169e4543b4c577cf9aca02c732d5d0685868f4305334e60bfb3d836cfa7f4", "46864aa788d149db25547a737bb379a2858d0114eac2481bfe5dddbf45ba2b62")
+	case driver.HostTools{TaskRegistered: true, ListModelsRegistered: true, NotebookRegistered: true}:
+		return lang.Text("2122bd7e8a27c88843289f124c7bad69a07fa95beb0a44d4e2f84673e6d558c1", "7648b7c157175a60a731dc1944adb30a2b359e38caa8baeb377b9ab8dce644a9")
+	case driver.HostTools{TaskRegistered: true, ListModelsRegistered: true, TaskBatchRegistered: true, NotebookRegistered: true}:
+		return lang.Text("3e49afb1f456ecb9cbb628ad65643f5c811f09bb9c1a551ac22a391e6eceddbd", "8e112dc4b2fab7f33e27550e9ef614dedfa7538b71591a6a561f9d2a4d5f7edd")
+	case driver.HostTools{GenerateImageRegistered: true, NotebookRegistered: true}:
+		return lang.Text("ffeb7e18580cd687b6b1564dc02c765142291ba69d9245913c34bc3f14130327", "79da54f5ae5bd9332af4ac7d7d4734c546fb3cfc86ddc880cafafb7648e1fd0c")
+	case driver.HostTools{TaskRegistered: true, GenerateImageRegistered: true, NotebookRegistered: true}:
+		return lang.Text("186c015a87c1f343891c07ffc65a83e350d84c054f188059b26a5a9ed90bcde5", "164256a8efb3b85e8343ce9e5c868318536af4a5b113f3b1d2c50e9161fe3e0f")
+	case driver.HostTools{TaskRegistered: true, ListModelsRegistered: true, GenerateImageRegistered: true, NotebookRegistered: true}:
+		return lang.Text("f36b11873cd0ea911203e3fa2a6f916b227d5371fb04766355e8f5b02ff04ad5", "1326e4313f61f5ad8abe54c346a87fd7712a7756d911fe97e28b3732a6932936")
+	case driver.HostTools{TaskRegistered: true, ListModelsRegistered: true, TaskBatchRegistered: true, GenerateImageRegistered: true, NotebookRegistered: true}:
+		return lang.Text("cc472798d90ae356e3bcad8e921fa64c592341575178075dac57b0f955ab7f3e", "7c8fd86255517d7ec38e76dc63f28511e662b5d05b30bc443cedc24db96545e9")
+	case driver.HostTools{RecallRegistered: true, NotebookRegistered: true}:
+		return lang.Text("5422bc7be2e6cc50f22281877ea47e0182b2f921293e1cad975012c35ba78484", "c69219e45045231d486dbdf2b7627f341277ed6530f3b94344d65a94ecfd81d6")
+	case driver.HostTools{TaskRegistered: true, RecallRegistered: true, NotebookRegistered: true}:
+		return lang.Text("e6a46d1af3835a64bb39f9fa4d440211b4b5019ac4ca8daa56f0114d0d1e1dd0", "4d178b7df650c35b57e7adfa0fb08aa82038244d57c058e0e21bcb8ef75b5d3b")
+	case driver.HostTools{TaskRegistered: true, ListModelsRegistered: true, RecallRegistered: true, NotebookRegistered: true}:
+		return lang.Text("63c0f6409cb902ff569ae481dc4b892664d8c020e0b9b5eca2fdf91e5d4d5f67", "1f2b9b2b096cef2e292bca1deb0a20f56cf50cdb2ddffac696cc1cf9a23fa09b")
+	case driver.HostTools{TaskRegistered: true, ListModelsRegistered: true, TaskBatchRegistered: true, RecallRegistered: true, NotebookRegistered: true}:
+		return lang.Text("5ae861026cd2143628fd1ec2d02e998ec3e1e338f8bd2774e663ebc13e16c1b3", "dc53022ed0bac7e10a6f156c6743653866b801e8937cb7a8c3a93f78427399c0")
+	case driver.HostTools{GenerateImageRegistered: true, RecallRegistered: true, NotebookRegistered: true}:
+		return lang.Text("ed8ee78afada054353460ec248647fb3449b069bb8516370fd4e74c19a4f9f88", "b3a092c3c62c28596883b136cfc09fcc2125c112f6384eb9bc98f682a5558569")
+	case driver.HostTools{TaskRegistered: true, GenerateImageRegistered: true, RecallRegistered: true, NotebookRegistered: true}:
+		return lang.Text("79e8311e4b5018d7ffe9c05042df0fbfc4475b149d52d6704bc99f68a8d37707", "a34281a6ba30f8ba0d672e7cd5686c36c3f8512c7c27fe6ce5800143213069df")
+	case driver.HostTools{TaskRegistered: true, ListModelsRegistered: true, GenerateImageRegistered: true, RecallRegistered: true, NotebookRegistered: true}:
+		return lang.Text("0eb85b1756eb1222659201892647f59456e27193f8e0bcc5e7e49660dce043a9", "4cdd8f5afb1538782133580e5c80cba9c3e492e017da92c018d2351e22966d70")
+	case driver.HostTools{TaskRegistered: true, ListModelsRegistered: true, TaskBatchRegistered: true, GenerateImageRegistered: true, RecallRegistered: true, NotebookRegistered: true}:
+		return lang.Text("ebeaafa01f1bd60ef713ef3b9fc86417deed02a9cc1b34d0c5d3e0bc987c7878", "dd9ad874a04f2d2ac4b4c852f43d7047271625c93a9df54a2e7651229a261d83")
 	case driver.HostTools{}:
 		return lang.Text("4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945")
 	case driver.HostTools{TaskRegistered: true}:
@@ -321,24 +355,43 @@ func v2CodexRegistration(host driver.HostTools, lang promptlang.Language) string
 	return ""
 }
 
+// Workflow roots use different schemas for both task and task_notebook.
+func v2CodexStarRegistration(host driver.HostTools, lang promptlang.Language) string {
+	return v2CodexStarRegistrationFor(host, lang, false)
+}
+
+func v2CodexStarRegistrationFor(host driver.HostTools, lang promptlang.Language, retained bool) string {
+	if host != (driver.HostTools{TaskRegistered: true, NotebookRegistered: true}) ||
+		lang != "" && lang != promptlang.EN && lang != promptlang.ZH {
+		return ""
+	}
+	if retained {
+		return lang.Text("3ca318b6537fe44396450ec82fb2d94e7a93d20795fc863b5a129760182094b6", "fccff8a075faf7b199eaa6344bf322d754440551545c1bb78fbffea796e71e1f")
+	}
+	return lang.Text("05ca2f967600dcb59a2ca36abadb951bfb3ecd7ced5f49211dc6b34e7ac68236", "7e8fd2b42931fb433f20f742373587143442435402349a4d9a8148f1dff8cdbd")
+}
+
 // Registration is evidence from Open. A later successful turn cannot
 // supply it on behalf of a UUID opened without that evidence.
 func (r v2DriverRule) checkRegistration(row startRecord, bound rootBackend, known bool) error {
 	next := driver.Selection(row.Selection)
 	matches := func(digest string, lang promptlang.Language) bool {
 		host := row.Binding.registeredTools(next)
+		if row.WorkflowAttempt != nil {
+			return digest != "" && digest == v2CodexStarRegistrationFor(host, lang, row.StrictAcceptance == nil)
+		}
 		return digest != "" && (digest == r.registration(host, lang) ||
 			next.Driver == "codex" && codex.RetainedTaskRegistration(host, lang, digest))
 	}
 	if row.CodexToolsSHA256 == "" {
-		if r.registration != nil && (row.Binding.HostTools.RecallRegistered ||
+		if r.registration != nil && (row.Binding.HostTools.RecallRegistered || row.Binding.HostTools.NotebookRegistered ||
 			row.Binding.HostTools.TaskBatchRegistered && row.Profile == (profileRecord{}) || bound.toolsSHA256 != "") &&
 			(!known || !matches(bound.toolsSHA256, bound.registrationLanguage)) {
 			return driver.BindingMismatch
 		}
 		return nil
 	}
-	if known || r.registration == nil || row.Profile != (profileRecord{}) || row.WorkflowAttempt != nil ||
+	if known || r.registration == nil || !row.Binding.HostTools.NotebookRegistered && (row.Profile != (profileRecord{}) || row.WorkflowAttempt != nil) ||
 		row.InputVersion != inputVersion || row.Binding.Identity == "" ||
 		!matches(row.CodexToolsSHA256, row.PromptLanguage) {
 		return errors.New("invalid initial Codex registrations")

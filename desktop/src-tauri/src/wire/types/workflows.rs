@@ -5,9 +5,9 @@ use serde_json::value::RawValue;
 
 use super::{
     BridgeError, BridgeResult, CatalogCapabilityState, PreflightBasis, ProfileId, ProfileModality,
-    ProfileRef, ProfileRevision, ProfileScope, ProfileState, ProfileWriteRevision,
-    ProfilesListParams, SeedAttachment, WORKSPACE_INDEX_LIMIT, deserialize_object, present,
-    profile_use_error, profile_use_receipt_error,
+    ProfileMode, ProfilePermission, ProfileRef, ProfileRevision, ProfileScope, ProfileState,
+    ProfileWriteRevision, ProfilesListParams, SeedAttachment, WORKSPACE_INDEX_LIMIT,
+    deserialize_object, present, profile_use_error, profile_use_receipt_error,
     profiles::{WorkflowPreset, blocked_reason, profile_object},
     validate_index_page, validate_profile_workspace,
 };
@@ -84,13 +84,35 @@ impl WorkflowArchiveParams {
     }
 }
 
+wire_enum!(
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+    pub enum WorkflowIntent {
+        StrictReadOnly => "strict_read_only",
+        PreferReadOnly => "prefer_read_only",
+        Execute => "execute",
+    }
+);
+
+profile_object!(WorkflowPermissionIntent {
+    node_id: WorkflowId,
+    intent: WorkflowIntent,
+});
+
 profile_object!(WorkflowPreflightParams {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    include_budget: bool,
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     prompt_language: Option<super::PromptLanguage>,
     workspace: String,
     workflow_ref: WorkflowRef,
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     main_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    permission_intents: Vec<WorkflowPermissionIntent>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    review_sharing: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    share_task_reports: bool,
 });
 
 // Match workflow.ValidModel for both template keys and launch overrides.
@@ -107,17 +129,29 @@ pub(super) fn valid_model(reference: &str) -> bool {
         && !reference.chars().any(char::is_control)
 }
 
-fn validate_launch(workspace: &str, main_model: Option<&str>) -> BridgeResult<()> {
+fn validate_launch(
+    workspace: &str,
+    main_model: Option<&str>,
+    intents: &[WorkflowPermissionIntent],
+) -> BridgeResult<()> {
     validate_profile_workspace(Some(workspace), None)?;
     if !main_model.is_none_or(valid_model) {
         return Err(BridgeError::invalid("invalid workflow main model"));
+    }
+    let mut seen = HashSet::new();
+    if intents.len() > 64 || intents.iter().any(|i| !seen.insert(&i.node_id)) {
+        return Err(BridgeError::invalid("invalid workflow permission intents"));
     }
     Ok(())
 }
 
 impl WorkflowPreflightParams {
     pub(crate) fn validate(&self) -> BridgeResult<()> {
-        validate_launch(&self.workspace, self.main_model.as_deref())
+        validate_launch(
+            &self.workspace,
+            self.main_model.as_deref(),
+            &self.permission_intents,
+        )
     }
 }
 
@@ -129,6 +163,16 @@ profile_object!(WorkflowStartParams {
     input: String,
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     main_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    permission_intents: Vec<WorkflowPermissionIntent>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    review_sharing: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    share_task_reports: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    strict_acceptance: bool,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    accepted_permission_digest: Option<ProfileRevision>,
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     seed_attachment: Option<SeedAttachment>,
     // Local guard from the effective graph, never an IPC argument.
@@ -143,7 +187,11 @@ profile_object!(WorkflowLaunch {
 
 impl WorkflowStartParams {
     pub(crate) fn validate(&self) -> BridgeResult<()> {
-        validate_launch(&self.workspace, self.main_model.as_deref())?;
+        validate_launch(
+            &self.workspace,
+            self.main_model.as_deref(),
+            &self.permission_intents,
+        )?;
         // Test Unicode whitespace without changing the submitted bytes.
         if self.input.len() > MAX_INPUT_BYTES || self.input.trim().is_empty() {
             return Err(BridgeError::invalid("invalid workflow input"));
@@ -402,9 +450,120 @@ profile_object!(WorkflowPreflightResult {
     workflow_ref: WorkflowRef,
     basis: PreflightBasis,
     nodes: Vec<WorkflowNodePreflight>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    permission_plan: Option<WorkflowPermissionPlan>,
 });
 
+wire_enum!(
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+    pub enum WorkflowReadOnly {
+        Enforced => "enforced",
+        Instruction => "instruction",
+        None => "none",
+    }
+);
+
+profile_object!(WorkflowPermissionPlan {
+    digest: ProfileRevision,
+    share_scope: ProfileRevision,
+    requires_confirmation: bool,
+    share_task_reports: bool,
+    nodes: Vec<WorkflowNodePermission>,
+});
+
+profile_object!(WorkflowNodePermission {
+    node_id: WorkflowId,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    intent: Option<WorkflowIntent>,
+    driver: String,
+    model: String,
+    mode: ProfileMode,
+    permissions: Vec<ProfilePermission>,
+    added_permissions: Vec<ProfilePermission>,
+    read_only: WorkflowReadOnly,
+});
+
+impl WorkflowPermissionPlan {
+    fn valid(&self, rows: &[WorkflowNodePreflight]) -> bool {
+        use ProfilePermission::{FileWrite, Mcp, Shell, Task};
+        let Some(root) = self.nodes.iter().find(|n| n.permissions.contains(&Task)) else {
+            return false;
+        };
+        let effects = [FileWrite, Mcp, Shell, Task];
+        let ordered = |v: &[ProfilePermission]| effects.iter().filter(|e| v.contains(e)).eq(v);
+        let official_child = self.nodes.iter().any(|n| {
+            matches!(n.driver.as_str(), "codex" | "claude") && !n.permissions.contains(&Task)
+        });
+        let mut nodes = self.nodes.iter();
+        let mut roots = 0;
+        for row in rows
+            .iter()
+            .filter(|r| r.reason != "human_approval_required")
+        {
+            let Some(n) = nodes.next() else { return false };
+            let star = row.state == CatalogCapabilityState::Allowed;
+            roots += usize::from(star);
+            let official = matches!(n.driver.as_str(), "codex" | "claude");
+            let parent_grant = star
+                && n.driver == "native"
+                && n.intent == Some(WorkflowIntent::Execute)
+                && official_child;
+            if row.state == CatalogCapabilityState::Blocked
+                || n.node_id != row.node_id
+                || row.driver.as_ref() != Some(&n.driver)
+                || !official && n.driver != "native"
+                || !valid_model(&n.model)
+                || star != n.permissions.contains(&Task)
+                || !ordered(&n.permissions)
+                || !ordered(&n.added_permissions)
+                || n.permissions.iter().any(|e| !root.permissions.contains(e))
+                || n.added_permissions
+                    .iter()
+                    .any(|e| *e == Task || !n.permissions.contains(e))
+                || !n.added_permissions.is_empty()
+                    && ((!official && !parent_grant)
+                        || n.intent.is_none()
+                        || n.mode != ProfileMode::Agent)
+            {
+                return false;
+            }
+            let read_only = match n.mode {
+                ProfileMode::Plan => {
+                    if official || n.permissions.iter().any(|e| *e != Task) {
+                        return false;
+                    }
+                    WorkflowReadOnly::Enforced
+                }
+                ProfileMode::Agent => {
+                    if n.intent == Some(WorkflowIntent::StrictReadOnly)
+                        || official && !effects[..3].iter().all(|e| n.permissions.contains(e))
+                    {
+                        return false;
+                    }
+                    if n.intent == Some(WorkflowIntent::PreferReadOnly) {
+                        if !official {
+                            return false;
+                        }
+                        WorkflowReadOnly::Instruction
+                    } else {
+                        WorkflowReadOnly::None
+                    }
+                }
+            };
+            if n.read_only != read_only {
+                return false;
+            }
+        }
+        roots == 1
+            && nodes.next().is_none()
+            && self.requires_confirmation
+                == self.nodes.iter().any(|n| !n.added_permissions.is_empty())
+    }
+}
+
 profile_object!(WorkflowNodePreflight {
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    budget: Option<super::ModelBudget>,
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     failure: Option<super::Failure>,
     node_id: WorkflowId,
@@ -418,6 +577,9 @@ impl WorkflowNodePreflight {
     fn valid(&self) -> bool {
         use CatalogCapabilityState::*;
         if self.failure.is_some() && !matches!(self.state, Blocked)
+            || self.budget.as_ref().is_some_and(|b| {
+                !b.valid() || matches!(self.state, Blocked) || self.driver.as_deref() != Some("native")
+            })
             || self.driver.as_deref().is_some_and(|id| !token(id))
         {
             return false;
@@ -444,9 +606,48 @@ impl WorkflowNodePreflight {
 }
 
 impl WorkflowPreflightResult {
+    pub(crate) fn matches(&self, request: &WorkflowPreflightParams) -> bool {
+        if self.workflow_ref != request.workflow_ref
+            || !request.include_budget && self.nodes.iter().any(|node| node.budget.is_some())
+        {
+            return false;
+        }
+        let requested = request.review_sharing
+            || !request.permission_intents.is_empty()
+            || request.share_task_reports;
+        let Some(plan) = &self.permission_plan else {
+            return !requested
+                || self
+                    .nodes
+                    .iter()
+                    .any(|n| n.state == CatalogCapabilityState::Blocked);
+        };
+        requested
+            && plan.share_task_reports == request.share_task_reports
+            && plan.nodes.iter().filter(|n| n.intent.is_some()).count()
+                == request.permission_intents.len()
+            && plan.nodes.iter().all(|n| {
+                request
+                    .permission_intents
+                    .iter()
+                    .find(|i| i.node_id == n.node_id)
+                    .map(|i| i.intent)
+                    == n.intent
+                    && (!n.permissions.contains(&ProfilePermission::Task)
+                        || request
+                            .main_model
+                            .as_ref()
+                            .is_none_or(|model| *model == n.model))
+            })
+    }
+
     pub(crate) fn validate(&self) -> BridgeResult<()> {
         let mut seen = HashSet::new();
         if !(1..=64).contains(&self.nodes.len())
+            || self
+                .permission_plan
+                .as_ref()
+                .is_some_and(|plan| !plan.valid(&self.nodes))
             || self
                 .nodes
                 .iter()
@@ -455,6 +656,84 @@ impl WorkflowPreflightResult {
             return Err(BridgeError::protocol("invalid workflow preflight"));
         }
         Ok(())
+    }
+}
+
+#[test]
+fn workflow_permission_scope_is_strict_and_bound_to_request() {
+    use serde_json::{Value, from_value, json};
+    let reference = json!({"workflow_id":"chain","scope":"global","revision":"a".repeat(64)});
+    let intent = json!({"node_id":"star","intent":"prefer_read_only"});
+    let request = json!({
+        "workspace":std::env::temp_dir(),"workflow_ref":reference,"permission_intents":[intent],
+        "share_task_reports":true,"main_model":"work/model"
+    });
+    let params: WorkflowPreflightParams = from_value(request.clone()).unwrap();
+    params.validate().unwrap();
+    let mut duplicate = request.clone();
+    duplicate["permission_intents"] = json!([intent, intent]);
+    assert!(
+        from_value::<WorkflowPreflightParams>(duplicate)
+            .unwrap()
+            .validate()
+            .is_err()
+    );
+    for invalid in [
+        Value::Null,
+        json!([{"node_id":"star","intent":"unknown"}]),
+        json!([{"node_id":"star","intent":"execute","extra":true}]),
+    ] {
+        let mut bad = request.clone();
+        bad["permission_intents"] = invalid;
+        assert!(from_value::<WorkflowPreflightParams>(bad).is_err());
+    }
+    let mut start = request;
+    start["strict_acceptance"] = json!(true);
+    assert!(from_value::<WorkflowPreflightParams>(start.clone()).is_err());
+    start["input"] = json!("run");
+    start["accepted_permission_digest"] = json!("a".repeat(64));
+    let launch = from_value::<WorkflowStartParams>(start.clone()).unwrap();
+    launch.validate().unwrap();
+    assert_eq!(json!(launch)["strict_acceptance"], json!(true));
+    start["accepted_permission_digest"] = json!("invalid");
+    assert!(from_value::<WorkflowStartParams>(start).is_err());
+    let reply = json!({
+        "workflow_ref":reference,"basis":"prospective",
+        "nodes":[{"node_id":"star","driver":"claude","state":"allowed","reason":"supported"}],
+        "permission_plan":{"digest":"b".repeat(64),"share_scope":"c".repeat(64),"requires_confirmation":true,"share_task_reports":true,
+            "nodes":[{"node_id":"star","driver":"claude","model":"work/model","intent":"prefer_read_only",
+                "mode":"agent","permissions":["file_write","mcp","shell","task"],
+                "added_permissions":["mcp"],"read_only":"instruction"}]}
+    });
+    let accepts = |value| {
+        from_value::<WorkflowPreflightResult>(value)
+            .is_ok_and(|result| result.validate().is_ok() && result.matches(&params))
+    };
+    assert!(accepts(reply.clone()));
+    let mut unknown = reply.clone();
+    unknown["nodes"][0]["driver"] = json!("other");
+    unknown["permission_plan"]["nodes"][0]["driver"] = json!("other");
+    assert!(!accepts(unknown));
+    for (path, value) in [
+        ("/permission_plan/requires_confirmation", json!(false)),
+        ("/permission_plan/share_task_reports", json!(false)),
+        ("/permission_plan/nodes/0/read_only", json!("enforced")),
+        ("/permission_plan/nodes/0/model", json!("other/model")),
+        (
+            "/permission_plan/nodes/0/added_permissions",
+            json!(["task"]),
+        ),
+        ("/permission_plan/nodes/0/intent", json!("execute")),
+        (
+            "/permission_plan/nodes/0/permissions",
+            json!(["task", "task"]),
+        ),
+        ("/permission_plan/digest", Value::Null),
+        ("/permission_plan/share_scope", json!("invalid")),
+    ] {
+        let mut bad = reply.clone();
+        *bad.pointer_mut(path).unwrap() = value;
+        assert!(!accepts(bad), "{path}");
     }
 }
 
@@ -489,6 +768,7 @@ pub(crate) fn workflow_peer_code(code: &str) -> bool {
     matches!(
         code,
         "invalid_workspace"
+            | "invalid_selection"
             | "not_found"
             | "storage_error"
             | "core_closing"

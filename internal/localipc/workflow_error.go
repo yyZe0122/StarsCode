@@ -62,7 +62,7 @@ func takeWorkflowDiagnostic(o object, dst **workflow.ValidationError) bool {
 
 func workflowCode(code CommandError) CommandError {
 	switch code {
-	case errInvalidWorkspace, "not_found", "storage_error", "core_closing", "workflow_invalid", "workflow_conflict",
+	case errInvalidWorkspace, "invalid_selection", "not_found", "storage_error", "core_closing", "workflow_invalid", "workflow_conflict",
 		"workflow_unsafe", "workflow_io_error":
 		return code
 	}
