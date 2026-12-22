@@ -15,12 +15,13 @@ Windows [桌面工作台](installation.md#切换工作台)有两个主面板。*
 | [用量与配额](installation.md#用量与配额) | [逐轮用量](installation.md#查看逐轮用量)、[实例授权](configuration.md#桌面设置)、[官方配额、模型与缓存、角色用量](installation.md#用量与配额)、[调用统计与存储](database.md#模型调用与独立选模) |
 | [Windows 对话工作台](installation.md#桌面连接与操作) | [命令面板](installation.md#命令面板)、[项目与任务树](installation.md#查看线程与任务树)、[会话管理](installation.md#改名与删除会话)、[发送与临时选项](installation.md#新建线程与发送下一轮)、[常用组合](configuration.md#常用组合)、[模型与强度](installation.md#选择下一轮模型)、[运行中引导](installation.md#运行中发送引导)、[取消与结果核实](installation.md#取消与结果核实) |
 | [概览与审阅](installation.md#项目与会话状态) | [待办与失败清单](installation.md#待办与失败清单)、[提问与审批](installation.md#处理审批与提问)、[查看和引用 Git 改动](installation.md#查看项目改动)、[轮次模型与规则](installation.md#核对本轮模型与规则)、[历史与工具活动](installation.md#阅读根输出与历史)、[任务历史](installation.md#逐级查看任务历史) |
+| [任务记录](installation.md#查看任务记录) | [用户要求与进度](installation.md#查看任务记录)、[计划和笔记](tools.md#任务记录)、[压缩后如何恢复](architecture.md#上下文与压缩)、[换模后的可见范围](database.md#任务记录与可见范围) |
 | [共享资料与交接](installation.md#管理共享资料) | [预览与确认交接](installation.md#预览与确认交接)、[续聊与切回的区别](faq.md#能在原会话续聊为什么切回来还要确认)、[选择压缩模型与费用](configuration.md#交接时的压缩)、[终端 F7 和 F8](usage.md#终端交接与共享资料)、[主 Agent 只读查回](tools.md#查回共享资料)、[投递回执](database.md#轮次交接记录) |
-| [群星 → 角色](configuration.md#角色模板) | [登记职责](configuration.md#任务角色)、[多语名称与标识](configuration.md#名称与标识)、[12 个预设与权限确认](configuration.md#新建与编辑角色)、[自动分配模型与计费](configuration.md#自动分配模型)、[按群星预设来源筛选与预检](configuration.md#浏览与预检角色)、[归档、恢复与删除](configuration.md#归档与删除角色)、[在新对话中选用角色](installation.md#在新对话中选用角色) |
+| [群星 → 管理 → 角色](configuration.md#角色模板) | [登记职责](configuration.md#任务角色)、[多语名称与标识](configuration.md#名称与标识)、[12 个预设与权限确认](configuration.md#新建与编辑角色)、[自动分配模型与计费](configuration.md#自动分配模型)、[按群星预设来源筛选与预检](configuration.md#浏览与预检角色)、[归档、恢复与删除](configuration.md#归档与删除角色)、[在新对话中选用角色](installation.md#在新对话中选用角色) |
 | [桌面图片与视频](installation.md#发送图片) | 多图和图文、[短视频与追问](installation.md#发送短视频与追问)、[按需绘图、预览与另存](installation.md#绘图预览与另存)、角色准入、暂存与重选、[工作流种子与行星绘图](installation.md#启动工作流)、[待审视频播放](installation.md#查看工作流进度) |
-| [群星 → 当前任务](installation.md#切换工作台) | [启动任务、选择或导入运行目录](installation.md#启动工作流)、[工作流与内置预设](installation.md#管理工作流模板)、[六套内置预设、角色复用和权限](configuration.md#从群星预设新建) |
-| [群星 → 工作流](configuration.md#浏览与预检工作流) | [高级筛选、逐节点预检与改绑](configuration.md#浏览与预检工作流)、[空白新建与画布编辑](configuration.md#编辑工作流图)、[快捷连线与撤销](configuration.md#快捷连线)、[任务摘要与产物](tools.md#工作流监督)、[归档、恢复、删除与冲突核实](configuration.md#核实工作流写入结果) |
-| [桌面工作流进度](installation.md#查看工作流进度) | 查看冻结执行图、依赖和产物版本，处理[挂起决策](installation.md#处理工作流决策)与[失租裁决](installation.md#裁决失租轮次) |
+| [群星 → 当前任务](installation.md#切换工作台) | [选择项目和启动星链](installation.md#启动工作流)、[六套预设与角色复用](configuration.md#从群星预设新建)、[对照提示词并另存新版副本](configuration.md#更新预设提示词)、[只读优先和新增权限](configuration.md#星链启动权限) |
+| [群星 → 星链](configuration.md#浏览与预检工作流) | [高级筛选、逐节点预检与改绑](configuration.md#浏览与预检工作流)、[空白新建与画布编辑](configuration.md#编辑工作流图)、[快捷连线与撤销](configuration.md#快捷连线)、[任务摘要与产物](tools.md#工作流监督)、[归档、恢复、删除与冲突核实](configuration.md#核实工作流写入结果) |
+| [群星 → 任务](installation.md#查看工作流进度) | [补充要求](installation.md#给星链补充要求)、[行星简报和文本产物](installation.md#行星简报和文本产物)、[挂起决策](installation.md#处理工作流决策)与[失租裁决](installation.md#裁决失租轮次) |
 | [通用 ACP 程序](configuration.md#通用-acp-程序) | OpenCode、GitHub Copilot CLI、Gemini CLI、Node.js 和 Python 适配器示例、手动检查、权限与[简单表单](tools.md#acp-工具与审批) |
 | [桌面检查与诊断](installation.md#查看诊断日志) | [检查实例与发现模型](configuration.md#检查实例与发现模型)、[公共模型限额](configuration.md#模型元数据)、[本机官方程序、版本和推理强度](configuration.md#官方-cli-版本检查)、[筛选诊断日志、实时跟随与断线补读](installation.md#查看诊断日志) |
 | [CLI 与 TUI](usage.md) | Core 入口、[`--role` 与轮次参数](usage.md#持久轮次)、v2 会话选择、快捷键、[跨端续聊与接管](usage.md#跨端续聊与接管)、取消、事件输出 |

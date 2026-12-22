@@ -115,7 +115,7 @@ headers 覆盖同名默认头。Anthropic 默认版本头为 `2023-06-01`，可�
 | maxTokens | max_tokens | max_output_tokens | max_tokens | generationConfig.maxOutputTokens |
 | reasoningEffort | reasoning_effort | reasoning.effort | 不支持 | 不支持 |
 
-配置的 maxTokens 是调用方输出请求的上限，取两者较小值。配置未指定输出上限时，Engine 取目录输出上限、32768、窗口四分之一的最小值；未知输出上限采用 4096 再受窗口约束。
+`maxTokens` 限定单次请求的输出，调用方另设更低上限时取较小值。直连模型未显式设置时，Engine 按[模型配置](configuration.md#http-provider)取目录中的正输出限额，缺少时回退到 8,192。自动值最多占上下文窗口的四分之一（最少 1），不再设固定上限。手填的正上限优先，仍须小于上下文窗口。压缩等辅助请求另按各自的预算执行。
 
 Chat 的 responseFormat 在内部请求带 ResponseSchema 时生效。auto 先用 json_schema，遇到对应不支持错误再回退 json_object。当前主循环和压缩使用普通回复，CLI `--json` 只控制事件封装。
 

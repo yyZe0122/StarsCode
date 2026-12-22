@@ -74,6 +74,7 @@ shell 的 `timeout_seconds` 只结束当次调用。整轮取消时，shell 在�
 | `task`（普通任务树） | 非空白 `prompt`（`profile_ref`、`kind`、`model`、`effort`、`task_id`、`independent`、`worktree`） | 两者，需启用 task 且当前节点有 `Task` 权限 | 分派子任务，支持新建和续接，未指定模板和角色时默认 `kind=general` |
 | `list_models` | （`profile_ref`、`kind`、`worktree`、`offset`） | 两者，宿主分派普通子任务须有 `Task` 权限及目录回调 | 只读查询新子任务可选择的模型与推理档位 |
 | `recall_context` | 单个 `ref` 或 `run_id`、`path`、`keyword` 至少一项，筛选时可带 `offset` | 两者，仅获准的普通主 Agent | [只读查回](#查回共享资料)同一对话的历史摘录 |
+| `task_notebook` | `action` 和[对应参数](#任务记录) | 两者，仅获准的主 Agent 和星链恒星，独立于普通分派权 | 读取本会话记录，更新自己的计划、笔记和重要数据 |
 | `generate_image` | 非空白 `prompt`（`use_attachment`） | 两者，仅[符合条件的普通根轮](#按需绘图)，独立于 `Task` | 按需请求一张图片 |
 | `task`（工作流恒星） | `action` 和[对应参数](#工作流监督) | 两者，需宿主分派能力及 `Task` 权限 | 按冻结图监督执行，每次一个动作 |
 
@@ -82,6 +83,25 @@ shell 的 `timeout_seconds` 只结束当次调用。整轮取消时，shell 在�
 Native `ask_user` 的 `question` 须含非空白正文，最多 4 KiB。`options` 可省略，接受至多 12 个非 `null` 字符串，每项最多 512 字节。`multiple` 默认 `false`。有选项时也可输入自由文本。单选提交选项标签，多选按原选项顺序用 `"; "` 拼接。Core 将非空且最多 8 KiB 的 UTF-8 `answer` 原样交给发起调用。[题面与答复校验](../../internal/core/interaction.go)
 
 Core TUI 的 `F6` 面板显示主任务和子任务的待审批、待回答卡片及发起来源。用 `←` / `→` 切卡，`↑` / `↓` 选择决定、选项或手输答案行，空格勾选多选项。官方多题请求用 `Ctrl+P` / `Ctrl+N` 切题，末题按 `Enter` 整组提交。Esc 收起面板，持久 TUI 断开后可从另一客户端应答同一待处理项。让槽等待及重新获槽前只暂停发起方本次执行的有效计时，墙钟截止继续计时。[TUI 快捷键](usage.md#快捷键与命令) · [卡片按键](../../internal/tui/core_interaction_keys.go)
+
+### 任务记录
+
+[桌面任务记录](installation.md#查看任务记录)和模型工具按同一会话、当前接收者和可见范围读取。Native 通过注册表执行 `task_notebook`，Codex 使用同名动态工具，Claude Code 使用 `mcp__starscode__task_notebook`。普通主 Agent（含角色模板）和星链恒星可在新建后端会话时登记。续接沿用原登记并复核权限。子任务、行星、独立选模、压缩和绘图调用没有这个工具。ACP 和 Antigravity CLI 不提供此工具。
+
+每次只传当前动作需要的字段。**`offset` 和 `expected_version` 用非负整数，`attempt_no` 用正整数**，例如 `{"action":"read","section":"progress","offset":0}`。只有 `ack_requirements` 的 `through_seq` 用正十进制字符串，例如 `"42"`。任务记录操作不带工作流的 `state_seq`。
+
+| `action` | 参数和用途 |
+| --- | --- |
+| `read` | 指定 `section` 为 `overview`、`requirements`、`progress`、`plan`、`notes` 或 `data`。从 `offset=0` 开始，按返回的 `next_offset` 续读。偏移按可见分片计，一条记录可能跨页。 |
+| `write` | 用 `text` 整体替换当前接收者自己的 `plan`、`notes` 或 `data` 分区。须传 `section` 和 `expected_version`，首次版本为 0。正文非空白，最多 8 KiB（UTF-8）。版本冲突时先重读。 |
+| `ack_requirements` | 仅恒星。按顺序读完并处理[补充要求](installation.md#给星链补充要求)后，以十进制字符串 `through_seq` 指明最后一条已处理的补充。 |
+| `read_artifact` | 仅获准的恒星。可直接复制成功步骤的 `read_artifact` 数组中的单个对象，也可从状态页的 `artifacts` 复制当前有效产物的 `node_id`、`attempt_no`、`port_id` 和 `sha256`。从 `offset=0` 开始，用返回的 `next_offset` 按 UTF-8 字节续页。只接受本树当前版本的内联文本，不接受路径或媒体。 |
+
+单次工具结果连同 JSON 封装最多 10,000 字节。写入只更新私有会话数据，不修改项目文件，也不能改写用户要求、Core 记录或权限。模型给计划标记进度不会推进工作流。工具回显不公开参数和正文。[工具协议](../../internal/driver/notebook.go) · [读取与写入](../../internal/core/notebook.go) · [可见范围](database.md#任务记录与可见范围)
+
+**读写失败时**，工具会在权限和记录足以确认原因时提示下一步。版本冲突先重读对应分区，不能直接覆盖。补充尚未连续读完时，从 `requirements` 首页按序读取并处理，摘要不算签收。产物返工后要重查生产尝试，即使 `sha256` 没变也不能沿用旧的 `attempt_no`。无法核实、未授权或涉及敏感内容时，仍只返回 `task_notebook_failed`。关闭行星共享后，获准的普通笔记读写仍可用。[产物读取](../../internal/core/workflow_result.go)
+
+在 `plan` 分区里，每行可用 `[ ]`、`[/]`、`[x]`、`[?]` 加空格和任务说明，分别表示待办、进行中、已完成、待核验。桌面会按这些标记显示清单。例如 `[?] 验证导出失败后能否重试`。
 
 ### 查回共享资料
 
@@ -109,7 +129,7 @@ Core TUI 的 `F6` 面板显示主任务和子任务的待审批、待回答卡�
 
 ### 普通任务分派
 
-普通 Native、Codex、Claude Code 调用会收到本次身份、实际后端、完整模型引用、职责、生效模式及可用工具说明。主 Agent 决定自行完成或分工、核实并汇总结果。子代理只处理受托工作并向父节点报告。未获授权时，说明中会明确禁止分派子任务。ACP 和 Antigravity CLI 不注入这组说明。工作流恒星只用[图监督动作](#工作流监督)，工作流行星不能再分派。[身份与工具说明](../../internal/driver/host_tools.go)
+普通 Native、Codex、Claude Code 调用会收到本次身份、实际后端、完整模型引用、职责、生效模式及可用工具说明。主 Agent 决定自行完成或分工、核实并汇总结果。子代理只处理受托工作并向父节点报告。未获授权时，说明中会明确禁止分派子任务。ACP 和 Antigravity CLI 不注入这组说明。工作流恒星用[图监督动作](#工作流监督)推进，也可使用已注册的[任务记录](#任务记录)，工作流行星不能再分派。[身份与工具说明](../../internal/driver/host_tools.go)
 
 普通任务树中的 Native、Codex、Claude Code 和符合条件的通用 ACP 父节点使用同一组 `task` 参数。根深度为 0，`chat.task.max_depth` 默认 2，允许两级子任务，设为 1 仅主任务可分派子任务，设为 0 禁止分派。有效权限含 `Task` 且深度低于上限的子节点可继续分派子任务。Core 先提交准入，再在子节点获槽并绑定工作区后打开 Native 私有会话、Codex 官方线程、Claude 官方会话或通用 ACP 会话。TUI 按 `F5` 可查看多级任务树，按子任务短 ID 找到节点，选中后可核对完整 ID。[Core 任务树准入](architecture.md#core-任务树准入) · [Native 子会话](../../internal/agent/feature_task.go)
 
@@ -180,31 +200,80 @@ Codex 子任务的 `result` 不含标为 `commentary` 的进度或交互问题�
 
 ## 工作流监督
 
-[工作流](architecture.md#工作流运行与控制)中只有恒星能委派。[Native 注册表](../../internal/agent/feature_task.go)和 [Codex 动态工具](../../internal/driver/codex/tasks.go)提供 `task`，[Claude SDK MCP](../../internal/driver/claude/mcp.go) 提供 `mcp__starscode__task`。三者共用同一套[动作参数](../../internal/driver/workflow_task.go)。每次只提交一个动作，不能混用普通子任务参数。除 `state` 外都要带最新的 `state_seq`，序号用十进制字符串。
+[工作流](architecture.md#工作流运行与控制)中只有恒星能委派。[Native 注册表](../../internal/agent/feature_task.go)和 [Codex 动态工具](../../internal/driver/codex/tasks.go)提供 `task`，[Claude SDK MCP](../../internal/driver/claude/mcp.go) 提供 `mcp__starscode__task`。三者共用同一套[动作参数](../../internal/driver/workflow_task.go)。每次只提交一个动作，不能混用普通子任务参数。
+
+**先查询，再按允许的动作推进。** 首次查询只传 `{"action":"state"}`，查询和翻页都不带 `state_seq`。其他动作都要带最新的 `state_seq`。它和 `review_seq`、`requirement_seq` 都是正十进制字符串，例如 `"42"`，不能填数字或自行递增。翻页时序号变化，回到首页重新读取。旧任务续接沿用启动时注册的工具，不增加 `brief`、`checks`、`ask` 或 `request_decision`。
+
+**权限边界。** 新星链中，宿主对 Native 恒星隐藏并拒绝直接调用 `write`、`edit`、`shell` 和 MCP。只读工具、任务记录和图内委派仍按权限开放，原图行星继续按原授权及审批执行。Codex 和 Claude 恒星仍可选择，它们可能通过官方程序直接写入工作区，启动前请核对风险和授予的权限。[Native 工具权限](../../internal/agent/loop.go)
+
+恒星每轮开始、查询普通状态或收到动作结果时，都能查看[本轮可用范围](../../internal/core/workflow_state_page.go)。
+
+- `available_actions` 列出整张图当前允许的 `task` 动作，`next_action` 提示下一步。可选节点、回边和产物按页列出。例如第一页没有 `ready` 节点，但仍可 `step` 时，请继续翻页。
+- `access` 区分两个工具的使用权限、审批要求、启动时的共享选择和接收者是否匹配。共享允许查阅简报及当前有效的内联文本，仍须逐次核验授权和版本。状态、引用和审批提示都不能代替获准读取。
+- `usage` 说明适用字段，方括号表示可选。`example` 只使用当页已知的值。参数不合要求时，三种驱动保留原错误码，并在能安全定位时说明需要更正的字段。宿主不会自动修改参数或重发。[动作校验与提示](../../internal/driver/action_args.go)
+- `next_action=end_turn_and_wait_for_user` 时结束本轮等待用户处理。`complete_requested=true` 且 `next_action=final_answer` 时停止调用工具，给出最终答复。只有恒星正常结束后才能确认完成。
 
 | `action` | 参数与效果 |
 | --- | --- |
-| `state` | 读取就绪节点、可选回边、产物引用、剩余额度和未满足项。仅就绪且标记 `auto_model` 的行星可用 `node_id` 单独查模型。用 `next_after_id` 作下页的 `after_id`，查模型时保留原 `node_id`。 |
-| `seed` | 首轮恒星在 `can_seed=true` 时先逐页读齐 `seed_outputs`。翻页期间 `state_seq` 变化就从头重读。推进节点前用最新序号一次发布全部 `outputs`，每个声明端口恰好一次。图片或视频端口只填 `port_id`、`type_id` 和 `modality`，宿主绑定启动时指定的原件。 |
-| `step` | 用 `node_id` 推进就绪行星或人工门。仅上述自动行星首次分派可带候选中的完整 `model`，省略采用启动时的合规预选项。固定节点、人工门、有人工换模决定的节点和续接都不能带 `model`。续接行星也可用已绑定的 `task_id`，同时给出两个 ID 时必须匹配。 |
-| `rework` | 用 `edge_id` 和当前 `review_seq` 选择一条合法回边。每次退回只能消费一次。 |
-| `complete` | `can_complete=true` 时申请完成。所有终点、必经节点及其阶段和产物前置都须有效，且没有仍在执行的子任务或待答门。申请后停止分派，恒星正常收尾才确认完成。 |
+| `state` | 读取就绪节点、可选回边、产物引用、剩余额度和未满足项。将 `next_after_id` 原样填入下一页的 `after_id`。只有在查询已就绪且标记 `auto_model` 的行星候选模型时才加 `node_id`，翻页时保留它。 |
+| `seed` | 首轮恒星在 `can_seed=true` 时先逐页读齐 `seed_outputs`。推进节点前一次发布全部 `outputs`，每个声明端口恰好一次。图片或视频端口只填 `port_id`、`type_id` 和 `modality`，宿主绑定启动时指定的原件。 |
+| `step` | 用 `node_id` 推进 `ready` 中的行星或人工门。例如 `{"action":"step","state_seq":"42","node_id":"draft","brief":"核对错误示例"}`。可选的 `brief` 仅供本次行星参考，须非空白且不超过 8 KiB，不得用于人工门。宿主在准入后将它标为恒星建议，不代表用户指令、审查意见或新增权限。仅上述自动行星首次分派可带候选中的完整 `model`，省略则采用合规预选项。有启动权限方案时只能用已核准的模型。固定节点、人工门、有人工换模决定的节点和续接都不能带 `model`。续接行星也可用已绑定的 `task_id`，同时给出两个 ID 时必须匹配。 |
+| `rework` | 从 `reworks` 选一条指向责任节点的回边，原样复制 `edge_id` 和当前 `review_seq`。同一次退回只能处理一次。新星链还须有回边次数及足够完成返工路线和剩余必经行星的总额度。 |
+| `ask` | 先核对现有证据。仍有缺口时，用 `node_id`、正整数 `attempt_no`、`port_id` 和 `question` 对已完整交付的当前版本只读补查。须允许共享、能保证只读且有剩余额度。额外调用可能收费，答复不替换产物。拒绝、超时或结果未知时不自动重发。 |
+| `request_decision` | 修改没有合法路线时，填写问题 `issue`、依据 `basis` 和拟改范围 `scope`，提交后结束本轮等待用户决定。任务记录的进度页显示私有请求和额外费用提示。继续不会新增权限。 |
+| `complete` | 仅在 `can_complete=true` 时申请完成，可附逐项核对的 `checks`。所有终点、必经节点及其阶段和产物前置都须有效，且没有仍在执行的子任务、待答门或尚未确认处理的补充要求。获准后即使恒星仍为 `running`，也应停止调用工具，提交最终答复并说明局限。恒星正常结束本轮后，星链才算完成。 |
 
-Core 在树锁内核对根租约、图版本、唯一委派边、全部 `precedes` 前置和 `artifact` 输入。恒星须具备 `HostTasks` 和 `Task`，行星须满足 `CanBeChild`、角色与祖先权限上限、深度、节点数、worktree 和执行预算。行星没有 `Task` 权限。续接沿用原父节点、角色、模型和目录绑定，错绑时拒绝。恒星收到更新的状态页，行星答复和审批详情不随工具结果返回。[行星模型分页](../../internal/core/workflow_state_page.go) · [监督分派](../../internal/core/workflow_supervisor.go) · [行星准入](../../internal/core/workflow_planet.go) · [权限收窄](../../internal/core/profile_child.go)
+`checks` 如填写须为非空数组，每项用 `requirement_seq` 指向首轮启动或某条已提交补充的真实序号，同一要求只能出现一次。`verdict` 可取 `verified`、`failed` 或 `unverified`，可附核对依据 `basis` 和当前证据 `evidence_ref`（`node_id`、正整数 `attempt_no`、`port_id`）。标为 `verified` 必须同时提供两者。模型自述、送达或补查答复本身都不能证明通过。明确失败保留为失败，遗漏项记为未核实。开启严格验收后，用户明确接受的缺口仍保留缺口标记。`question`、`issue`、`basis` 和 `scope` 须为非空白短文，每项最多 1536 个 UTF-8 字节。
+
+**只读补查。** 例如 `{"action":"ask","state_seq":"57","node_id":"draft","attempt_no":1,"port_id":"article","question":"哪一句支持这个结论？"}`。每次交付的每个端口最多补查一次。仅实际交付该文本的 Native 模型可接收问题。Core 单独发送问题和该端口已签收的内联全文，不携带工具、会话历史、简报、路径文件或其他端口。模型不能通过补查执行操作。
+
+有新的用户补充时，恒星先从 `requirements` 首页连续读完待处理的内容，再判断是否需要补查。摘要或不连续的页面不能代替签收。Core 在补查发送前预扣一次总额度，为确认补充、必经步骤及 Native 收尾保留轮次。预算不足、连接改变或不能强制只读时保留证据缺口。
+
+单次补查最多输出 1,024 token，模型有效上限更低时按较低值执行。等待时间最多 90 秒，同时不超过任务剩余时间的一半和工具截止时间。问题与答复编码为 JSON 后共用 8 KiB 的私有记录空间。超时或超出记录上限时，已发出的调用仍计入预算，原交付保持有效。这些限制只适用于补查。
+
+`task` 或 `task_notebook` 要求逐次审批时，须另外确认本次补查的接收模型、版本、问题和费用风险，随后按读取权限查阅答复。允许自动交付且回包容得下时，`ask` 直接附上 `followup`。答复也可在任务记录的 `progress` 查阅。只保留当前仍获准的版本，原样照抄行星答复不能作为独立核实依据。[补查和计量](../../internal/core/workflow_ask.go) · [按版本恢复](../../internal/core/notebook_followup.go)
+
+遇到 `write_unconfirmed` 时保留原请求并说明已知执行情况，结束本轮等待用户逐项核对。禁止自行重试、改投或用返工覆盖该次尝试。用户通过[当前待项与状态序号](architecture.md#挂起决策与失租裁决)作正式决定。聊天补充、查看进度和普通审批均不能消费待项。
+
+**动作失败时**先核对最新状态、已产生的影响和剩余次数。参数或版本有误时先更正，节点尚未就绪时先处理前置条件。收到 `blocked` 时向用户说明原因和 `human_actions` 列出的可选操作，结束本轮等待处理。不要在条件未变时重复提交同一个动作。
+
+**如何判断行星输出被截断？** Native 行星的末次模型调用明确报告[截断](provider-protocols.md#完成终态与工具派发)，且该次失败已记录时，恒星可在这次 `step` 结果中看到 `output_truncated`，并从 `supervision` 获知原因和请求输出预算。授权范围内，状态页节点的 `planet_failure` 只显示与当前尝试匹配的已提交详情。若 `check_tool_effects` 为真，先核实此前工具操作的实际影响。输出和推理 Token 数只列这次响应实际报告的项目，明确上报的零保留为 0，缺报的项目不估算。推理数不与输出数相加。请求预算不能用来推断服务端上限。[截断提示](../../internal/core/workflow_supervisor.go) · [桌面排查](installation.md#查看工作流进度)
+
+恒星应向用户说明已知数值和未完成项。仅当节点仍在 `ready`、剩余次数允许且能精简交付时，才可再次 `step`。同一轮中，若同一行星上次因截断失败，输入版本、补充要求和返工状态均未变化，且没有一次性输入，下一次获准尝试可收到精简交付的提醒。提示不附带截断正文。换轮或重启后仍可按权限查看匹配的失败记录，不会据此自动重试。[行星重试](../../internal/core/workflow_planet.go)
+
+Core 在树锁内核对根租约、图版本、唯一委派边、全部 `precedes` 前置和 `artifact` 输入。恒星须具备 `HostTasks` 和 `Task`，行星须满足 `CanBeChild`、角色与祖先权限上限、深度、节点数、worktree 和执行预算。行星没有 `Task` 权限。续接沿用原父节点、角色、模型和目录绑定，错绑时拒绝。恒星收到更新的状态页。审批详情和行星的完整答复不随工具结果返回。授权后，成功的 `step` 可另带本次简报和内联文本产物。[行星模型分页](../../internal/core/workflow_state_page.go) · [监督分派](../../internal/core/workflow_supervisor.go) · [行星准入](../../internal/core/workflow_planet.go) · [权限收窄](../../internal/core/profile_child.go)
 
 **任务摘要。** 委派本身不传正文。[快捷连线](configuration.md#快捷连线)用独立的产物边把恒星的 `task_summary` 送到相连行星。仅对这一精确声明，监督指令要求模型用非空白 `text` 概括本次目标、约束和交付要求，禁止转发完整历史。**非空要求只写在模型指令里。** Core 对该端口沿用普通文本规则，仍允许空内容或相对文件 `path`。行星只读本次准入锁定的输入版本。[监督指令](../../internal/driver/workflow_task.go) · [行星输入](../../internal/core/workflow_planet.go)
 
-**交付文本。** 行星用单个最终 JSON 对象交付全部文本端口和必需的 `review`。没有文本端口时给 `{"outputs":[]}`。仅生成图片且无需审阅决定时，可省略整个文字答复。例如[起草节点](configuration.md#工作流模板)可返回以下内容。
+**交付文本。** 行星用单个最终 JSON 对象交付全部文本端口。仅有出向返工边时需要 `review`。没有文本端口时给 `{"outputs":[]}`。仅生成图片且无需审阅决定时，可省略整个文字答复。例如[起草节点](configuration.md#工作流模板)可返回以下内容。
 
 ```json
 {"outputs":[{"port_id":"draft","type_id":"article","modality":"text","text":"待审稿件"}]}
 ```
 
-每个声明的文本端口恰好出现一次，`port_id`、`type_id` 和 `modality` 须匹配。`seed` 和行星输出均可将 `text` 换成 `path`，二者只能选一。文件须是生产者实际工作区或已核验 worktree 内的普通 UTF-8 文件，使用相对路径。拒绝 `..`、链接、目录联接、Git 管理区和宿主私有数据。每次发布和每次注入的文本产物正文各合计最多 128 KiB。下游读取[准入时锁定的副本](database.md#工作流实例与产物)，改写源文件不会改变已交付内容。[端口校验](../../internal/core/workflow_artifacts.go) · [文件读取](../../internal/core/workflow_artifacts_file.go)
+每个声明的文本端口恰好出现一次，`port_id`、`type_id` 和 `modality` 须匹配。`seed` 和行星输出均可将 `text` 换成 `path`，二者只能选一。文件须是生产者实际工作区或已核验 worktree 内的普通 UTF-8 文件，使用相对路径。拒绝 `..`、链接、目录联接、Git 管理区和宿主私有数据。每次交付的文本正文合计最多 128 KiB。下游一次注入多份产物时合计最多 256 KiB，单份仍限 128 KiB。下游读取[准入时锁定的副本](database.md#工作流实例与产物)，改写源文件不会改变已交付内容。[正文限额](../../internal/workflow/execution_records.go) · [端口校验](../../internal/core/workflow_artifacts.go) · [文件读取](../../internal/core/workflow_artifacts_file.go)
 
 **交付媒体。** `step` 按产物边核验类型、模态及当前有效的生产节点、尝试号、输出端口和 SHA-256。同一版本可交给多个消费者。行星只接收本次准入的媒体，图片输出由宿主填入本次生成的 WebP，视频输出只能原样转交本次输入视频。模型不能用自报 ID、路径、URL 或摘要替代。媒体不占文本额度，仅客户端可请求预览和导出。[种子与产物](../../internal/core/workflow_artifacts.go) · [行星执行](../../internal/core/workflow_planet.go)
 
-**审阅与返工。** 有出向返工边的行星必须在最终对象顶层给出 `review`，取 `approved` 或 `changes_requested`，其他行星可省略。Core 不从流式片段或工具回显推断决定。人工门通过 `step` 发起 `effects=0` 的单次审批，摘要列出门和输入产物信息。协商 `core` 组后，用 `get_interaction` 查询详情，再用 `answer_approval` 提交 `allow` 放行（`approved`）或 `deny` 退回（`changes_requested`）。另协商 [`media` 组](architecture.md#会话媒体)后可取得待审版本引用。预览不会作出决定，普通工具审批不能替代过门。返工获准后，目标及沿 `precedes`、`artifact` 可达的后继失去旧结果、产物和放行资格，即使新旧文件摘要相同也要重新准入、审阅和放行。独立分支保持有效。[门与返工](../../internal/workflow/runtime.go) · [人工交互](architecture.md#core-人工交互)
+**简报和查阅。** [共享](installation.md#行星简报和文本产物)关闭时，恒星能看到状态和引用，不能通过这条通道取得简报和产物正文。已获准的普通任务记录仍可使用。开启共享后，行星可在最终对象顶层另附 `report` 字符串，或按下面的方式选填交付结论、实际检查和风险或缺口。新任务的简报按 UTF-8 合计最多保留 8 KiB，三个字段共用额度。启用这套监督机制前启动的任务仍限 1,536 字节。Core 先检查完整内容，再按字符边界截短超长简报。缺报、可选字段无效或超长都不影响合规的正式交付。必需端口、审阅决定、重复或多余的顶层字段仍按交付规则校验。
+
+```json
+{"outputs":[{"port_id":"draft","type_id":"article","modality":"text","text":"待审稿件"}],"report":{"summary":"已交付初稿","evidence":"核对了标题和段落数","gaps":"引用来源待核实"}}
+```
+
+仅当共享、接收方和两个工具的权限均允许自动发送时，成功的 `step` 才会优先附上本次有效的 `inline_artifacts` 全文。内联正文每步另有 8 KiB 上限，还受状态页、转义后的回包大小和已知上下文余量限制。放不下的产物尽量提供可复制的 `read_artifact` 参数。剩余空间放不下简报时，Core 尝试附上标有 `truncated: true` 的预览（最多 1,536 字节），仍放不下则省略简报。获准后可在 `progress` 中分页查阅保留的简报。复述简报或预览不能作为独立核实依据。`task` 或 `task_notebook` 需要逐次审批时不自动附上正文或简报，须按各自权限显式读取。[回包预算](../../internal/core/workflow_state_page.go) · [简报和读取校验](../../internal/core/workflow_result.go)
+
+由 `path` 交付的文件仍可沿产物边传递，恒星不能通过共享通道取回文件正文。下游行星如果把本次收到的受限文件全文照抄进简报或内联端口，Core 会拦下对应的简报或端口正文，保留正常的正式交付。这项检查只识别完整原文，无法识别改写或零散摘录。[交付与原文检查](../../internal/core/workflow_artifacts.go)
+
+任务记录按节点、尝试和本次 `task_end` 的 `result_seq` 标出产物引用和可读范围。`reference_only` 表示仅见引用，`readable` 表示可申请读取，`partial` 带有连续收到的字节数 `offset`，`delivered` 表示驱动已确认收到对应版本全文。摘要、桌面查看、跳页及未确认的回包均不算全文送达。返工后重新核对版本。行星自述和送达回执均不能单独证明验收通过。启用这套监督机制前启动的实例沿用原授权和手动读取能力，不自动追加正文或签收。[签收规则](../../internal/core/workflow_artifact_receipt.go)
+
+**补充和完成。** 待处理数随监督输入和状态页提供。恒星须从 `requirements` 首页连续读取，处理后再用 `ack_requirements` 确认。只有本次调用完整收到的连续部分可确认，自动摘录、跳页或桌面阅读都不计入。确认会更新 `state_seq`，不会消费更晚的补充。只剩补充要求时仍须处理，未清零前不能 `complete`。[确认规则](../../internal/core/workflow_supplement.go)
+
+**审阅与返工。** 有出向返工边的行星须在完整最终答复顶层给出 `review`。通过用 `approved`。需要修改用 `changes_requested`，另附非空 `review_feedback`（最多 8 KiB），写明责任节点、问题、证据和修正要求。恒星按 `edge_id` 和 `review_seq` 只选一条合法回边。意见仅交给选中目标下一次获准的尝试，与人工 `rework_feedback` 分开传递。模型意见不能授权。Core 在截短简报前检查本次收发的返工意见，发现简报照抄了意见原文时，只隐藏简报，保留合规的交付结果。[意见来源](../../internal/core/workflow_planet.go)
+
+没有出向返工边时，按文本端口正常交付报告，通常省略 `review`。独立审查明确未通过时，可在完整最终对象中写 `"review":"changes_requested"`。报告仍正常交付，Core 为当前尝试保留 `finding_failed`，不会新增返工路线，也不从自由文本、流式片段或工具回显猜测结论。
+
+**人工验收。** 人工门通过 `step` 发起 `effects=0` 的单次审批，摘要列出门和输入产物信息。协商 `core` 组后，用 `get_interaction` 查询详情，再用 `answer_approval` 提交 `allow` 放行（`approved`）或 `deny` 退回（`changes_requested`）。另协商 [`media` 组](architecture.md#会话媒体)后可取得待审版本引用。预览不会作出决定，普通工具审批不能替代过门。返工获准后，目标及沿 `precedes`、`artifact` 可达的后继失去旧结果、产物和放行资格，即使新旧文件摘要相同也要重新准入、审阅和放行。独立分支保持有效。[门与返工](../../internal/workflow/runtime.go) · [人工交互](architecture.md#core-人工交互)
 
 ## ACP 工具与审批
 

@@ -18,6 +18,7 @@ StarsCode applies the right prompt when a chat starts, a model changes or a suba
 
 - **Debugging from screenshots and recordings.** Vision models can compare [UI screenshots](docs/wiki/installation.md#发送图片) with the code behind them. The Gemini API also supports [short videos](docs/wiki/installation.md#发送短视频与追问) of the steps that led to a bug.
 - **Parallel subagents.** In Agent mode, the lead agent can send subagents to investigate the frontend, backend and tests in parallel, then bring their findings together.
+- **Pick up long tasks where you left off.** [Task notebooks](docs/wiki/installation.md#查看任务记录) are scoped to individual conversations. After context compaction, the native agent can revisit your requirements, completed steps and plans for the next turn.
 - **One model, different roles.** [Role templates](docs/wiki/configuration.md#角色模板) define responsibilities, prompts, model choices and tool permissions. A developer can edit code while a reviewer focuses on spotting problems.
 - **Reusable assignments.** Main tasks, subtasks and web research can use different models. On desktop, [save a model and role preset for a project](docs/wiki/configuration.md#常用组合) or [adjust a single turn](docs/wiki/installation.md#新建线程与发送下一轮).
 
@@ -38,9 +39,11 @@ When you switch agents, you can [preview and choose what to share](docs/wiki/ins
 
 ## Stars · Custom multi-agent workflows
 
-[Stars](docs/wiki/installation.md#管理工作流模板) supports custom roles, model assignments and connections between steps. Its home view brings together running workflows and tasks awaiting a decision across projects.
+In [Stars](docs/wiki/installation.md#启动工作流), choose a project or Git worktree and run a workflow. Start with one of [six presets](docs/wiki/configuration.md#从群星预设新建) or customize the roles, models and connections between steps. The home view brings together running tasks and open decisions across projects. You can [add requirements](docs/wiki/installation.md#给星链补充要求) during a run without interrupting the current step.
 
-In this example, a reviewer can send work back for changes. Human approval is optional.
+The supervisor assigns work, checks the evidence returned by each agent, and shows which requirements were verified and which still need review. You control whether agents share their reports and text outputs. With strict acceptance enabled, you decide whether to accept any gaps in the evidence.
+
+In this example, a reviewer can send code back for changes. You can also add a human checkpoint before delivery.
 
 ![An example workflow with planning, implementation, review, revisions and an optional human checkpoint.](docs/assets/constellation-workflow.svg)
 

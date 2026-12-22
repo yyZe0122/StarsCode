@@ -145,7 +145,7 @@ Core 在提交前和冷重放时使用同一套固定的 v2 记录规则，核�
 
 Core 在截断前检查全文。过滤仅覆盖已知凭据和可识别格式，后端仍按各自规则处理执行上下文。诊断日志不接收正文或标题。[输入准入](../../internal/core/input_admission.go) · [敏感内容识别](../../internal/core/input_privacy.go)
 
-历史中的工具展示字段与输入分开，`ask_user` 不显示问答正文。Core 在 Native 工具审批前检查 `tool_start` 的参数原文和 JSON 解码后的内容，包括嵌套字段和重复键。命中上述规则时，任务树事件、订阅和历史只保留工具名和调用编号等信息，整段参数留空。这项检查不改变执行参数，也不改写已有记录。`task` 还会隐藏无法解析或含受限指令的参数，增强历史对旧记录也做这项检查。[工具事件](../../internal/core/scheduler_turn.go)
+历史中的工具展示字段与输入分开，`ask_user` 不显示问答正文，`task_notebook` 不显示参数或结果正文。Core 在 Native 工具审批前检查 `tool_start` 的参数原文和 JSON 解码后的内容，包括嵌套字段和重复键。命中上述规则时，任务树事件、订阅和历史只保留工具名和调用编号等信息，整段参数留空。这项检查不改变执行参数，也不改写已有记录。`task` 还会隐藏无法解析或含受限指令的参数，增强历史对旧记录也做这项检查。[工具事件](../../internal/core/scheduler_turn.go)
 
 持久 Core 将正文放在`<config>/platform/v2/trees/<tree_id>/inputs/`，Unix 目录和文件权限为 `0700` 和 `0600`，Windows 使用当前用户 SID 的私有 DACL。所有正文都先安全发布，再提交对应数据库事件。事件引用绑定树、轮次、节点、所属事件序号、字节数和 SHA-256。提交结果不明时只确认原候选事件。临时 Core 的正文与树都只保存在本实例内存中。[私有文件](../../internal/session/tree_input.go) · [正文与提交](../../internal/session/tree_input_commit.go)
 
@@ -166,13 +166,40 @@ Codex 的普通根回复只累加 `delta`。明确标记为 `commentary` 的进�
 
 Native 须按同一调用 ID 完整配对并成功保存工具结果。Codex 须收到对应 `dynamicToolCall` 成功完成项，Claude 须收到对应 `tool_result` 明确成功。两者都须写回成功且回显的结果全文一致。只写入管道、只有工具结束事件、缺回显、超时或迟到均不足以记为已知。[Native 配对](../../internal/agent/execution.go) · [Codex 回显](../../internal/driver/codex/events.go) · [Claude 回显](../../internal/driver/claude/projection.go)
 
+### 任务记录与可见范围
+
+[任务记录](installation.md#查看任务记录)按会话树隔离。用户要求来自本树已提交的输入、已生效的引导和星链补充。进度按已提交的回执、确认、有效节点和结果重建。模型只维护自己的计划、笔记和重要数据，不能改写用户要求或证明操作成功。模型提供的简报也标为模型内容。[记录来源](../../internal/core/notebook_read.go)
+
+- 接收范围按实际后端线程、实例、完整模型和连接身份核对。普通对话只恢复接收方已知且仍获准的片段。仅可能接触过原文或只收到压缩摘要时，不能据此恢复原片。隐藏、撤回、排除、版本、权限或敏感内容检查也会影响关联笔记。没有共享能力的角色根只使用本绑定可见的记录。行星不继承恒星笔记。
+- 星链首轮在推进节点或收到有效回复后被取消或中断，只要接收者和权限仍符合启动时的限制，继续运行时还能恢复初始目标。仅有请求发出记录时，不能据此恢复原文。
+- 同一 Native 后端线程换模型后，旧来源的限制仍适用于据此写成的笔记。确认或更正历史来源后，相关旧笔记正文不再显示。当前接收方完整收到相应的新修订且仍满足权限要求时，分区读取会返回可用于重建的版本号。模型须按该版本重新写入，不能覆盖并发更新。
+- 开启简报共享后，恒星写入各分区时，Core 记录当时可供该恒星查阅的行星结果版本。返工使其中某个版本失效时，对应分区保留版本号，隐藏旧正文。即使重做后产物内容完全相同，也须按新结果重建分区。返工前未关联这些版本的记录不受影响。
+- 模型每次写入以 `notebook.updated` 记录分区和新版本。星链用 `workflow.supplemented` 追加要求，`workflow.requirements_read` 和 `workflow.requirements_ack` 分别记录完整读取和处理确认。成功行星的简报、可读文本端口和模型返工意见按需随同一次 `task_end` 以私有 `workflow_result` 关联。新注册的恒星或已记录本次启动权限的实例遇到机器退回时，写入与重放都要求有对应的结算记录。
+- 行星的交付结论、检查说明和缺口属于模型自述。Core 以本树已提交的 `task_end` 序号作为 `result_seq`，关联生产节点、尝试、审阅决定、端口和摘要。没有出向返工边时，独立审查明确返回的 `changes_requested` 以私有 `finding_failed` 保留，不阻止报告交付。任务记录按当前有效版本和接收者权限恢复这些事实、可读范围及下一步。[交付读取](../../internal/core/workflow_result.go) · [任务记录投影](../../internal/core/notebook_workflow.go)
+- 私有事件 `workflow.artifact_read` 只记录恒星绑定、本次调用、产物版本和连续收到的字节区间。Native 须在携带完整工具回包的请求中收到有效流事件，Codex 和 Claude Code 须确认写入并原样成功回显。自动交付和逐页查阅使用同一判据。普通订阅只见空的 `context.changed`。事件不改变图的 `state_seq`。重放核对版本、权限和连续前缀，跳页不补签。撤回、权限收窄或返工使相应依据失效，即使重新交付的摘要相同也不能沿用。签收仅证实送达。[签收与重放](../../internal/core/workflow_artifact_receipt.go) · [事件过滤](../../internal/core/tree_input.go)
+- 只读补查的 `model.called` 绑定恒星本次调用、行星实际交付的模型、结果序号、尝试、端口以及正文和问题各自的摘要。需要审批时另绑定一次性批准记录。发送前扣一次星链总额度并推进 `state_seq`，不增加节点尝试次数。按 `model.measured` 归并真实用量，在恒星名下单列 `workflow` 辅助调用。已预扣的请求即使未取得答复，恢复时也不会重发。[预扣与重放](../../internal/core/tree_workflow_ask.go) · [用量分组](../../internal/core/turn_usage.go)
+- 有效答复通过私有事件 `workflow.followup` 指回该次计量。问题和答复共同封装为最多 8 KiB 的 `followup` 私有输入。普通订阅只见空的 `context.changed`。任务记录按当前权限和同一交付版本恢复模型自述，不能据此补签、覆盖交付或更改审阅结论。[私有读取](../../internal/core/notebook_followup.go)
+- 私有正文复用本树的 `inputs/`，事件只保存引用和必要的核验信息。提交时校验事件种类、树、轮、节点与实际写入序号。普通订阅保留序号，不携带这些正文。查看任务记录使用[独立查询](architecture.md#读取任务记录)，不把整本笔记加入聊天历史、交接候选或桌面偏好。删除会话时随树清理。临时 Core 只在内存中保存。[输入归属](../../internal/session/tree_input_commit.go) · [按版本写入](../../internal/core/tree_notebook.go) · [事件过滤](../../internal/core/tree_input.go)
+
+**星链验收记录。** 新星链在首个 `run.started` 固定 `strict_acceptance`。只有确认提交的 `workflow.complete_requested` 才带本次图版本和逐项验收快照。首轮目标及所有补充按原始序号排列，包含已签收的要求。证据引用由 Core 从当次交付解析，绑定节点、生产尝试、端口、`result_seq` 与 SHA-256。恒星的具体依据作为 `acceptance` 私有输入随同一行提交。普通订阅不含验收细节。[提交与校验](../../internal/core/tree_workflow_acceptance.go)
+
+严格验收涉及缺口时，`interaction.requested` 私下绑定本轮、图版本、逐项结论、证据及依据摘要。必须有对应的明确允许回执，恢复执行后只对本次完成申请有效。旧版批准、普通工具批准和人工门回执都不能代替。取消或异常结束后，再次申请完成须重新验收。[审批与提交](../../internal/core/workflow_acceptance.go)
+
+任务记录的 `progress` 和 `overview` 以 `kind=acceptance`、`author=core` 返回逐项结果。`seq` 对应要求，`version` 对应完成申请。记录标明恒星判断、节点失败、产物来源和用户接受的缺口。读取和压缩恢复都按当前接收方、权限、可见版本及敏感内容重新过滤。摘要不能产生签收或审批。[读取与恢复](../../internal/core/notebook_acceptance.go)
+
+**人工决定与写入核对。** 恒星用 `workflow.decision_requested` 暂停推进。问题、依据和拟改范围保存在本树的私有输入 `decision_request`，任务记录按当前权限读取。继续运行仍受原图和原授权约束。[决定请求](../../internal/core/workflow_decision.go)
+
+新星链的 Native 行星在一次尝试中首次准备实际写入文件、启动命令或调用 MCP 工具时记录 `workflow.effect_started`，只关联本次尝试和工具开始序号。它表示可能产生影响，不能证明写入成功。若执行失败或中断，Core 保留原尝试并要求[人工核对](architecture.md#挂起决策与失租裁决)。仅读取文件、列出 MCP 工具或拒绝审批都不会产生该记录。[写入判断](../../internal/core/workflow_effect.go)
+
 ### 工作流实例与产物
 
 持久 Core 在首条 `run.started` 前，将规范化工作流和全部引用的角色模板去重后一起发布到私有 `<config>/platform/v2/workflow-snapshots/<sha256>.json`。副本含提示词和模板已声明的[预设来源](configuration.md#从群星预设新建)，覆盖尚未执行的节点。编辑、归档或删除原模板不改变该实例。执行时所需的副本缺失或摘要不符会报 `storage_error`。临时 Core 的副本、树事件和产物仅驻内存。[整图冻结](../../internal/workflow/frozen.go) · [私有存储](../../internal/session/workflow_snapshots.go)
 
 首条 `run.started` 同时提交 `workflow_version=1`、模板引用、快照摘要、可重放的执行图和恒星首次尝试。每个执行节点的 `attempt_no` 从 1 跨轮递增。准入行将 `(workflow_node_id, attempt_no)` 与 `(tree_id, run_id, task_id, admission_seq)` 一一绑定，固定输入版本，确认后才调度。根的 `task_id` 等于 `tree_id`。热提交和冷重放共用同一套图校验，查询已确认历史无需读取模板、副本、产物正文或启动后端。[准入与投影](../../internal/core/tree_workflow.go)
 
-**模型冻结。** 节点的 `model` 随模板修订、私有副本和执行图保存。启动时的 `main_model` 只影响本次恒星，实际选择写入首次根绑定。首条 `run.started` 的私有 `workflow_models` 为每颗行星分别记录节点 ID、完整模型引用、Driver、连接依据和选定的强度。同一角色可供多个节点复用。对自动分配且未指定模型的行星，这只是预选。恒星在首次 `step` 指定的模型随 `task.admitted.workflow_model` 私下提交，省略则核验预选项。实际绑定从这次准入起固定，冷重放按同一记录恢复。权限或连接不再满足条件时拒绝分派，返工和恢复不会重新挑选备用项。[启动核验](../../internal/core/workflow_start.go) · [行星绑定](../../internal/core/workflow_planet.go)
+**本次权限。** 如指定启动权限或允许简报共享，首条 `run.started` 另存私有 `workflow_permissions`，按节点绑定意图、实际选择、新增权限、共享选择及接收方。冻结的原图和角色仍保留原声明。执行时按节点和模型推导本次权限，复用同一角色的节点可有不同选择。重放、续轮、重试和人工改参均须满足原方案和当前限制。[校验与重放](../../internal/core/tree_workflow_permissions.go)
+
+**模型冻结。** 节点的 `model` 随模板修订、私有副本和执行图保存。启动时的 `main_model` 只影响本次恒星，实际选择写入首次根绑定。首条 `run.started` 的私有 `workflow_models` 为每颗行星分别记录节点 ID、完整模型引用、Driver、连接依据和选定的强度。同一角色可供多个节点复用。对自动分配且未指定模型的行星，这只是预选，指定模型仍限于本次权限方案。恒星在首次 `step` 指定的模型随 `task.admitted.workflow_model` 私下提交，省略则核验预选项。实际绑定从这次准入起固定，冷重放按同一记录恢复。权限或连接不再满足条件时拒绝分派，返工和恢复不会重新挑选备用项。[启动核验](../../internal/core/workflow_start.go) · [行星绑定](../../internal/core/workflow_planet.go)
 
 挂起时，只有使用自动分配且图中未指定模型的节点可以申请换模。Native 恒星仅本轮生效，下一轮恢复首次根绑定。行星只可在首次任务绑定前换模，后续重试和返工沿用已绑定的任务模型。普通树订阅不携带 `workflow_models` 和 `workflow_model`。[改参限制](../../internal/core/tree_workflow_control.go) · [订阅过滤](../../internal/core/tree_input.go)
 
@@ -184,13 +211,29 @@ Native 须按同一调用 ID 完整配对并成功保存工具结果。Codex 须
 
 等待、重新获槽、准入被拒或重取回执都不扣额。最后一次已准入的调用仍可结算、过门并完成。例如总额为 2 时，恒星启动和行星首次失败已用完总额。若行星还有一次重试机会，人工把总额提高到 4 后，新恒星轮和行星重试各用一次，总尝试为 4、重试为 1、返工为 0。[计数规则](../../internal/workflow/runtime.go)
 
-恒星初始产物随 `workflow.seeded` 发布，行星产物和审阅随成功的 `task_end` 一起发布。人工门随 `interaction.requested` 绑定输入版本和交互 ID，`interaction.answered` 确认放行或退回。`workflow.complete_requested` 封住后续分派，恒星成功的 `run.finished` 才确认实例完成。熔断时 `run.finished` 同行记录 `needs_decision`，随后释放租约和执行槽。恢复时在新 `run.started` 同行消费待项，直接终止则提交 `workflow.terminated`。失租裁决随旧轮 `run.finished` 确认。[挂起决策与失租裁决](architecture.md#挂起决策与失租裁决)
+恒星初始产物随 `workflow.seeded` 发布，行星产物和审阅随成功的 `task_end` 一起发布。人工门随 `interaction.requested` 绑定输入版本和交互 ID，`interaction.answered` 确认放行或退回。待处理补充要求须先清零。`workflow.complete_requested` 封住后续分派和补充，恒星成功的 `run.finished` 才确认实例完成。熔断时 `run.finished` 同行记录 `needs_decision`，随后释放租约和执行槽。恢复时在新 `run.started` 同行消费待项，直接终止则提交 `workflow.terminated`。失租裁决随旧轮 `run.finished` 确认。[挂起决策与失租裁决](architecture.md#挂起决策与失租裁决)
 
 若自动续轮在投递前被配置、凭据、运行目录或权限检查明确拒绝，`workflow.resume_rejected` 单独记录原 Core 实例 ID、最后已结算的轮次 ID 和安全原因码。该行的序号成为图版本并确定 `needs_decision` 的待项 ID。重放保留原轮结果、尝试次数、产物版本和剩余额度，不创建新轮，也不读取当前配置。[拒绝记录与重放](../../internal/core/tree_workflow.go)
 
+**调用与失败依据。** Native 星链常规调用的 `model.called` 可按当次快照记录 `budget`。旧事件缺少预算时保持未知，不按当前配置补算。`model.measured`、计费和订阅内容不变。[调用记录](../../internal/core/tree_model.go)
+
+行星已经启动且最终失败时，Core 可在同一条 `driver.event` 的 `task_end` 旁保存 `planet_failure`（`version: 1`）。原有 `failure` 保留。仅在确认提交后，恒星和状态页才能读取本次失败依据。取消、超时、回收异常和更具体的供方错误沿用原有处理。
+
+| `reason` | 记录依据 |
+| --- | --- |
+| `output_truncated` | Native 明确报告截断。`call_seq` 指向本次准入最后一条常规调用，排除压缩调用。按实际证据保留请求上限 `max_output_tokens`、上报输出 `output_tokens` 和推理 `reasoning_tokens`。推理与输出不相加。 |
+| `workflow_output_invalid` | 交付格式、端口或产物校验失败。能定位常规调用时携带 `call_seq`。 |
+| `task_budget_exceeded` | 任务执行预算明确耗尽。图的尝试和返工额度另按图状态处理。 |
+
+详情中的序号和 token 数用十进制字符串，明确的 `"0"` 与未上报分开。`check_tool_effects` 提醒核对本次工具操作，不能凭工具结束断定写入成功。详情不含参数、路径、私有错误、推理正文或残缺输出。公开订阅不携带这个字段。`task_history` 仅在同时协商 `core`、`workflows` 且指定 `include_planet_failure: true` 时返回原准入的详情，缺字段的旧记录保留通用原因。[历史投影](../../internal/core/task_history.go)
+
+同一任务再次准入后，当前状态不再沿用上次详情。重放按树、轮次、任务、准入和结束序号核对记录。截断提示只适用于同轮同节点、输入版本未变且仍有效的相邻重试，不增加重试权限。[失败依据](../../internal/core/planet_failure.go) · [行星准入](../../internal/core/workflow_planet.go)
+
 **正文与可见范围。** 首轮 `workflow_start.input` 按用户输入规则归档。后续恒星轮和行星调用的历史输入为 `unrecorded`。文本产物和改参输入由 Core 单独保存到树内 `inputs/`，按树、生产节点、尝试号、端口和 SHA-256 取回并校验字节数。图片和视频使用[媒体副本](#媒体副本)。下游只收到准入时固定的版本。改参输入带宿主私有标记。即使用户也将端口命名为 `control.input`，两者仍独立寻址。节点和端口 ID 分段编码，名称中的斜线不会改变归属。改参输入不能当作产物或普通历史输入读取。[不可变副本](../../internal/session/tree_artifact.go) · [产物交付](tools.md#工作流监督)
 
-图查询和增量只传执行元数据。普通树订阅保留连续序号，去掉图、尝试、产物及控制字段，工作流专用事件只发 `{}`。工具回显、图流和诊断不附带产物正文、改参输入或审批详情。恒星公开答复仍可见，实际执行的后端会收到本次所需正文。[事件过滤](../../internal/core/tree_input.go) · [输出处理](../../internal/core/tree_workflow.go)
+图查询和增量只传执行元数据，含是否可补充、待处理数和最近补充序号。普通树订阅保留连续序号，去掉图、尝试、产物及控制字段，补充和确认等事件只发空内容。工具回显、图流和诊断不附带补充要求、简报、产物正文、返工意见、改参输入或审批详情。恒星公开答复仍可见，实际执行的后端会收到本次所需正文。[事件过滤](../../internal/core/tree_input.go) · [输出处理](../../internal/core/tree_workflow.go)
+
+**返工版本。** 有出向返工边时，模型的 `review_feedback` 关联来源节点、尝试和 `review_seq`。获准返工时先固定意见，再让旧结果及关联后继失效，只有选定目标下一次获准的尝试会收到这份意见。人工门的 `rework_feedback` 另行传递。恒星查阅文本产物时，每一页都要匹配当前有效的生产尝试、端口和 SHA-256。相同摘要不能让已失效的旧尝试重新可读。[意见传递](../../internal/core/workflow_planet.go) · [产物读取](../../internal/core/workflow_result.go)
 
 ### 最近树查询
 
@@ -236,7 +279,7 @@ Core 只将首条事件为 `run.started` 且末条已提交事件不是 `root.ar
 
 1. 核对私有文件和归属，`MarkTreeDeleting` 在同一行提交 `deleting_at` 和 `cleanup`，隐藏树并使原订阅失效。
 2. `CheckpointFull` 对删除标记执行 FULL 检查点。失败或忙时保留待清理记录，外部文件原样保留。
-3. 核实并移除目标树的 Native 私有会话、输入、媒体、工作流产物和反馈，以及检查点隐藏引用和非 Git 快照。保留项目文件、独立工作树、外部后端历史和共享冻结模板。
+3. 核实并移除目标树的 Native 私有会话、输入、任务记录、媒体、工作流产物和反馈，以及检查点隐藏引用和非 Git 快照。保留项目文件、独立工作树、外部后端历史和共享冻结模板。
 4. `PurgeTree` 级联删除树的事件、轮次、分段和绑定。回执与独立路由用量不受影响。中断时树保持隐藏，后续按原身份和树头续清，重复执行 FULL 检查点。[删除入口](../../internal/core/session_delete.go) · [私有副本清理](../../internal/session/sqlite_cleanup.go)
 
 持久 Core 在启动时及每 6 小时按[回执保留规则](#跨重启写回执)清理旧回执，每次最多续清 16 棵已确认永久删除且写入标记的树。归档时间不会触发删除。临时 Core 不运行定期清理。
@@ -279,9 +322,9 @@ Codex 与 Claude 的宿主 `tree_id` 和子节点 `task_id` 由 Core 分配，`b
 
 官方子节点的首次 `task_start` 才能证明建立了可续接的会话。首次启动失败且没有绑定时，按该 ID 续接返回 `task_not_resumable`。后续恢复失败不会清除先前的绑定，不能只根据最近一次失败判断节点是否可续接。[续接选择](../../internal/core/tree_tasks.go)
 
-`session_binding.host_tools` 记录官方会话实际登记的 `task`、`list_models`、`task_batch`、`generate_image` 和 `recall_context`。通用 ACP 仅使用任务与目录注册，Kimi Code 不登记宿主任务。Native 在该集合中只记录查回授权。旧记录缺少该集合时，已提交的官方 `Task` 权限最多能证明原来的 `task`，不能推断注册过目录、批量分派、绘图或查回工具。续接不补注册。若当前连接无法满足原注册工具的授权，Core 拒绝续接，例如已注册绘图工具的官方 UUID 无法在未协商 `media` 组的连接上继续发轮。历史查看和订阅不新增执行权限。[注册记录](../../internal/driver/host_tools.go) · [原绑定恢复](../../internal/core/session_binding.go)
+`session_binding.host_tools` 记录官方会话实际登记的 `task`、`list_models`、`task_batch`、`generate_image`、`recall_context` 和 `task_notebook`。通用 ACP 仅使用任务与目录注册，Kimi Code 不登记宿主任务。Native 在该集合中记录查回和任务记录授权。旧记录缺少该集合时，已提交的官方 `Task` 权限最多能证明原来的 `task`，不能推断注册过目录、批量分派、绘图、查回或任务记录工具。续接不补注册。若当前连接无法满足原注册工具的授权，Core 拒绝续接，例如已注册绘图工具的官方 UUID 无法在未协商 `media` 组的连接上继续发轮。历史查看和订阅不新增执行权限。[注册记录](../../internal/driver/host_tools.go) · [原绑定恢复](../../internal/core/session_binding.go)
 
-`task_batch` 是可省略的布尔位，缺失表示没有注册。新会话中它只与普通 `task` 和 `list_models` 一同登记。角色候选新建后端时按实际获准能力登记，续接或跨模型切回时核对原绑定。普通 Codex 根线程沿用原注册语言和有序工具摘要，交接确认包含新注册位。每个获准的子任务仍独立记录准入、执行和结果，审批账本不保存批量参数或正文。[注册摘要校验](../../internal/core/tree_driver_rules.go) · [交接确认](../../internal/core/handoff.go)
+`task_batch` 是可省略的布尔位，缺失表示没有注册。新会话中它只与普通 `task` 和 `list_models` 一同登记。角色候选新建后端时按实际获准能力登记，续接或跨模型切回时核对原绑定。Codex 普通根、角色根和星链恒星沿用各自首次登记的语言和有序工具摘要，交接确认包含新注册位。每个获准的子任务仍独立记录准入、执行和结果，审批账本不保存批量参数或正文。[注册摘要校验](../../internal/core/tree_driver_rules.go) · [交接确认](../../internal/core/handoff.go)
 
 Claude 官方回退通过已有 `driver.event` 保存。`event.type` 为 `model_fallback`，`event.text` 只保存 `session` 或 `local`。这条提示不保存官方说明、分类、请求标识或原始模型名，不改变会话绑定。实时订阅沿用驱动事件。根会话和任务历史通过 `core` 组向客户端提供该提示。
 
