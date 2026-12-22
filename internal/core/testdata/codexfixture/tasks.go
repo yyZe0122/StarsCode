@@ -77,7 +77,12 @@ func (f *fakeCodexServer) setHostRegistration(raw json.RawMessage) error {
 		case "task":
 			if f.setup.Behavior == "workflow" {
 				required = []string{"action"}
-				properties = map[string]string{"action": "string", "state_seq": "string", "after_id": "string", "node_id": "string", "task_id": "string", "model": "string", "edge_id": "string", "review_seq": "string", "outputs": "array"}
+				properties = map[string]string{
+					"action": "string", "state_seq": "string", "after_id": "string", "node_id": "string",
+					"task_id": "string", "model": "string", "edge_id": "string", "review_seq": "string",
+					"brief": "string", "attempt_no": "integer", "port_id": "string", "question": "string",
+					"issue": "string", "basis": "string", "scope": "string", "checks": "array", "outputs": "array",
+				}
 			} else {
 				properties = map[string]string{"prompt": "string", "kind": "string", "model": "string", "effort": "string", "task_id": "string", "independent": "boolean", "worktree": "boolean", "profile_ref": "object"}
 			}

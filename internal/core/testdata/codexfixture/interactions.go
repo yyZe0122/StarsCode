@@ -39,8 +39,9 @@ func (f *fakeCodexServer) sendInteraction(req fixtureRequest) error {
 	if _, ok := req.params["turnId"]; !ok {
 		req.params["turnId"] = f.turnID
 	}
-	// A notebook request must contain only its exact owner and arguments.
-	if req.params["tool"] != "task_notebook" {
+	// Notebook and workflow task requests carry only their owner and arguments.
+	workflowTask := f.setup.Behavior == "workflow" && req.method == fixtureTaskCall && req.params["tool"] == "task"
+	if req.params["tool"] != "task_notebook" && !workflowTask {
 		req.params["private"] = RPCSentinel
 	}
 	if err := f.output.Encode(map[string]any{"method": req.method, "id": json.RawMessage(req.id), "params": req.params}); err != nil {

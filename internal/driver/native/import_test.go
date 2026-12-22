@@ -95,7 +95,9 @@ func TestImportOnlyOnNewNativeRoot(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err = h.(Handle).WithRoot(setup).RunTurn(ctx, "ask", opts); err != driver.InvalidHandoff {
+		caseOpts := opts
+		caseOpts.Tasks.WorkflowStar = spec.WorkflowStar
+		if _, err = h.(Handle).WithRoot(setup).RunTurn(ctx, "ask", caseOpts); err != driver.InvalidHandoff {
 			t.Fatal("non-root import", err)
 		}
 	}
