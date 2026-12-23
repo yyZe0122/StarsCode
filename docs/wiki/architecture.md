@@ -197,7 +197,7 @@ Kimi Code 本机登录还将经核验的服务区域纳入登录作用域。Core
 
 Windows 本机登录使用裸名时，先在清洗后的 `PATH` 中定位原生程序。找不到时，Codex 按 `PATH` 前缀及 `%APPDATA%\npm` 查询 [npm 平台包](https://github.com/openai/codex/blob/rust-v0.177.4/codex-cli/bin/codex.js#L74-L89) 的嵌套或提升安装目录。Antigravity CLI 只在 `%LOCALAPPDATA%\agy\bin` 补查 `agy.exe` 和 `antigravity.exe`。列出安装版本时还会检查受支持的固定安装目录和已注册的桌面应用，区分纯图形界面与随附的 CLI。检查与启动共用[程序定位](../../internal/platform/agentenv/executable.go)，不执行包装脚本，不把额外目录加入子进程的 `PATH`，不替换显式路径。选定文件未通过来源与最低版本校验时停止。
 
-[本机设置初检](../../internal/platform/agentenv/official_setup.go)仅接受 Codex 和 Antigravity 的默认程序。已知工作区只用来排除不安全位置。[工作区清单](../../internal/core/inspection_lifecycle.go)略过已不存在且没有活动轮次的缓存目录，保留活动路径、重定向和权限异常的核验。程序未通过摘要核验时，配置状态为 `unchecked`。核验通过后按默认完全授权检查本机配置与策略文件。发起对话时按所选模式复核。初检不运行程序、不联网、不创建目录或读取登录凭据。`compatible` 仅表示初检范围内未发现冲突，不能确认项目准入、登录状态或模型权限。
+[本机设置初检](../../internal/platform/agentenv/official_setup.go)仅接受 Codex 和 Antigravity 的默认程序。已知工作区只用来排除不安全位置。[工作区清单](../../internal/core/inspection_lifecycle.go)略过已不存在且没有活动轮次的缓存目录，保留活动路径、重定向和权限异常的核验。程序未通过摘要核验时，配置状态为 `unchecked`。核验通过后按默认完全授权检查本机配置与策略文件。发起对话时按所选模式复核。用户点“检查本机”后才发起初检。Windows 上核对版本时可能在隔离目录运行[已验签程序](../../internal/platform/agentenv/inspection.go)的 `--version`。初检不请求模型服务或读取登录凭据。`compatible` 仅表示初检范围内未发现冲突，不能确认项目准入、登录状态或模型权限。
 
 同产品的本机实例可能共用账号、配置和历史。宿主以产品、锁定版本、登录方式及规范化认证范围生成私有摘要，核对续接、交接目标及子任务的绑定。本机 Codex 还纳入服务商和端点，避免切换服务后误续接。摘要不能确认当前登录者。切换版本、登录方式或认证目录后不得冒用原会话。冷读历史使用已提交记录，无需访问官方程序或账号。[后端装配](../../internal/core/driver_registry.go) · [认证范围与会话检查](../../internal/core/tree_driver_rules.go)
 
@@ -477,7 +477,7 @@ TUI 的 `--continue` 使用 `latest_root`，会话列表使用 `list_roots`，`F
 
 `core` 组的 `start_turn` 可带 `driver`、`provider`、`model`、`mode` 和 `role`。这些选择参与类型化参数摘要。客户端在写帧前、服务端在登记写请求前核验权限与参数。[写请求参数](../../internal/localipc/request.go)
 
-**本轮推理强度。** `profiles` 组的 `config_catalog` 和 `config_get` 分别返回 `items[].efforts` 和 `supported_efforts`。`core` 组的 `start_turn.effort` 和 `prepare_handoff.effort` 按目标实例和精确模型键校验，角色和工作流禁止覆盖。[字段与门控](../../internal/localipc/config.go) · [交接与发轮权限](../../internal/localipc/protocol.go) · [根轮检查](../../internal/core/selection.go) 本机 Codex 和 Claude Code 还可采用未过期报告中的当轮选择。报告按保存版本、实例、程序安装、登录范围和精确模型 ID 核对，启动时再次校验。任务目录仍只列已声明且符合准入条件的档位。[报告有效期与启动校验](../../internal/core/official_effort.go)
+**本轮推理强度。** `profiles` 组的 `config_catalog` 和 `config_get` 分别返回 `items[].efforts` 和 `supported_efforts`。`core` 组的 `start_turn.effort` 和 `prepare_handoff.effort` 按目标实例和精确模型键校验，角色和工作流禁止覆盖。[字段与门控](../../internal/localipc/config.go) · [交接与发轮权限](../../internal/localipc/protocol.go) · [根轮检查](../../internal/core/selection.go) 本机登录的 Codex 和 Claude Code 可采用官方报告中的当轮选择。报告有效期为 5 分钟，独立于桌面刷新间隔。需要报告且证据不足时，[发送前复核](../../desktop/ui/src/official-effort.ts)按授权重查目标，无法核实就停止，不自动降档。Core 按保存版本、实例、程序安装、登录范围和精确模型 ID 核对，启动时再次校验。任务目录仍只列已声明且符合准入条件的档位。[报告有效期与启动校验](../../internal/core/official_effort.go)
 
 官方程序的本机登录配置归 `profiles` 组。模型发现需要 `inspection`，通过 `config_init` 或 `config_apply` 写入 `model_efforts` 也有该组的条件检查。配置、选择和交接分别按目标实例与运行模式校验，不能因缺少权限改选或删字段重试。[Go 门控](../../internal/localipc/config.go) · [桌面桥](../../desktop/src-tauri/src/wire.rs)
 
@@ -731,9 +731,9 @@ Go 客户端可用 `Client.WatchWorkflow` 串行接收完整的只读 `WorkflowS
 
 ### 官方配额查询
 
-持久 Core 在 `inspection` 组提供 `official_quota_read`。[桌面桥](../../desktop/ui/src/bridge.ts)通过检查短连接准备单次票据，提交 `provider_id`、`expected_revision`、必填布尔 `refresh` 和可选 `timeout_ms`。最后一个查看该结果的界面离开时，客户端按票据取消仍在进行的查询。同一提供方实例检查互斥。仅已保存、启用且 `usage_access=true` 的实例可查，手动刷新同样受限。关闭用量访问或停用实例的配置保存后，立即阻断该实例的配额查询并清除对应缓存。
+持久 Core 在 `inspection` 组提供 `official_quota_read`。[桌面桥](../../desktop/ui/src/bridge.ts)通过检查短连接准备单次票据，提交 `provider_id`、`expected_revision`、必填布尔 `refresh` 和可选 `timeout_ms`。同一提供方实例检查互斥。仅已保存、启用且 `usage_access=true` 的实例可查，手动刷新同样受限。关闭用量访问或停用实例的配置保存后，立即阻断该实例的配额查询并清除对应缓存。
 
-[官方配额页](../../desktop/ui/src/official-quotas.ts)在可见时自动读取全部已获准的本机 Codex 和 Antigravity CLI 实例，不依赖会话选择或交接状态。会话概览只读取当前已同步的获准实例，等待交接回执或交接投递未确认时暂停。新发起的自动查询传 `refresh=false`，手动刷新传 `true`。单卡、全页和概览对同一来源的相同查询共用在途请求。桌面[查询缓存](../../desktop/ui/src/discovery-cache.ts)与 Core 的配额快照分别计时。Core 在读前及发布前复核保存版本与授权。Codex 通过 `account/rateLimits/read` 合并默认与分类窗口，按 `100 - usedPercent` 计剩余比例，将 Unix 秒转成 `resets_at`。仅在安装、账号身份和修订均可核实时复用同实例内存结果，最长一分钟，遇更早重置提前失效。Antigravity 以禁止自动更新的进程环境运行 `usage --json`，将 `remaining_fraction` 转成百分比，保留有效的 `reset_time`，不跨查询复用。两种重置时间均按 RFC3339 读取。其他不支持的产品返回 `unsupported`。[Core 门禁与快照](../../internal/core/inspection_quota.go) · [配额线协议](../../internal/localipc/quota.go)
+[官方配额页](../../desktop/ui/src/official-quotas.ts)展示已获准的本机 Codex 和 Antigravity CLI 实例。会话概览只显示已同步的当前实例，等待交接回执或交接投递未确认时暂停展示。配额随[实例刷新](../../desktop/ui/src/provider-refresh.ts)读取。新发起的自动查询传 `refresh=false`，手动刷新传 `true`。单卡、全页和概览共用同一来源的在途请求和窗口内结果。Core 在读前及发布前复核保存版本与授权。Codex 通过 `account/rateLimits/read` 合并默认与分类窗口，按 `100 - usedPercent` 计剩余比例，将 Unix 秒转成 `resets_at`。仅在安装、账号身份和修订均可核实时复用同实例内存结果，最长一分钟，遇更早重置提前失效。Antigravity 以禁止自动更新的进程环境运行 `usage --json`，将 `remaining_fraction` 转成百分比，保留有效的 `reset_time`，不跨查询复用。两种重置时间均按 RFC3339 读取。其他不支持的产品返回 `unsupported`。[Core 门禁与快照](../../internal/core/inspection_quota.go) · [配额线协议](../../internal/localipc/quota.go)
 
 [Codex 配额查询与通知](../../internal/driver/codex/rate_limits.go)按组 ID 合并 `primary`、`secondary` 窗口。缺失或无效的 `limitName` 不覆盖已有名称，合并后仍无名称时显示组 ID。配额中的 `credits`、`individualLimit` 和 `planType` 不参与合并，账户查询仍用账户的 `planType` 核对身份。[Antigravity 配额](../../internal/driver/antigravity/usage.go)要求有效的组名、桶 ID 和窗口标识。只有桶名缺失或无效时，才改用该桶的 ID。
 
@@ -1252,7 +1252,7 @@ Core 通过[首屏查询](#根线程首屏查询)核实工作区归属。在概�
 
 [常用组合](configuration.md#常用组合)是桌面本机偏好。[存储](../../desktop/ui/src/turn-presets.ts)只记录选择引用和项目关联。[套用前](../../desktop/ui/src/turn-preset-check.ts)核对模型目录、强度、恒星来源与版本、权限和当前会话限制，全部通过才一次替换草稿选择。项目默认只预填新的空白对话。
 
-[共用模型目录](../../desktop/ui/src/model-candidates.ts)按原游标读完同一视图，跨页合并实例，按后端与完整引用去重。版本冲突或依据变化时丢弃整批，从首页重读一次。目录中已有键可直接选择，仅 `manual` 实例可补充透传候选。当前对话（含续聊和交接选模）、连接详情及支持发现的选择器按目标调用 `official_models_discover` 或 `provider_models_discover`。核对 `config_get` 的实例、保存版本以及对应目录的运行修订。自动查询 HTTP 还要求匹配[预置地址与协议](../../desktop/ui/src/model-presets.ts)、凭据就绪且没有自定义请求头。候选只供选择，不写入配置。支持[创建并选用](configuration.md#桌面设置)的入口在收到创建回执后重读原视图，核对原字段、完整引用与准入条件后才回填。
+[模型目录](../../desktop/ui/src/provider-catalog.ts)按 Core 连接分别缓存 `saved`（已保存）和 `running`（运行中）两种视图。每个视图按原游标读完，跨页合并实例，按后端与完整引用去重。版本冲突或依据变化时丢弃整批，从首页重读一次。[模型选择器](../../desktop/ui/src/model-candidates.ts)可直接选目录中的键，仅 `manual` 实例可补充透传候选。对话选模和连接详情共用相应实例的模型报告，核对 `config_get` 的实例、保存版本及对应目录的运行修订。候选只供选择，不写入配置。支持[创建并选用](configuration.md#桌面设置)的入口在收到创建回执后重读原视图，核对原字段、完整引用与准入条件后才回填。
 
 [角色目录](../../desktop/ui/src/profiles.ts)按 `scope`、`profile_id` 和 `revision` 比对摘要与详情。预检前重读有效版本，回包须匹配同一引用。[角色编辑](../../desktop/ui/src/profile-editor.ts)可用 `config_catalog(view=saved)` 辅助填写绑定。[管理操作](../../desktop/ui/src/profile-management.ts)锁定原工作区、物理层、ID 和基准版本。Core 规范化角色模板并计算修订摘要。Rust 检查修订格式、引用归属和保存回执状态，按 Core 返回的修订值传递。冲突时保留草稿，结果未知时[核实原回执](configuration.md#核实角色写入结果)，均不按 ID 自动换版。[模板类型与校验](../../desktop/src-tauri/src/wire/types/profiles.rs)
 
@@ -1272,31 +1272,33 @@ Core 通过[首屏查询](#根线程首屏查询)核实工作区归属。在概�
 
 [工作流写入](../../desktop/ui/src/workflow-management.ts)按原工作区、物理层、ID 和基准版本提交。改稿后旧预检与确认失效。Core 规范化工作流图并计算修订摘要。Rust 只核验修订格式、回执归属和操作对应的状态。窗口仅对当前图定位安全诊断。发生冲突时保留草稿供对照，结果未知时保留请求 ID，先[核实原回执](configuration.md#核实工作流写入结果)。写后重读不会按同 ID 改选下层图。[图类型与校验](../../desktop/src-tauri/src/wire/types/workflows.rs)
 
-[工作台](../../desktop/ui/src/workbench.ts)有 Agent 和群星两个主面板。群星的浏览范围、运行目标和 Agent 的返回位置分别保留。群星默认汇总已登记项目的[工作流会话](../../desktop/ui/src/workflow-runs.ts)，另有角色和工作流目录。底部公共工具区提供用量与配额、诊断日志和设置。[角色用量](../../desktop/ui/src/profile-usage.ts)也可从角色目录打开。[全窗口设置](../../desktop/ui/src/control-center.ts)用分类导航管理模型、提示词、工具权限、编辑草稿、外观、工作台偏好、诊断与关于页。[外观偏好](../../desktop/ui/src/appearance.ts)保存配色、系统深浅偏好、强调色、密度和排版，默认使用石墨紫（`obsidian`）。[工作台偏好](../../desktop/ui/src/workbench-preferences.ts)单独保存布局、快捷键、固定命令、侧栏字段和输入区操作。[界面语言](../../desktop/ui/src/i18n.ts)单独保存。开窗时优先使用手动选择，其次是 Windows 用户首选界面语言，再回退到 WebView 的第一语言。当前窗口的语言保持不变，切换偏好不会刷新页面或重发请求。
+[工作台](../../desktop/ui/src/workbench.ts)有 Agent 和群星两个主面板。群星的浏览范围、运行目标和 Agent 的返回位置分别保留。群星默认汇总已登记项目的[工作流会话](../../desktop/ui/src/workflow-runs.ts)，另有角色和工作流目录。底部公共工具区提供用量与配额、诊断日志和设置。[角色用量](../../desktop/ui/src/profile-usage.ts)也可从角色目录打开。[设置浮层](../../desktop/ui/src/control-center.ts)用分类导航管理模型与连接、提示词、工具权限、编辑草稿、外观、工作台偏好、诊断与关于页。[外观偏好](../../desktop/ui/src/appearance.ts)保存配色、系统深浅偏好、强调色、密度和排版，默认使用石墨紫（`obsidian`）。[工作台偏好](../../desktop/ui/src/workbench-preferences.ts)单独保存布局、快捷键、固定命令、侧栏字段和输入区操作。[界面语言](../../desktop/ui/src/i18n.ts)单独保存。开窗时优先使用手动选择，其次是 Windows 用户首选界面语言，再回退到 WebView 的第一语言。当前窗口的语言保持不变，切换偏好不会刷新页面或重发请求。
 
-[设置面板](../../desktop/ui/src/settings.ts)连接后按 `profiles` 查询 `config_get`，仅 `missing` 提示[首次设置](../../desktop/ui/src/first-setup.ts)。首次设置和添加提供方在左侧列出产品，右侧复用[提供方页签](../../desktop/ui/src/provider-console.ts)和[官方模型表格](../../desktop/ui/src/official-list.ts)。浏览和搜索不探测程序或服务。点选支持查询的本机官方助手时，[模型发现](../../desktop/ui/src/official-discovery.ts)请求一次模型列表，唯一已校验的安装需与本次查询返回的 `installation_id` 一致才能自动选中。[新建目录](../../desktop/ui/src/setup-models.ts)独立记录选择顺序、选用目标和推理强度。首次创建用 `config_init` 同时保存连接和主模型，新增用 `config_apply`，均需明确提交。
+[设置面板](../../desktop/ui/src/settings.ts)连接后按 `profiles` 查询 `config_get`，仅 `missing` 提示[首次设置](../../desktop/ui/src/first-setup.ts)。首次设置和新建连接在左侧列出产品，右侧复用[连接页签](../../desktop/ui/src/provider-console.ts)和[官方模型表格](../../desktop/ui/src/official-list.ts)。浏览、搜索和点选未配置产品不会启动程序。新建本机登录的官方连接时，按产品能力提供“检查本机”和“获取模型”。前者检查安装和策略，后者才发起[模型发现](../../desktop/ui/src/official-discovery.ts)。唯一已校验的安装需与本次查询返回的 `installation_id` 一致才能自动选中。[新建目录](../../desktop/ui/src/setup-models.ts)独立记录选择顺序、选用目标和推理强度。首次创建用 `config_init` 同时保存连接和主模型，新增用 `config_apply`，均需明确提交。
 
 [设置目录](../../desktop/ui/src/settings-directory.ts)无目录权限时可手填实例 ID 或模型引用。每次配置写入都携带所读的保存版本。保存引用后，[凭据表单](../../desktop/ui/src/credential-editor.ts)用回执版本核对实例、字段和键名，再单独提交本地值。配置和凭据分步生效。窗口在保存后刷新新会话模型，即使第二步凭据写入失败也保留第一步结果。
 
-[提供方中心](../../desktop/ui/src/settings-directory.ts)按实例 ID 聚合已保存目录，按保存修订读取本机 ACP 声明区分内置产品和通用程序。Gemini CLI 入口只预填通用 ACP 参数。列表和详情各自滚动，窄窗逐级返回。
+[模型与连接](../../desktop/ui/src/settings-directory.ts)始终显示产品列表，按保存修订和本机 ACP 声明区分内置产品与通用程序。Gemini CLI 入口只预填通用 ACP 参数。同产品可从下拉框切换或新建实例。[连接详情](../../desktop/ui/src/provider-management.ts)按实例 ID 和修订定位模型。设置浮层的关闭按钮、遮罩和 `Esc` 共用离开前的草稿保护。
 
 [自动保存](../../desktop/ui/src/settings-autosave.ts)和[编辑队列](../../desktop/ui/src/edit-queue.ts)按对象记录输入及基准版本，串行处理写入。角色、图、预设、MCP 和改名也通过队列保留未生效的编辑。持久模式只向本机存储写入可恢复字段和必要的回执信息。恢复只还原输入。结果未知时按原票据[查回执](../../desktop/ui/src/edit-receipt.ts)，核对目标与版本，禁止自动重发。原请求已完成但版本又有变化时按冲突处理。[用户操作与确认范围](configuration.md#自动保存与编辑草稿)
 
-[提供方管理页](../../desktop/ui/src/provider-management.ts)自动检查所选官方实例的本机和上游版本，按授权读取本机 Codex 或 Claude Code 的脱敏账户。[前台查询](../../desktop/ui/src/foreground-inspections.ts)按可见目标订阅，[缓存](../../desktop/ui/src/discovery-cache.ts)隔离连接、实例、操作、保存修订和来源，核对目录依据及程序、账户变化。同项共用请求，成功保留 5 分钟，普通失败等待 30 秒。隐藏时取消计时与无人使用的请求，重新显示时按需刷新。[手动查询与不支持的情况](configuration.md#检查实例与发现模型)
+[实例刷新](../../desktop/ui/src/provider-refresh.ts)在持久 Core 连接就绪后按保存目录和权限遍历已启用实例，不要求打开项目。定时刷新默认间隔 30 分钟，可调或关闭。“刷新全部”和定时刷新遵守相同的[产品、凭据和逐实例授权条件](configuration.md#检查实例与发现模型)。本机配置保存后只更新目录。单项手动刷新也要复核权限和来源。
+
+[窗口缓存](../../desktop/ui/src/discovery-cache.ts)按连接、实例和操作合并同源请求，发起和接收时核对保存版本、目录依据和来源。[界面订阅](../../desktop/ui/src/foreground-inspections.ts)只决定展示对象，切页或关闭设置不取消共用查询，重开不触发重查。短暂失败时可标明并保留核实为同源的旧值，成功的空表则替换原结果。断连、停用、撤权或检测到程序和登录身份变化时，相应结果失效。仅供显示的旧值不能用于写入授权或证明推理强度。
 
 每项操作由 Rust 在主连接上预留一次性请求 ID，另拨一个短连接，按普通握手核验同一 Core 实例及两条连接上的对应能力。取消会阻止尚未发送的请求或关闭该项短连接，不影响树订阅和轮次。已确认的结果优先。限额刷新或更新执行发出后丢失回执时，桥返回带原 ID 的 `run_unresolved`，不自动重发或回滚缓存。[检查短连接](../../desktop/src-tauri/src/bridge/inspection.rs) · [请求归属与取消](../../desktop/src-tauri/src/client.rs)
 
 对于纳入诊断日志的检查，桌面桥收到匹配票据的命令错误时，按[诊断关联号规则](database.md#core-诊断日志)派生 `correlation_id`。独立账户查询不生成关联号。Codex 模型查询也可能正常返回带 `failure` 的报告，以便保留可选程序。桥核对产品、安装选择、实例与修订后，给这类报告附加同一算法生成的关联号。报告中不放原请求号。Core 的错误帧和模型报告都不能指定关联号。断连、票据或目标不符时，不为未确认的结果生成关联号。
 
-[检查桥](../../desktop/ui/src/bridge.ts)用 `{prepare: instance_id}` 取得票据，再提交 `{ticket, params}`，或以 `{cancel: ticket}` 取消。页面同时核对连接、实例 ID、保存修订和当前请求。切换目标或编辑草稿使旧探测失效。[更新确认框](../../desktop/ui/src/provider-updates.ts)仅在预览含可执行项且已协商执行能力时显示确认。执行结果逐项区分 `updated`、`failed`、`skipped`、`cancelled` 和 `unverified`。丢失更新回执须重新检查本机版本，不推断失败或自动重试。
+[检查桥](../../desktop/ui/src/bridge.ts)用 `{prepare: instance_id}` 取得票据，再提交 `{ticket, params}`，或以 `{cancel: ticket}` 取消。页面同时核对连接、实例 ID、保存修订和当前请求。目标或草稿变化后，旧探测结果不会回填到新目标。[更新确认框](../../desktop/ui/src/provider-updates.ts)仅在预览含可执行项且已协商执行能力时显示确认。执行结果逐项区分 `updated`、`failed`、`skipped`、`cancelled` 和 `unverified`。丢失更新回执须重新检查本机版本，不推断失败或自动重试。
 
-检查 HTTP 实例时，有配置管理权限的窗口将 `config_get` 读到的保存版本作为 `expected_revision` 传给实例检查。点选候选后，用完整 ID 作 `model_key` 再查同一实例和版本，优先打开已有条目。已有模型的有效修改自动保存，新建模型点“创建模型”或“创建并选用”，通过 `config_apply` 提交该版本的 `put_model` 和选定的绑定变更。只有检查权限时按实例 ID 查询并省略版本，如另有 `config_catalog` 可从已保存的目录选择实例。[候选选择](../../desktop/ui/src/provider-inspection.ts) · [模型编辑](../../desktop/ui/src/model-editor.ts)
+检查 HTTP 实例时，有配置管理权限的窗口将 `config_get` 读到的保存版本作为 `expected_revision` 传给实例检查。点选候选后，用完整 ID 作 `model_key` 再查同一实例和版本，优先打开已有条目。已有模型的有效修改自动保存，新建模型点“创建模型”或“创建并选用”，通过 `config_apply` 提交该版本的 `put_model` 和选定的绑定变更。空模型表首次添加时[一并保留已绑定的键](../../desktop/ui/src/settings-choices.ts)，避免切换到限定目录后原绑定失效。只有检查权限时按实例 ID 查询并省略版本，如另有 `config_catalog` 可从已保存的目录选择实例。[候选选择](../../desktop/ui/src/provider-inspection.ts) · [模型编辑](../../desktop/ui/src/model-editor.ts)
 
 打开[诊断日志](../../desktop/ui/src/diagnostics.ts)后，每页至多保留一条专线和一个订阅。专线重用主连接的本机端点，核对同一 `instance_id`，只协商 `diagnostics`。检查短连接和日志专线都不会启动 Core。桥最多暂存 96 帧推送，含一帧已交给窗口、尚未确认的记录或缺口。窗口应用后调用 `logs_applied` 确认序号或缺口末端，该确认不发往 Core。积压超限或日志不可用只中断诊断。[专线握手](../../desktop/src-tauri/src/wire/logs.rs) · [订阅与确认](../../desktop/src-tauri/src/bridge/logs.rs)
 
 [日志视图](../../desktop/ui/src/diagnostics-stream.ts)先订阅，再以返回的 `head_seq` 为上界读取最新页。历史翻页保持筛选和上界不变，不推进实时位置。专线恢复时重新订阅，从最后实际应用的位置向新补读到新上界，再显示其后的推送。换筛选时从最新页重读，关闭视图时释放订阅。[查询与缺口规则](#诊断日志查询与订阅)
 
-窗口按工作区和会话隔离草稿与下一轮选择。持久连接支持[跨重启恢复正文](installation.md#新建线程与发送下一轮)。新建时 `start_turn` 省略 `session_id`，续轮传当前树 ID。未填写的选择字段省略，显式选择要求 `core`。普通对话默认 Full，输入栏用“高级任务选项”设置临时覆盖。运行中可保留草稿，也可根据驱动能力[立即引导或排到下一轮](#运行中引导)。[提交按键](../../desktop/ui/src/submit-key.ts)使用 `Enter`，`Shift+Enter` 换行，输入法组字、键码 229 和长按重复事件不提交。启动回执只清除提交后未再编辑的字段，续轮状态由订阅更新。[草稿与发送](../../desktop/ui/src/composer.ts) · [选择与准入](../../desktop/ui/src/turn.ts)
+窗口按工作区和会话隔离草稿与下一轮选择。持久连接支持[跨重启恢复正文](installation.md#新建线程与发送下一轮)。新建时 `start_turn` 省略 `session_id`，续轮传当前树 ID。未填写的选择字段省略，显式选择要求 `core`。普通对话默认 Full，输入栏的 [Agent 选项](../../desktop/ui/src/agent-options.ts)把模型与职责、临时提示词、子任务和常用组合分开显示。[默认分配](../../desktop/ui/src/binding-editor.ts)单独写入五项全局绑定，沿用配置版本和回执校验，不改已有会话的绑定。运行中可保留草稿，也可根据驱动能力[立即引导或排到下一轮](#运行中引导)。[提交按键](../../desktop/ui/src/submit-key.ts)使用 `Enter`，`Shift+Enter` 换行，输入法组字、键码 229 和长按重复事件不提交。启动回执只清除提交后未再编辑的字段，续轮状态由订阅更新。[草稿与发送](../../desktop/ui/src/composer.ts) · [选择与准入](../../desktop/ui/src/turn.ts)
 
 [附件选择器](../../desktop/ui/src/media-input.ts)把文件选择、普通编辑器拖放和正文粘贴汇入同一校验入口。可追加、排序、移除多图。图片须为非空且可解码的 PNG、JPEG 或 WebP，核对类型、文件头和[后端上限](provider-protocols.md#图片与短视频)。过大的单图可在本地压缩，确认后才替换。模型和回放历史的媒体能力由 Core 最终核实。工作流按种子端口校验，保留单件种子、正文必填和原启动锁。
 

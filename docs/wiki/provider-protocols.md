@@ -58,7 +58,7 @@ Engine 启动时创建主模型适配器，其余按需创建并复用。`starsc
 
 ## 实例探测与模型发现
 
-在 Windows 桌面端点“设置 → 智能体提供方”，[打开已保存的实例](configuration.md#检查实例与发现模型)。“本机检查”和“联网检查（列表首页）”分别对应本地和远端探测。符合条件的预置实例可自动查询模型。自定义地址或请求头须手动查询，选用新键前要先创建模型。CLI 和 TUI 不请求这些检查。[`starscode models refresh`](usage.md#模型列表与刷新) 刷新公共基础限额，加 `--full-catalog` 还会同步服务索引和参考价格，两种方式都不查询账号模型。
+在 Windows 桌面端点“设置 → 模型与连接”，[打开已保存的实例](configuration.md#检查实例与发现模型)。“本机检查”和“联网检查（列表首页）”分别对应本地和远端探测。预置服务可按权限自动查询模型。自定义 API 需能识别完整地址和凭据引用，并为每个连接[单独开启自动获取](configuration.md#检查实例与发现模型)。已有模型表的 HTTP 实例须先创建新键才能选用。CLI 和 TUI 不请求这些检查。[`starscode models refresh`](usage.md#模型列表与刷新) 刷新公共基础限额，加 `--full-catalog` 还会同步服务索引和参考价格，两种方式都不查询账号模型。
 
 ### 保存前查询预置模型
 
@@ -184,7 +184,7 @@ Claude Code 的 SDK 模型明细与总费用是快照，续接时只有能核对
 
 Codex 普通轮次和恢复时的[用量通知](../../internal/driver/codex/events.go)先核对归属，再读取 `total` 和 `last`。展示用的 `modelContextWindow` 缺失、类型错误、超出整数范围或非正时，窗口大小视为未知，合法的 Token 计量仍保留。普通轮次收到新的有效用量却无法确定窗口时，清除已有的上下文读数。恢复时只更新累计基线，重复或回退的累计值不会重复计费。隔离选模仍严格解码窗口字段。
 
-Codex 驱动可合并限额更新，Claude Code 在限流拒绝时仅投影不含窗口、比例或重置时间细节的通用提醒。Antigravity 的配额读取与普通对话分开。[官方配额页](installation.md#用量与配额)在可见时自动查询所有已启用、获准使用本机登录查询配额的 Codex 和 Antigravity CLI 实例。会话概览只查询当前已同步的实例。查询失败时，可用[诊断关联号](database.md#core-诊断日志)核对错误码和耗时。[Codex 限额](../../internal/driver/codex/rate_limits.go) · [Claude 限流](../../internal/driver/claude/rate_limit.go) · [Antigravity 配额](../../internal/driver/antigravity/usage.go)
+Codex 驱动可合并限额更新，Claude Code 在限流拒绝时仅投影不含窗口、比例或重置时间细节的通用提醒。Antigravity 的配额读取与普通对话分开。[官方配额页](installation.md#用量与配额)展示所有已启用、获准使用本机登录查询配额的 Codex 和 Antigravity CLI 实例。配额随[实例刷新](configuration.md#检查实例与发现模型)读取，会话概览只显示已同步的当前实例。查询失败时，可用[诊断关联号](database.md#core-诊断日志)核对错误码和耗时。[Codex 限额](../../internal/driver/codex/rate_limits.go) · [Claude 限流](../../internal/driver/claude/rate_limit.go) · [Antigravity 配额](../../internal/driver/antigravity/usage.go)
 
 ### 原生压缩与重试
 
