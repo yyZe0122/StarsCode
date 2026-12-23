@@ -133,6 +133,8 @@ StarsCode-Desktop-VERSION-Windows-x64-Setup.exe
 checksums.txt
 ~~~
 
+Starting with v2.5.2, the GitHub Release **Assets** list shows the six terminal archives with `StarsCode-TUI-` labels. For example, `StarsCode-TUI-2.5.2-Windows-x64.zip` downloads as `StarsCode-CLI-2.5.2-Windows-x64.zip`. Use the actual `StarsCode-CLI-` filenames above in download URLs and when checking `checksums.txt`. Installers, package managers and desktop updates continue to use those names.
+
 [GoReleaser](../.goreleaser.yaml) builds `cmd/starscode` with `CGO_ENABLED=0`. Each Go archive contains `starscode` (or `starscode.exe`), both READMEs, LICENSE, the config example and schema, and user installers. The separate [NSIS installer](../packaging/windows/desktop.nsi) includes the paired x64 desktop and Go executables, LICENSE and setup components. It leaves `PATH` and user data intact. Only an eligible stable installation can use the signed desktop update path. Local candidates and prereleases use manual installation. [Installation and WebView2 requirements](wiki/installation.md#windows-桌面安装包)
 
 For `latest`, the standalone CLI installers use the exact `vX.Y.Z` tag of a published, stable release. Only an explicit version (`-Version` or `STARSCODE_VERSION`) may omit the leading `v` or select a prerelease. The [PowerShell installer](../packaging/scripts/install.ps1) creates missing configuration templates as UTF-8 without a BOM and never imports values from the `env` file into the calling process. The [Unix installer](../packaging/scripts/install-user.sh) uses `0750` only when creating the configuration directory, preserves existing permissions and atomically replaces the executable using a temporary file in the destination directory.
@@ -156,6 +158,8 @@ The package files are Casks/starscode.rb in homebrew-tap and starscode.json in s
 
 Plain `vX.Y.Z` tags publish as stable GitHub releases. Tags with a suffix such as `-rc.1` publish as prereleases. The script supplies the committed notes as the release body. It downloads and compares `checksums.txt` and any required `.sig` byte for byte. The [readback check](../cmd/desktop-sign/readback.go) reads the actual GitHub REST response, checks the tag, publication state and normalized body, and re-verifies the stable signature against that body. It requires exactly nine stable or eight prerelease assets with unique names and IDs, uploaded state, matching positive sizes and matching SHA-256 digests. It also reconstructs the seven-entry manifest.
 
+After readback, `--ci-publish` uses `gh api` and `jq` on Ubuntu to update only the `label` field of this tag's six terminal archives. It skips correct labels and stops if another asset already uses a requested label. After any changes, it reads the release again and verifies the assets and all six labels.
+
 ## Desktop signature format
 
 The Windows installer has **no Authenticode signature**. Desktop updates use a detached 384-byte binary RSA-PSS signature with SHA-256, MGF1-SHA256, 32 bytes of salt and exponent 65537. Hash the following nine fields as UTF-8 without a BOM, separated by LF with exactly one final LF. Keep the platform field `windows-amd64` even though the filename uses `Windows-x64`. Use the full strict stable tag, exact installer basename, decimal byte length and lowercase hex digests. Normalize the **entire** release body by replacing CRLF with LF, then removing trailing LF bytes only. Preserve all spaces and internal blank lines.
@@ -177,8 +181,9 @@ To verify a downloaded package offline, place the binary `.sig` beside its insta
 ## Failure and retry
 
 - A failed atomic push leaves the remote main and tag unchanged by that push. A new local tag may remain; after fixing access or branch divergence, retry only if it still points at the reviewed HEAD.
-- Once a remote tag exists, the script refuses to push it again. Open [Release workflow runs](https://github.com/yyZe0122/StarsCode/actions/workflows/release.yml) and rerun the failed job for that tag. Re-pushing an unchanged tag does not start another run.
+- Once a remote tag exists, the script refuses to push it again. Open [Release workflow runs](https://github.com/yyZe0122/StarsCode/actions/workflows/release.yml) and check where the job failed. If uploads have not started, rerun the failed job for that tag. Re-pushing an unchanged tag does not start another run.
 - Workflow retries use the code and notes at the original tag. Code changes need a new version. No force-tag or tag-deletion option is provided.
 - **A failed readback cannot retract a published release.** Release and package uploads are separate operations. Inspect the job, public release, assets and any package updates before retrying. A failed run can leave partial or already public results. GitHub release immutability or other repository policies may prevent replacing published assets.
+- If labeling fails after upload, inspect the existing release and correct only the affected archive labels. Recheck all six labels against the download names. Do not republish the release to fix labels.
 
 Keep personal plans, unpublished notes, temporary files and backups under .cache/. Existing local helpers there are not the supported publishing entry point. Never commit tokens or real configs. Root env, agent.json, .starscode/, .yunmengze/, sessions/ and legacy database files are ignored. Keep sanitized config examples under configs/.

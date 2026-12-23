@@ -206,6 +206,7 @@ if [[ "$MODE" == ci-publish ]]; then
   require go
   require goreleaser
   require gh
+  require jq
   require sha256sum
   require cmp
   [[ -n "${GITHUB_TOKEN:-}" ]] || die "the workflow must supply GITHUB_TOKEN."
@@ -248,7 +249,32 @@ if [[ "$MODE" == ci-publish ]]; then
     gh release download "$TAG" --repo "$REPOSITORY" --pattern "$desktop_name.sig" --output - | cmp - "$DESKTOP_SIGNATURE" \
       || die "published desktop signature differs from the approved signature."
   fi
-  gh api "repos/$REPOSITORY/releases/tags/$TAG" | "$verifier" readback "$TAG" "$DESKTOP_INSTALLER" "$NOTES"
+  release_api="repos/$REPOSITORY/releases"
+  pending_archive_labels() {
+    local metadata
+    metadata="$(gh api "$release_api/tags/$TAG")" || return 1
+    # Verify the tag and every asset before trusting IDs. Download names stay unchanged.
+    "$verifier" readback "$TAG" "$DESKTOP_INSTALLER" "$NOTES" <<< "$metadata" || return 1
+    jq -r --args '
+      .assets as $assets |
+      $ARGS.positional[] as $name |
+      ($name | sub("^StarsCode-CLI-"; "StarsCode-TUI-")) as $label |
+      if any($assets[]; .name != $name and .label == $label) then
+        error("another asset already uses \($label)")
+      else
+        $assets[] | select(.name == $name and .label != $label) | [.id, $label] | @tsv
+      end
+    ' "${archives[@]}" <<< "$metadata"
+  }
+  updates="$(pending_archive_labels)" || die "could not verify published assets and labels for $TAG."
+  if [[ -n "$updates" ]]; then
+    while IFS=$'\t' read -r id label; do
+      gh api --silent --method PATCH "$release_api/assets/$id" -f "label=$label" \
+        || die "could not set $label. Inspect the published $TAG before retrying."
+    done <<< "$updates"
+    updates="$(pending_archive_labels)" || die "could not verify $TAG after updating labels."
+    [[ -z "$updates" ]] || die "published $TAG still needs these archive labels: $updates"
+  fi
   log "Published and verified https://github.com/$REPOSITORY/releases/tag/$TAG"
   exit 0
 fi
