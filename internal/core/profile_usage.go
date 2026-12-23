@@ -35,6 +35,12 @@ func (u treeUsage) observe(s *treeState, record any) error {
 	switch row := record.(type) {
 	case taskStateRecord:
 		start = row.TaskID == id && row.State == running
+	case modelMeasureRecord:
+		// Match the same task as its normal usage event. Handoff and
+		// workflow follow-ups have their own accounting outside the role.
+		if id, _ = s.nativeMeasureTask(row.CallSeq); id != "" {
+			delta = (*providerapi.Usage)(&row.Usage)
+		}
 	case outputRecord:
 		id = s.outputTaskID(row.Event)
 		switch row.Event.Type {

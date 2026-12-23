@@ -26,8 +26,8 @@ type modelCallRecord struct {
 	Followup  *workflowAskBinding   `json:"followup,omitempty"`
 }
 
-// Host-side summary requests are independent of the conversation usage
-// stream. Their receipts do not authorize or confirm a handoff.
+// Private accounting for host requests and interrupted Native dispatches.
+// A receipt cannot publish a reply or confirm delivery.
 type modelMeasureRecord struct {
 	CallSeq        int64       `json:"call_seq"`
 	Usage          strictUsage `json:"usage"`
@@ -111,17 +111,17 @@ func (s *treeState) applyModelCall(seq int64, row modelCallRecord) {
 	call := s.calls[row.TaskID]
 	switch row.Purpose {
 	case "compact":
-		call.compactCall = seq
+		call.compactCall, call.compactMeasured = seq, false
 	case "drawing":
 		if call.generateImage {
-			call.mainCall = seq
+			call.mainCall, call.mainMeasured = seq, false
 		} else {
-			call.drawingCall = seq
+			call.drawingCall, call.drawingMeasured = seq, false
 		}
 	case "handoff":
 		call.handoffCall = seq
 	default:
-		call.mainCall = seq
+		call.mainCall, call.mainMeasured = seq, false
 		call.mainBudget = row.Budget
 		if row.Purpose == "workflow" && row.TaskID != s.view.TreeID && call.selection.Driver == driver.NativeID {
 			call.planetModel = &row
@@ -130,18 +130,60 @@ func (s *treeState) applyModelCall(seq int64, row modelCallRecord) {
 	s.calls[row.TaskID] = call
 }
 
-func (c *Core) recordModelCall(call *scheduledCall, attempt int) driver.ModelCall {
+// Normal usage events and private receipts consume the same slot. Official
+// streams can have multiple deltas, but their host drawing is still Native.
+func (call *taskCall) nativeSlot(purpose string) (int64, *bool) {
+	switch purpose {
+	case "image":
+		return call.drawingCall, &call.drawingMeasured
+	case "compact":
+		return call.compactCall, &call.compactMeasured
+	default:
+		if call.selection.Driver == driver.NativeID {
+			return call.mainCall, &call.mainMeasured
+		}
+		return 0, nil
+	}
+}
+
+func (call *taskCall) openNativeSlot(seq int64) (string, bool) {
+	if seq <= 0 || call.state != running || !call.started {
+		return "", false
+	}
+	for _, purpose := range [...]string{"", "compact", "image"} {
+		if current, measured := call.nativeSlot(purpose); current == seq && !*measured {
+			return purpose, true
+		}
+	}
+	return "", false
+}
+
+// The event sequence is unique in this tree. Only a current, unconsumed
+// slot can receive a private measurement, including during cancellation.
+func (s *treeState) nativeMeasureTask(seq int64) (id, purpose string) {
+	if s.active == "" || !s.handoffReady() {
+		return "", ""
+	}
+	for id, call := range s.calls {
+		if purpose, ok := call.openNativeSlot(seq); ok {
+			return id, purpose
+		}
+	}
+	return "", ""
+}
+
+func (c *Core) recordModelCall(call *scheduledCall, attempt int) driver.NativeCall {
 	t, ref := call.run.tree, call.ref
-	return func(model, modelID, purpose string, inclusive bool) error {
+	return func(model, modelID, purpose string, inclusive bool) (func(providerapi.Usage) error, error) {
 		t.mu.Lock()
 		defer t.mu.Unlock()
 		if t.lease.Load() != call.run {
-			return context.Canceled
+			return nil, context.Canceled
 		}
 		s := t.state
 		current := s.calls[ref.TaskID]
 		if current.seq != ref.Seq || len(current.rejectedTargets) != attempt {
-			return context.Canceled
+			return nil, context.Canceled
 		}
 		model = cmp.Or(model, current.selection.Model)
 		provider, key, _ := driver.SplitModelRef(model)
@@ -155,19 +197,33 @@ func (c *Core) recordModelCall(call *scheduledCall, attempt int) driver.ModelCal
 				row.Budget = new(localipc.ModelBudget(m.Budget))
 			}
 		}
-		return c.commitRunning(call, modelCalled, row)
+		if err := c.commitRunning(call, modelCalled, row); err != nil {
+			return nil, err
+		}
+		seq := t.state.view.Seq
+		return func(u providerapi.Usage) error {
+			return c.measureNative(call, attempt, seq, u)
+		}, nil
 	}
 }
 
-func (c *Core) measureImport(call *scheduledCall, u providerapi.Usage) error {
+func (c *Core) measureNative(call *scheduledCall, attempt int, seq int64, u providerapi.Usage) error {
 	if u == (providerapi.Usage{}) {
 		return nil
 	}
 	t := call.run.tree
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.lease.Load() != call.run {
+	if t.problem != nil || t.lease.Load() != call.run || t.state.active != call.ref.RunID {
 		return context.Canceled
 	}
-	return c.commitRunning(call, modelMeasured, modelMeasureRecord{CallSeq: t.state.calls[call.ref.TaskID].handoffCall, Usage: strictUsage(u)})
+	current := t.state.calls[call.ref.TaskID]
+	if current.seq != call.ref.Seq || len(current.rejectedTargets) != attempt {
+		return context.Canceled
+	}
+	if _, open := current.openNativeSlot(seq); !open && current.handoffCall != seq {
+		return nil // The normal usage event already settled this call, or its slot was retired.
+	}
+	row := modelMeasureRecord{CallSeq: seq, Usage: strictUsage(u)}
+	return c.commitWithConfirmation(call.cleanup, call.cleanup, t, modelMeasured, row)
 }

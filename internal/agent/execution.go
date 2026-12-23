@@ -40,10 +40,24 @@ func replayableMedia(request providerapi.CompletionRequest) bool {
 	return true
 }
 
-func (b binding) metered(ctx context.Context, opts RunOptions, purpose string) context.Context {
-	return providers.WithModelDispatch(ctx, func() error {
-		return opts.ModelCall.Start(b.config.SelectionRef, b.config.ModelID, purpose, b.config.Protocol != providerconfig.ProtocolAnthropicMessages)
+func (b binding) metered(ctx context.Context, opts RunOptions, purpose string) (context.Context, func()) {
+	var settle func(providerapi.Usage) error
+	ctx = providers.WithModelDispatch(ctx, func() error {
+		inclusive := b.config.Protocol != providerconfig.ProtocolAnthropicMessages
+		if opts.NativeCall == nil {
+			return opts.ModelCall.Start(b.config.SelectionRef, b.config.ModelID, purpose, inclusive)
+		}
+		var err error
+		settle, err = opts.NativeCall(b.config.SelectionRef, b.config.ModelID, purpose, inclusive)
+		return err
 	})
+	return ctx, func() {
+		if settle != nil {
+			// The normal event may have lost a race with cancellation.
+			// Core only accepts the receipt if its exact call is still open.
+			_ = settle(providers.ReportedUsage(ctx))
+		}
+	}
 }
 
 func (e *Engine) stream(ctx context.Context, b binding, request providerapi.CompletionRequest, options RunOptions, acceptInput func() error, pages map[string]*driver.NotebookResult, budget *runBudget) (providerapi.CompletionResponse, providerapi.CompletionResponse, error) {
@@ -58,7 +72,8 @@ func (e *Engine) stream(ctx context.Context, b binding, request providerapi.Comp
 		if request.WriteImage != nil && !options.WorkflowPlanet {
 			purpose = "drawing"
 		}
-		err := b.provider.Stream(b.metered(ctx, options, purpose), request, func(event providerapi.StreamEvent) error {
+		requestCtx, settle := b.metered(ctx, options, purpose)
+		err := b.provider.Stream(requestCtx, request, func(event providerapi.StreamEvent) error {
 			if acceptInput != nil {
 				// Consume the first-request gate before publishing any event,
 				// including a tool call or a completion with zero usage.
@@ -92,6 +107,7 @@ func (e *Engine) stream(ctx context.Context, b binding, request providerapi.Comp
 			}
 			return ctx.Err()
 		})
+		settle()
 		if err == nil {
 			if err := runExpiry(ctx); err != nil {
 				if result, completeErr := acc.Response(); completeErr == nil {
@@ -106,6 +122,11 @@ func (e *Engine) stream(ctx context.Context, b binding, request providerapi.Comp
 			if result, completeErr := acc.Response(); completeErr == nil {
 				return result, acc.Partial(), nil
 			}
+		}
+		// A receipt without displayable text is still evidence of execution.
+		// Keep it out of the partial message and prevent every retry path.
+		if usage := providers.ReportedUsage(requestCtx); usage != (providerapi.Usage{}) {
+			return providerapi.CompletionResponse{Usage: usage}, acc.Partial(), err
 		}
 		if request.SingleAttempt {
 			// Only the first inference can have an uncommitted input. A

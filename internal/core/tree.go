@@ -1849,6 +1849,12 @@ func (s *treeState) apply(view treeProjection, record any, history v2DriverRules
 		}
 		call := s.calls[id]
 		rule := history[call.selection.Driver]
+		if row.Event.Type == "usage" {
+			if _, measured := call.nativeSlot(row.Event.Purpose); measured != nil {
+				*measured = true
+				s.calls[id] = call
+			}
+		}
 		if call.selection.Driver == v2Antigravity && row.Event.Tool != "" {
 			s.agyToolRun = row.RunID
 		}

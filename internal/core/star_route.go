@@ -186,7 +186,7 @@ func routeNativeStar(ctx context.Context, snapshot *providerconfig.Snapshot, pro
 		meter.Started, meter.ModelID = time.Now().UTC(), model.ModelID
 		return nil
 	})
-	result, err := provider.Complete(ctx, providerapi.CompletionRequest{
+	result, err := providers.CompleteMeasured(ctx, provider, providerapi.CompletionRequest{
 		Model: model.ModelID, SingleAttempt: true, MaxOutputTokens: 1024,
 		Messages: []providerapi.Message{{Role: providerapi.RoleUser, Content: prompt}},
 	})

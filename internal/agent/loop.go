@@ -525,7 +525,7 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 		response, partial, streamErr := e.stream(ctx, b, request, options, acceptInput, pages, budget)
 		acceptInput = nil
 		if streamErr != nil {
-			if !firstHandoff && partial.Content == "" && partial.Thinking == "" && !overflowAttempted &&
+			if !firstHandoff && response.Usage == (providerapi.Usage{}) && partial.Content == "" && partial.Thinking == "" && !overflowAttempted &&
 				e.Config.CompactionEnabled() && providerapi.IsContextOverflow(streamErr) && !runExpired(ctx) && canRetryRequest(request) {
 				overflowAttempted = true
 				tailBudget := compactionTailBudget(window, records)

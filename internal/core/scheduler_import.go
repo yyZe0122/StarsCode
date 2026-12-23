@@ -7,7 +7,6 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/driver/native"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
-	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 // Native calls this once from its leased first request. Official drivers get
@@ -78,8 +77,7 @@ func (c *Core) importResolver(call *scheduledCall, backend string) driver.Resolv
 				}
 				return model, nil
 			}
-			job.ModelCall = c.recordModelCall(call, 0)
-			job.Measure = func(usage providerapi.Usage) error { return c.measureImport(call, usage) }
+			job.NativeCall = c.recordModelCall(call, 0)
 			job.SafeSummary = c.safeSharedText
 		}
 		h, result, err := job.Resolve(ctx, claim)

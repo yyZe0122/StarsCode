@@ -230,6 +230,11 @@ func (s *treeState) checkScheduledOutput(row outputRecord, history v2DriverRules
 	if event.State != "" || s.cancelledScope(id) {
 		return errors.New("unexpected terminal state or output after cancellation")
 	}
+	if event.Type == "usage" {
+		if _, measured := call.nativeSlot(event.Purpose); measured != nil && *measured {
+			return errors.New("repeated Native usage receipt")
+		}
+	}
 	if event.Type == "task_start" {
 		if call.candidateCount != 0 && (event.Tool != "" || event.Purpose != "") {
 			return driver.BindingMismatch

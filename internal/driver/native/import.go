@@ -27,8 +27,7 @@ type Import struct {
 	Seal            func(string) (driver.Handoff, bool)
 	Check           func() (driver.TaskBudget, error)
 	AuthorizeModel  func(string) (*providerconfig.Resolved, error)
-	ModelCall       driver.ModelCall
-	Measure         func(providerapi.Usage) error
+	NativeCall      driver.NativeCall
 	SafeSummary     func(string) bool
 }
 
@@ -132,12 +131,17 @@ func (m Import) importSummary(ctx context.Context, result *ImportResult, claim f
 	child, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	result.Attempted = true
+	var settle func(providerapi.Usage) error
 	child = providers.WithModelDispatch(child, func() error {
-		return m.ModelCall(model.SelectionRef, model.ModelID, "handoff", model.Protocol != providerconfig.ProtocolAnthropicMessages)
+		var err error
+		settle, err = m.NativeCall(model.SelectionRef, model.ModelID, "handoff", model.Protocol != providerconfig.ProtocolAnthropicMessages)
+		return err
 	})
-	reply, err := provider.Complete(child, req)
-	if measureErr := m.Measure(reply.Usage); measureErr != nil {
-		return "", measureErr
+	reply, err := providers.CompleteMeasured(child, provider, req)
+	if settle != nil {
+		if measureErr := settle(reply.Usage); measureErr != nil {
+			return "", measureErr
+		}
 	}
 	if _, parentErr := m.Check(); parentErr != nil {
 		return "", parentErr

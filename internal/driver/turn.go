@@ -82,6 +82,10 @@ type Steering struct {
 // Official handles use the admitted reference and may supply a resolved alias.
 type ModelCall func(ref, modelID, purpose string, inclusivePrompt bool) error
 
+// NativeCall binds the final accounting callback to this HTTP dispatch.
+// It cannot publish output, confirm delivery or settle a subsequent attempt.
+type NativeCall func(ref, modelID, purpose string, inclusivePrompt bool) (func(providerapi.Usage) error, error)
+
 func (f ModelCall) Start(ref, modelID, purpose string, inclusive bool) error {
 	if f == nil {
 		return nil
@@ -97,6 +101,7 @@ type RouteUsage struct {
 
 type TurnOptions struct {
 	ModelCall      ModelCall
+	NativeCall     NativeCall
 	PromptLanguage promptlang.Language
 
 	Steering *Steering

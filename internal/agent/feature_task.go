@@ -342,6 +342,7 @@ func (e *Engine) runTaskSession(ctx context.Context, node driver.AdmittedNode, p
 		PromptLanguage: turn.PromptLanguage,
 		Approve:        turn.Approve,
 		ModelCall:      turn.ModelCall,
+		NativeCall:     turn.NativeCall,
 		Selection:      &selected, Rules: rules, Emit: turn.Emit, Tasks: turn.Tasks, taskParentID: node.ParentTaskID, ChildFinal: turn.ChildFinal,
 		CompactModel: node.CompactModel, CheckCompact: turn.CheckCompact, Effort: node.Effort, Candidate: turn.Candidate,
 		Attachments: turn.Attachments, Media: turn.Media, ReadMedia: turn.ReadMedia, WriteImage: turn.WriteImage, WorkflowPlanet: turn.WorkflowPlanet,

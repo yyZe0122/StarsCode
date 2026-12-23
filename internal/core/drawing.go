@@ -76,13 +76,23 @@ func (c *Core) offerDrawing(call *scheduledCall, opts *driver.TurnOptions) {
 		if err != nil {
 			return empty, driver.ModelUnavailable
 		}
-		if err := c.claimDrawing(ctx, call, g, current.selection, attempt, claim); err != nil {
+		done := make(chan struct{})
+		if err := c.claimDrawing(ctx, call, g, current.selection, attempt, claim, done); err != nil {
 			return empty, err
 		}
+		defer close(done)
+		var settle func(providerapi.Usage) error
 		ctx = providers.WithModelDispatch(ctx, func() error {
-			return c.recordModelCall(call, attempt)(model.SelectionRef, model.ModelID, "drawing", model.Protocol != providerconfig.ProtocolAnthropicMessages)
+			var err error
+			settle, err = c.recordModelCall(call, attempt)(model.SelectionRef, model.ModelID, "drawing", model.Protocol != providerconfig.ProtocolAnthropicMessages)
+			return err
 		})
-		result, err := provider.Complete(ctx, request)
+		result, err := providers.CompleteMeasured(ctx, provider, request)
+		if settle != nil {
+			// After unlock, capture a failed generation or a cancelled append.
+			// Only the regular image event below can confirm success.
+			defer settle(result.Usage)
+		}
 		t.mu.Lock()
 		defer t.mu.Unlock()
 		if g.closed || call.image != g || ctx.Err() != nil || !c.canExecute(call) || t.lease.Load() != call.run {
@@ -103,7 +113,7 @@ func (c *Core) offerDrawing(call *scheduledCall, opts *driver.TurnOptions) {
 	}
 }
 
-func (c *Core) claimDrawing(ctx context.Context, call *scheduledCall, g *imageGeneration, selected driver.Selection, attempt int, claim func(context.Context) error) error {
+func (c *Core) claimDrawing(ctx context.Context, call *scheduledCall, g *imageGeneration, selected driver.Selection, attempt int, claim func(context.Context) error, done <-chan struct{}) error {
 	t, ref := call.run.tree, call.ref
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -123,6 +133,7 @@ func (c *Core) claimDrawing(ctx context.Context, call *scheduledCall, g *imageGe
 		return driver.TaskBudgetExceeded
 	}
 	g.attempted = true
+	call.hostReceipt = done
 	s.noteCandidateEffect(ref.TaskID)
 	return nil
 }

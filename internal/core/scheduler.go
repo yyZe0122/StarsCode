@@ -32,6 +32,7 @@ type scheduledCall struct {
 	clock        driver.InteractionClock // protected by turnTree.mu
 	meter        driver.BudgetMeter      // protected by turnTree.mu
 	image        *imageGeneration        // one invocation's private output
+	hostReceipt  <-chan struct{}         // serialized drawing or follow-up, protected by turnTree.mu
 
 	directory       driver.TaskDirectory // this attempt's advertised profiles, protected by turnTree.mu
 	childFinal      *sharedExcerpt       // verified terminal answer for this attempt, protected by turnTree.mu

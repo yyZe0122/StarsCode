@@ -109,6 +109,7 @@ type taskNode struct {
 
 type taskCall struct {
 	mainCall, compactCall, drawingCall, handoffCall int64 // model.called sequence numbers
+	mainMeasured, compactMeasured, drawingMeasured  bool  // one receipt per Native dispatch
 	mainBudget                                      *localipc.ModelBudget
 	planetModel                                     *modelCallRecord
 	planetUsage                                     *planetUsageReceipt

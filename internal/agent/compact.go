@@ -14,6 +14,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/contextpack"
 	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/internal/providers"
 	"github.com/yyZe0122/starscode/v2/internal/session"
 	"github.com/yyZe0122/starscode/v2/internal/tools"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
@@ -84,7 +85,9 @@ func (e *Engine) compactWithTail(ctx context.Context, s *session.Session, token 
 	if main.config.NativeCompaction && !slices.ContainsFunc(records, func(r session.Record) bool { return r.Message.Blocks != nil }) {
 		requestCtx, cancel := context.WithTimeout(ctx, compactionTimeout)
 		defer cancel()
+		requestCtx, settle := main.metered(requestCtx, options, "compact")
 		summary, replay, err := e.compactNative(requestCtx, *s, records, main, focus, options, budget)
+		settle()
 		if cause := context.Cause(requestCtx); cause != nil {
 			return false, cause
 		}
@@ -95,6 +98,10 @@ func (e *Engine) compactWithTail(ctx context.Context, s *session.Session, token 
 			return e.publishSummary(requestCtx, s, token, summary, records[len(records)-1].ID, replay)
 		}
 		cancel()
+		// Even a rejected window or HTTP error may have a billable receipt.
+		if providers.ReportedUsage(requestCtx) != (providerapi.Usage{}) {
+			return false, err
+		}
 		var providerErr *providerapi.ProviderError
 		if options.Candidate || errors.Is(err, session.ErrBusy) || isRunLimit(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
 			(errors.As(err, &providerErr) && (providerErr.Kind == providerapi.ErrorTimeout ||
@@ -175,7 +182,9 @@ func (e *Engine) compactText(ctx context.Context, s *session.Session, token stri
 	if options.Effort != nil && b.config.SelectionRef == s.Model {
 		request.ReasoningEffort, request.ReasoningEffortSet = *options.Effort, true
 	}
-	result, err := b.provider.Complete(b.metered(requestCtx, options, "compact"), request)
+	requestCtx, settle := b.metered(requestCtx, options, "compact")
+	defer settle()
+	result, err := b.provider.Complete(requestCtx, request)
 	if cause := context.Cause(requestCtx); cause != nil {
 		return false, cause
 	}
@@ -288,7 +297,7 @@ func (e *Engine) compactNative(ctx context.Context, s session.Session, records [
 	if strings.TrimSpace(focus) != "" {
 		instructions = lang.Text("请保留用户的任务和约束。压缩重点：", "Preserve the user's task and constraints. Compaction focus: ") + focus
 	}
-	replay, usage, err := compactor.Compact(b.metered(ctx, options, "compact"), request, instructions)
+	replay, usage, err := compactor.Compact(ctx, request, instructions)
 	if err != nil {
 		return "", nil, err
 	}

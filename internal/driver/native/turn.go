@@ -31,6 +31,7 @@ func (r turnRunner) RunTurn(ctx context.Context, req driver.TurnRequest, opts dr
 		return "", driver.InvalidSelection // No new-session proof on this entry point.
 	}
 	return r.run(ctx, req.SessionID, req.Input, agent.RunOptions{
+		ModelCall: opts.ModelCall, NativeCall: opts.NativeCall,
 		PromptLanguage: opts.PromptLanguage,
 		Steering:       opts.Steering, Steered: opts.Steered,
 		Emit: opts.Emit, Ask: nativeAsk(opts.Ask), Approve: opts.Approve,
@@ -212,6 +213,7 @@ func (h Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOptio
 	}
 	return h.engine.Run(ctx, h.Ref(), input, agent.RunOptions{
 		ModelCall:      opts.ModelCall,
+		NativeCall:     opts.NativeCall,
 		PromptLanguage: opts.PromptLanguage,
 		Steering:       opts.Steering, Steered: opts.Steered,
 		Emit: opts.Emit, Ask: nativeAsk(opts.Ask), Approve: opts.Approve, Selection: &h.selection, Tasks: opts.Tasks, Rules: &h.rules,

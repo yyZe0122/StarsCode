@@ -277,8 +277,11 @@ func (c *Core) askWorkflow(ctx context.Context, root *scheduledCall, work driver
 		}
 		return query.Err()
 	})
+	done := make(chan struct{})
+	root.hostReceipt = done
+	defer close(done)
 	t.mu.Unlock()
-	result, err := provider.Complete(query, request)
+	result, err := providers.CompleteMeasured(query, provider, request)
 	t.mu.Lock()
 	if callSeq == 0 {
 		switch err {

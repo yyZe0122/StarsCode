@@ -149,7 +149,14 @@ func (s *treeState) validModelMeasure(row modelMeasureRecord) bool {
 			driver.ValidProfileRevision(row.FollowupSHA256) && s.askReady(f.workflowAskBinding, row.CallSeq))
 	}
 	root := s.calls[s.view.TreeID]
-	return row.FollowupSHA256 == "" && row.CallSeq > 0 && row.CallSeq == root.handoffCall && root.state == running && !s.handoffReady()
+	if row.FollowupSHA256 != "" || row.CallSeq <= 0 || row.Usage == (strictUsage{}) {
+		return false
+	}
+	if row.CallSeq == root.handoffCall {
+		return root.state == running && !s.handoffReady()
+	}
+	id, _ := s.nativeMeasureTask(row.CallSeq)
+	return id != ""
 }
 
 func (s *treeState) applyModelMeasure(row modelMeasureRecord) {
@@ -158,9 +165,17 @@ func (s *treeState) applyModelMeasure(row modelMeasureRecord) {
 		s.notebook.followups[f.key()] = f
 		return
 	}
-	call := s.calls[s.view.TreeID]
-	call.handoffCall = -row.CallSeq
-	s.calls[s.view.TreeID] = call
+	if root := s.calls[s.view.TreeID]; root.handoffCall == row.CallSeq {
+		root.handoffCall = -row.CallSeq
+		s.calls[s.view.TreeID] = root
+		return
+	}
+	id, purpose := s.nativeMeasureTask(row.CallSeq)
+	call := s.calls[id]
+	_, measured := call.nativeSlot(purpose)
+	*measured = true
+	s.calls[id] = call
+	s.noteCandidateEffect(id)
 }
 
 func (s *treeState) validFollowup(seq int64, row workflowFollowupRecord) bool {

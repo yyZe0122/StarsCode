@@ -119,6 +119,17 @@ func (c *Core) runScheduledRoot(root *scheduledCall, ready <-chan struct{}, hand
 	}
 
 	t.mu.Lock()
+	// An official driver's bridge worker can outlive RunTurn on cancellation.
+	// The sealed root cannot start another host request. Keep its lease while
+	// the worker settles the current one, within the existing cleanup cutoff.
+	if done := root.hostReceipt; done != nil && root.adapter.kind == officialDriver {
+		t.mu.Unlock()
+		select {
+		case <-done:
+		case <-root.cleanup.Done():
+		}
+		t.mu.Lock()
+	}
 	c.writeCancellations(t, r)
 	c.finishDormantChildren(root)
 	finishErr := t.problem
@@ -336,8 +347,13 @@ func (c *Core) optionsWithDirectory(call *scheduledCall, directory *driver.TaskD
 		opts.Tasks.BeforeWorkflowEffect = func(start int64) error { return c.recordWorkflowEffect(call, start) }
 	}
 	attempt := len(t.state.calls[ref.TaskID].rejectedTargets)
-	opts.ModelCall = c.recordModelCall(call, attempt)
+	dispatch := c.recordModelCall(call, attempt)
+	opts.ModelCall = func(model, modelID, purpose string, inclusive bool) error {
+		_, err := dispatch(model, modelID, purpose, inclusive)
+		return err
+	}
 	if call.adapter.kind == nativeDriver {
+		opts.NativeCall = dispatch
 		target := t.state.nodes[ref.TaskID].binding.Compact
 		if call.parent == nil {
 			selected := t.state.calls[ref.TaskID].selection

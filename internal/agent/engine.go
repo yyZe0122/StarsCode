@@ -69,6 +69,7 @@ type Event = driver.Event
 
 type RunOptions struct {
 	ModelCall      driver.ModelCall
+	NativeCall     driver.NativeCall
 	PromptLanguage promptlang.Language
 
 	Emit           func(Event)
