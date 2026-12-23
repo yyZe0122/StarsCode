@@ -9,21 +9,25 @@ import { element, overrideProblem, type Draft } from "./turn";
 
 export function createTaskOptions(session: ThreadSession, owner: () => Draft, edited: () => void,
   roles: ReturnType<typeof createProfilePicker>, panel: HTMLElement, trigger: HTMLButtonElement) {
-  const fields = element("fieldset", "", "task-options");
+  const stars = element("fieldset", "", "task-options");
+  const temporary = element("fieldset", "", "task-options");
+  const subtasks = element("fieldset", "", "task-options");
   const title = trigger.title;
   const create = element("button", t("新建恒星", "New star"), "quiet");
   const edit = element("button", t("编辑角色", "Edit role"), "quiet");
   const row = element("div", "", "line");
   row.append(roles.trigger, roles.clear, create, edit);
+  stars.append(row);
   const prompt = element("textarea");
-  prompt.rows = 4;
+  prompt.rows = 8;
   prompt.autocomplete = "off";
   const model = element("input");
   model.placeholder = "provider/model";
   model.spellcheck = false;
   model.autocomplete = "off";
-  const error = element("p", "", "feedback");
-  error.setAttribute("role", "status");
+  const promptError = element("p", "", "feedback");
+  const childError = element("p", "", "feedback");
+  for (const error of [promptError, childError]) error.setAttribute("role", "status");
   function override(title: string, field: HTMLInputElement | HTMLTextAreaElement, key: "subagent_model" | "system_prompt") {
     const label = element("label", title);
     const clear = element("button", t("清空", "Clear"), "quiet");
@@ -37,12 +41,16 @@ export function createTaskOptions(session: ThreadSession, owner: () => Draft, ed
       else delete owner()[key];
       edited();
     };
-    label.append(field);
-    return [label, clear];
+    field.id = "turn-" + key;
+    label.htmlFor = field.id;
+    const header = element("div", "", "line override-label");
+    header.append(label, clear);
+    return [header, field];
   }
-  const scope = element("p", t("仅当前任务临时覆盖，不改写共享角色库。清空可恢复默认。最多 128 KiB。",
-    "Temporary override for this task only. Shared roles stay unchanged. Clear to inherit the default. Limit 128 KiB."), "hint");
-  fields.append(row, ...override(t("本次任务临时提示词", "Temporary system prompt"), prompt, "system_prompt"), scope);
+  const scope = element("p", t("仅替换本轮角色提示词，保留全局和项目规则。清空恢复默认。",
+    "Replaces the role prompt for this turn. Global and project rules still apply. Clear to restore the default."), "hint");
+  temporary.append(...override(t("本轮提示词 · 最多 128 KiB", "Turn prompt · Up to 128 KiB"), prompt, "system_prompt"),
+    scope, promptError);
   create.onclick = () => {
     panel.hidePopover();
     editRole(session, "star", "global", trigger, undefined, roles.open);
@@ -51,12 +59,6 @@ export function createTaskOptions(session: ThreadSession, owner: () => Draft, ed
     const profile = owner().profile!;
     panel.hidePopover();
     editRole(session, "star", profile.ref.scope, trigger, profile.ref, roles.open);
-  };
-  const defaults = element("button", t("设置共享默认子任务与网页模型 →", "Shared subtask and web defaults →"), "quiet");
-  const bindings = document.querySelector<HTMLButtonElement>("#settings-edit-bindings")!;
-  defaults.onclick = () => {
-    panel.hidePopover();
-    bindings.click();
   };
   const planets = element("details");
   const list = element("ul");
@@ -73,11 +75,11 @@ export function createTaskOptions(session: ThreadSession, owner: () => Draft, ed
     const { connection, generation, workspace, selectedTree } = session;
     if (child && !child.current()) clearChild();
     catalog.hidden = connection.status !== "connected" || !supportsMethod(connection.negotiated, "config_catalog");
-    if (!open || child || catalog.hidden || connection.status !== "connected" || fields.disabled) return;
+    if (!open || subtasks.hidden || child || catalog.hidden || connection.status !== "connected" || subtasks.disabled) return;
     const draft = owner();
     const { revision } = draft;
     const current = (): boolean => child?.current === current && connection === session.connection && generation === session.generation && workspace === session.workspace
-      && session.selectedTree === selectedTree && !session.workflowTree && !session.deleteBlocked && !fields.disabled
+      && session.selectedTree === selectedTree && !session.workflowTree && !session.deleteBlocked && !subtasks.disabled
       && supportsMethod(connection.negotiated, "config_catalog") && draft === owner() && revision === draft.revision;
     const picker = createModelChoice({
       ack: connection.negotiated, view: "running", effortMode: "inherit", discover: false,
@@ -96,20 +98,13 @@ export function createTaskOptions(session: ThreadSession, owner: () => Draft, ed
     child = { current, picker };
     catalog.replaceChildren(picker.root);
   }
-  fields.append(...override(t("临时子任务模型", "Temporary subtask model"), model, "subagent_model"),
-    catalog, element("p", t("可手填完整引用。只用于新建且未指定模型的子任务，清空后沿用共享设置。",
-      "You can enter a full reference. This applies to new subtasks without a fixed model. Clear to inherit shared settings."), "hint"),
-    error, defaults, planets);
+  subtasks.append(...override(t("临时子任务模型", "Temporary subtask model"), model, "subagent_model"),
+    catalog, element("p", t("只用于本轮未指定模型的新子任务。清空后沿用默认分配。",
+      "Applies to new subtasks without a fixed model this turn. Clear to use the defaults."), "hint"),
+    childError, planets);
   let request = 0;
-  function updateDefaults() {
-    defaults.disabled = bindings.disabled;
-    defaults.title = defaults.disabled ? t("请先连接支持配置管理的 Core 并核实配置。", "Connect with configuration access and check settings first.") : "";
-  }
   panel.onbeforetoggle = event => {
-    if (event.newState === "open") {
-      updateChild(true);
-      return updateDefaults();
-    }
+    if (event.newState === "open") return updateChild(true);
     ++request;
     planets.open = false;
   };
@@ -136,7 +131,7 @@ export function createTaskOptions(session: ThreadSession, owner: () => Draft, ed
   };
   function update(locked: boolean) {
     const draft = owner();
-    fields.disabled = locked;
+    stars.disabled = temporary.disabled = subtasks.disabled = locked;
     if (child || panel.matches(":popover-open")) updateChild();
     if (prompt.value !== (draft.system_prompt ?? "")) prompt.value = draft.system_prompt ?? "";
     if (model.value !== (draft.subagent_model ?? "")) model.value = draft.subagent_model ?? "";
@@ -146,9 +141,11 @@ export function createTaskOptions(session: ThreadSession, owner: () => Draft, ed
     trigger.setAttribute("aria-label", trigger.title);
     create.hidden = !!session.selectedTree || !session.allows("profile_save");
     edit.hidden = create.hidden || !draft.profile;
-    if (panel.matches(":popover-open")) updateDefaults();
-    error.textContent = overrideProblem(draft);
-    error.hidden = !error.textContent;
+    stars.hidden = !!session.selectedTree;
+    promptError.textContent = overrideProblem({ system_prompt: prompt.value });
+    childError.textContent = overrideProblem({ subagent_model: model.value });
+    promptError.hidden = !promptError.textContent;
+    childError.hidden = !childError.textContent;
   }
-  return { fields, update, clearChild };
+  return { stars, temporary, subtasks, update, updateChild, clearChild };
 }

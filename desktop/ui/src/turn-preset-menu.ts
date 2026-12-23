@@ -26,8 +26,8 @@ function describe({ main, effort, child, role, star }: TurnPreset) {
 }
 
 export function createTurnPresetMenu(session: ThreadSession, actions: PresetActions) {
-  const root = element("details", "", "turn-presets");
-  const title = element("summary");
+  const root = element("section", "", "turn-presets");
+  const title = element("p", "", "hint");
   const fields = element("fieldset");
   const button = (text: string) => element("button", text, "quiet");
   const select = element("select");
@@ -61,8 +61,8 @@ export function createTurnPresetMenu(session: ThreadSession, actions: PresetActi
   status.setAttribute("role", "status");
   storage.setAttribute("role", "status");
   fields.append(select, summary, controls, form, status, storage, element("p",
-    t("先选好模型、强度、临时子任务模型和恒星或职责，再新建或编辑。切换会替换本轮选择，继承项沿用原绑定。项目默认仅预填新空白对话。",
-      "Choose a model, effort, temporary subtask model and star or role before saving. Applying replaces this turn’s choices. Inherited fields use the original binding. Project defaults only fill new blank chats."), "hint"));
+    t("组合替换本轮模型和角色选择，保留正文、附件和临时提示词。项目默认仅预填新空白对话。",
+      "Presets replace this turn’s models and roles, keeping the message, attachments and temporary prompt. Project defaults fill blank new chats only."), "hint"));
   root.append(title, fields);
 
   let store: ReturnType<typeof openTurnPresets> | undefined;
@@ -81,8 +81,8 @@ export function createTurnPresetMenu(session: ThreadSession, actions: PresetActi
     const { items, warning } = store!;
     const preset = store!.project(projectKeys(session));
     const selected = items.get(id) ?? preset ?? items.values().next().value;
-    title.textContent = [t("常用组合", "Saved presets"), preset && t("项目默认 · ", "Project default · ") + preset.name,
-      warning && t("仅本窗口", "This window only")].filter(Boolean).join(" · ");
+    title.textContent = preset ? t("项目默认 · ", "Project default · ") + preset.name : "";
+    title.hidden = !preset;
     select.replaceChildren(...Array.from(items.values(), item => new Option(item.name, item.id)));
     select.hidden = summary.hidden = !selected;
     select.value = selected?.id ?? "";
@@ -232,7 +232,6 @@ export function createTurnPresetMenu(session: ThreadSession, actions: PresetActi
         notify();
       }
       owner = checking = undefined;
-      root.open = false;
       return;
     }
     const draft = actions.owner();

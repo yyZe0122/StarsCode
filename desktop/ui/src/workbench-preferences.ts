@@ -48,7 +48,7 @@ export const fields = {
 };
 export const tools = {
   attach: t("添加附件", "Add attachments"),
-  options: t("高级任务选项", "Advanced task options"),
+  options: t("Agent 选项", "Agent options"),
   steer: t("草稿与引导", "Draft and guidance"),
 };
 export type Tool = keyof typeof tools;

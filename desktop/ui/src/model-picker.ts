@@ -85,6 +85,7 @@ export function createModelPicker(session: ThreadSession, currentDraft: () => Dr
   choose: (selection: ModelSelection, item: ModelItem) => void, manual: () => void, inherited: () => TurnModel | undefined,
   resetEffort: () => void, problem: (message: string) => void, takingOver: () => boolean) {
   const trigger = element("button", "", "quiet model-trigger");
+  const option = element("button", "", "choice-trigger turn-model");
   const label = element("span");
   const level = element("span", "", "model-level");
   trigger.append(label, level);
@@ -92,7 +93,8 @@ export function createModelPicker(session: ThreadSession, currentDraft: () => Dr
   menu.popover = "auto";
   menu.setAttribute("role", "dialog");
   menu.setAttribute("aria-label", t("选择下一轮模型", "Choose the next model"));
-  trigger.popoverTargetElement = menu;
+  trigger.popoverTargetElement = option.popoverTargetElement = menu;
+  option.setAttribute("aria-haspopup", "dialog");
   let active: (() => boolean) | undefined;
   let sourceCurrent: () => boolean;
   let directory: ReturnType<typeof modelChoiceDirectory> | undefined;
@@ -100,7 +102,7 @@ export function createModelPicker(session: ThreadSession, currentDraft: () => Dr
   const shortcuts = element("nav", "", "model-shortcuts");
   shortcuts.setAttribute("aria-label", t("模型设置", "Model settings"));
   const add = element("button", t("添加模型", "Add model"), "quiet");
-  const manage = element("button", t("提供方", "Providers"), "quiet");
+  const manage = element("button", t("模型与连接", "Models & connections"), "quiet");
   const state = element("span");
   for (const button of [add, manage]) {
     button.setAttribute("aria-haspopup", "dialog");
@@ -124,7 +126,7 @@ export function createModelPicker(session: ThreadSession, currentDraft: () => Dr
 
   function close() {
     menu.hidePopover();
-    trigger.focus({ preventScroll: true });
+    (option.closest(":popover-open") ? option : trigger).focus({ preventScroll: true });
   }
   menu.onkeydown = event => {
     if (event.key !== "Escape" || event.defaultPrevented) return;
@@ -141,6 +143,7 @@ export function createModelPicker(session: ThreadSession, currentDraft: () => Dr
       menu.replaceChildren();
       return;
     }
+    const opener = option.closest(":popover-open") ? option : trigger;
     const id = ++opening;
     const { generation, connection, workspace, selectedTree, root, caughtUp } = session;
     const draft = currentDraft();
@@ -233,10 +236,10 @@ export function createModelPicker(session: ThreadSession, currentDraft: () => Dr
       },
       onPick(selection, item) {
         choose(selection, item);
-        input.focus({ preventScroll: true });
+        (opener === trigger ? input : opener).focus({ preventScroll: true });
       },
     };
-    directory = modelChoiceDirectory(options, { trigger, close, current: valid }, provider => {
+    directory = modelChoiceDirectory(options, { trigger: opener, close, current: valid }, provider => {
       if (!valid()) return;
       close();
       requestModelCreation(options, provider, () => trigger.focus({ preventScroll: true }), problem);
@@ -246,5 +249,5 @@ export function createModelPicker(session: ThreadSession, currentDraft: () => Dr
     void directory.load();
   };
   const links = { add, manage, state, navigate, focus, locate: undefined as ((target: ProviderRepair) => void) | undefined };
-  return { trigger, label, level, menu, update, links };
+  return { trigger, option, label, level, menu, update, links };
 }
