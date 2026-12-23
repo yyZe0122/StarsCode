@@ -4,8 +4,11 @@ import { source, starsDOM, StarsElement } from "./test-bundle.mjs";
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const extras = [
+  'export { connectCatalog } from "./provider-catalog";',
+  'export { clearInspections } from "./discovery-cache";',
   'export { createModelPicker } from "./model-picker";',
   'export { createTaskOptions } from "./task-options";',
+  'export { createAgentOptions } from "./agent-options";',
   'export { createHandoff } from "./handoff";',
   'export { profileModels } from "./profile-models";',
   'export { workflowModelChoice } from "./workflow-model-choice";',
@@ -26,8 +29,17 @@ const row = model => ({ model, provider_id: model.split("/")[0], driver: "native
     .map(key => [key, { state: "allowed", reason: "supported" }])) });
 const button = (root, label) => root.querySelectorAll("button").find(item => item.textContent === label);
 
+class PromptElement extends StarsElement {
+  matches(key) {
+    if (key === "button:enabled") return this.tag === "button" && !this.disabled;
+    if (key === "button:not([hidden])" || key === "section:not([hidden])") return key === this.tag + ":not([hidden])" && !this.hidden;
+    return super.matches(key);
+  }
+}
+
 async function setup({ workspace = "C:/payments", data = new Map(), language = "en" } = {}) {
   const { get } = starsDOM();
+  document.createElement = tag => new PromptElement(tag);
   globalThis.MouseEvent = class extends Event {
     constructor() { super("contextmenu", { cancelable: true }); this.button = 2; this.clientX = 55; this.clientY = 100; }
   };
@@ -35,12 +47,15 @@ async function setup({ workspace = "C:/payments", data = new Map(), language = "
   globalThis.localStorage = { get length() { return data.size; }, key: i => [...data.keys()][i],
     getItem: key => data.get(key) ?? null, setItem: (key, value) => data.set(key, value), removeItem: key => data.delete(key) };
   const panel = get("settings-panel"), nav = get("settings-home"), page = get("prompts-page");
-  nav.append(get("settings-prompts"), get("settings-permissions"));
-  get("settings-content").append(page);
-  panel.append(get("settings-close"), nav, get("settings-title"), get("settings-save-status"), get("settings-content"));
+  const badge = get("settings-save-status");
+  page.hidden = get("appearance-page").hidden = true;
+  nav.append(get("settings-prompts"), get("settings-permissions"), get("settings-appearance"), get("settings-edit-bindings"));
+  get("settings-content").append(page, get("appearance-page"));
+  panel.append(get("settings-close"), nav, get("settings-title"), badge, get("settings-content"));
   document.body.append(panel);
   const ui = await source("control-center", extras, otherPages);
   const ack = { major: 2, minor: 0, mode: "persistent", capabilities: ["core", "profiles", "workflows"], instance_id: "a".repeat(32) };
+  ui.connectCatalog(ack, () => ui.clearInspections(ack));
   const session = { connection: { status: "connected", negotiated: ack }, workspace, generation: 1, selectedTree: "tree",
     caughtUp: true, root: { run_id: "run", effort_locked: false, selection: { provider: "alpha", driver: "native", model: a, backend_ref: "source" } } };
   const draft = { edits: { input: { value: "unfinished" }, model: { value: a }, role: { value: "general" } }, revision: 2,
@@ -60,7 +75,8 @@ async function setup({ workspace = "C:/payments", data = new Map(), language = "
     }
     if (method === "profiles_list") return { profiles: [] };
     if (method === "model_rule_get") {
-      const reply = { ...params, driver: "native", text: params.scope + " " + params.model, revision: "c".repeat(64), ...state.savedPrompt };
+      const reply = { ...params, driver: "native", mapped: true, text: params.scope + " " + params.model,
+        revision: "c".repeat(64), ...state.savedPrompt };
       if (state.wait) await state.wait;
       return reply;
     }
@@ -79,7 +95,8 @@ async function setup({ workspace = "C:/payments", data = new Map(), language = "
     assert.fail, assert.fail, () => undefined, assert.fail, assert.fail, () => false);
   document.body.append(picker.trigger, picker.menu);
   const handoff = ui.createHandoff(session, new StarsElement("textarea"), assert.fail, assert.fail, assert.fail);
-  const update = ui.createControlCenter(session, { modelLinks: picker.links, update: () => handoff.update(false, false), refreshModels: assert.fail }, assert.fail);
+  const update = ui.createControlCenter(session, { modelLinks: picker.links, attachDefaults: () => () => {},
+    update: () => handoff.update(false, false), refreshModels: assert.fail }, assert.fail);
   update();
   const menu = async (field = picker) => { field.menu.showPopover(); await tick(); return field.menu; };
   const action = (menu, model = b, keyboard = false) => {
@@ -92,7 +109,7 @@ async function setup({ workspace = "C:/payments", data = new Map(), language = "
   const open = async (field, model) => { action(await menu(field), model).click(); await tick(); };
   const close = () => get("settings-close").click();
   const body = page.querySelector(".mp-edit").querySelector("textarea");
-  return { ...ui, session, draft, state, calls, panel, page, nav, ack, picker, handoff, body, data, menu, action, open, close, update };
+  return { ...ui, session, draft, state, calls, panel, page, nav, badge, ack, picker, handoff, body, data, menu, action, open, close, update };
 }
 
 test("the visible prompt button verifies the exact saved model and returns without choosing or sending", async () => {
@@ -108,6 +125,7 @@ test("the visible prompt button verifies the exact saved model and returns witho
   edit.click();
   await tick();
   assert.equal(ui.body.value, "global " + b);
+  assert.equal(ui.badge.textContent, "Saved");
   ui.close();
   assert.equal(document.activeElement, ui.picker.trigger);
   assert.deepEqual(ui.draft, before);
@@ -128,16 +146,19 @@ test("temporary subagent selection filters child admission, survives offline man
   const parent = new StarsElement("div");
   parent.popover = "auto";
   const roles = { trigger: new StarsElement("button"), clear: new StarsElement("button") };
-  document.body.append(Object.assign(new StarsElement("button"), { id: "settings-edit-bindings" }));
+  const trigger = new StarsElement("button");
   const options = ui.createTaskOptions(ui.session, () => ui.draft, () => { ui.draft.revision++; options.update(false); },
-    roles, parent, new StarsElement("button"));
-  document.body.append(parent);
-  parent.append(options.fields);
+    roles, parent, trigger);
+  const { subtasks } = options;
+  ui.createAgentOptions(parent, trigger, { model: new StarsElement("section"), prompt: options.temporary,
+    subtasks, presets: new StarsElement("section") }, () => true, options.updateChild);
+  document.body.append(trigger, parent);
   options.update(false);
   parent.showPopover();
-  const field = options.fields.querySelector("input");
+  button(parent, "Subtasks").click();
+  const field = subtasks.querySelector("input");
   field.addEventListener("input", field.oninput);
-  const menu = options.fields.querySelector(".model-picker");
+  const menu = subtasks.querySelector(".model-picker");
   menu.showPopover();
   await tick();
   const choices = menu.querySelectorAll(".choice-model");
@@ -147,7 +168,7 @@ test("temporary subagent selection filters child admission, survives offline man
   stale.click();
   assert.deepEqual(ui.draft, before);
   options.update(false);
-  const current = options.fields.querySelector(".model-picker");
+  const current = subtasks.querySelector(".model-picker");
   current.showPopover();
   await tick();
   current.querySelector(".model-sidebar").querySelectorAll("button").find(tab => tab.title === "Codex · beta")
@@ -158,11 +179,11 @@ test("temporary subagent selection filters child admission, survives offline man
   assert.deepEqual(ui.draft, { ...before, revision: 3, subagent_model: b });
   ui.ack.capabilities = ["core"];
   options.update(false);
-  assert.equal(options.fields.querySelector(".model-picker"), undefined);
+  assert.equal(subtasks.querySelector(".model-picker"), undefined);
   field.value = "offline/vendor/Chat";
   field.oninput();
   assert.deepEqual(ui.draft, { ...before, revision: 4, subagent_model: field.value });
-  options.fields.querySelectorAll("button").findLast(node => node.textContent === "Clear").click();
+  button(subtasks, "Clear").click();
   assert.deepEqual(ui.draft, { ...before, revision: 5 });
   assert.ok(ui.calls.every(call => ["config_get", "config_catalog"].includes(call.method)));
   assert.ok(ui.calls.filter(call => call.method === "config_catalog").every(call => call.params.view === "running"));
@@ -225,15 +246,23 @@ test("unconfigured manual keys, read-only connections, missing and stale saved c
   assert.equal(ui.action(menu, search.value), undefined);
   search.value = "";
   search.oninput({ stopPropagation() {} });
-  for (const saved of [[row(a)], [{ ...row(b), driver: "claude" }], [{ ...row(b), enabled: false }], []]) {
+  let revision = 1;
+  async function editWithSavedCatalog(saved) {
+    menu.hidePopover();
+    ui.state.revision = "r" + ++revision;
     ui.state.saved = saved;
-    ui.action(menu).click();
+    return ui.action(await ui.menu());
+  }
+  for (const saved of [[row(a)], [{ ...row(b), driver: "claude" }], [{ ...row(b), enabled: false }], []]) {
+    const action = await editWithSavedCatalog(saved);
+    const start = ui.calls.length;
+    action.click();
     await tick();
+    assert.ok(ui.calls.slice(start).some(call => call.method === "config_catalog" && call.params.view === "saved"));
     assert.ok(!ui.panel.open && menu.open);
   }
-  ui.state.saved = [row(b)];
-  const stale = ui.action(menu);
-  ui.state.revision = "r2";
+  const stale = await editWithSavedCatalog([row(b)]);
+  ui.state.revision = "r" + ++revision;
   stale.click();
   await tick();
   const revoked = ui.action(menu);
@@ -256,6 +285,8 @@ test("leaving a selector while verifying the saved catalog cannot open Settings 
   ui.state.lookup = delayed.promise;
   const menu = await ui.menu();
   ui.action(menu).click();
+  await tick();
+  assert.ok(ui.calls.some(call => call.method === "config_catalog" && call.params.view === "saved"));
   menu.hidePopover();
   await ui.menu();
   delayed.resolve();
@@ -295,7 +326,7 @@ test("role and workflow dialogs keep their original fields, selection and focus,
     await ui.open({ menu: root.querySelector(".choice-menu") });
     assert.ok(dialog.open && ui.panel.open);
     assert.equal(ui.body.value, "global " + b);
-    assert.ok(ui.page.querySelector("select").options[1].disabled);
+    assert.ok(button(ui.page.querySelector(".mp-scopes"), "当前项目").disabled);
     ui.panel.oncancel({ target: ui.panel, preventDefault() {} });
     assert.equal(document.activeElement, trigger);
     assert.ok(dialog.open && !ui.panel.open && !role.dirty());
@@ -306,28 +337,55 @@ test("role and workflow dialogs keep their original fields, selection and focus,
 test("the prompt page uses its own chooser in place and preserves the project scope", async () => {
   const ui = await setup();
   await ui.open();
-  button(ui.page, "Change target").click();
-  const scope = ui.page.querySelector("select");
-  scope.value = "project";
-  scope.onchange();
+  const scope = button(ui.page.querySelector(".mp-scopes"), "Current project");
+  scope.click();
+  assert.equal(ui.badge.textContent, "Loading…");
   await tick();
   assert.equal(ui.body.value, "project " + b);
-  button(ui.page, "Change target").click();
+  assert.equal(scope.getAttribute("aria-pressed"), "true");
+  ui.page.querySelector(".mp-more").open = true;
   await ui.open({ menu: ui.page.querySelector(".choice-menu") }, a);
   assert.equal(ui.body.value, "project " + a);
+  assert.equal(ui.badge.textContent, "Saved");
+  ui.state.savedPrompt = { model: b };
+  button(ui.page, "Reload").click();
+  await tick();
+  assert.equal(ui.badge.textContent, "Load failed");
+  assert.equal(ui.page.querySelector(".mp-stats").querySelector("span").textContent, "Load failed");
+  assert.equal(ui.body.value, "project " + a);
+  ui.state.savedPrompt = { text: "", mapped: false };
+  button(ui.page, "Reload").click();
+  await tick();
+  assert.equal(ui.badge.textContent, "Not set");
+  assert.equal(ui.body.value, "");
   assert.equal(ui.data.size, 0);
   ui.close();
   assert.ok(!ui.panel.open);
   assert.equal(document.activeElement, ui.picker.trigger);
 });
 
-test("closing, switching projects, revoking access and replacing a catalog reject late prompt reads", async () => {
-  for (const change of ["close", "move", "disconnect", "revoke", "revision", "detach"]) {
+test("closing, switching projects, pages or models, revoking access and replacing a catalog reject late prompt reads", async () => {
+  for (const change of ["close", "move", "disconnect", "revoke", "revision", "detach", "page", "model"]) {
     const ui = await setup();
     const delayed = Promise.withResolvers();
     ui.state.wait = delayed.promise;
-    await ui.open();
+    if (change === "page") {
+      ui.nav.querySelector("#settings-prompts").click();
+      await tick();
+    } else await ui.open();
     assert.ok(ui.panel.open && ui.page.querySelector(".mp-edit").hidden);
+    assert.equal(ui.badge.textContent, "Loading…");
+    if (change === "page") ui.nav.querySelector("#settings-appearance").click();
+    if (change === "model") {
+      const target = ui.page.querySelector(".mp-list").querySelectorAll("button").find(node => node.title === a);
+      assert.ok(!target.closest("[hidden]") && !target.disabled);
+      ui.state.wait = undefined;
+      target.click();
+      await tick();
+      assert.equal(ui.body.value, "global " + a);
+      ui.body.value = "unfinished prompt";
+      ui.body.oninput({ isComposing: true });
+    }
     if (change === "move") ui.session.workspace = "C:/another";
     if (change === "disconnect") ui.session.connection = { status: "closed" };
     if (change === "revoke") ui.ack.capabilities = ["core"];
@@ -341,9 +399,20 @@ test("closing, switching projects, revoking access and replacing a catalog rejec
     ui.update();
     delayed.resolve();
     await tick();
-    assert.equal(ui.body.value, change === "close" ? "global " + a : "", change);
-    assert.equal(ui.panel.open, change === "close" || change === "revision", change);
-    if (change === "revision") assert.ok(ui.page.querySelector(".mp-edit").hidden);
+    assert.equal(ui.panel.open, ["close", "revision", "page", "model"].includes(change), change);
+    if (change === "model") {
+      assert.equal(ui.body.value, "unfinished prompt");
+      assert.equal(ui.badge.dataset.state, "draft");
+      assert.ok(!ui.calls.some(call => call.method === "model_rule_save"));
+    } else assert.equal(ui.body.value, change === "close" ? "global " + a : "", change);
+    if (change === "revision") {
+      assert.ok(ui.page.querySelector(".mp-edit").hidden);
+      assert.equal(ui.badge.textContent, "Load failed");
+    }
+    if (change === "page") {
+      assert.ok(ui.page.hidden);
+      assert.equal(ui.badge.textContent, "Applied");
+    }
   }
 });
 
@@ -358,6 +427,7 @@ test("Back waits for the edited prompt's preview, save and verified readback bef
   await tick();
   assert.ok(ui.panel.open);
   assert.equal(ui.calls.at(-1).method, "model_rule_save");
+  assert.equal(ui.badge.dataset.state, "saving");
   delayed.resolve();
   await tick();
   assert.ok(!ui.panel.open);
@@ -380,6 +450,11 @@ test("a failed or unknown prompt save stays on its original model and restoring 
     ui.body.oninput({});
     ui.body.onblur({});
     await tick();
+    if (error === "run_unresolved") {
+      assert.equal(ui.badge.textContent, "Needs verification");
+      assert.equal(ui.body.readOnly, true);
+      assert.ok(!button(ui.page, "Check original receipt").disabled);
+    } else assert.equal(ui.badge.textContent, "Not applied");
     ui.close();
     const writes = ui.calls.filter(call => call.method === "model_rule_save");
     assert.equal(writes.length, 1);
@@ -388,11 +463,13 @@ test("a failed or unknown prompt save stays on its original model and restoring 
     await next.open();
     assert.equal(next.body.value, "changed instructions");
     assert.equal(next.body.readOnly, error === "run_unresolved");
+    assert.equal(next.badge.textContent, next.body.readOnly ? "Needs verification" : "Draft");
     if (next.body.readOnly) {
-      button(next.page, "Reload").click();
+      button(next.page, "Check original receipt").click();
       await tick();
       assert.equal(next.calls.at(-1).method, "get_command_receipt");
       assert.equal(next.calls.at(-1).params.request_id, "b".repeat(32));
+      assert.equal(next.badge.textContent, "Needs verification");
     }
     next.close();
     assert.ok(!next.calls.some(call => call.method === "model_rule_save" || call.method === "model_rule_preview"));
@@ -417,7 +494,8 @@ test("a completed prompt ticket with a changed revision keeps newer text for com
   next.state.savedPrompt = { text: "external", revision: "f".repeat(64) };
   await next.open();
   assert.equal(next.body.value, "newer draft");
-  const reload = button(next.page, "Reload");
+  assert.equal(next.badge.textContent, "Needs verification");
+  const reload = button(next.page, "Check original receipt");
   const receipt = preview_revision => ({ state: "done", reply: JSON.stringify({ kind: "result",
     request_id: "b".repeat(32), value: { model_rule_saved: { revision: "e".repeat(64), preview_revision } } }) });
   next.state.receipt = receipt("a".repeat(64));
@@ -447,6 +525,7 @@ test("a completed prompt ticket with a changed revision keeps newer text for com
   assert.equal(writes.length, 1);
   assert.equal(writes[0].params.draft.expected_revision, "f".repeat(64));
   assert.equal(writes[0].params.draft.text, "reviewed draft");
+  assert.equal(next.badge.textContent, "Saved");
 });
 
 test("prompt text with a prefixed token is never written to WebView draft storage", async () => {

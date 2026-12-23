@@ -20,10 +20,12 @@ export function createSettingsSaves(idle?: () => SettingsBadge | undefined) {
     badge.title = title;
     badge.textContent = text;
   }
-  function status(error = "") {
+  function status(error = "", failure?: SettingsBadge) {
     failed = !!error;
-    if (error) paint("error", t("未生效", "Not applied"), error);
-    else if (manual || running || scheduled) paint("saving", t("写入中…", "Writing…"));
+    if (error) {
+      const display: SettingsBadge = failure ?? ["error", t("未生效", "Not applied")];
+      paint(...display, error);
+    } else if (manual || running || scheduled) paint("saving", t("写入中…", "Writing…"));
     else {
       const display: SettingsBadge = idle?.() ?? ["saved", t("已生效", "Applied")];
       paint(...display);

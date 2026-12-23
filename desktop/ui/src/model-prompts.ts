@@ -606,9 +606,10 @@ export function createModelPrompts(saves: SettingsSaves) {
         "Operation incomplete. Check the connection, directory and configuration, then reload."), true);
       if (write) {
         const reason = status.textContent!;
-        if (code === "run_unresolved" && inFlight) ctx?.unknown(reason);
+        const unknown = code === "run_unresolved" && inFlight;
+        if (unknown) ctx?.unknown(reason);
         else ctx?.fail(reason);
-        saves.fail(reason);
+        saves.fail(reason, unknown ? badge() : undefined);
       }
     } finally {
       if (!current()) return;
