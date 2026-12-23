@@ -23,7 +23,7 @@ Windows [桌面工作台](installation.md#切换工作台)有两个主面板。*
 | [群星 → 星链](configuration.md#浏览与预检工作流) | [高级筛选、逐节点预检与改绑](configuration.md#浏览与预检工作流)、[空白新建与画布编辑](configuration.md#编辑工作流图)、[快捷连线与撤销](configuration.md#快捷连线)、[任务摘要与产物](tools.md#工作流监督)、[归档、恢复、删除与冲突核实](configuration.md#核实工作流写入结果) |
 | [群星 → 任务](installation.md#查看工作流进度) | [补充要求](installation.md#给星链补充要求)、[行星简报和文本产物](installation.md#行星简报和文本产物)、[挂起决策](installation.md#处理工作流决策)与[失租裁决](installation.md#裁决失租轮次) |
 | [通用 ACP 程序](configuration.md#通用-acp-程序) | OpenCode、GitHub Copilot CLI、Gemini CLI、Node.js 和 Python 适配器示例、手动检查、权限与[简单表单](tools.md#acp-工具与审批) |
-| [桌面检查与诊断](installation.md#查看诊断日志) | [检查实例与发现模型](configuration.md#检查实例与发现模型)、[公共模型限额](configuration.md#模型元数据)、[本机官方程序、版本和推理强度](configuration.md#官方-cli-版本检查)、[筛选诊断日志、实时跟随与断线补读](installation.md#查看诊断日志) |
+| [桌面检查与诊断](installation.md#查看诊断日志) | [检查实例与发现模型](configuration.md#检查实例与发现模型)、[模型限额与参考价格](configuration.md#模型元数据)、[本机官方程序、版本和推理强度](configuration.md#官方-cli-版本检查)、[筛选诊断日志、实时跟随与断线补读](installation.md#查看诊断日志) |
 | [CLI 与 TUI](usage.md) | Core 入口、[`--role` 与轮次参数](usage.md#持久轮次)、v2 会话选择、快捷键、[跨端续聊与接管](usage.md#跨端续聊与接管)、取消、事件输出 |
 | [配置与模型](configuration.md) | [桌面首次设置](installation.md#配置与启动)、[实例、模型和用途绑定](configuration.md#桌面设置)、[官方连接权限](configuration.md#官方连接权限)、[自动保存与编辑草稿](configuration.md#自动保存与编辑草稿)、[本地凭据](configuration.md#桌面凭据)、[本机配置管理](configuration.md#本机配置管理)、[外观与字体](configuration.md#外观与字体)、[模型推理强度](configuration.md#推理强度与可选档位)、配置字段、功能开关、启动校验、模型目录与运行快照、模型角色和 MCP |
 | [工具](tools.md) | [普通任务分派](tools.md#普通任务分派)、[按需绘图](tools.md#按需绘图)、[查回共享资料](tools.md#查回共享资料)、工具目录、参数、启用条件和模式限制 |

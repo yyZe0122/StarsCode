@@ -6,9 +6,13 @@
 
 ## 模型调用与独立选模
 
-v2.2.0 起按实际发起的调用记录用量。树内 `model.called` 以树 ID 和事件序号标识调用，绑定轮次、任务、准入序号、执行时的实例、模型引用、实际模型 ID 和用途。独立摘要计量用 `model.measured` 指回调用序号。公开订阅中二者的载荷均为 `{}`，仍按序确认。用量增量按调用归并，压缩、绘图与主线程分开。普通结束与中断结算按各自已确认的记录统计。预检、排队和未启动的请求不计入调用。[调用记录](../../internal/core/tree_model.go) · [投影与分页](../../internal/core/model_usage.go)
+v2.2.0 起按实际发起的调用记录用量。树内 `model.called` 以树 ID 和事件序号标识调用，绑定轮次、任务、准入序号、执行时的实例、模型引用、实际模型 ID 和用途。交接摘要、只读补查和中断时取得的直连用量可用 `model.measured` 指回调用序号。公开订阅中这两类私有事件的载荷均为 `{}`，仍按序确认。同一次直连调用的普通用量事件和私有回执只结算一次。用量增量按调用归并，压缩、绘图与主线程分开。预检、排队和未启动的请求不计入调用。[调用记录](../../internal/core/tree_model.go) · [投影与分页](../../internal/core/model_usage.go)
 
-自动选模进入新树时（包括选模失败后用首个已通过预检的候选启动），计量随首条 `run.started` 提交，随树删除。已发起但未能提交首条事件的调用（含失败）由 `SaveRoutingUsage` 写入 `events`，以 `routing_call_id` 去重，独立于任何树。记录只含时间、工作区键、模型归属、用途、计量口径、失败标志和上报用量。`ListRoutingUsage` 和 `RoutingUsageRange` 按调用 ID 分页或按时间范围查询，不保存提示词或对话正文。[选模归属](../../internal/core/turn.go) · [独立用量](../../internal/session/sqlite_routing.go)
+自动选模进入新树时（包括选模失败后用首个已通过预检的候选启动），计量随首条 `run.started` 提交，随树删除。已发起但未能提交首条事件的调用（含失败）由 `SaveRoutingUsage` 写入 `events`，以 `routing_call_id` 去重，独立于任何树。记录包含时间、工作区键、模型归属、用途、计量口径、失败标志、上报用量和可选报价。`ListRoutingUsage` 和 `RoutingUsageRange` 按调用 ID 分页或按时间范围查询，不保存提示词或对话正文。[选模归属](../../internal/core/turn.go) · [独立用量](../../internal/session/sqlite_routing.go)
+
+新发出的直连文本调用按当时的目录快照匹配服务端点和完整 API 模型 ID。只有唯一精确匹配才会在 `model.called` 或[选模记录](../../internal/session/routing_usage.go)中保存可选的 `price`。报价只含美元单价、上下文档位和 Gemini 输出计数标记，不含地址、凭据或原文。压缩、交接摘要、自动选模和只读补查分别按实际接收方取价。官方程序、绘图和含媒体的请求不套用文本价格。历史记录没有报价时不回填，刷新目录不会改变已保存的报价。
+
+两种用量查询都先归并同一调用的已确认用量。如果有服务商上报的金额（包括零），只计该币种的实报。其余调用按[当时报价](../../internal/core/model_cost.go)和可核实的 Token 分项估算。必要分项、费率或计量口径不明确、总数矛盾或金额超出范围时，费用保持未知。
 
 [逐轮用量](installation.md#查看逐轮用量)从已提交的本轮事件读取，不新增计量表。主任务的轮次起始取 `run.started` 序号。子任务的执行号取 `task.admitted` 序号，首次模型尝试起始取 `task_start` 序号。未启动时没有尝试起始。`candidate.switched` 沿用原执行号，以切换序号开始新尝试。`first_call_seq` 标识该组首次模型调用。同一尝试按实例、引用、记录的模型 ID 和用途分组。随根启动提交的自动选模单列，树外独立选模不计入。每个 Token 字段单独统计有值的调用数。Codex 只计已记录的增量，Claude Code 只计一次结算。仅上报费用的调用也可计入用量上报数。[归属与汇总](../../internal/core/turn_usage.go)
 
@@ -215,7 +219,7 @@ Native 须按同一调用 ID 完整配对并成功保存工具结果。Codex 须
 
 若自动续轮在投递前被配置、凭据、运行目录或权限检查明确拒绝，`workflow.resume_rejected` 单独记录原 Core 实例 ID、最后已结算的轮次 ID 和安全原因码。该行的序号成为图版本并确定 `needs_decision` 的待项 ID。重放保留原轮结果、尝试次数、产物版本和剩余额度，不创建新轮，也不读取当前配置。[拒绝记录与重放](../../internal/core/tree_workflow.go)
 
-**调用与失败依据。** Native 星链常规调用的 `model.called` 可按当次快照记录 `budget`。旧事件缺少预算时保持未知，不按当前配置补算。`model.measured`、计费和订阅内容不变。[调用记录](../../internal/core/tree_model.go)
+**调用与失败依据。** Native 星链常规调用的 `model.called` 可按当次快照记录 `budget`。旧事件缺少预算时保持未知，不按当前配置补算。窗口和输出上限只描述请求预算，实际消耗以[调用回执](#模型调用与独立选模)为准。[调用记录](../../internal/core/tree_model.go)
 
 行星已经启动且最终失败时，Core 可在同一条 `driver.event` 的 `task_end` 旁保存 `planet_failure`（`version: 1`）。原有 `failure` 保留。仅在确认提交后，恒星和状态页才能读取本次失败依据。取消、超时、回收异常和更具体的供方错误沿用原有处理。
 

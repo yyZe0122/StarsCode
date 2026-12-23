@@ -52,7 +52,7 @@ In this example, a reviewer can send code back for changes. You can also add a h
 - **Parallel experiments.** [Git worktrees](docs/wiki/installation.md#独立工作树) give each branch its own directory, keeping uncommitted changes separate.
 - **Discuss a change.** Quote a line from a [Git diff](docs/wiki/installation.md#查看项目改动) in a desktop draft with its file name and line number. You can [rewind code and conversation history independently or together](docs/wiki/usage.md#回滚轮次).
 - **Follow up across projects.** The [review queue](docs/wiki/installation.md#待办与失败清单) takes you back to questions, approval requests and failed tasks in loaded sessions.
-- **Check usage by turn.** [Inspect a turn](docs/wiki/installation.md#查看逐轮用量) on desktop to see model choices, reported token counts and cache hit rates for the main task and its subtasks.
+- **Track usage and costs.** [Inspect a turn](docs/wiki/installation.md#查看逐轮用量) on desktop to see models, token counts and cache hit rates for the main task and its subtasks. [Models & Cache](docs/wiki/installation.md#用量与配额) shows provider-reported charges separately from estimates based on public rates.
 - **Tasks outlive the window.** The desktop and terminal share local sessions. Work continues when the desktop app closes and can [resume in the terminal](docs/wiki/usage.md#跨端续聊与接管).
 - **Lightweight by design.** The desktop app uses Windows WebView2. The local core starts on demand and exits when idle. [Memory measurements under parallel workloads](docs/wiki/faq.md#桌面内存占用)
 

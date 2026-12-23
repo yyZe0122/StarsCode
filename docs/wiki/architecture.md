@@ -28,7 +28,7 @@
 | [internal/contextpack](../../internal/contextpack/) | token 估算、工具配对、上下文裁剪 |
 | [internal/skillcatalog](../../internal/skillcatalog/catalog.go) | 技能发现与按需读取 |
 | [internal/mcp](../../internal/mcp/) | stdio、HTTP / SSE 客户端 |
-| [internal/modelcatalog](../../internal/modelcatalog/) | 内嵌模型元数据、缓存与显式刷新 |
+| [internal/modelcatalog](../../internal/modelcatalog/) | 内嵌模型限额、服务商与价格索引、公共目录缓存和刷新 |
 | [internal/injectscan](../../internal/injectscan/scan.go)、[internal/platform/pathsecurity](../../internal/platform/pathsecurity/security.go) | 指令扫描、规则与技能路径检查 |
 | [internal/version](../../internal/version/version.go) | 构建版本信息 |
 
@@ -756,14 +756,14 @@ Go 客户端可用 `Client.WatchWorkflow` 串行接收完整的只读 `WorkflowS
 | `official_cli_update_preview` | `expected_revision`，可选 `provider_id`，省略时汇总所有启用的官方实例 | `plan_id`、平台及按安装聚合的 `items`，含共享实例、来源、验证结果、目标版本和指引 |
 | `official_cli_update_apply` | 仅凭 `plan_id` 和 `expected_revision` 确认 | 原计划各安装的结果、可用的执行后版本和摘要状态 |
 | `acp_inspect` | 仅已保存的 `local-command`，必填 `provider_id`、`expected_revision` 和绝对路径 `workspace` | 程序自报的名称、版本、协议、原生恢复方式、能力、认证方法、当前可选项或失败原因 |
-| `model_metadata_refresh` | 匿名刷新公共目录，无实例参数 | [模型数、缓存状态和生效范围](configuration.md#模型元数据) |
+| `model_metadata_refresh` | 匿名刷新基础限额，设 `full_catalog: true` 时同时获取服务商限额和参考价格，无实例参数 | [模型数、缓存状态和生效范围](configuration.md#模型元数据) |
 | `preset_models_discover` | [预置 HTTP 提供商](provider-protocols.md#保存前查询预置模型)，仅接受固定预置名和本次输入的密钥，可指定超时 | `preset_id`、`ids`、`state` 和可选原因码，查询不写配置 |
 
 服务端依次核验 `instance_id`、能力及专属参数，失败分别返回 `instance_changed`、`unsupported_command`、`protocol_error`。成功结果以命令名包裹，除 `acp_inspect` 外含 UTC RFC3339Nano 的 `checked_at`。错误用固定码和可选的结构化失败对象表示，不透传凭据、路径、响应正文或底层诊断。[参数与派发](../../internal/localipc/inspection.go) · [结果格式](../../internal/localipc/inspection_result.go)
 
 单实例 `provider_probe`、`provider_models_discover` 和 `official_cli_check`要求 `provider_id`，可带 `expected_revision`。Core 在配置锁内读取同一版声明和所选实例的凭据，随后释放锁。版本过期返回 `config_conflict`，实例不存在返回 `unknown_provider`。结果附 `provider_id` 和 `saved_revision`。检查不依赖运行快照，也不要求其他实例的主模型密钥可用。这些命令不接受客户端另传的地址、请求头、凭据或程序路径。[实例解析](../../internal/providerconfig/inspection.go)
 
-各命令均可带整数 `timeout_ms`（一般为 1–10000 毫秒，默认 5000，账户和更新预览默认 10000，更新执行为 1–180000，默认 150000），所有分页共用一个截止时间。每代 Core 同时最多执行 4 项，同一实例或同一预置最多 1 项，官方模型查询按产品互斥，公共目录刷新最多 1 项。满额立即返回 `inspection_busy`。到期、取消和 Core 关闭分别对应 `deadline_exceeded`、`cancelled` 和 `core_closing`。[并发与取消](../../internal/core/inspection_lifecycle.go)
+Core 接受整数 `timeout_ms`，目录刷新等检查为 1–30000 毫秒，默认 10000。官方 CLI 更新执行为 1–180000 毫秒，默认 150000。所有分页共用一个截止时间。每代 Core 同时最多执行 4 项，同一实例或同一预置最多 1 项，官方模型查询按产品互斥，公共目录刷新最多 1 项。满额立即返回 `inspection_busy`。到期、取消和 Core 关闭分别对应 `deadline_exceeded`、`cancelled` 和 `core_closing`。[并发与取消](../../internal/core/inspection_lifecycle.go)
 
 [账户查询](../../internal/core/inspection_account.go)读取已保存的官方声明，使用受限的本机程序查询 Codex 或 Claude Code，返回前再次核对修订。状态为 `ok`、`unknown`、`signed_out` 或 `unsupported`。原始邮箱和凭据不进入桌面，脱敏账户观察不写诊断与任务历史。
 
@@ -904,7 +904,11 @@ Go 客户端可用 `Client.WatchWorkflow` 串行接收完整的只读 `WorkflowS
 
 `profiles` 组的 `model_usage` 接受 UTC 日期 `date_from`、`date_to`、64 位十六进制项目键 `workspace_id`、`provider_id`、`model_id`、`purpose`、`after_id` 和 `limit`，均可省略。用途为 `chat`、`role`、`subtask`、`workflow`、`compact`、`handoff`、`drawing`、`routing`。首请求省略游标，后续原样传回 `next_after_id`，直至省略。每页最多检查 50 条独立选模记录或任务树。即使本页为空也可能还有下一页。任一页 `partial=true` 均需提示统计不完整。
 
-[模型与缓存页](../../desktop/ui/src/model-usage.ts)按执行时的实例、完整模型引用、实际模型 ID 和用途合并各页 `model_usage`。调用数、Token 和 `costs_micros` 使用十进制字符串，客户端以整数无损累加，费用按币种分别换算。报告覆盖率取 `usage_reported_calls / calls`，缓存样本覆盖率取 `cache_sample_calls / calls`。命中率按样本 `cache_sample_read_tokens` 总和除以 `cache_sample_denominator_tokens` 总和计算。仅纳入能确定非缓存输入、缓存读和缓存写口径且分母为正的样本。未上报 Token 字段显式返回 `null`，明确零值保留为 `"0"`；结果可附 `workspace_keys` 列出本次匹配到的项目键（含仅存在独立选模记录的项目）。[协议](../../internal/localipc/model_usage.go) · [固定树头与整树合并](../../internal/core/model_usage.go) · [存储](database.md#模型调用与独立选模)
+[模型与缓存页](../../desktop/ui/src/model-usage.ts)按执行时的实例、完整模型引用、实际模型 ID 和用途合并各页 `model_usage`。调用数、Token 和金额使用十进制字符串，客户端以整数无损累加。报告覆盖率取 `usage_reported_calls / calls`，缓存样本覆盖率取 `cache_sample_calls / calls`。命中率按样本 `cache_sample_read_tokens` 总和除以 `cache_sample_denominator_tokens` 总和计算。仅纳入能确定非缓存输入、缓存读和缓存写口径且分母为正的样本。未上报 Token 字段显式返回 `null`，明确零值保留为 `"0"`。结果可附 `workspace_keys` 列出本次匹配到的项目键（含仅存在独立选模记录的项目）。[协议](../../internal/localipc/model_usage.go) · [固定树头与整树合并](../../internal/core/model_usage.go) · [存储](database.md#模型调用与独立选模)
+
+`model_usage` 分组、`turn_usage` 整轮和各组均将服务商实报与估算分开。实报 `costs_micros` 按币种记录百万分之一货币单位，估算 `estimated_usd_micros` 只记微美元。`reported_cost_calls` 与 `estimated_cost_calls` 分别计入两类小计的调用数，以全部调用为覆盖率分母。每次调用最多属于一类，实报零优先。没有实报时，模型页的币种表为空，逐轮页省略该表。没有估算时省略估算金额和计数。逐轮翻页核对同一树头下的金额和计数，不重复累加整轮费用。[桌面展示](../../desktop/ui/src/usage-display.ts)
+
+[按次估算](../../internal/core/model_cost.go)用非缓存输入、缓存读、缓存写三项之和选择上下文档位。总输入严格超过某个阈值才进入该档，整次调用使用同一档的单价。计价时三项各算一次，未拆分的输入不能套用不同的缓存费率。推理已包含在输出中时，按对应单价拆出，缺少单独推理价时按输出价计一次。Gemini 直连的候选输出和思考是两项，须与输入及总量核对一致。所有分项用每百万 Token 的美元单价精确相乘，合计后仅一次四舍五入到微美元。查询只读取[调用时保存的报价](database.md#模型调用与独立选模)。
 
 ### 项目 Git 改动查询
 
@@ -1154,7 +1158,7 @@ Tauri 2 仅授权 Windows 内置本地页使用下列类型化命令，窗口和
 | [模型提示词](#模型提示词接口) | `model_rule_get`、`model_rule_preview`、`model_rule_save` | 通过 `profiles`，读取、预览和按版本保存单个模型的规则 |
 | [本地凭据](configuration.md#桌面凭据) | `credential_set`、`credential_delete` | 在 `profiles` 下单独写入或移除已绑定的本地 `env` 值 |
 | [实例检查与模型发现](configuration.md#检查实例与发现模型) | `provider_probe`、`provider_models_discover`、`preset_models_discover` | 通过 `inspection` 检查已保存的实例或查询 HTTP 模型，包括首次设置时的预置模型列表，另行保存须有 `profiles` |
-| [限额刷新与版本检查](#实例检查与元数据刷新) | `model_metadata_refresh`、`official_cli_check`、`official_setup_check` | 通过 `inspection` 刷新公共限额缓存、检查默认安装及其配置、检查已保存实例或查询上游版本 |
+| [模型目录刷新与版本检查](#实例检查与元数据刷新) | `model_metadata_refresh`、`official_cli_check`、`official_setup_check` | 通过 `inspection` 刷新公共限额和价格缓存、检查默认安装及其配置、检查已保存实例或查询上游版本 |
 | [官方账户和更新](#实例检查与元数据刷新) | `official_account_read`、`official_cli_update_preview`、`official_cli_update_apply` | 在主连接和检查连接上核对`inspection` 组。更新必须预览并单独确认 |
 | [本机模型列表](#实例检查与元数据刷新) | `official_models_discover` | 主窗通过已核验的本机官方程序查询模型和强度 |
 | [通用 ACP](configuration.md#通用-acp-程序) | `config_get`、`config_init`、`config_apply`、`acp_inspect` | 管理本机程序和参数，仅手动检查时在所选项目启动已保存的程序 |
@@ -1376,7 +1380,7 @@ Native 在每次组包、压缩或超限重建后重新装入获准内容，不�
 
 Core 中的 Native 根和子任务使用非空规则包时，在首次主推理请求组装完毕、调用 Provider 前确认 `rules.applied` 回执已提交。提交未确认时停止派发。Native 回执表明规则已进入本地请求，Codex 回执表明官方线程已接收注入，Claude 回执表明带本轮规则的初始化已通过核验。[Native 请求组装](../../internal/agent/loop.go) · [Codex 规则投递](#codex-app-server-驱动) · [Claude 规则投递](#claude-code-官方-cli-驱动) · [规则回执](database.md#v2-树事件日志)
 
-Engine 在内存中按 Provider ID、实际模型 ID 和请求种类分别校准主对话、子对话及文本摘要。倍率初始为 1。完整终态提供正的输入用量时，用 `PromptTokens()` 除以本次实际发送的估算量，将结果限制在 1 到 2 后以精确分数替换倍率。`PromptTokens()` 汇总未缓存输入、缓存读取和缓存写入。主对话及子对话的估算包含打包后的消息和工具定义，文本摘要估算最终两条消息。原生压缩的用量只用于上报。见[用量校准](../../internal/agent/context_budget.go)。
+Engine 在内存中按 Provider ID、实际模型 ID 和请求种类分别校准主对话、子对话及文本摘要。倍率初始为 1。完整终态提供正的输入用量时，用 `PromptTokens()` 除以本次实际发送的估算量，将结果限制在 1 到 2 后以精确分数替换倍率。`PromptTokens()` 汇总未缓存输入、缓存读取和缓存写入。主对话及子对话的估算包含打包后的消息和工具定义，文本摘要估算最终两条消息。原生压缩的用量不参与校准。见[用量校准](../../internal/agent/context_budget.go)。
 
 已知窗口的消息预算为 `B = max(0, floor(U / k) - T)`，其中 `U` 是扣除输出上限和留白后的可用输入，`k` 是当步校准倍率，`T` 是本轮工具定义估算。预算耗尽时在送出推理请求前报错，恰好等于预算时可发送。见[窗口与输出上限](configuration.md#顶层与-provider)。
 
@@ -1392,13 +1396,15 @@ Core 为每段 Native 私有会话在[首次准入](../../internal/core/compact_
 
 文本请求保留完整的旧摘要，输出预算取 4096 个 Token 和摘要模型[输出上限](configuration.md#http-provider)中的较小值，并按摘要模型自身的校准倍率约束最终系统消息和用户消息的估算量。请求选取能装入预算的最长连续前缀，按完整工具批次归档，并在缺项、游离结果或放不下的批次处停止。固定内容或首个完整单位超限时在发请求前报错。没有可归档的前缀时跳过。完整终态和非空白正文通过校验后，在同一次租约写入中更新摘要与锚点并清除旧回放。锚点指向实际送入摘要的最后一条原始记录。
 
-Responses 模型显式开启 `nativeCompaction` 且待回放窗口不含媒体时，优先处理全部未归档记录，并保留同源旧窗口或旧文字摘要。原生请求仅使用历史段。没有有效新记录时跳过。原生成功时用同一次租约写入保存校验后的完整窗口、换模用的文字备份和原始末条记录的锚点。能力不可用、服务错误、坏窗口或必保文字超出备份容量时可回退一次文本摘要。失租、取消、超时、运行预算耗尽或写入失败时结束本次压缩。
+Responses 模型显式开启 `nativeCompaction` 且待回放窗口不含媒体时，优先处理全部未归档记录，并保留同源旧窗口或旧文字摘要。原生请求仅使用历史段。没有有效新记录时跳过。原生成功时用同一次租约写入保存校验后的完整窗口、换模用的文字备份和原始末条记录的锚点。
 
-预防性压缩的一般失败会提示原因，并用旧状态继续基础打包。失租、运行预算耗尽或本轮取消会结束本轮。交接首个请求、绘图或含视频的请求不做溢出重试。其他请求在服务端报上下文溢出且尚未返回正文或思考时，本轮可尝试一次压缩，锚点推进后才重试推理。日常压缩的单次请求时限为 180 秒。
+原生压缩失败时，若本次请求已有[有效用量回执](provider-protocols.md#直连请求的用量与费用)，只结算这次调用，不再请求文本摘要，原摘要、回放窗口和锚点保持不变。没有回执时，能力不可用、服务错误、坏窗口或必保文字超出备份容量仍可回退一次文本摘要。角色候选尝试、失租、取消、超时、运行预算耗尽或写入失败时不回退。
+
+预防性压缩的一般失败会提示原因，并用旧状态继续基础打包。失租、运行预算耗尽或本轮取消会结束本轮。交接首个请求、角色候选尝试、绘图或含视频的请求不做溢出重试。其他请求在服务端报上下文溢出且尚未返回正文、思考或有效用量时，本轮可尝试一次压缩，锚点推进后才重试推理。日常压缩的单次请求时限为 180 秒。
 
 ## 错误与取消
 
-工具错误作为观察保存，供模型下一轮处理。除[绘图与视频请求](provider-protocols.md#图片与短视频)外，Provider 在未交付任何流事件前可进行有限重试，已输出的部分内容会在中断时保存。`StreamAccumulator` 分别累积正文与思考增量，在完成或中断时读取字符串，使用后不复制累加器。主循环会话读写失败会结束本轮。[流累加器](../../pkg/providerapi/provider.go)
+工具错误作为观察保存，供模型下一轮处理。允许重试的 Native 请求只有在尚未交付任何流事件且未收到有效用量时，才会[有限重试](provider-protocols.md#原生压缩与重试)。中断前已输出的部分内容会保留。`StreamAccumulator` 分别累积正文与思考增量，在完成或中断时读取字符串，使用后不复制累加器。主循环会话读写失败会结束本轮。[流累加器](../../pkg/providerapi/provider.go)
 
 Core 用[固定失败分类](../../pkg/providerapi/failure.go)表达可确认的配置、程序、网络、认证和服务端证据。桌面以[失败摘要与详情](../../desktop/ui/src/failure.ts)展示来源、阶段、允许的状态码和下一步建议。可重试标记只供展示，不改变原调用的重试、取消或候选策略。
 

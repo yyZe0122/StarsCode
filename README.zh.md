@@ -52,7 +52,7 @@ StarsCode 集成了 [Codex、Claude Code、Kimi Code 和 Antigravity CLI](docs/w
 - **并行尝试不同方案。** [独立 Git 工作树](docs/wiki/installation.md#独立工作树)让不同分支上的任务各用一份工作目录，互不覆盖未提交的修改。
 - **从改动发起讨论。** 在桌面端把 [Git 差异](docs/wiki/installation.md#查看项目改动)中的一行连同文件名和行号引用到草稿。代码和对话可以[分别回退或一起回退](docs/wiki/usage.md#回滚轮次)。
 - **跨项目跟进任务。** 从[待办与失败清单](docs/wiki/installation.md#待办与失败清单)回到已加载会话中的提问、审批和失败任务。
-- **核对每轮用量。** 在桌面端[按轮查看](docs/wiki/installation.md#查看逐轮用量)主任务和子任务所选的模型、已上报的 Token 与缓存命中率。
+- **核对用量与费用。** 在桌面端[按轮查看](docs/wiki/installation.md#查看逐轮用量)主任务和子任务的模型、Token 与缓存命中率。在[模型与缓存](docs/wiki/installation.md#用量与配额)中分别查看服务商上报的费用和按公开价格估算的费用。
 - **关窗后任务继续。** 桌面和终端共用本机会话，进行中的任务可以[从终端接手](docs/wiki/usage.md#跨端续聊与接管)。
 - **轻量运行。** 桌面端复用 Windows 的 WebView2，核心按需启动，空闲后自动退出。[查看并行任务内存实测](docs/wiki/faq.md#桌面内存占用)
 

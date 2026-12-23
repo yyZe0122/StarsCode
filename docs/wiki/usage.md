@@ -12,7 +12,7 @@
 | `starscode run [参数] "任务"` | 在本机 Core 发起一轮并跟随输出 |
 | `starscode attach [--json] T R` | 跟随树 `T` 的活动轮 `R`，或直接报告该轮已提交的终态 |
 | `starscode cancel T R` | 显式请求取消指定轮次，受理后可用 `attach` 查看最终状态 |
-| `starscode models [refresh]` | 列出本地配置的模型。加 `refresh` 时先联网刷新公共模型限额缓存 |
+| `starscode models [refresh [--full-catalog]]` | 列出本地配置的模型。可先刷新基础限额，或一并更新服务索引和参考价格 |
 | `starscode config validate` | 补齐缺失模板，校验主模型与已启用功能依赖，报告其他模型不可用原因，检查在本地完成 |
 | `starscode paths` | 返回 JSON，`config` 是配置目录，`sessions` 是 `<config>/platform/v2/core.db`，`workspace` 是当前工作目录 |
 | `starscode version` | 版本、提交、构建日期 |
@@ -24,9 +24,14 @@
 
 `starscode models` 离线读取主模型、用途槽和 Provider 目录中的模型引用，按 ID 去重、排序，以 JSON 写入 stdout。无需密钥或运行中的 Core。
 
-`starscode models refresh` 先匿名请求 [models.dev 公共目录](configuration.md#模型元数据)，再读取本地配置。stdout 仍只输出上述列表。目录过小或缓存写入失败时，stderr 分别提示 `warning: catalog_too_small` 或 `warning: cache_write_failed`，随后继续列出模型。下载或响应校验失败时，命令向 stderr 报错并退出，不输出列表。
+需要联网更新 [models.dev 公共目录](configuration.md#模型元数据)时，可选择刷新范围。
 
-这两个 CLI 命令都不会查询 Provider 的远端模型列表。`starscode models refresh` 直接刷新本地缓存，不经过 Core，也不更新已加载的运行快照。TUI 的 `/model` 每次打开时读取本地候选，缺少默认 HTTP 密钥时仍可选择其他模型。若已协商交接能力且已有 `profiles` 权限，选择器还会从 Core 的运行目录读取[交接能力上限](#终端交接与共享资料)。选模只修改草稿，手填或点选的目标都由 Core 在发送时核验。轮次 CLI 和 TUI 均不请求[实例检查与元数据刷新](architecture.md#实例检查与元数据刷新)相关的 IPC 能力。
+- `starscode models refresh` 更新基础模型的上下文窗口和输出上限，保留已有服务索引和价格。
+- `starscode models refresh --full-catalog` 同时更新基础限额、服务索引和参考价格，与桌面端每次[检查版本](installation.md#桌面应用内更新)时同步的范围相同。
+
+两种命令都先匿名下载目录，再列出本地模型。请求不含凭据和本机模型清单，也不会向 Provider 查询账号模型。stdout 仍只输出上述列表。目录过小或缓存写入失败时，stderr 分别提示 `warning: catalog_too_small` 或 `warning: cache_write_failed`，随后继续列出模型。下载或响应校验失败时，命令向 stderr 报错并退出，不输出列表。CLI 直接刷新本地缓存，不经过 Core。新数据在下次构建配置快照时生效，不改手填值或已加载的快照。
+
+TUI 的 `/model` 每次打开时读取本地候选，缺少默认 HTTP 密钥时仍可选择其他模型。若已协商交接能力且已有 `profiles` 权限，选择器还会从 Core 的运行目录读取[交接能力上限](#终端交接与共享资料)。选模只修改草稿，手填或点选的目标都由 Core 在发送时核验。轮次 CLI 和 TUI 均不请求[实例检查与元数据刷新](architecture.md#实例检查与元数据刷新)相关的 IPC 能力。
 
 [Windows 桌面端](installation.md#选择下一轮模型)在对话和工作流启动时读取配置预览或运行快照，编辑角色或节点时读取已保存的目录。自动读完各页后可跨实例搜索，收藏与最近选用在模型选择器间共享。对话、续聊、交接和模板中的选模按[当前连接与授权](configuration.md#检查实例与发现模型)读取候选，可能启动程序和联网，不发送对话。切换对话主模型只影响草稿。新模型可通过[设置](configuration.md#桌面设置)创建并选用。[常用组合](configuration.md#常用组合)与项目默认只在桌面端使用，不改变 CLI 或 TUI 的选模。
 

@@ -58,7 +58,7 @@ Engine 启动时创建主模型适配器，其余按需创建并复用。`starsc
 
 ## 实例探测与模型发现
 
-在 Windows 桌面端点“设置 → 智能体提供方”，[打开已保存的实例](configuration.md#检查实例与发现模型)。“本机检查”和“联网检查（列表首页）”分别对应本地和远端探测。符合条件的预置实例可自动查询模型。自定义地址或请求头须手动查询，选用新键前要先创建模型。CLI 和 TUI 不请求这些检查，[`starscode models refresh`](usage.md#模型列表与刷新) 只刷新公共限额缓存。
+在 Windows 桌面端点“设置 → 智能体提供方”，[打开已保存的实例](configuration.md#检查实例与发现模型)。“本机检查”和“联网检查（列表首页）”分别对应本地和远端探测。符合条件的预置实例可自动查询模型。自定义地址或请求头须手动查询，选用新键前要先创建模型。CLI 和 TUI 不请求这些检查。[`starscode models refresh`](usage.md#模型列表与刷新) 刷新公共基础限额，加 `--full-catalog` 还会同步服务索引和参考价格，两种方式都不查询账号模型。
 
 ### 保存前查询预置模型
 
@@ -115,7 +115,7 @@ headers 覆盖同名默认头。Anthropic 默认版本头为 `2023-06-01`，可�
 | maxTokens | max_tokens | max_output_tokens | max_tokens | generationConfig.maxOutputTokens |
 | reasoningEffort | reasoning_effort | reasoning.effort | 不支持 | 不支持 |
 
-`maxTokens` 限定单次请求的输出，调用方另设更低上限时取较小值。直连模型未显式设置时，Engine 按[模型配置](configuration.md#http-provider)取目录中的正输出限额，缺少时回退到 8,192。自动值最多占上下文窗口的四分之一（最少 1），不再设固定上限。手填的正上限优先，仍须小于上下文窗口。压缩等辅助请求另按各自的预算执行。
+`maxTokens` 限定单次请求的输出，调用方另设更低上限时取较小值。直连模型未显式设置时，Engine 按[模型配置](configuration.md#http-provider)读取模型目录。缺少窗口或输出限额时，分别回退到 262,144 和 65,536。自动输出最多占窗口的一半（最少 1）。手填的正上限优先，仍须小于窗口。压缩等辅助请求另按各自的预算执行。
 
 Chat 的 responseFormat 在内部请求带 ResponseSchema 时生效。auto 先用 json_schema，遇到对应不支持错误再回退 json_object。当前主循环和压缩使用普通回复，CLI `--json` 只控制事件封装。
 
@@ -134,9 +134,17 @@ Chat 用 `choice.index=0` 定位正文、思考和工具调用。单候选可以
 
 主循环收到截断或其他非完整终态时，保存可展示的正文、思考和完成事件携带的用量，并报告原因。`response.failed` 和中途断流会报错，并保存此前收到的正文和思考。通用摘要压缩收到完整终态和非空正文才写入摘要并推进 `summary_through`。
 
-Chat 收到 `event: error` 或含非空错误对象的帧时返回服务错误。Anthropic 的内容块事件必须提供索引，所有块都必须在 `message_delta` 报告 `stop_reason` 前关闭，并收到 `message_stop` 才完成流。Gemini 的 `promptFeedback.blockReason` 直接结束被拦截的输入。候选给出 `finishReason` 后只接收用量更新，服务端响应体自然结束且通过 SSE 长度检查后才交付终态。传输中断或本地读取超限会报错并阻止工具交付，即使已收到 `STOP`。
+Chat 和 Gemini 都保留首次报告的结束原因。服务可以随后单独补报用量，也可以在后续帧中只带同一候选，重复相同的非空结束原因并可附带用量。例如，Chat 可再次发送 `role=assistant`、`content=""` 和 `finish_reason=stop`，Gemini 可再次发送空 `parts` 和 `finishReason=STOP`。补报按字段覆盖累计用量，显式零值生效，未报告的字段保留原值。结束原因冲突或已结束的候选又带来正文（包括空白）、思考、拒绝、媒体或工具调用时，流会报错。
 
-Responses 的终态事件与响应状态冲突时会报协议错误。`incomplete` 使用 `incomplete_details.reason` 报告原因。拒绝事件、`content_part` 和 `output_item` 的 `added` 或 `done` 帧、最终快照都可登记拒绝。空拒绝也会拦截同批工具，最终快照省略拒绝块时仍保留拒绝终态。拒绝正文按输出索引和内容索引合并，避免重复展示各帧携带的同一段正文。消息项和工具项在 `response.output_item.done` 或最终快照中给出显式非完成状态时，整批按非完整处理。工具项加入时给出 `in_progress` 以外的显式非完成状态也会拦截整批。
+Chat 等到 `[DONE]` 才交付终态和工具调用。Gemini 仍取每帧的首个候选，只有整条流中的候选唯一且索引一致时才接受重复的结束原因。Gemini 等到响应体自然结束且通过 SSE 长度检查才交付。补报不会触发交付，也不能把截断或拦截改成正常完成。传输中断或本地读取超限会报错并阻止工具交付，即使已收到 `stop` 或 `STOP`。
+
+Gemini 在流式和非流式回复中都检查 `promptFeedback.blockReason` 和输入、各候选的 `safetyRatings`。即使没有 `blockReason`，任一帧的 `blocked=true` 也会阻止工具交付。首次 `STOP` 和后续空补报都不能解除拦截。候选结束后才收到拦截信号时，流会报协议错误。
+
+四种协议收到 `event: error` 或非空的顶层 `error` 时都会报错，不交付该帧的内容或待处理的工具调用。Anthropic 和 Responses 也识别 `type=error`。Anthropic 的内容块事件必须提供索引，所有块都必须在 `message_delta` 报告 `stop_reason` 前关闭，并收到 `message_stop` 才完成流。
+
+Responses 的 [`response.created`](https://developers.openai.com/api/reference/resources/responses/streaming-events) 快照可以处于 `queued` 或 `in_progress` 状态。创建和处理中收到的用量可用于断流计量，只有终态事件才能结束生成。终态事件与响应状态冲突时会报协议错误。`incomplete` 使用 `incomplete_details.reason` 报告原因。
+
+拒绝事件、`content_part` 和 `output_item` 的 `added` 或 `done` 帧、最终快照都可登记拒绝。空拒绝也会拦截同批工具，最终快照省略拒绝块时仍保留拒绝终态。拒绝正文按输出索引和内容索引合并，避免重复展示各帧携带的同一段正文。消息项和工具项在 `response.output_item.done` 或最终快照中给出显式非完成状态时，整批按非完整处理。工具项加入时给出 `in_progress` 以外的显式非完成状态也会拦截整批。
 
 ## 交接与导入摘要
 
@@ -157,17 +165,36 @@ StarsCode 按[本轮语言](skills.md#自带提示词的语言)生成交接消�
 
 OpenAI Chat Completions 流式请求带 `stream_options.include_usage=true`。服务在打开事件流前明确拒绝这个参数且允许安全重发时，可去掉该参数再发一次。它与响应格式降级共用一次机会。单次请求、视频请求或带绘图写入回调的请求不做此降级。[流式请求](../../internal/providers/openai/provider.go) · [分模型统计](architecture.md#模型用量查询)
 
-用量中保留后端实际报告的字段，区分缺失与零值。缓存读写、推理和费用口径依后端而定。Claude Code 的 SDK 模型明细与总费用是快照，续接时只有能核对上次金额且累计值未回退，才可计算费用差额。上下文窗口、限流通知、账户配额和 ACP 会话累计费用均不计作单轮 token 或费用增量。[Claude 用量](../../internal/driver/claude/usage.go) · [协议用量](../../internal/providers/internal/providerhttp/usage.go)
+### 直连请求的用量与费用
+
+四种 Native 协议按实际发出的 HTTP 请求分别计量。流中的用量是累计快照。每个字段只取最后一次有效报告，明确的 `0` 会覆盖旧值，省略的字段保留原值。只有费用或部分 Token 的回执也会保留。重试和协议降级各有独立的调用序号，不沿用上次的计数。
+
+HTTP 错误响应和流式错误帧也可能带有顶层 `usage`（Gemini 为 `usageMetadata`）。Chat 和 Gemini 的错误帧可以带上同一个可识别的候选，例如 Chat 的主候选报告 `finish_reason=error`。Responses 还会读取与事件状态相符的响应快照中的 `response.usage`。错误详情、消息文本或请求回显里嵌套的同名字段不参与计量。
+
+正常完成时沿用原有的用量事件。请求失败、取消或中途断流时，Core 在本次执行结束前按[原调用序号](../../internal/core/tree_model.go)收取已确认的用量，每次请求最多结算一次。没有收到可信用量或已失去运行租约时不补记。回执不能生成回答、交付工具调用或图片，也不能确认交接。即使没有正文，已经收到用量的失败请求也不会因网络错误、上下文超限、Chat 参数降级或角色候选切换而自动重发。
+
+主任务、子任务和群星按各自的执行与尝试归集。压缩、辅助绘图、交接摘要、只读补查和自动选模仍归各自的实际接收模型。即使结果被丢弃，已确认的调用和用量也会保留。[逐轮用量](installation.md#查看逐轮用量) · [独立选模记录](database.md#模型调用与独立选模)
+
+- **缓存。** Chat 的 `prompt_tokens_details` 和 Responses 的 `input_tokens_details` 可分别报告 `cached_tokens` 和 `cache_write_tokens`。两项都包含在输入总量中，各扣一次。Gemini 的 `cachedContentTokenCount` 同样包含在输入中。负数或读写之和超过已报输入时，保留输入总量，不采用该拆分。Anthropic 的 `input_tokens` 已排除缓存，另计 `cache_read_input_tokens` 和 `cache_creation_input_tokens`。推理明细不会再次加到总量中。
+- **费用。** 仅直接请求 `https://openrouter.ai/api/v1/chat/completions` 或 `https://openrouter.ai/api/v1/responses` 时，将对应协议的 `usage.cost` 按 1 credit 等于 1 美元换算，四舍五入到百万分之一美元。要求标准 HTTPS 端口、路径完全匹配、无查询参数和重定向。其他兼容服务的同名字段不推定为美元。服务商上报的零费用与未上报分开记录。按公开价格估算的费用单独展示。[协议计量](../../internal/providers/internal/providerhttp/usage.go) · [查看费用](installation.md#用量与配额)
+
+### 官方程序的用量
+
+Claude Code 的 SDK 模型明细与总费用是快照，续接时只有能核对上次金额且累计值未回退，才可计算费用差额。上下文窗口、限流通知、账户配额和 ACP 会话累计费用均不计作单轮 token 或费用增量。[Claude 用量](../../internal/driver/claude/usage.go)
 
 Codex 普通轮次和恢复时的[用量通知](../../internal/driver/codex/events.go)先核对归属，再读取 `total` 和 `last`。展示用的 `modelContextWindow` 缺失、类型错误、超出整数范围或非正时，窗口大小视为未知，合法的 Token 计量仍保留。普通轮次收到新的有效用量却无法确定窗口时，清除已有的上下文读数。恢复时只更新累计基线，重复或回退的累计值不会重复计费。隔离选模仍严格解码窗口字段。
 
 Codex 驱动可合并限额更新，Claude Code 在限流拒绝时仅投影不含窗口、比例或重置时间细节的通用提醒。Antigravity 的配额读取与普通对话分开。[官方配额页](installation.md#用量与配额)在可见时自动查询所有已启用、获准使用本机登录查询配额的 Codex 和 Antigravity CLI 实例。会话概览只查询当前已同步的实例。查询失败时，可用[诊断关联号](database.md#core-诊断日志)核对错误码和耗时。[Codex 限额](../../internal/driver/codex/rate_limits.go) · [Claude 限流](../../internal/driver/claude/rate_limit.go) · [Antigravity 配额](../../internal/driver/antigravity/usage.go)
 
+### 原生压缩与重试
+
 Responses 使用 `store=false`。模型项显式设 `nativeCompaction=true` 且待回放窗口不含媒体时，按原调用顺序配对工具结果后请求对应的 `/responses/compact`。返回的 `output` 须为非空数组，每项须为含精确键名 `type` 的对象，类型值须为非空白字符串。任一元素无效都会使整窗返回协议错误。合法窗口保留未知类型、扩展字段、密文和原顺序，可用于同 provider、协议和实际模型的下一次请求。
 
-切换 provider 或模型时使用最多 12,000 UTF-8 字节的文字备份。优先完整保留旧摘要与本次重点，剩余空间用于本批记录的可见摘录。必保文字放不下时改用通用摘要。完整原始对话仍保存在会话日志中。原生压缩默认关闭，支持情况取决于服务端。
+切换 provider 或模型时使用最多 24 KiB 的 UTF-8 文字备份。优先完整保留旧摘要与本次重点，剩余空间用于本批记录的可见摘录。完整原始对话仍保存在会话日志中。原生压缩默认关闭，支持情况取决于服务端。
 
-绘图和含视频的请求一经发送或发送结果不明，本次尝试都不自动重发。禁用重定向重放、网络重试和溢出压缩后重试，也不会删掉视频降级。普通可重试请求仅在尚未向前端交付任何事件时重试可恢复错误，最多额外两次。等待遵循 Retry-After，超过 30 秒则返回错误供用户后续处理。已输出的中断响应保存为部分文本，不重放已执行的工具。流必须收到协议终态才算完成。
+必保文字放不下、原生压缩不可用或请求失败且未收到有效用量时，可按[日常压缩规则](architecture.md#上下文与压缩)回退一次文本摘要。若原生压缩失败但已收到有效用量，只结算原请求，保留原摘要和锚点，不再调用摘要模型。这也适用于 HTTP 状态非 2xx 或 `output` 无效的情况。
+
+绘图和含视频的请求一经发送或发送结果不明，本次尝试都不自动重发。禁用重定向重放、网络重试和溢出压缩后重试，也不会删掉视频降级。普通可重试请求仅在尚未向前端交付任何事件且未收到用量时重试可恢复错误，最多额外两次。若服务要求的 `Retry-After` 等待时间超过 60 秒，或剩余运行时间不足以等待，则[返回原错误](../../internal/agent/execution.go)。已输出的中断响应保存为部分文本，不重放已执行的工具。流必须收到协议终态才算完成。
 
 ### 角色候选的切换条件
 
