@@ -35,13 +35,13 @@ func (p *Provider) generate(ctx context.Context, body []byte, writeImage func(co
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return empty, generationFailure(providerhttp.StatusError(p.name, response, true))
+		return empty, generationFailure(providerhttp.StatusError(p.name, response, errorUsage))
 	}
 	raw, err := providerhttp.ReadLimited(response.Body, min(p.maxBodyBytes, providerhttp.DefaultMaxResponseBytes))
 	if err != nil {
 		return empty, generationFailure(providerhttp.Protocol(p.name, err))
 	}
-	result, data, err := decodeGeneration(raw)
+	result, data, err := decodeGeneration(ctx, response, raw)
 	if err != nil {
 		return empty, generationFailure(providerhttp.Protocol(p.name, err))
 	}
@@ -82,7 +82,7 @@ var errGeneration = errors.New("expected one completed WebP image generation")
 
 // Only text and usage can cross the normal completion boundary. No raw
 // output item from a generation, even a reasoning item, enters Replay.
-func decodeGeneration(raw []byte) (providerapi.CompletionResponse, []byte, error) {
+func decodeGeneration(ctx context.Context, response *http.Response, raw []byte) (providerapi.CompletionResponse, []byte, error) {
 	var empty providerapi.CompletionResponse
 	var frame struct {
 		Status string         `json:"status"`
@@ -94,7 +94,12 @@ func decodeGeneration(raw []byte) (providerapi.CompletionResponse, []byte, error
 			Content []responseContentPart `json:"content"`
 		} `json:"output"`
 	}
-	if !utf8.Valid(raw) || json.Unmarshal(raw, &frame) != nil || frame.Status != "completed" || !validOutputFields(raw, true) {
+	if !utf8.Valid(raw) || json.Unmarshal(raw, &frame) != nil {
+		return empty, nil, errGeneration
+	}
+	usage := frame.Usage.counts(response).InclusivePromptUsage()
+	providerhttp.ReportUsage(ctx, usage)
+	if frame.Status != "completed" || !validOutputFields(raw, true) {
 		return empty, nil, errGeneration
 	}
 	var encoded string
@@ -133,6 +138,6 @@ func decodeGeneration(raw []byte) (providerapi.CompletionResponse, []byte, error
 		return empty, nil, errGeneration
 	}
 	return providerapi.CompletionResponse{
-		Content: content, Usage: usageFromResponses(frame.Usage), Outcome: providerapi.CompletionComplete, FinishReason: "completed",
+		Content: content, Usage: usage, Outcome: providerapi.CompletionComplete, FinishReason: "completed",
 	}, data, nil
 }

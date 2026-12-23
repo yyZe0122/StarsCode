@@ -97,25 +97,20 @@ func (p *Provider) Complete(ctx context.Context, request providerapi.CompletionR
 	if err != nil {
 		return providerapi.CompletionResponse{}, providerhttp.Protocol(p.name, err)
 	}
-	return p.decode(raw, request.Model, "", nil, redact)
-}
-
-func (p *Provider) decode(raw []byte, model, eventStatus string, streamed *streamedResponse, redact bool) (providerapi.CompletionResponse, error) {
 	var decoded responsesResponse
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		return providerapi.CompletionResponse{}, providerhttp.Protocol(p.name, err)
 	}
-	if eventStatus != "" {
-		if decoded.Status != "" && decoded.Status != eventStatus {
-			return providerapi.CompletionResponse{}, providerhttp.Protocol(p.name, fmt.Errorf("response status %q differs from event status %q",
-				providerhttp.FinishReason(decoded.Status, redact), eventStatus))
-		}
-		decoded.Status = eventStatus
-	}
+	usage := decoded.Usage.counts(response).InclusivePromptUsage()
+	providerhttp.ReportUsage(ctx, usage)
+	return p.decode(decoded, request.Model, nil, redact, usage)
+}
+
+func (p *Provider) decode(decoded responsesResponse, model string, streamed *streamedResponse, redact bool, usage providerapi.Usage) (providerapi.CompletionResponse, error) {
 	if decoded.Status == "failed" || len(decoded.Error) != 0 && string(decoded.Error) != "null" {
 		return providerapi.CompletionResponse{}, providerhttp.StreamError(p.name, decoded.Error, redact || containsMedia(decoded.Error))
 	}
-	result := providerapi.CompletionResponse{FinishReason: providerhttp.FinishReason(decoded.Status, redact), Usage: usageFromResponses(decoded.Usage)}
+	result := providerapi.CompletionResponse{FinishReason: providerhttp.FinishReason(decoded.Status, redact), Usage: usage}
 	switch decoded.Status {
 	case "completed":
 		result.Outcome = providerapi.CompletionComplete
@@ -246,6 +241,8 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 		return p.statusError(response, redact)
 	}
 	streamed := streamedResponse{refusals: make(map[responsePartPosition]streamedRefusal)}
+	var counts providerhttp.TokenCounts
+	defer func() { providerhttp.ReportUsage(ctx, counts.InclusivePromptUsage()) }()
 	err = providerhttp.SSE(response.Body, p.maxBodyBytes, func(name string, raw []byte) (bool, error) {
 		var event struct {
 			Type         string              `json:"type"`
@@ -265,22 +262,44 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 		if err := json.Unmarshal(raw, &event); err != nil {
 			return false, providerhttp.Protocol(p.name, err)
 		}
+		hasError := len(event.Error) != 0 && string(event.Error) != "null"
+		errorEvent := strings.TrimSpace(name) == "error" || event.Type == "error"
+		if hasError || errorEvent {
+			// Error events can report usage directly, outside a response snapshot.
+			counts.Merge(errorCounts(response, raw))
+		}
 		// Response snapshots can echo ordinary tool schemas with properties
 		// named "image". Inspect their output items in decode instead.
 		if strings.HasPrefix(name, "response.image_generation_call.") {
 			return false, providerhttp.Protocol(p.name, errUnexpectedMedia)
 		}
+		var snapshot responsesResponse
+		var snapshotErr error
 		switch event.Type {
 		case "response.created", "response.queued", "response.in_progress", "response.completed", "response.incomplete", "response.failed":
+			status := strings.TrimPrefix(event.Type, "response.")
+			if err := json.Unmarshal(event.Response, &snapshot); err != nil {
+				snapshotErr = providerhttp.Protocol(p.name, err)
+			} else if snapshot.Status != "" && snapshot.Status != status &&
+				!(status == "created" && (snapshot.Status == "queued" || snapshot.Status == "in_progress")) {
+				snapshotErr = providerhttp.Protocol(p.name, fmt.Errorf("response status %q differs from event status %q",
+					providerhttp.FinishReason(snapshot.Status, redact), status))
+			} else {
+				// Creation is an event, not a terminal response status.
+				if snapshot.Status == "" {
+					snapshot.Status = status
+				}
+				counts.Merge(snapshot.Usage.counts(response))
+			}
 		default:
 			if containsMedia(raw) {
 				return false, providerhttp.Protocol(p.name, errUnexpectedMedia)
 			}
 		}
-		if len(event.Error) != 0 && string(event.Error) != "null" {
+		if hasError {
 			return false, providerhttp.StreamError(p.name, event.Error, redact || containsMedia(event.Error))
 		}
-		if strings.TrimSpace(name) == "error" || event.Type == "error" {
+		if errorEvent {
 			return false, providerhttp.StreamError(p.name, raw, redact)
 		}
 		position := responsePartPosition{event.OutputIndex, event.ContentIndex}
@@ -331,15 +350,15 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 				streamed.thinking += event.Delta
 				return false, handler(providerapi.StreamEvent{Type: providerapi.StreamThinking, ThinkingDelta: event.Delta})
 			}
-		case "response.completed", "response.incomplete":
-			result, err := p.decode(event.Response, request.Model, strings.TrimPrefix(event.Type, "response."), &streamed, redact)
+		case "response.completed", "response.incomplete", "response.failed":
+			if snapshotErr != nil {
+				return false, snapshotErr
+			}
+			result, err := p.decode(snapshot, request.Model, &streamed, redact, counts.InclusivePromptUsage())
 			if err != nil {
 				return false, err
 			}
 			return true, providerapi.EmitResponse(result, handler)
-		case "response.failed":
-			_, err := p.decode(event.Response, request.Model, "failed", nil, redact)
-			return false, err
 		}
 		return false, nil
 	})
@@ -568,7 +587,7 @@ func (p *Provider) do(ctx context.Context, method, endpoint string, body []byte,
 	if err != nil {
 		return nil, err
 	}
-	return providerhttp.Do(p.name, p.client, request, singleAttempt, providerhttp.OpenAIRejection)
+	return providerhttp.Do(p.name, p.client, request, singleAttempt, providerhttp.OpenAIRejection, errorUsage)
 }
 
 func (p *Provider) newRequest(ctx context.Context, method, endpoint string, body []byte) (*http.Request, error) {
@@ -653,20 +672,37 @@ type responsesResponse struct {
 }
 
 type responsesUsage struct {
-	InputTokens        *int64 `json:"input_tokens"`
-	OutputTokens       *int64 `json:"output_tokens"`
-	TotalTokens        *int64 `json:"total_tokens"`
+	InputTokens        *int64          `json:"input_tokens"`
+	OutputTokens       *int64          `json:"output_tokens"`
+	TotalTokens        *int64          `json:"total_tokens"`
+	Cost               json.RawMessage `json:"cost"`
 	InputTokensDetails struct {
-		CachedTokens *int64 `json:"cached_tokens"`
+		CachedTokens     *int64          `json:"cached_tokens"`
+		CacheWriteTokens json.RawMessage `json:"cache_write_tokens"`
 	} `json:"input_tokens_details"`
 	OutputTokensDetails struct {
 		ReasoningTokens *int64 `json:"reasoning_tokens"`
 	} `json:"output_tokens_details"`
 }
 
-func usageFromResponses(u responsesUsage) providerapi.Usage {
+func (u responsesUsage) counts(response *http.Response) providerhttp.TokenCounts {
 	return providerhttp.TokenCounts{
 		Input: u.InputTokens, Output: u.OutputTokens, Total: u.TotalTokens,
-		CacheRead: u.InputTokensDetails.CachedTokens, Reasoning: u.OutputTokensDetails.ReasoningTokens,
-	}.InclusivePromptUsage()
+		CacheRead: u.InputTokensDetails.CachedTokens, CacheWrite: providerhttp.CacheWrite(u.InputTokensDetails.CacheWriteTokens),
+		Reasoning: u.OutputTokensDetails.ReasoningTokens, Cost: providerhttp.OpenRouterCost(response, "/api/v1/responses", u.Cost),
+	}
+}
+
+func errorUsage(response *http.Response, raw []byte) providerapi.Usage {
+	return errorCounts(response, raw).InclusivePromptUsage()
+}
+
+func errorCounts(response *http.Response, raw []byte) providerhttp.TokenCounts {
+	var frame struct {
+		Usage responsesUsage `json:"usage"`
+	}
+	if json.Unmarshal(raw, &frame) != nil {
+		return providerhttp.TokenCounts{}
+	}
+	return frame.Usage.counts(response)
 }

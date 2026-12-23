@@ -117,6 +117,12 @@ func (p *Provider) Complete(ctx context.Context, request providerapi.CompletionR
 	}
 	var decoded chatResponse
 	decodeErr := json.Unmarshal(payload, &decoded)
+	var counts tokenUsage
+	var identity choiceIdentity
+	if decodeErr == nil && (!decoded.Error.failed || identity.acceptsErrorUsage(decoded.Choices)) {
+		counts.update(response, decoded.Usage)
+		providerhttp.ReportUsage(ctx, usageFrom(counts))
+	}
 	if decoded.Error.failed {
 		return providerapi.CompletionResponse{}, providerhttp.OpenAIEnvelopeError(p.name, payload, redact)
 	}
@@ -126,13 +132,10 @@ func (p *Provider) Complete(ctx context.Context, request providerapi.CompletionR
 	if len(decoded.Choices) == 0 {
 		return providerapi.CompletionResponse{}, p.protocol(errors.New("response has no choices"))
 	}
-	var identity choiceIdentity
 	choice, err := identity.primaryChoice(decoded.Choices)
 	if err != nil {
 		return providerapi.CompletionResponse{}, p.protocol(err)
 	}
-	var counts tokenUsage
-	counts.merge(decoded.Usage)
 	result := providerapi.CompletionResponse{Usage: usageFrom(counts)}
 	if choice != nil {
 		result.Content, result.Thinking = choice.Message.Content, choice.Message.ReasoningContent
@@ -218,6 +221,7 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 	var finishReason, incompleteReason, thinking string
 	var hasText, blockedFallback, legacyCall, refused bool
 	var counts tokenUsage
+	defer func() { providerhttp.ReportUsage(ctx, usageFrom(counts)) }()
 	var identity choiceIdentity
 	handleFrame := func(eventName string, raw []byte) (bool, error) {
 		eventName = strings.TrimSpace(eventName)
@@ -256,6 +260,9 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 		}
 		var chunk chatResponse
 		decodeErr := json.Unmarshal(raw, &chunk)
+		if decodeErr == nil && (chunk.Error.failed || eventName == "error") && identity.acceptsErrorUsage(chunk.Choices) {
+			counts.update(response, chunk.Usage)
+		}
 		if chunk.Error.failed {
 			return false, providerhttp.OpenAIEnvelopeError(p.name, raw, redact)
 		}
@@ -265,7 +272,6 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 		if eventName == "error" {
 			return false, providerhttp.StreamError(p.name, raw, redact)
 		}
-		counts.merge(chunk.Usage)
 		var delta choiceMessage
 		choice, err := identity.primaryChoice(chunk.Choices)
 		if err != nil {
@@ -273,6 +279,12 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 		}
 		if choice != nil {
 			if finishReason != "" {
+				// Some providers repeat the finished choice when reporting usage.
+				if len(chunk.Choices) == 1 && choice.FinishReason == finishReason &&
+					choice.Delta.empty() && choice.Message.empty() {
+					counts.update(response, chunk.Usage)
+					return false, nil
+				}
 				return false, p.protocol(errors.New("stream event after finish reason"))
 			}
 			delta = choice.Delta
@@ -293,6 +305,7 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 				refusal += *candidate.Delta.Refusal
 			}
 		}
+		counts.update(response, chunk.Usage)
 		legacyCall = legacyCall || delta.FunctionCall != nil
 		if delta.ReasoningContent != "" {
 			thinking += delta.ReasoningContent
@@ -394,7 +407,7 @@ func (p *Provider) doCompletion(ctx context.Context, request providerapi.Complet
 		_ = response.Body.Close()
 		// Non-2xx only, before opening SSE. Share the existing single
 		// fallback budget with response_format, never stack retries.
-		if request.SingleAttempt || *fallback != noFallback || ctx.Err() != nil {
+		if request.SingleAttempt || *fallback != noFallback || ctx.Err() != nil || providerhttp.ReportedUsage(ctx) != (providerapi.Usage{}) {
 			return nil, statusErr
 		}
 		if stream && errors.Is(statusErr, errStreamOptions) &&
@@ -561,7 +574,7 @@ func (p *Provider) do(ctx context.Context, method, endpoint string, body []byte,
 		request.Header.Set("Authorization", "Bearer "+p.apiKey)
 	}
 	providerhttp.ApplyHeaders(request, p.headers)
-	return providerhttp.Do(p.name, p.client, request, singleAttempt, providerhttp.OpenAIRejection)
+	return providerhttp.Do(p.name, p.client, request, singleAttempt, providerhttp.OpenAIRejection, errorUsage)
 }
 
 func (p *Provider) responseError(ctx context.Context, err error) error {
@@ -616,7 +629,7 @@ func rejectsStreamOptions(message, param, code string) bool {
 
 func (p *Provider) requestStatusError(response *http.Response, _ bool) error {
 	if response.StatusCode == http.StatusTooManyRequests {
-		return providerhttp.StatusError(p.name, response, true)
+		return providerhttp.StatusError(p.name, response, errorUsage)
 	}
 	kind := providerapi.ErrorProtocol
 	retryable := false
@@ -630,10 +643,11 @@ func (p *Provider) requestStatusError(response *http.Response, _ bool) error {
 			kind, retryable = providerapi.ErrorUnavailable, true
 		}
 	}
+	raw, _ := providerhttp.ReadStatus(response, maxProviderErrorBytes, errorUsage)
 	failure := &providerapi.ProviderError{
 		Failure: providerhttp.StatusFailure(response, ""), Provider: p.name, Kind: kind, StatusCode: response.StatusCode,
 		Retryable: retryable, RetryAfter: providerhttp.ParseRetryAfter(response.Header.Get("Retry-After")),
-		Err: providerStatusMessage(response.Body),
+		Err: providerStatusMessage(bytes.NewReader(raw)),
 	}
 	// Classify the original envelope locally, including code and param.
 	if (response.StatusCode == 400 || response.StatusCode == 422) && errors.Is(failure.Err, errStreamOptions) {
@@ -792,6 +806,16 @@ type choiceIdentity struct {
 	sawSecondaryOrMulti bool
 }
 
+// An error may carry the failed primary choice alongside its usage. Check
+// the index against the stream without consuming any part of the choice.
+func (s choiceIdentity) acceptsErrorUsage(choices []chatChoice) bool {
+	if len(choices) == 0 {
+		return true
+	}
+	choice, err := s.primaryChoice(choices)
+	return len(choices) == 1 && err == nil && choice != nil
+}
+
 func (s *choiceIdentity) primaryChoice(choices []chatChoice) (*chatChoice, error) {
 	s.sawSecondaryOrMulti = s.sawSecondaryOrMulti || len(choices) > 1
 	var primary *chatChoice
@@ -837,6 +861,7 @@ func (c chatChoice) incompleteFinishReason() string {
 }
 
 type choiceMessage struct {
+	Role             string           `json:"role"`
 	ReasoningContent string           `json:"reasoning_content"`
 	Content          string           `json:"content"`
 	Refusal          *string          `json:"refusal"`
@@ -846,6 +871,26 @@ type choiceMessage struct {
 		ID       string       `json:"id"`
 		Function chatFunction `json:"function"`
 	} `json:"tool_calls"`
+	Reasoning        json.RawMessage `json:"reasoning"`
+	ReasoningDetails json.RawMessage `json:"reasoning_details"`
+	Audio            json.RawMessage `json:"audio"`
+	Images           json.RawMessage `json:"images"`
+}
+
+func (m choiceMessage) empty() bool {
+	if m.Role != "" && m.Role != "assistant" || m.Content != "" || m.ReasoningContent != "" ||
+		m.Refusal != nil || m.FunctionCall != nil || len(m.ToolCalls) != 0 {
+		return false
+	}
+	// Compatibility fields can carry output even when content is empty.
+	for _, raw := range []json.RawMessage{m.Reasoning, m.ReasoningDetails, m.Audio, m.Images} {
+		switch string(raw) {
+		case "", "null", `""`, "[]":
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func (m choiceMessage) hasInlineMedia() bool {
@@ -862,11 +907,13 @@ func (m choiceMessage) hasInlineMedia() bool {
 }
 
 type chatUsage struct {
-	PromptTokens        *int64 `json:"prompt_tokens"`
-	CompletionTokens    *int64 `json:"completion_tokens"`
-	TotalTokens         *int64 `json:"total_tokens"`
+	PromptTokens        *int64          `json:"prompt_tokens"`
+	CompletionTokens    *int64          `json:"completion_tokens"`
+	TotalTokens         *int64          `json:"total_tokens"`
+	Cost                json.RawMessage `json:"cost"`
 	PromptTokensDetails struct {
-		CachedTokens *int64 `json:"cached_tokens"`
+		CachedTokens     *int64          `json:"cached_tokens"`
+		CacheWriteTokens json.RawMessage `json:"cache_write_tokens"`
 	} `json:"prompt_tokens_details"`
 	CompletionTokensDetails struct {
 		ReasoningTokens *int64 `json:"reasoning_tokens"`
@@ -880,12 +927,33 @@ type promptDetails = struct {
 type tokenUsage struct {
 	PromptTokens, CompletionTokens, TotalTokens, ReasoningTokens int64
 	PromptTokensDetails                                          *promptDetails
+	cacheWrite                                                   int64
+	cost                                                         providerapi.Cost
 	reported                                                     providerapi.UsageFields
+}
+
+func errorUsage(response *http.Response, raw []byte) providerapi.Usage {
+	var frame struct {
+		Usage chatUsage `json:"usage"`
+	}
+	if json.Unmarshal(raw, &frame) != nil {
+		return providerapi.Usage{}
+	}
+	var counts tokenUsage
+	counts.update(response, frame.Usage)
+	return usageFrom(counts)
+}
+
+func (u *tokenUsage) update(response *http.Response, next chatUsage) {
+	u.merge(next)
+	if cost := providerhttp.OpenRouterCost(response, "/api/v1/chat/completions", next.Cost); cost.Currency != "" {
+		u.cost = cost
+	}
 }
 
 func (u *tokenUsage) merge(next chatUsage) {
 	set := func(field providerapi.UsageFields, dst *int64, src *int64) {
-		if src != nil {
+		if src != nil && (*src >= 0 || field == providerapi.UsageCacheWrite) {
 			*dst = *src
 			u.reported |= field
 		}
@@ -894,6 +962,7 @@ func (u *tokenUsage) merge(next chatUsage) {
 	set(providerapi.UsageOutput, &u.CompletionTokens, next.CompletionTokens)
 	set(providerapi.UsageTotal, &u.TotalTokens, next.TotalTokens)
 	set(providerapi.UsageReasoning, &u.ReasoningTokens, next.CompletionTokensDetails.ReasoningTokens)
+	set(providerapi.UsageCacheWrite, &u.cacheWrite, providerhttp.CacheWrite(next.PromptTokensDetails.CacheWriteTokens))
 	if tokens := next.PromptTokensDetails.CachedTokens; tokens != nil {
 		u.PromptTokensDetails = &promptDetails{CachedTokens: *tokens}
 		u.reported |= providerapi.UsageCacheRead
@@ -902,11 +971,13 @@ func (u *tokenUsage) merge(next chatUsage) {
 
 func usageFrom(value tokenUsage) providerapi.Usage {
 	u := providerapi.Usage{
-		Reported:        value.reported,
-		InputTokens:     providerapi.TokenCount(value.PromptTokens),
-		OutputTokens:    providerapi.TokenCount(value.CompletionTokens),
-		TotalTokens:     providerapi.TokenCount(value.TotalTokens),
-		ReasoningTokens: providerapi.TokenCount(value.ReasoningTokens),
+		Reported:         value.reported,
+		InputTokens:      providerapi.TokenCount(value.PromptTokens),
+		OutputTokens:     providerapi.TokenCount(value.CompletionTokens),
+		TotalTokens:      providerapi.TokenCount(value.TotalTokens),
+		ReasoningTokens:  providerapi.TokenCount(value.ReasoningTokens),
+		CacheWriteTokens: providerapi.TokenCount(value.cacheWrite),
+		Cost:             value.cost,
 	}
 	if value.PromptTokensDetails != nil {
 		u.CacheReadTokens = providerapi.TokenCount(value.PromptTokensDetails.CachedTokens)

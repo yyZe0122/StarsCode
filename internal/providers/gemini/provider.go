@@ -126,22 +126,23 @@ func (p Provider) generate(ctx context.Context, request providerapi.CompletionRe
 		classify = nil
 		defer func() { err = videoFailure(p.name, err) }()
 	}
-	response, err := providerhttp.Do(p.name, p.client, req, video || request.SingleAttempt, classify)
+	response, err := providerhttp.Do(p.name, p.client, req, video || request.SingleAttempt, classify, errorUsage)
 	if err != nil {
 		return empty, err
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return empty, providerhttp.StatusError(p.name, response, p.redactErrors)
+		return empty, providerhttp.StatusError(p.name, response, errorUsage)
 	}
 	if handler != nil {
-		return empty, p.readStream(response.Body, request.Model, payload.videos, handler)
+		return empty, p.readStream(ctx, response.Body, request.Model, payload.videos, handler)
 	}
 	raw, err := providerhttp.ReadLimited(response.Body, p.maxBodyBytes)
 	if err != nil {
 		return empty, providerhttp.Protocol(p.name, err)
 	}
 	decoded, err := p.decodeFrame(raw, payload.videos)
+	providerhttp.ReportUsage(ctx, decoded.UsageMetadata.counts().InclusivePromptUsage())
 	if err != nil {
 		return empty, err
 	}
@@ -154,17 +155,17 @@ func (p *Provider) decodeFrame(raw []byte, videos [][]byte) (generateResponse, e
 		return generateResponse{}, providerhttp.Protocol(p.name, err)
 	}
 	if err := rejectMedia(raw, videos); err != nil {
-		return generateResponse{}, providerhttp.Protocol(p.name, err)
+		return decoded, providerhttp.Protocol(p.name, err)
 	}
 	if len(decoded.Error) > 0 && string(decoded.Error) != "null" {
-		return generateResponse{}, providerhttp.StreamError(p.name, decoded.Error, p.redactErrors)
+		return decoded, providerhttp.StreamError(p.name, decoded.Error, p.redactErrors)
 	}
 	return decoded, nil
 }
 
 func (p *Provider) decode(decoded generateResponse, model string) (providerapi.CompletionResponse, error) {
 	result := providerapi.CompletionResponse{Usage: decoded.UsageMetadata.counts().InclusivePromptUsage()}
-	if reason := decoded.PromptFeedback.BlockReason; reason != "" {
+	if reason := decoded.blockReason(); reason != "" {
 		result.FinishReason = providerhttp.FinishReason(reason, p.redactErrors)
 		return result, nil
 	}
@@ -218,39 +219,64 @@ func (p *Provider) decode(decoded generateResponse, model string) (providerapi.C
 	return result, nil
 }
 
-func (p *Provider) readStream(body io.Reader, model string, videos [][]byte, handler providerapi.StreamHandler) error {
+func (p *Provider) readStream(ctx context.Context, body io.Reader, model string, videos [][]byte, handler providerapi.StreamHandler) error {
 	var all generateResponse
 	var usage providerhttp.TokenCounts
-	all.Candidates = append(all.Candidates, generateCandidate{})
-	err := providerhttp.SSE(body, p.maxBodyBytes, func(_ string, raw []byte) (bool, error) {
+	defer func() { providerhttp.ReportUsage(ctx, usage.InclusivePromptUsage()) }()
+	var seenCandidate, ambiguous bool
+	all.Candidates = []generateCandidate{{}}
+	current := &all.Candidates[0]
+	err := providerhttp.SSE(body, p.maxBodyBytes, func(eventName string, raw []byte) (bool, error) {
 		chunk, err := p.decodeFrame(raw, videos)
+		// A repeated finish or an error with a candidate must identify the
+		// same single candidate. A usage-only frame has no such ambiguity.
+		if len(chunk.Candidates) != 0 {
+			ambiguous = ambiguous || len(chunk.Candidates) != 1 || seenCandidate && chunk.Candidates[0].Index != current.Index
+		}
+		if err == nil && strings.TrimSpace(eventName) == "error" {
+			err = providerhttp.StreamError(p.name, raw, p.redactErrors)
+		}
+		block := chunk.blockReason()
+		if err == nil && current.FinishReason != "" && block != "" {
+			err = providerhttp.Protocol(p.name, fmt.Errorf("Gemini frame after finish reason %q", providerhttp.FinishReason(current.FinishReason, p.redactErrors)))
+		}
 		if err != nil {
+			if len(chunk.Candidates) == 0 || !ambiguous {
+				usage.Merge(chunk.UsageMetadata.counts())
+			}
 			return false, err
 		}
-		if previous := all.Candidates[0].FinishReason; previous != "" {
-			for _, candidate := range chunk.Candidates {
-				if reason := candidate.FinishReason; reason != "" && reason != previous {
-					return false, providerhttp.Protocol(p.name, fmt.Errorf("conflicting finish reasons %q and %q",
-						providerhttp.FinishReason(previous, p.redactErrors), providerhttp.FinishReason(reason, p.redactErrors)))
-				}
-			}
-			if len(chunk.Candidates) > 0 || chunk.PromptFeedback.BlockReason != "" {
-				return false, providerhttp.Protocol(p.name, fmt.Errorf("Gemini frame after finish reason %q", providerhttp.FinishReason(previous, p.redactErrors)))
-			}
+		if block != "" {
+			// Keep the block even if a later usage update repeats STOP.
+			all.PromptFeedback.BlockReason = block
 		}
-		usage.Merge(chunk.UsageMetadata.counts())
 		if chunk.PromptFeedback.BlockReason != "" {
-			all.PromptFeedback = chunk.PromptFeedback
+			usage.Merge(chunk.UsageMetadata.counts())
 			return true, nil
 		}
 		if len(chunk.Candidates) == 0 {
+			usage.Merge(chunk.UsageMetadata.counts())
 			return false, nil
 		}
 		candidate := chunk.Candidates[0]
-		if reason := candidate.FinishReason; reason != "" {
-			all.Candidates[0].FinishReason = reason
+		if previous := current.FinishReason; previous != "" {
+			if reason := candidate.FinishReason; reason != "" && reason != previous {
+				return false, providerhttp.Protocol(p.name, fmt.Errorf("conflicting finish reasons %q and %q",
+					providerhttp.FinishReason(previous, p.redactErrors), providerhttp.FinishReason(reason, p.redactErrors)))
+			}
+			if ambiguous || candidate.FinishReason == "" || !candidate.Content.empty() {
+				return false, providerhttp.Protocol(p.name, fmt.Errorf("Gemini frame after finish reason %q", providerhttp.FinishReason(previous, p.redactErrors)))
+			}
+			usage.Merge(chunk.UsageMetadata.counts())
+			return false, nil
 		}
-		all.Candidates[0].Content.Parts = append(all.Candidates[0].Content.Parts, candidate.Content.Parts...)
+		usage.Merge(chunk.UsageMetadata.counts())
+		seenCandidate = true
+		current.Index, current.FinishReason = candidate.Index, candidate.FinishReason
+		if all.PromptFeedback.BlockReason != "" {
+			return false, nil
+		}
+		current.Content.Parts = append(current.Content.Parts, candidate.Content.Parts...)
 		for _, rawPart := range candidate.Content.Parts {
 			if !providerapi.IsReplayBlock(rawPart) {
 				continue
@@ -274,7 +300,7 @@ func (p *Provider) readStream(body io.Reader, model string, videos [][]byte, han
 	if err != nil && !errors.Is(err, providerhttp.ErrStreamEOF) {
 		return err
 	}
-	if all.Candidates[0].FinishReason == "" && all.PromptFeedback.BlockReason == "" {
+	if current.FinishReason == "" && all.PromptFeedback.BlockReason == "" {
 		return providerhttp.Protocol(p.name, fmt.Errorf("incomplete Gemini stream: %w", err))
 	}
 	final, err := p.decode(all, model)
@@ -462,6 +488,20 @@ type content struct {
 	Parts []json.RawMessage `json:"parts"`
 }
 
+func (c content) empty() bool {
+	if c.Role != "" && c.Role != "model" {
+		return false
+	}
+	for _, raw := range c.Parts {
+		// Even a part without visible text can carry a call, signature or replay data.
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(raw, &fields) != nil || len(fields) != 1 || string(fields["text"]) != `""` {
+			return false
+		}
+	}
+	return true
+}
+
 type part struct {
 	Thought          bool              `json:"thought,omitempty"`
 	ThoughtSignature string            `json:"thoughtSignature,omitempty"`
@@ -499,17 +539,49 @@ type generationConfig struct {
 	ResponseJSONSchema json.RawMessage `json:"responseJsonSchema,omitempty"`
 }
 
-type generateCandidate struct {
-	Content      content `json:"content"`
-	FinishReason string  `json:"finishReason"`
+type safetyRatings []struct {
+	Blocked bool `json:"blocked"`
 }
+
+func (ratings safetyRatings) blocked() bool {
+	for _, rating := range ratings {
+		if rating.Blocked {
+			return true
+		}
+	}
+	return false
+}
+
+type generateCandidate struct {
+	Index         int           `json:"index"`
+	Content       content       `json:"content"`
+	FinishReason  string        `json:"finishReason"`
+	SafetyRatings safetyRatings `json:"safetyRatings"`
+}
+
 type generateResponse struct {
 	Candidates     []generateCandidate `json:"candidates"`
 	UsageMetadata  geminiUsage         `json:"usageMetadata"`
 	Error          json.RawMessage     `json:"error,omitempty"`
 	PromptFeedback struct {
-		BlockReason string `json:"blockReason"`
+		BlockReason   string        `json:"blockReason"`
+		SafetyRatings safetyRatings `json:"safetyRatings"`
 	} `json:"promptFeedback"`
+}
+
+func (r generateResponse) blockReason() string {
+	if r.PromptFeedback.BlockReason != "" {
+		return r.PromptFeedback.BlockReason
+	}
+	if r.PromptFeedback.SafetyRatings.blocked() {
+		return "SAFETY"
+	}
+	for _, candidate := range r.Candidates {
+		if candidate.SafetyRatings.blocked() {
+			return "SAFETY"
+		}
+	}
+	return ""
 }
 
 type geminiUsage struct {
@@ -525,6 +597,16 @@ func (u geminiUsage) counts() providerhttp.TokenCounts {
 		Input: u.PromptTokenCount, Output: u.CandidatesTokenCount, Total: u.TotalTokenCount,
 		CacheRead: u.CachedContentTokenCount, Reasoning: u.ThoughtsTokenCount,
 	}
+}
+
+func errorUsage(_ *http.Response, raw []byte) providerapi.Usage {
+	var frame struct {
+		Usage geminiUsage `json:"usageMetadata"`
+	}
+	if json.Unmarshal(raw, &frame) != nil {
+		return providerapi.Usage{}
+	}
+	return frame.Usage.counts().InclusivePromptUsage()
 }
 
 func rawPart(p part) json.RawMessage { raw, _ := json.Marshal(p); return raw }

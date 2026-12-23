@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -100,19 +101,24 @@ func (p Provider) Complete(ctx context.Context, request providerapi.CompletionRe
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return providerapi.CompletionResponse{}, providerhttp.StatusError(p.name, response, p.redactErrors)
+		return providerapi.CompletionResponse{}, providerhttp.StatusError(p.name, response, errorUsage)
 	}
 	payload, err := providerhttp.ReadLimited(response.Body, p.maxBodyBytes)
 	if err != nil {
 		return providerapi.CompletionResponse{}, providerhttp.Protocol(p.name, err)
 	}
-	return p.decode(payload, request.Model)
+	result, err := p.decode(payload, request.Model)
+	providerhttp.ReportUsage(ctx, result.Usage)
+	return result, err
 }
 
 func (p *Provider) decode(raw []byte, model string) (providerapi.CompletionResponse, error) {
 	var decoded messageResponse
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		return providerapi.CompletionResponse{}, providerhttp.Protocol(p.name, err)
+	}
+	if decoded.Type == "error" || len(decoded.Error) != 0 && string(decoded.Error) != "null" {
+		return providerapi.CompletionResponse{Usage: usageFromAnthropic(decoded.Usage.counts())}, providerhttp.StreamError(p.name, decoded.Error, p.redactErrors)
 	}
 	result := providerapi.CompletionResponse{
 		FinishReason: providerhttp.FinishReason(decoded.StopReason, p.redactErrors),
@@ -173,7 +179,7 @@ func (p Provider) Stream(ctx context.Context, request providerapi.CompletionRequ
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return providerhttp.StatusError(p.name, response, p.redactErrors)
+		return providerhttp.StatusError(p.name, response, errorUsage)
 	}
 	type streamBlock struct {
 		content map[string]json.RawMessage
@@ -182,13 +188,14 @@ func (p Provider) Stream(ctx context.Context, request providerapi.CompletionRequ
 	}
 	var result messageResponse
 	var usage providerhttp.TokenCounts
+	defer func() { providerhttp.ReportUsage(ctx, usageFromAnthropic(usage)) }()
 	var blocks []streamBlock
 	started := false
-	err = providerhttp.SSE(response.Body, p.maxBodyBytes, func(_ string, raw []byte) (bool, error) {
+	err = providerhttp.SSE(response.Body, p.maxBodyBytes, func(name string, raw []byte) (bool, error) {
 		var event struct {
 			Type         string
 			Index        *int
-			Message      messageResponse
+			Message      json.RawMessage
 			ContentBlock map[string]json.RawMessage `json:"content_block"`
 			Delta        struct {
 				Type, Text, Thinking, Signature string
@@ -200,6 +207,10 @@ func (p Provider) Stream(ctx context.Context, request providerapi.CompletionRequ
 		}
 		if err := json.Unmarshal(raw, &event); err != nil {
 			return false, providerhttp.Protocol(p.name, err)
+		}
+		if strings.TrimSpace(name) == "error" || event.Type == "error" || len(event.Error) != 0 && string(event.Error) != "null" {
+			usage.Merge(event.Usage.counts())
+			return false, providerhttp.StreamError(p.name, event.Error, p.redactErrors)
 		}
 		switch event.Type {
 		case "content_block_start", "content_block_delta", "content_block_stop":
@@ -215,7 +226,13 @@ func (p Provider) Stream(ctx context.Context, request providerapi.CompletionRequ
 			if started {
 				return false, providerhttp.Protocol(p.name, errors.New("duplicate message_start"))
 			}
-			result = event.Message
+			// Only message_start owns a message snapshot. An error may use
+			// "message" for diagnostics or echo a previous request there.
+			if len(event.Message) != 0 {
+				if err := json.Unmarshal(event.Message, &result); err != nil {
+					return false, providerhttp.Protocol(p.name, err)
+				}
+			}
 			usage = result.Usage.counts()
 			started = true
 		case "content_block_start":
@@ -276,6 +293,7 @@ func (p Provider) Stream(ctx context.Context, request providerapi.CompletionRequ
 			if !started || result.StopReason == "" {
 				return false, providerhttp.Protocol(p.name, errors.New("incomplete message stream"))
 			}
+			usage.Merge(event.Usage.counts())
 			result.Content = nil
 			outcome := completionOutcome(result.StopReason)
 			for index, block := range blocks {
@@ -303,8 +321,6 @@ func (p Provider) Stream(ctx context.Context, request providerapi.CompletionRequ
 			final.Thinking = ""
 			final.Usage = usageFromAnthropic(usage)
 			return true, providerapi.EmitResponse(final, handler)
-		case "error":
-			return false, providerhttp.StreamError(p.name, event.Error, p.redactErrors)
 		}
 		return false, nil
 	})
@@ -422,7 +438,7 @@ func (p *Provider) do(ctx context.Context, method, endpoint string, body []byte,
 	if err != nil {
 		return nil, err
 	}
-	return providerhttp.Do(p.name, p.client, request, singleAttempt, providerhttp.AnthropicRejection)
+	return providerhttp.Do(p.name, p.client, request, singleAttempt, providerhttp.AnthropicRejection, errorUsage)
 }
 
 func (p *Provider) newRequest(ctx context.Context, method, endpoint string, body []byte) (*http.Request, error) {
@@ -497,6 +513,8 @@ type outputFormat struct {
 }
 
 type messageResponse struct {
+	Type       string            `json:"type,omitempty"`
+	Error      json.RawMessage   `json:"error,omitempty"`
 	Content    []json.RawMessage `json:"content"`
 	StopReason string            `json:"stop_reason"`
 	Usage      anthropicUsage    `json:"usage"`
@@ -556,8 +574,22 @@ func (u anthropicUsage) counts() providerhttp.TokenCounts {
 	}
 }
 
+func errorUsage(_ *http.Response, raw []byte) providerapi.Usage {
+	var frame struct {
+		Usage anthropicUsage `json:"usage"`
+	}
+	if json.Unmarshal(raw, &frame) != nil {
+		return providerapi.Usage{}
+	}
+	return usageFromAnthropic(frame.Usage.counts())
+}
+
 func usageFromAnthropic(counts providerhttp.TokenCounts) providerapi.Usage {
 	u := counts.Usage()
+	if u.InputTokens > math.MaxInt64-u.CacheReadTokens || u.InputTokens+u.CacheReadTokens > math.MaxInt64-u.CacheWriteTokens {
+		u.CacheReadTokens, u.CacheWriteTokens = 0, 0
+		u.Reported &^= providerapi.UsageCacheRead | providerapi.UsageCacheWrite
+	}
 	if total, ok := u.ExclusiveTotal(); ok && counts.Total == nil {
 		u.TotalTokens, u.Reported = total, u.Reported|providerapi.UsageTotal
 	}

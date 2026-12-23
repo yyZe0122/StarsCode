@@ -56,6 +56,14 @@ func (p *Provider) Compact(ctx context.Context, request providerapi.CompletionRe
 	if err = json.Unmarshal(raw, &compacted); err != nil {
 		return nil, providerapi.Usage{}, providerhttp.Protocol(p.name, err)
 	}
+	var usage responsesUsage
+	if rawUsage, ok := compacted["usage"]; ok {
+		if err := json.Unmarshal(rawUsage, &usage); err != nil {
+			return nil, providerapi.Usage{}, providerhttp.Protocol(p.name, err)
+		}
+	}
+	receipt := usage.counts(response).InclusivePromptUsage()
+	providerhttp.ReportUsage(ctx, receipt)
 	output := compacted["output"]
 	var items []json.RawMessage
 	if !utf8.Valid(output) || json.Unmarshal(output, &items) != nil || len(items) == 0 {
@@ -71,11 +79,5 @@ func (p *Provider) Compact(ctx context.Context, request providerapi.CompletionRe
 			return nil, providerapi.Usage{}, providerhttp.Protocol(p.name, fmt.Errorf("compacted output item %d must be an object with a non-blank type", i))
 		}
 	}
-	var usage responsesUsage
-	if rawUsage, ok := compacted["usage"]; ok {
-		if err := json.Unmarshal(rawUsage, &usage); err != nil {
-			return nil, providerapi.Usage{}, providerhttp.Protocol(p.name, err)
-		}
-	}
-	return &providerapi.Replay{Provider: p.name + "/openai-responses", Model: request.Model, Data: output, Canonical: true}, usageFromResponses(usage), nil
+	return &providerapi.Replay{Provider: p.name + "/openai-responses", Model: request.Model, Data: output, Canonical: true}, receipt, nil
 }

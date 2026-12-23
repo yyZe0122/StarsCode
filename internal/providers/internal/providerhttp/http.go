@@ -138,16 +138,37 @@ func NetworkError(provider string, ctx context.Context, err error) error {
 
 type modelDispatchKey struct{}
 
+// A request and its protocol fallback run serially. The adapter owns the
+// current snapshot until it returns, even when the caller has cancelled.
+type modelDispatch struct {
+	start func() error
+	usage providerapi.Usage
+}
+
 func WithModelDispatch(ctx context.Context, start func() error) context.Context {
-	return context.WithValue(ctx, modelDispatchKey{}, start)
+	return context.WithValue(ctx, modelDispatchKey{}, &modelDispatch{start: start})
+}
+
+func ReportUsage(ctx context.Context, u providerapi.Usage) {
+	if d, ok := ctx.Value(modelDispatchKey{}).(*modelDispatch); ok {
+		d.usage = u
+	}
+}
+
+func ReportedUsage(ctx context.Context) providerapi.Usage {
+	if d, ok := ctx.Value(modelDispatchKey{}).(*modelDispatch); ok {
+		return d.usage
+	}
+	return providerapi.Usage{}
 }
 
 func Dispatch(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if start, ok := ctx.Value(modelDispatchKey{}).(func() error); ok {
-		return start()
+	if d, ok := ctx.Value(modelDispatchKey{}).(*modelDispatch); ok {
+		d.usage = providerapi.Usage{}
+		return d.start()
 	}
 	return nil
 }
@@ -155,7 +176,7 @@ func Dispatch(ctx context.Context) error {
 // Do keeps the shared client's normal behavior outside a single attempt.
 // Only a complete HTTP error response can supply rejection evidence. Once a
 // successful status opens a stream, no later frame can establish it.
-func Do(provider string, client *http.Client, req *http.Request, singleAttempt bool, classify func([]byte) providerapi.RequestRejection) (*http.Response, error) {
+func Do(provider string, client *http.Client, req *http.Request, singleAttempt bool, classify func([]byte) providerapi.RequestRejection, usage ErrorUsage) (*http.Response, error) {
 	if singleAttempt {
 		req.GetBody = nil
 		once := *client
@@ -174,13 +195,13 @@ func Do(provider string, client *http.Client, req *http.Request, singleAttempt b
 	}
 	if response.StatusCode != http.StatusTooManyRequests || classify == nil {
 		defer response.Body.Close()
-		return nil, StatusError(provider, response, true)
+		return nil, StatusError(provider, response, usage)
 	}
 	failure := &providerapi.ProviderError{
 		Provider: provider, Kind: providerapi.ErrorRateLimited, StatusCode: response.StatusCode,
 		Err: errors.New("provider rejected the request"),
 	}
-	raw, readErr := ReadLimited(response.Body, 16<<10)
+	raw, readErr := ReadStatus(response, 16<<10, usage)
 	if closeErr := response.Body.Close(); readErr == nil && closeErr == nil && req.Context().Err() == nil {
 		failure.Rejection = classify(raw)
 	}
@@ -188,7 +209,19 @@ func Do(provider string, client *http.Client, req *http.Request, singleAttempt b
 	return nil, failure
 }
 
-func StatusError(provider string, response *http.Response, _ bool) error {
+type ErrorUsage func(*http.Response, []byte) providerapi.Usage
+
+// A complete error envelope may still contain a billable receipt. Only
+// decode the protocol's own top-level usage, never fields in an error echo.
+func ReadStatus(response *http.Response, limit int64, usage ErrorUsage) ([]byte, error) {
+	raw, err := ReadLimited(response.Body, limit)
+	if err == nil && response.Request != nil {
+		ReportUsage(response.Request.Context(), usage(response, raw))
+	}
+	return raw, err
+}
+
+func StatusError(provider string, response *http.Response, usage ErrorUsage) error {
 	kind := providerapi.ErrorProtocol
 	retryable := false
 	switch response.StatusCode {
@@ -206,7 +239,7 @@ func StatusError(provider string, response *http.Response, _ bool) error {
 	message := "provider rejected the request"
 	var raw []byte
 	if response.Body != nil {
-		raw, _ = ReadLimited(response.Body, 16<<10)
+		raw, _ = ReadStatus(response, 16<<10, usage)
 	}
 	var details struct {
 		Error struct {

@@ -15,7 +15,7 @@ var errUnexpectedMedia = errors.New("unexpected media in Responses output")
 
 // Even an unauthenticated text request can receive an inline media error.
 func (p *Provider) statusError(response *http.Response, redact bool) error {
-	err := providerhttp.StatusError(p.name, response, redact)
+	err := providerhttp.StatusError(p.name, response, errorUsage)
 	var remote *providerapi.ProviderError
 	if !redact && errors.As(err, &remote) && providerhttp.HasInlineMedia(remote.Err.Error()) {
 		remote.Err = providerhttp.RedactedDetail(remote.Err, "provider rejected the request")
