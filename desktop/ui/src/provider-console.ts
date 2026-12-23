@@ -1,5 +1,7 @@
 import { credentialFailure, diagnosticBlock, executableFailure, failureCapsule, focusRepairField, inspectionFailure, inspectionFields, type Repair } from "./failure";
 import { locale, t } from "./i18n";
+import { agentMark, driverAgent } from "./agent-mark";
+import { iconButton } from "./star-icons";
 import { element } from "./turn";
 import type { Failure, ProviderView, ProbeObservation } from "./types";
 
@@ -92,7 +94,10 @@ export function providerPanels(prefix: "setup" | "provider", http = false) {
     });
   }
   select("catalog");
-  root.append(telemetry, issues, notice, tabs);
+  const details = element("details", "", "provider-readings");
+  details.append(element("summary", t("检查详情", "Check details")), telemetry);
+  panes.advanced.append(details);
+  root.append(issues, notice, tabs);
 
   const labels = {
     config: t("配置", "Config"), program: http ? t("连接", "Connection") : t("程序", "Program"),
@@ -128,10 +133,40 @@ export function providerPanels(prefix: "setup" | "provider", http = false) {
     focus: () => buttons[sections.indexOf(active)].focus({ preventScroll: true }), status, connectionLabel };
 }
 
-export function createProviderConsole(provider: ProviderView, setMain: (ref: string) => void, problem?: Failure,
+export function createProviderConsole(provider: ProviderView, controls: {
+  title: string;
+  toggle(enabled: boolean): boolean;
+  setMain(ref: string): void;
+  prompt?: (ref: string) => void;
+}, problem?: Failure,
   filters = { query: "", filter: "all" }) {
   const panes = providerPanels("provider", !!provider.options);
   const { root, issues, labels, select, status } = panes;
+  const heading = element("div", "", "line provider-heading");
+  const name = element("bdi", controls.title);
+  name.title = provider.id;
+  const enabled = provider.enabled !== false;
+  const toggle = element("button", enabled ? t("已启用", "Enabled") : t("已停用", "Disabled"), "quiet sc-dot connection-enabled");
+  toggle.type = "button";
+  toggle.setAttribute("role", "switch");
+  toggle.setAttribute("aria-checked", String(enabled));
+  toggle.setAttribute("aria-label", t("启用连接 · ", "Enable connection · ") + provider.id);
+  toggle.dataset.tone = enabled ? "ok" : "muted";
+  toggle.title = enabled ? t("停用此连接会阻止新任务和续接", "Disable this connection to block new tasks and resumption")
+    : t("启用此连接", "Enable this connection");
+  toggle.onclick = event => {
+    if (event.isTrusted && event.detail <= 1 && toggle.isConnected && controls.toggle(!enabled)) toggle.disabled = true;
+  };
+  heading.append(agentMark(driverAgent(provider.driver ?? "native", provider.acp_profile)), name, toggle);
+  root.prepend(heading);
+  if (provider.driver && provider.acp_profile !== "local-command") {
+    const full = provider.permission_mode !== "approval";
+    const access = element("span", full
+      ? t("完全授权 · 可在工作区外写文件、运行命令", "Full access · May write files outside the workspace and run commands")
+      : t("按需审批", "Ask for approval"), "connection-access");
+    access.classList.toggle("warning", full);
+    heading.after(access);
+  }
   if (provider.options) {
     panes.catalog.append(element("p", t("连接更改生效后即可管理模型目录。请检查未完成的字段。",
       "Review incomplete fields. The catalog will be available once connection changes take effect."), "setup-hint catalog-pending"));
@@ -218,6 +253,24 @@ export function createProviderConsole(provider: ProviderView, setMain: (ref: str
   status("program", unchecked);
   status("account", unchecked);
   status("models", offline);
-  const makeMain = (id: string) => () => setMain(provider.id + "/" + id);
-  return { ...panes, filters, makeMain, issue, inspection, observe, repair, saved, draft };
+  function modelActions(id: string, main: boolean) {
+    const ref = provider.id + "/" + id;
+    const actions: HTMLButtonElement[] = [];
+    const prompt = controls.prompt;
+    if (prompt) {
+      const edit = iconButton(element("button", "", "quiet"), "draft", t("编辑提示词 · ", "Edit prompt · ") + ref);
+      edit.type = "button";
+      edit.onclick = event => { if (event.detail <= 1 && edit.isConnected) prompt(ref); };
+      actions.push(edit);
+    }
+    const star = iconButton(element("button", "", "quiet default-model"), "star",
+      (main ? t("默认主模型 · ", "Default main model · ") : t("设为默认主模型 · ", "Set as default main model · ")) + ref);
+    star.type = "button";
+    star.setAttribute("aria-pressed", String(main));
+    star.disabled = main || !enabled;
+    star.onclick = event => { if (event.detail <= 1 && star.isConnected) controls.setMain(ref); };
+    actions.push(star);
+    return actions;
+  }
+  return { ...panes, heading, name, toggle, filters, modelActions, issue, inspection, observe, repair, saved, draft };
 }

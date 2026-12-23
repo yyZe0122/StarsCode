@@ -28,7 +28,7 @@ import { createWorkspacePicker } from "./workspace-picker";
 
 // The desktop packager accepts one entry bundle. All controllers are needed at startup.
 import { createComposer } from "./composer";
-import { clearInspections } from "./discovery-cache";
+import { connectProviders } from "./provider-refresh";
 import { createControlCenter } from "./control-center";
 import { createWorkbench } from "./workbench";
 import { createInspector } from "./inspector";
@@ -554,8 +554,8 @@ function render(event?: TreeEvent) {
   if (event) updateLists.syncSelected();
   if (!event) {
     if (connection !== session.connection) {
-      if (connection?.status === "connected") clearInspections(connection.negotiated);
       connection = session.connection;
+      connectProviders(connection.status === "connected" ? connection.negotiated : undefined);
       renderConnection(connection);
       syncDesktopUpdate();
     }

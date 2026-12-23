@@ -4,11 +4,11 @@ import { failureOf, failureSlot } from "./failure";
 import { openEdit, type Edit, type EditContext } from "./edit-queue";
 import { sensitiveText } from "./settings-draft";
 import { completedConflict, editReceipt } from "./edit-receipt";
-import type { SettingsSaves } from "./settings-autosave";
+import type { SettingsBadge, SettingsSaves } from "./settings-autosave";
 import { t, locale } from "./i18n";
 import { config_get, model_rule_get, model_rule_preview, model_rule_save, profiles_list } from "./bridge";
 import { createModelChoice, type ModelPromptRequest, type ModelSelection } from "./model-choice";
-import { readCatalog, resolveCatalogItem } from "./model-candidates";
+import { promptDirectory } from "./prompt-directory";
 import { element } from "./turn";
 import type {
   BridgeError, ConnectionState, ModelRuleDraft, ModelRuleSummary, ModelRuleTarget, ModelRuleView,
@@ -87,22 +87,29 @@ export function createModelPrompts(saves: SettingsSaves) {
     label.append(control);
     return label;
   }
-  const controls = element("div", "", "mp-row");
-  const scope = element("select");
-  const project = new Option(t("当前项目", "Current project"), "project");
-  scope.append(new Option(t("全局", "Global"), "global"), project);
+  const directory = promptDirectory(selectModel);
+  const panel = element("div", "", "mp-editor");
+  const controls = element("div", "", "mp-row mp-controls");
+  const heading = element("bdi", "", "mp-heading");
+  let scope: ModelRuleTarget["scope"] = "global";
+  const scopes = element("div", "", "mp-scopes");
+  scopes.setAttribute("role", "group");
+  scopes.setAttribute("aria-label", t("作用范围", "Scope"));
+  const global = element("button", t("全局", "Global"), "quiet");
+  const project = element("button", t("当前项目", "Current project"), "quiet");
+  scopes.append(global, project);
+  const more = element("details", "", "mp-more");
   const model = element("input");
   const selector = element("div", "", "mp-model");
-  const manual = element("details");
+  const manual = element("div", "", "mp-row");
   model.placeholder = t("服务商/模型", "Provider/model");
   model.spellcheck = false;
   model.autocomplete = "off";
-  const read = element("button", t("读取", "Load"));
-  const reset = element("button", t("更换目标", "Change target"), "quiet");
-  manual.append(element("summary", t("手填完整引用", "Enter full reference")),
-    field(t("完整模型引用 · 区分大小写", "Full model reference · Case-sensitive"), model));
+  const read = element("button", t("重新读取", "Reload"), "quiet");
+  const enter = element("button", t("读取", "Load"));
+  manual.append(field(t("手填完整模型引用 · 区分大小写", "Enter full model reference · Case-sensitive"), model), enter);
   selector.append(manual);
-  controls.append(field(t("作用范围", "Scope"), scope), selector, read, reset);
+  controls.append(heading, scopes, read);
   const includeProject = element("input");
   includeProject.type = "checkbox";
   includeProject.setAttribute("role", "switch");
@@ -110,6 +117,7 @@ export function createModelPrompts(saves: SettingsSaves) {
   context.className = "mp-context";
   const location = element("p");
   const catalogNote = element("p");
+  const placeholder = element("p", "", "mp-empty");
   const edit = element("div", "", "mp-edit");
   const mapping = element("p");
   const body = element("textarea");
@@ -127,13 +135,17 @@ export function createModelPrompts(saves: SettingsSaves) {
       "<!-- starscode:block style -->\nPlease reply in Chinese.\n<!-- starscode:end -->")));
   const profile = element("select");
   const profileLabel = field(t("搭配恒星或行星预览", "Preview with a star or planet"), profile);
-  const preview = iconButton(element("button"), "preview", t("预览合成提示词", "Preview combined prompt"));
+  const preview = iconButton(element("button"), "preview", t("刷新生效预览", "Refresh effective preview"));
+  const previewPanel = element("details", "", "mp-preview");
+  const previewTitle = element("summary", t("生效预览", "Effective preview"));
   const save = element("button", t("确认清空正文", "Confirm clear prompt"), "danger");
   const actions = element("div", "", "mp-row");
-  actions.append(profileLabel, preview, save);
-  const note = element("div", "", "mp-row");
-  note.append(help, count);
-  edit.append(mapping, body, note, actions);
+  actions.append(save);
+  const state = element("span");
+  const note = element("div", "", "mp-row mp-stats");
+  note.append(state, count);
+  edit.append(mapping, body, note);
+  more.append(element("summary", t("更多", "More")), selector, context, profileLabel, catalogNote, help);
   const pending = element("div", "", "mp-warning");
   // Verification is tied to the exact scope, workspace and model.
   const unresolved = new Map<string, ModelRuleTarget>();
@@ -157,11 +169,15 @@ export function createModelPrompts(saves: SettingsSaves) {
   compare.append(field(t("重新读取的正文", "Reloaded content"), disk), keep, accept);
   const discard = element("button", t("放弃此稿", "Discard draft"), "danger-outline");
   actions.append(discard);
-  root.append(pending, controls, context, location, catalogNote, edit, status, failure.host, compare, summary);
+  previewPanel.append(previewTitle, preview, summary);
+  panel.append(controls, location, pending, placeholder, edit, actions, status, failure.host, compare, previewPanel, more);
+  root.append(directory.root, panel);
 
   let ack: Negotiated | undefined;
   let workspace = "";
   let generation = 0;
+  let selectionEpoch = 0;
+  let reference = "";
   let modelEdited = false;
   let origin: ModelPromptRequest | undefined;
   let catalogRevision: string | undefined;
@@ -169,6 +185,8 @@ export function createModelPrompts(saves: SettingsSaves) {
   let picker: ReturnType<typeof createModelChoice> | undefined;
   let target: ModelRuleTarget | undefined;
   let view: ModelRuleView | undefined;
+  // A failed reload can leave the previous view open for editing.
+  let readState: "reading" | "failed" | undefined;
   let latest: ModelRuleView | undefined;
   let result: ModelRuleSummary | undefined;
   let busy = false;
@@ -186,35 +204,67 @@ export function createModelPrompts(saves: SettingsSaves) {
   const empty = () => !body.value.replace(/^\uFEFF/, "").trim();
   const currentSource = () => !origin || origin.current();
   const online = () => currentSource() && supportsMethod(ack, "model_rule_get");
+  const writable = () => online() && supportsMethod(ack, "model_rule_save") && !saves.blocked();
 
   function message(text = "", warn = false) {
     status.textContent = text + (ticket ? t(" 请求编号 ", " Request ID ") + ticket : "");
     status.classList.toggle("mp-warning", warn);
   }
 
+  function readStatus(): SettingsBadge {
+    if (readState === "reading") return ["reading", t("读取中…", "Loading…")];
+    if (readState === "failed") return ["error", t("读取失败", "Load failed")];
+    if (!view) return ["idle", t("未读取", "Not loaded")];
+    if (!writable()) return ["idle", t("只读", "Read only")];
+    return view.mapped ? ["saved", t("已保存", "Saved")] : ["idle", t("尚未设置", "Not set")];
+  }
+
+  function badge(): SettingsBadge {
+    const draft = local?.read();
+    if (ticket || draft?.receipt || verify && (draft || latest)) return ["draft", t("待核实", "Needs verification")];
+    return draft || dirty() ? ["draft", t("草稿", "Draft")] : readStatus();
+  }
+
+  function syncStatus() {
+    if (!saves.pending() && !root.closest("[hidden]")) saves.status();
+  }
+
   function refresh() {
-    const projectScope = scope.value === "project";
+    const projectScope = scope === "project";
+    global.setAttribute("aria-pressed", String(!projectScope));
+    project.setAttribute("aria-pressed", String(projectScope));
     project.disabled = !workspace;
+    project.title = workspace || t("请先打开项目。", "Open a project first.");
+    heading.textContent = reference || t("选择已配置模型", "Choose a configured model");
+    heading.title = reference;
     const path = target ? target.workspace : workspace;
-    context.hidden = projectScope || !workspace || !!view;
+    context.hidden = projectScope || !workspace;
     location.textContent = projectScope ? t("项目 · ", "Project · ") + path + t("（.starscode）", " (.starscode)")
-      : t("全局 · 所有项目", "Global · All projects") + (path && includeProject.checked ? t(" · 预览项目 ", " · Preview project ") + path : "");
-    scope.disabled = model.disabled = includeProject.disabled = !!view || busy;
+      : t("全局 · 所有项目", "Global · All projects") + (!workspace ? t(" · 尚未打开项目", " · No project open")
+        : path && includeProject.checked ? t(" · 预览项目 ", " · Preview project ") + path : "");
+    model.disabled = includeProject.disabled = !online();
+    enter.disabled = !online() || !model.value.trim();
     if (picker) {
-      picker.trigger.disabled = model.disabled;
+      picker.trigger.disabled = model.disabled || busy;
       picker.refresh();
     }
-    read.textContent = view ? t("重新读取", "Reload") : t("读取", "Load");
-    read.disabled = busy || !online() || !model.value.trim() || !!latest
+    read.textContent = ticket ? t("核实原回执", "Check original receipt") : t("重新读取", "Reload");
+    read.disabled = busy || !online() || !reference || !!latest
       || (!!target?.workspace && target.workspace !== workspace);
-    reset.hidden = edit.hidden = !view;
-    reset.disabled = busy;
-    body.readOnly = !online() || busy && !autosaving || verify || !!saves.blocked();
+    edit.hidden = previewPanel.hidden = !view;
+    placeholder.hidden = !!view;
+    placeholder.textContent = busy ? t("正在读取提示词…", "Loading prompt…")
+      : reference ? t("未读取到正文。请核对下方提示。", "Could not load this prompt. See details below.")
+      : t("从左侧选择模型，或在“更多”中输入完整引用。", "Choose a model or enter a full reference under More.");
+    body.readOnly = !writable() || busy && !autosaving || verify;
+    state.textContent = verify ? t("待核实", "Verify") : autosaving ? t("保存中…", "Saving…")
+      : !writable() ? t("只读", "Read only") : dirty() ? t("已修改", "Edited")
+      : readStatus()[1];
     profileLabel.hidden = !target?.workspace;
     profile.disabled = busy || verify || profiles.length === 0;
     const bytes = new TextEncoder().encode(body.value).length;
     const invalid = bytes > 131072 || /\p{Cs}/u.test(body.value);
-    count.textContent = (dirty() ? t("已修改 · ", "Edited · ") : "")
+    count.textContent = Array.from(body.value).length.toLocaleString(locale) + t(" 字符 · ", " characters · ")
       + bytes.toLocaleString(locale) + " / " + (131072).toLocaleString(locale) + t(" 字节", " bytes");
     count.classList.toggle("mp-warning", invalid);
     body.setAttribute("aria-invalid", String(invalid));
@@ -226,9 +276,13 @@ export function createModelPrompts(saves: SettingsSaves) {
     save.hidden = !dirty() || !empty() || composing;
     discard.hidden = !local?.read() || !!latest;
     discard.disabled = busy || !!local?.read()?.receipt;
-    save.disabled = preview.disabled || !dirty() || !!saves.blocked();
+    save.disabled = preview.disabled || !dirty() || !writable();
+    actions.hidden = save.hidden && discard.hidden;
     compare.hidden = !latest;
     summary.hidden = !result;
+    previewTitle.textContent = t("生效预览", "Effective preview") + (!result ? ""
+      : result.blocked ? t(" · 已阻止", " · Blocked") : result.truncated ? t(" · 已截断", " · Truncated")
+      : result.warning ? t(" · 请核对来源", " · Check sources") : "");
     if (view) mapping.textContent = view.driver + " · " + (view.shared ? t("多处共用正文，保存将为此模型创建独立副本。",
       "This prompt is shared. Saving creates a separate copy for this model.")
       : view.mapped ? t("仅编辑此模型的正文。", "You’re editing only this model’s prompt.") : t("尚未配置。保存后将创建此模型的独立规则。",
@@ -244,33 +298,22 @@ export function createModelPrompts(saves: SettingsSaves) {
     failure.show();
     clearPreview();
     target = view = latest = undefined;
+    readState = undefined;
     verify = composing = false;
     local = savedProfile = undefined;
     ticket = disk.value = body.value = "";
     mapping.textContent = "";
     message();
     profile.selectedIndex = 0;
-    help.open = false;
+    help.open = previewPanel.open = false;
   }
 
   async function loadOptions(session: Negotiated, epoch: number) {
     const current = () => generation === epoch && ack === session && online();
-    if (!origin && session.capabilities.includes("profiles")) {
-      const catalog = await readCatalog("saved", current).catch(() => undefined);
+    if (session.capabilities.includes("profiles")) {
+      const first = await directory.load(session, current);
       if (!current()) return;
-      if (!catalog) {
-        catalogNote.textContent = t("模型目录不可用，可手动填写完整模型引用。",
-          "Catalog unavailable. Enter the full model reference manually.");
-        if (!view && !modelEdited) manual.open = true;
-      } else if (!modelEdited && !model.value && !busy && !view) {
-        const item = resolveCatalogItem(catalog, catalog.main);
-        if (item?.configured) {
-          picked = { model: item.model, driver: item.driver, provider: item.provider_id };
-          model.value = item.model;
-          refresh();
-          loadModel();
-        }
-      }
+      if (first && !modelEdited && !reference && !busy && !view) selectModel(first.selection, first.revision);
     }
     if (!current() || !workspace || !session.capabilities.includes("profiles")) return;
     try {
@@ -294,36 +337,56 @@ export function createModelPrompts(saves: SettingsSaves) {
     }
   }
 
-  function selectModel(next: ModelSelection, revision?: string) {
-    modelEdited = true;
-    picked = next;
-    catalogRevision = revision;
-    model.value = next.model;
-    manual.open = false;
-    clearPreview();
-    message();
-    refresh();
-    loadModel();
+  function switchTarget(ref: string, next: ModelSelection | undefined, revision: string | undefined,
+    layer: ModelRuleTarget["scope"], include: boolean) {
+    const epoch = generation;
+    const change = () => {
+      if (epoch !== generation || !online() || autosaving || layer === "project" && !workspace) return;
+      // A read or preview can finish after another row has been selected.
+      // Writes and receipt locks remain owned by the old draft in edit-queue.
+      ++selectionEpoch;
+      local?.pause(t("草稿已保留。", "Draft retained."));
+      busy = false;
+      clearEditor();
+      picked = next;
+      catalogRevision = revision;
+      reference = model.value = ref;
+      scope = layer;
+      includeProject.checked = include;
+      directory.select(reference);
+      panel.scrollTop = 0;
+      refresh();
+      if (reference) loadModel();
+      else syncStatus();
+    };
+    if (!saves.beforeLeave(change)) change();
   }
 
+  function selectModel(next: ModelSelection, revision?: string) {
+    modelEdited = true;
+    switchTarget(next.model, next, revision, scope, includeProject.checked);
+  }
   function mountPicker() {
     picker?.close();
     picker?.root.remove();
     picker = undefined;
     const session = ack;
-    manual.open = !online() || !session?.capabilities.includes("profiles");
-    if (manual.open || !session) return;
+    if (!online() || !session?.capabilities.includes("profiles")) return;
     const epoch = generation;
     picker = createModelChoice({
       ack: session, view: "saved", effortMode: "inherit", canCreate: !origin,
       label: t("选择已配置模型", "Choose configured model"),
-      current: () => ack === session && generation === epoch && !busy && !view && !!online(),
-      value: () => picked ?? (model.value ? { model: model.value } : {}),
+      current: () => ack === session && generation === epoch && !busy && !!online(),
+      value: () => picked ?? (reference ? { model: reference } : {}),
       // Offline suggestions are not configured keys. The exact-entry path
       // below still allows Core to check an open model table.
       allow: item => item.configured !== false,
       describe: item => item.configured === false ? t("尚未配置", "Not configured") : "",
-      onPick(next) { selectModel(next); },
+      onPick(next) {
+        selectModel(next);
+        // The picker may have just created a connection or model.
+        void directory.load(session, () => ack === session && generation === epoch && online());
+      },
     });
     picker.menu.addEventListener("beforetoggle", event => {
       if (event.newState === "open") modelEdited = true;
@@ -333,14 +396,13 @@ export function createModelPrompts(saves: SettingsSaves) {
 
   function update(connection: ConnectionState, path: string, request?: ModelPromptRequest) {
     if (view && connection.status === "connected" && connection.negotiated === ack && workspace === path) {
-      if (dirty() && !saves.blocked()) saves.draft();
+      syncStatus();
       refresh();
       return;
     }
-    if (view) {
-      saves.cancel();
-      clearEditor();
-    }
+    if (view) saves.cancel();
+    clearEditor();
+    directory.clear();
     ++generation;
     inFlight = undefined;
     busy = autosaving = false;
@@ -353,12 +415,14 @@ export function createModelPrompts(saves: SettingsSaves) {
     picked = undefined;
     catalogNote.textContent = "";
     updatePending();
-    scope.value = "global";
+    scope = "global";
     includeProject.checked = !!workspace;
-    model.value = "";
+    reference = model.value = "";
+    more.open = false;
     modelEdited = false;
     message();
     mountPicker();
+    syncStatus();
     if (!online()) message(ack ? t("当前 Core 未提供模型提示词功能。", "This Core doesn’t support model prompts.") : t("请先连接 Core。", "Connect to Core first."), true);
     else if (ack) {
       if (request) selectModel(request.selection, request.revision);
@@ -417,28 +481,32 @@ export function createModelPrompts(saves: SettingsSaves) {
       verify = true;
     }
     message(draft.reason, true);
-    saves.draft();
     refresh();
   }
 
   async function run(action: "read" | "preview" | "save", clearConfirmed = false, ctx?: EditContext): Promise<void> {
     if (!ack || busy || !online()) return;
     const epoch = generation;
+    const currentSelection = selectionEpoch;
     const owner = ack;
-    const current = () => epoch === generation && ack === owner && online();
+    const current = () => epoch === generation && currentSelection === selectionEpoch && ack === owner && online();
     const selection: ModelRuleTarget = target ?? {
-      scope: scope.value === "project" ? "project" : "global", model: model.value,
-      ...(workspace && (scope.value === "project" || includeProject.checked) ? { workspace } : {}),
+      scope, model: reference,
+      ...(workspace && (scope === "project" || includeProject.checked) ? { workspace } : {}),
     };
     if (selection.workspace && selection.workspace !== workspace) return;
     const write = action === "save";
-    if (write && (verify || !dirty() || saves.blocked() || empty() && !clearConfirmed)) return;
+    if (write && (verify || !dirty() || !writable() || empty() && !clearConfirmed)) return;
     const text = body.value;
     let readBack = false;
     picker?.close();
     autosaving = write;
     failure.show();
     busy = true;
+    if (action === "read") {
+      readState = "reading";
+      syncStatus();
+    }
     message(action === "save" ? t("正在保存…", "Saving…") : action === "read" ? t("正在读取…", "Reading…") : t("正在合成…", "Combining rules…"));
     refresh();
     try {
@@ -450,6 +518,7 @@ export function createModelPrompts(saves: SettingsSaves) {
           if (!current()) return;
           if (config.state !== "editable" || config.saved_revision !== catalogRevision) {
             message(t("目录已变化，请重新选择模型。", "Catalog changed. Choose the model again."), true);
+            void directory.load(owner, () => epoch === generation && ack === owner && online());
             return;
           }
         }
@@ -471,6 +540,7 @@ export function createModelPrompts(saves: SettingsSaves) {
           useLatest(saved, false);
           attach(saved);
         }
+        readState = undefined;
         return;
       }
       if (!view || verify) return;
@@ -501,6 +571,7 @@ export function createModelPrompts(saves: SettingsSaves) {
           || normalize(saved.text) !== text.replace(/^\uFEFF/, "")) throw { code: "run_unresolved" };
         ctx!.applied(saved.revision);
         view = saved;
+        readState = undefined;
         inFlight = undefined;
         if (body.value === draft.text && body.value !== view.text) body.value = view.text;
         if (dirty()) {
@@ -543,6 +614,10 @@ export function createModelPrompts(saves: SettingsSaves) {
       if (!current()) return;
       inFlight = undefined;
       autosaving = busy = false;
+      if (action === "read") {
+        if (readState === "reading") readState = "failed";
+        syncStatus();
+      }
       refresh();
       if (readBack) await run("read");
     }
@@ -550,28 +625,36 @@ export function createModelPrompts(saves: SettingsSaves) {
 
   model.onfocus = () => model.select();
   model.oninput = () => {
-    picker?.close();
-    picked = undefined;
-    catalogRevision = undefined;
     modelEdited = true;
-    clearPreview();
-    refresh();
+    enter.disabled = !online() || !model.value.trim();
   };
-  scope.onchange = includeProject.onchange = () => {
-    picker?.close();
-    clearPreview();
-    refresh();
-    if (picked) loadModel();
+  function manualRead() {
+    if (enter.disabled) return;
+    if (reference === model.value) return loadModel();
+    modelEdited = true;
+    switchTarget(model.value, undefined, undefined, scope, includeProject.checked);
+  }
+  enter.onclick = manualRead;
+  global.onclick = () => {
+    if (scope !== "global") switchTarget(reference, picked, catalogRevision, "global", includeProject.checked);
+  };
+  project.onclick = () => {
+    if (scope !== "project") switchTarget(reference, picked, catalogRevision, "project", includeProject.checked);
+  };
+  includeProject.onchange = () => {
+    const next = includeProject.checked;
+    includeProject.checked = !next;
+    switchTarget(reference, picked, catalogRevision, scope, next);
   };
   function schedule(immediate = false, clear = false, retain = false) {
-    if (verify || !local || !view || saves.blocked()) return;
+    if (verify || !local || !view || !writable()) return;
     if (!dirty() && !inFlight) {
       local.discard();
       saves.cancel();
-      saves.status();
+      syncStatus();
       return;
     }
-    const text = body.value, epoch = generation;
+    const text = body.value, epoch = generation, selectedTarget = selectionEpoch;
     const selected = profiles[profile.selectedIndex - 1];
     const ref = selected ?? savedProfile;
     const raw: Prompt = { text, driver: view.driver, ...(ref && { profile: ref }) };
@@ -581,7 +664,7 @@ export function createModelPrompts(saves: SettingsSaves) {
     const sensitive = sensitiveText(text) || !!ref && sensitiveText(ref.profile_id);
     saves.schedule(local, raw, sensitive ? undefined : raw, sensitive, immediate,
       composing || retain || reason ? undefined : async ctx => {
-        if (epoch !== generation || text !== body.value || ctx.base !== view?.revision
+        if (epoch !== generation || selectedTarget !== selectionEpoch || text !== body.value || ctx.base !== view?.revision
           || JSON.stringify(ref) !== JSON.stringify(profiles[profile.selectedIndex - 1])) return;
         await run("save", clear, ctx);
       }, reason);
@@ -640,11 +723,15 @@ export function createModelPrompts(saves: SettingsSaves) {
   }
   read.onclick = loadModel;
   model.onkeydown = event => {
-    if (event.key !== "Enter" || event.isComposing || event.repeat) return;
+    if (event.key !== "Enter" || event.isComposing || event.keyCode === 229 || event.repeat) return;
     event.preventDefault();
-    loadModel();
+    manualRead();
   };
-  preview.onclick = () => { if (!saves.pending()) void run("preview"); };
+  function previewRules() {
+    if (!preview.disabled && !saves.pending()) void run("preview");
+  }
+  preview.onclick = previewRules;
+  previewPanel.ontoggle = () => { if (previewPanel.open && !result) previewRules(); };
   save.onclick = event => {
     if (event.isTrusted && event.detail < 2 && !save.disabled && !save.hidden && empty()) schedule(true, true);
   };
@@ -653,25 +740,15 @@ export function createModelPrompts(saves: SettingsSaves) {
     useLatest(latest, retain);
     attach(view!);
     if (retain) schedule(false, false, true);
+    else syncStatus();
   }
   keep.onclick = () => compareWithLatest(true);
   accept.onclick = () => compareWithLatest(false);
-  function resetTarget() {
-    saves.cancel();
-    saves.status();
-    clearEditor();
-    if (!workspace) scope.value = "global";
-    includeProject.checked = !!workspace;
-    refresh();
-    if (picker) picker.focus();
-    else model.focus();
-  }
-  reset.onclick = () => { if (!busy) resetTarget(); };
   discard.onclick = event => {
     if (event.isTrusted && event.detail <= 1 && !discard.disabled && view && local?.discard()) {
       saves.cancel();
       useLatest(view, false);
-      saves.status();
+      syncStatus();
     }
   };
   function close(interrupted = false) {
@@ -683,7 +760,8 @@ export function createModelPrompts(saves: SettingsSaves) {
     ack = undefined;
     origin = undefined;
     catalogRevision = undefined;
-    workspace = model.value = catalogNote.textContent = location.textContent = mapping.textContent = "";
+    workspace = reference = model.value = catalogNote.textContent = location.textContent = mapping.textContent = "";
+    directory.clear();
     profiles = [];
     picker?.root.remove();
     picker = undefined;
@@ -693,5 +771,5 @@ export function createModelPrompts(saves: SettingsSaves) {
     clearEditor();
     return true;
   }
-  return { element: root, open: update, update, close, currentSource, selectModel };
+  return { element: root, open: update, update, close, currentSource, selectModel, badge };
 }

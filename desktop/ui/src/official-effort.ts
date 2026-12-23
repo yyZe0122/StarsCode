@@ -1,5 +1,6 @@
 import { config_get, type WriteGuard } from "./bridge";
-import { cachedOfficial, canDiscover, discoverSaved } from "./discovery-cache";
+import { cachedOfficial, canDiscover, inspectSaved, inspectionSequence } from "./discovery-cache";
+import { currentCatalog, observeCatalogRevision } from "./provider-catalog";
 import { officialEffortDriver, offlineEffort, validThoughtLevel } from "./effort";
 import { supportsMethod } from "./protocol-helpers";
 import type { CatalogPage, Negotiated } from "./types";
@@ -22,8 +23,8 @@ export function stillReported(source: EffortSource, driver: string, model: strin
     && report.models.some(row => row.id === model.slice(slash + 1) && row.efforts?.includes(level));
 }
 
-// Only foreground actions may fill a missing report. Reads, projections and
-// preflight never call this function. Core independently verifies the launch.
+// A send may refresh expired evidence even with periodic checks switched off.
+// Core independently verifies the model, installation and account at launch.
 export async function verifyOfficialEffort({ ack, current }: WriteGuard, { driver, model, effort: override, source, basis, profile }: {
   driver: string; model: string; effort?: string | undefined; source?: EffortSource | undefined;
   basis?: CatalogPage["basis"]; profile?: boolean;
@@ -34,9 +35,13 @@ export async function verifyOfficialEffort({ ack, current }: WriteGuard, { drive
   const slash = model.indexOf("/");
   const provider_id = model.slice(0, slash);
   const key = model.slice(slash + 1);
+  const owner = currentCatalog(ack);
+  const since = inspectionSequence();
+  const generation = owner?.generation;
   const config = await config_get({ params: { provider_id } }).catch(() => undefined);
-  if (!config) return false;
+  if (!config || !current() || owner !== currentCatalog(ack) || generation !== owner?.generation) return false;
   const { provider, saved_revision, runtime_revision } = config;
+  observeCatalogRevision(ack, saved_revision, runtime_revision);
   if (!current() || config.state !== "editable" || provider?.id !== provider_id || provider.driver !== driver
     || provider.enabled === false || source && saved_revision !== source.revision
     || basis === "running" && runtime_revision !== saved_revision || basis === "prospective" && runtime_revision !== null) return false;
@@ -56,17 +61,17 @@ export async function verifyOfficialEffort({ ack, current }: WriteGuard, { drive
     && report.models.some(row => row.id === key && row.efforts?.includes(level));
   const cached = cachedOfficial(ack, provider_id, driver, saved_revision, view);
   if (cached) return matches(cached);
-  if (offline) return true;
-  const controller = new AbortController();
-  const hide = () => { if (document.hidden) controller.abort(); };
-  document.addEventListener("visibilitychange", hide);
+  if (offline && source) {
+    // The saved allowlist authorizes this level. Old display data can only
+    // rule out a different installation, never grant a dynamic level.
+    const known = cachedOfficial(ack, provider_id, driver, saved_revision, view, true);
+    return !known || known.installation_id === source.installation;
+  }
   try {
-    const report = await discoverSaved({ ack, provider, saved_revision, current, signal: controller.signal,
-      ...(basis !== "saved" && { runtime_revision }) });
-    return !controller.signal.aborted && "models" in report && matches(report);
+    await inspectSaved({ ack, provider, saved_revision, runtime_revision, main: config.main }, "models", false, since);
+    const report = cachedOfficial(ack, provider_id, driver, saved_revision, view);
+    return !document.hidden && !!report && matches(report);
   } catch {
     return false;
-  } finally {
-    document.removeEventListener("visibilitychange", hide);
   }
 }

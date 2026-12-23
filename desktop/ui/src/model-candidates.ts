@@ -1,12 +1,12 @@
 import { supportsMethod } from "./protocol-helpers";
-import { validCatalogContinuity } from "./shared-wire";
+import { catalogSnapshot, currentCatalog, onCatalogChange, readCatalog } from "./provider-catalog";
 import { iconButton, iconReason } from "./star-icons";
 import { bindContextMenu, controlItem, copyItem, copyModel } from "./context-menu";
 import { t } from "./i18n";
 import { appendInspectionFailure, failureCapsule, failureOf } from "./failure";
 import { agentNames, driverAgent, markModel } from "./agent-mark";
-import { config_catalog, config_get } from "./bridge";
-import { cachedOfficial, canDiscover, httpCredentialsReady, localProduct, permittedInspection, type DiscoveryState } from "./discovery-cache";
+import { config_get } from "./bridge";
+import { cachedOfficial, canDiscover, displayReport, httpCredentialsReady, localProduct, observeInspections, permittedInspection, type DiscoveryState } from "./discovery-cache";
 import { watchInspection } from "./foreground-inspections";
 import { officialEffortDriver, offlineEffort } from "./effort";
 import type { EffortSource } from "./official-effort";
@@ -23,42 +23,7 @@ import "./model-actions.css";
 
 export const sources = { saved: t("已保存", "Saved"), prospective: t("新会话预览", "New conversation preview"), running: t("新会话已加载", "Loaded for new conversations") };
 
-export async function catalog(view: CatalogView, cursor?: string) {
-  const page = await config_catalog({ params: cursor ? { view, cursor } : { view } });
-  if (page.view !== view || (view === "saved" ? page.basis !== "saved"
-    : page.basis !== "running" && page.basis !== "prospective")) throw { code: "protocol_error" };
-  return page;
-}
-
-// Cursors bind a view, source and revision. Never publish a partial batch.
-export async function readCatalog(view: CatalogView, current: () => boolean, progress?: (pages: number) => void,
-  restart = true, ack?: Negotiated): Promise<CatalogPage | undefined> {
-  const items = new Map<string, CatalogItem>();
-  let first: CatalogPage | undefined;
-  let cursor: string | undefined;
-  let pages = 0;
-  try {
-    do {
-      if (!current()) return;
-      const page = await catalog(view, cursor);
-      if (!current()) return;
-      first ??= page;
-      if (first.basis !== page.basis || first.main !== page.main) throw { code: "config_conflict" };
-      for (const item of page.items) {
-        if (ack && !validCatalogContinuity(item.capabilities, ack)) throw { code: "protocol_error" };
-        items.set(identity(item), item);
-      }
-      cursor = page.next_cursor;
-      if (cursor) progress?.(++pages);
-    } while (cursor);
-    delete first.next_cursor;
-    first.items = Array.from(items.values());
-    return first;
-  } catch (error) {
-    if (restart && current() && (error as BridgeError)?.code === "config_conflict") return readCatalog(view, current, progress, false, ack);
-    throw error;
-  }
-}
+export { catalog, readCatalog } from "./provider-catalog";
 
 function identity(item: Pick<CatalogItem, "driver" | "model" | "provider_id">) {
   return JSON.stringify([item.driver, item.model ?? item.provider_id + "/"]);
@@ -101,7 +66,8 @@ export function sameModel(a: Pick<TurnModel, "model" | "driver">, b: Pick<TurnMo
 
 // Read only the evidence already available to the picker. A saved effort
 // never grants a new level or starts discovery.
-export function reportedLevels(ack: Negotiated, basis: CatalogPage["basis"] | undefined, report: ReturnType<typeof cachedOfficial>) {
+export function reportedLevels(ack: Negotiated, basis: CatalogPage["basis"] | undefined, report: ReturnType<typeof cachedOfficial>,
+  revision = report?.expected_revision) {
   const reported = new Map(report?.models.map(model => [model.id, model]));
   function withLevels<T extends ModelItem>(item: T): T {
     if (!officialEffortDriver(item.driver)) return item;
@@ -111,7 +77,7 @@ export function reportedLevels(ack: Negotiated, basis: CatalogPage["basis"] | un
     const model = reported.get(item.model.slice(item.provider_id.length + 1));
     return { ...item, efforts: model?.efforts ?? [],
       ...(model?.default_effort && { defaultEffort: model.default_effort }),
-      ...(model && { effortSource: { ack, model: item.model, revision: report.expected_revision!, installation: report.installation_id!, basis } }) };
+      ...(model && revision && { effortSource: { ack, model: item.model, revision, installation: report.installation_id!, basis } }) };
   }
   return { reported, withLevels };
 }
@@ -238,7 +204,7 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
   const context = element("div", "", "model-context");
   const back = button(t("全部实例", "All instances"));
   const target = element("bdi");
-  const cancel = button(t("取消查询", "Cancel lookup"));
+  const cancel = button(t("隐藏查询结果", "Hide results"));
   const retry = button(t("重新获取", "Fetch again"));
   context.append(back, target, cancel, retry);
   const list = element("ul", "", "model-list");
@@ -270,7 +236,7 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
   let promptRequest = 0;
   let pending: AbortController | undefined;
   let inspection: ReturnType<typeof watchInspection> | undefined;
-  let renderDiscovery: ((state: DiscoveryState) => void) | undefined;
+  let hideResults = false;
   let loading = false;
   let section: "all" | "favorites" | "recent" = "all";
   let highlighted: HTMLButtonElement | undefined;
@@ -281,14 +247,11 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
     && canRead() && supportsMethod(ack, "config_apply");
   const canEditPrompt = () => !!editPrompt && !readOnly && supportsMethod(ack, "model_rule_save");
 
-  function reset(next?: CatalogItem) {
+  function reset() {
     request++;
-    const prior = instance ?? selection();
-    renderDiscovery = undefined;
-    if (!inspection?.pending || !inspection.automatic || !next || next.provider_id !== prior?.provider_id || next.driver !== prior.driver) {
-      inspection?.dispose();
-      inspection = undefined;
-    }
+    hideResults = false;
+    inspection?.dispose();
+    inspection = undefined;
     pending?.abort();
     pending = undefined;
     instance = undefined;
@@ -304,17 +267,10 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
     clearDetails();
   }
 
-  // The selected model and its instance tab can be observing the very same
-  // lookup. Hand the in-flight result to the new view without cancelling it.
-  function observe(item: CatalogItem, render: (state: DiscoveryState) => void, automatic = true) {
-    renderDiscovery = render;
-    if (inspection?.pending && automatic) {
-      render({ status: "pending" });
-      return inspection;
-    }
+  function observe(item: CatalogItem, render: (state: DiscoveryState) => void) {
     inspection?.dispose();
     inspection = watchInspection({ ack, id: item.provider_id, driver: item.driver, revision, basis: page!.basis, main: page!.main,
-      current: () => live() && !!manage() }, "models", state => renderDiscovery?.(state), automatic);
+      current: () => live() && !!manage() }, "models", render);
     return inspection;
   }
 
@@ -363,15 +319,15 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
 
   let displayed: ReturnType<typeof cachedOfficial>;
   function currentReport() {
-    if (document.hidden || !discover || !manage() || !page || !revision) return;
+    if (hideResults || !discover || !manage() || !page || !revision) return;
     const target = instance ?? selection();
-    if (target && officialEffortDriver(target.driver)) return cachedOfficial(ack, target.provider_id, target.driver, revision, page.basis);
+    if (target && officialEffortDriver(target.driver)) return cachedOfficial(ack, target.provider_id, target.driver, revision, page.basis, true);
   }
 
-  // A completed foreground refresh can update the open menu without a
+  // A completed application refresh can update the open menu without a
   // catalog reload, a new inspection, or invalidating a draft confirmation.
   function refreshOptions() {
-    if (!live() || loading || pending || document.hidden) return;
+    if (!live() || loading || pending) return;
     const latest = currentReport();
     if (latest === displayed) return;
     if (instance) status.textContent = latest ? officialSummary(latest)
@@ -384,8 +340,20 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
     const needle = text.trim().toLowerCase();
     const report = currentReport();
     displayed = report;
-    const { reported, withLevels } = reportedLevels(ack, page?.basis, report);
-    if (instance?.manual && officialEffortDriver(instance.driver)) official = reported;
+    const selected = reportedLevels(ack, page?.basis, report, revision);
+    if (instance?.manual && officialEffortDriver(instance.driver)) official = selected.reported;
+    const levels = new Map<string, typeof selected>();
+    function withLevels<T extends ModelItem>(item: T): T {
+      if (instance || !discover || !manage() || !page || !revision || !officialEffortDriver(item.driver)
+        || report?.provider_id === item.provider_id) return selected.withLevels(item);
+      let source = levels.get(item.provider_id);
+      if (!source) {
+        const cached = cachedOfficial(ack, item.provider_id, item.driver, revision, page.basis, true);
+        source = reportedLevels(ack, page.basis, cached, revision);
+        levels.set(item.provider_id, source);
+      }
+      return source.withLevels(item);
+    }
     const manualRow = page && manual?.valid(text) ? resolveCatalogItem(page, text) : undefined;
     manualItem = manualRow && withLevels(manualRow);
     apply.disabled = loading || !manual?.valid(text) || canRead() && !manualItem
@@ -562,7 +530,7 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
     for (const [key, name] of [["all", t("全部", "All")], ["favorites", t("★ 收藏", "★ Favorites")],
       ["recent", t("最近选用", "Recent")]] as const) {
       tab(name, !instance && section === key, () => {
-        reset(selection());
+        reset();
         section = key;
         search.value = "";
         showPage();
@@ -600,7 +568,7 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
     const hint = readOnly ? t("当前目录只读", "Read-only catalog")
       : continuation && !discover ? t("续聊仅显示本地候选，Core 核对原绑定", "Local suggestions only. Core verifies the original binding")
       : discover && manage() && (canDiscover(ack) || supportsMethod(ack, "provider_models_discover"))
-        ? t("点实例查看候选，支持查询的来源可能联网", "Select an instance for suggestions. Supported sources may go online") : t("点实例查看本地候选", "Select an instance for local suggestions");
+        ? t("点实例查看候选，可手动刷新", "Select an instance to view candidates or refresh them") : t("点实例查看本地候选", "Select an instance for local suggestions");
     const summary = hint + (page.basis === "prospective" && !continuation ? t("。启动时会重新核对", ". Checked again at launch") : "");
     status.textContent = summary;
     count.textContent = sources[page.basis];
@@ -624,7 +592,7 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
     if (!page || !live() || document.hidden) return;
     const again = instance === item;
     if (again && (pending || inspection?.pending)) return;
-    reset(item);
+    reset();
     const { provider_id, driver } = item;
     const id = request;
     const valid = () => request === id && live() && !context.hidden && !!manage();
@@ -658,7 +626,6 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
     pending = controller;
     cancel.hidden = false;
     let canRetry = discover && permittedInspection(ack, "models", driver);
-    let automatic = true;
     tell(t("正在核对本机配置…", "Checking local settings…"));
     try {
       const config = await config_get({ params: { provider_id } });
@@ -688,7 +655,6 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
           tell(t("仅显示本地候选，不保证账号权限", "Local candidates only. Account access is unverified"));
           return;
         }
-        tell(t("正在通过已保存的本机程序查询模型，可能联网…", "Looking up models with the saved local program. It may go online…"));
       } else if (driver === "native" && provider.options) {
         const preset = presetFor(provider);
         protocol = httpProtocol(provider);
@@ -712,13 +678,6 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
           tell(t("本次连接没有发现权限", "This connection has no discovery permission"));
           return;
         }
-        automatic = !!preset;
-        if (!automatic && !force) {
-          retry.textContent = t("获取账号模型", "Fetch account models");
-          canRetry = true;
-          tell(t("自定义地址或请求头仅按需查询。", "Custom endpoints and headers are checked manually."));
-          return;
-        }
       } else {
         tell(t("仅显示本地候选，不查询账号", "Local candidates only. No account lookup"));
         return;
@@ -732,8 +691,8 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
         if (!querying && document.activeElement === cancel) search.focus();
         official.clear();
         remote = [];
-        if (state.status === "ready") {
-          const { report } = state;
+        const report = displayReport(state);
+        if (report) {
           if ("ids" in report) {
             remote = report.ids;
             tell(discoverySummary(report), report);
@@ -741,12 +700,13 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
             official = new Map(report.models.map(model => [model.id, model]));
             tell(officialSummary(report), report);
           }
-        } else if (state.status === "failed") {
-          tell(inspectionProblem(state.error), state.error);
-        } else tell(querying ? t("正在获取模型…", "Fetching models…")
+        }
+        if (state.status === "failed") {
+          tell(inspectionProblem(state.error) + (report ? t(" · 显示上次结果", " · Showing previous results") : ""), state.error);
+        } else if (!report || querying) tell(querying ? t("正在获取模型…", "Fetching models…")
           : t("仅显示本地候选", "Local candidates only"));
         filter();
-      }, automatic).refresh(force);
+      }).refresh(force);
     } catch (error) {
       if (valid() && (error as BridgeError)?.code === "config_conflict") return void load(0, true);
       if (valid()) {
@@ -768,6 +728,7 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
   function stop() {
     if (!pending && !inspection) return;
     request++;
+    hideResults = true;
     inspection?.dispose();
     inspection = undefined;
     pending?.abort();
@@ -778,13 +739,13 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
     if (!document.hidden) search.focus();
     cancel.hidden = true;
     retry.hidden = false;
-    status.textContent = t("已取消查询，保留本地候选。", "Lookup cancelled. Local candidates retained.");
+    status.textContent = t("已隐藏查询结果，保留本地候选。", "Results hidden. Local candidates retained.");
   }
   cancel.onclick = stop;
   retry.onclick = event => {
     if (event.isTrusted && event.detail <= 1 && instance && !retry.hidden) void enter(instance, true);
   };
-  back.onclick = () => { reset(selection()); search.value = ""; showPage(); search.focus(); };
+  back.onclick = () => { reset(); search.value = ""; showPage(); search.focus(); };
   search.oninput = event => { event.stopPropagation(); filter(); };
   apply.onclick = () => {
     if (!live() || apply.disabled || !manual?.valid(search.value)) return;
@@ -844,7 +805,8 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
     moveChoice(event, search, list, ".choice-model:enabled, summary");
   };
 
-  async function load(_to = 0, restarted = false): Promise<void> {
+  async function load(_to = 0, restarted = false, force = false): Promise<void> {
+    const previous = force && page && revision ? { page, revision } : undefined;
     reset();
     const id = request;
     const valid = () => id === request && live() && canRead();
@@ -863,22 +825,12 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
       : t("本次连接没有目录权限。", "This connection cannot read the model catalog.");
     if (!loading) return;
     try {
-      // Pin the saved revision for an explicit instance lookup. The catalog
-      // itself returns opaque cursors, never a revision.
-      if (manage() || canEditPrompt()) {
-        revision = await config_get({ params: {} }).then(config => config.saved_revision, () => undefined);
-        if (!valid()) return;
-      }
-      const result = await readCatalog(view, valid, n => {
+      const snapshot = await catalogSnapshot(view, valid, n => {
         status.textContent = t(`已读取 ${n} 页，目录仍在加载…`, `Read ${n} pages. Still loading the catalog…`);
-      }, false, ack);
-      if (!valid() || !result) return;
-      if (revision && (manage() || canEditPrompt())) {
-        const saved = await config_get({ params: {} }).catch(() => undefined);
-        if (!valid()) return;
-        if (!saved) revision = undefined;
-        else if (saved.saved_revision !== revision) throw { code: "config_conflict" };
-      }
+      }, false, ack, force);
+      if (!valid() || !snapshot) return;
+      const { page: result } = snapshot;
+      revision = snapshot.revision;
       // Disabled instances remain editable in Providers but are never candidates.
       page = { ...result, items: result.items.filter(item => item.enabled !== false) };
       loading = false;
@@ -887,18 +839,35 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
     } catch (error) {
       if (!valid()) return;
       if (!restarted && (error as BridgeError)?.code === "config_conflict") return load(0, true);
-      page = undefined;
       loading = false;
-      filter();
-      status.textContent = t("未能完整读取目录，请刷新。", "Could not load the complete catalog. Refresh to retry.");
+      const owner = currentCatalog(ack);
+      if (previous && owner?.revision === previous.revision && (view === "saved"
+        || owner.runtime === (previous.page.basis === "running" ? previous.revision : null))) {
+        page = previous.page;
+        revision = previous.revision;
+        showPage();
+        status.textContent = t("目录刷新失败，显示上次的完整目录。", "Refresh failed. Showing the last complete catalog.");
+      } else {
+        filter();
+        status.textContent = t("未能完整读取目录，请刷新。", "Could not load the complete catalog. Refresh to retry.");
+      }
       const failure = failureOf(error);
       if (failure) status.append(failureCapsule(failure));
     }
     refresh.disabled = false;
     iconReason(refresh, "");
   }
-  refresh.onclick = () => { search.focus(); void load(); };
+  refresh.onclick = () => { search.focus(); void load(0, false, true); };
+  const forgetCatalog = onCatalogChange(ack, () => {
+    if (live() && !loading) void load();
+  });
+  const forgetModels = observeInspections(ack, (id, operation) => {
+    if (operation === "models" && !instance && !loading && live() && discover && manage()
+      && id !== selection()?.provider_id && page?.items.some(item => item.provider_id === id && officialEffortDriver(item.driver))) filter();
+  });
   function close() {
+    forgetCatalog();
+    forgetModels();
     reset();
     root.remove();
   }

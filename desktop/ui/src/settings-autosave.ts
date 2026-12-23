@@ -2,10 +2,11 @@ import { isFrozen, type Edit, type EditContext } from "./edit-queue";
 import { t } from "./i18n";
 
 export type SettingsSaves = ReturnType<typeof createSettingsSaves>;
+export type SettingsBadge = [state: "idle" | "reading" | "error" | "draft" | "saved", text: string];
 
 // Display and navigation for the Settings panel. Serialization, draft ownership
 // and receipt locks belong to the window-wide editor queue.
-export function createSettingsSaves() {
+export function createSettingsSaves(idle?: () => SettingsBadge | undefined) {
   const badge = document.getElementById("settings-save-status")!;
   let manual = false;
   let scheduled: Pick<Edit<unknown>, "pause" | "flush" | "pending"> | undefined;
@@ -14,16 +15,19 @@ export function createSettingsSaves() {
   let failed = false;
   let generation = 0;
 
-  function paint(state: string, text: string) {
+  function paint(state: string, text: string, title = text) {
     badge.dataset.state = state;
-    badge.title = text;
-    badge.textContent = state === "error" ? t("未生效", "Not applied") : text;
+    badge.title = title;
+    badge.textContent = text;
   }
   function status(error = "") {
     failed = !!error;
-    if (error) paint("error", error);
+    if (error) paint("error", t("未生效", "Not applied"), error);
     else if (manual || running || scheduled) paint("saving", t("写入中…", "Writing…"));
-    else paint("saved", t("已生效", "Applied"));
+    else {
+      const display: SettingsBadge = idle?.() ?? ["saved", t("已生效", "Applied")];
+      paint(...display);
+    }
   }
   function draft(text = t("草稿", "Draft")) { paint("draft", text); }
   function cancel() {

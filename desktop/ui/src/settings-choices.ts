@@ -1,7 +1,7 @@
 import { config_get } from "./bridge";
 import { createChoice, type ChoiceItem } from "./choice";
 import { t } from "./i18n";
-import { readCatalog } from "./model-candidates";
+import { catalogSnapshot } from "./provider-catalog";
 import { presets } from "./model-presets";
 import { element } from "./turn";
 import type { CatalogPage, ConfigGetParams, ConfigOperation, ConfigSlot, ConfigView, ModelFields, Negotiated, ProviderView } from "./types";
@@ -73,10 +73,8 @@ export async function httpModelTable(catalog: SavedCatalog, provider_id: string,
   return { manual, keys, bindings, aliases };
 }
 
-// The catalog has opaque cursors but no revision. Only share a complete local
-// read within this editor, after checking its saved revision.
+// Editors share the application's complete page but keep their own write base.
 export function savedCatalog(revision: string, connection: () => Negotiated | undefined) {
-  let page: Promise<CatalogPage> | undefined;
   async function get(params: ConfigGetParams) {
     const owner = connection();
     if (!owner) throw new Error();
@@ -87,15 +85,9 @@ export function savedCatalog(revision: string, connection: () => Negotiated | un
   async function read() {
     const owner = connection();
     if (!owner) throw new Error();
-    page ??= (async () => {
-      const result = await readCatalog("saved", () => owner === connection());
-      if (!result || owner !== connection()) throw new Error();
-      await get({});
-      return result;
-    })().catch(error => { page = undefined; throw error; });
-    const result = await page;
-    if (owner !== connection()) throw new Error();
-    return result;
+    const result = await catalogSnapshot("saved", () => owner === connection(), undefined, true, owner);
+    if (owner !== connection() || result?.revision !== revision) throw new Error();
+    return result.page;
   }
   const saved = new Map<Option, string[]>();
   async function load(name: Option, live: () => boolean) {

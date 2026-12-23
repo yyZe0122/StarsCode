@@ -423,22 +423,22 @@
 
     <dialog id="settings-panel" aria-labelledby="settings-title">
       <header class="line" id="settings-bar">
-        <button id="settings-close" class="quiet icon" title="返回对话 (Esc)" data-en-title="Back to chat (Esc)" aria-label="返回对话 (Esc)" data-en-aria-label="Back to chat (Esc)">
-          <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M16 10H3m6-6-6 6 6 6"/></svg>
-        </button>
         <h2 id="settings-title" tabindex="-1" autofocus data-en="Settings">设置</h2>
         <span id="settings-save-status" role="status" aria-live="polite" data-en="Saved">已保存</span>
+        <button id="settings-close" class="quiet icon" title="关闭设置 (Esc)" data-en-title="Close settings (Esc)" aria-label="关闭设置 (Esc)" data-en-aria-label="Close settings (Esc)">
+          <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M5 5l10 10M15 5 5 15"/></svg>
+        </button>
       </header>
       <nav id="settings-home" aria-label="设置分类" data-en-aria-label="Settings categories">
         <h3 data-en="Models">模型</h3>
         <button id="settings-manage" class="quiet" aria-controls="settings-body">
           <svg aria-hidden="true" viewBox="0 0 20 20"><path d="m2 6 8-4 8 4-8 4zM2 10l8 4 8-4M2 14l8 4 8-4"/></svg>
-          <span data-en="Agent providers">智能体提供方</span>
+          <span data-en="Models &amp; connections">模型与连接</span>
         </button>
         <p id="settings-provider-state" role="status"></p>
-        <button id="settings-edit-bindings" class="quiet" aria-controls="settings-body">
+        <button id="settings-edit-bindings" class="quiet" aria-controls="settings-body" hidden>
           <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 5h14M3 10h14M3 15h14"/><path d="M7 3v4m6 1v4m-6 1v4" stroke-width="3"/></svg>
-          <span data-en="Model assignments">模型用途分配</span>
+          <span data-en="Default assignments">默认分配</span>
         </button>
         <button id="settings-prompts" class="quiet" aria-controls="prompts-page">
           <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 3h14v11H9l-5 4v-4H3zM7 7h6M7 10h4"/></svg>
@@ -582,14 +582,13 @@
         </section>
         <div id="settings-body" role="region" aria-labelledby="settings-title" hidden>
           <div id="providers-tools" class="line" hidden>
-            <h3 data-en="Agent providers">智能体提供方</h3>
-            <button id="provider-add" class="quiet icon"></button>
-            <input type="search" id="provider-search" autocomplete="off" placeholder="搜索提供方或模型" data-en-placeholder="Search providers or models" aria-label="搜索提供方或模型" data-en-aria-label="Search providers or models" />
+            <input type="search" id="provider-search" autocomplete="off" placeholder="搜索产品、连接或模型" data-en-placeholder="Find products, connections or models" aria-label="搜索产品、连接或模型" data-en-aria-label="Find products, connections or models" />
             <button id="provider-update-all" class="quiet" data-en="Preview CLI updates…" hidden>预览 CLI 更新…</button>
-            <button id="provider-check-all" class="quiet"><span id="provider-checked" data-en="Check now">立即检查</span></button>
+            <button id="provider-check-all" class="quiet"><span id="provider-checked" data-en="Refresh all">刷新全部</span></button>
           </div>
-          <fieldset id="settings-directory" aria-label="提供方目录" data-en-aria-label="Provider directory" hidden>
+          <fieldset id="settings-directory" aria-label="产品与连接" data-en-aria-label="Products and connections" hidden>
             <div id="provider-list"></div>
+            <p id="setup-network" class="setup-hint" hidden data-en="Manual checks can start the local CLI and go online. No chat messages are sent.">手动查询或检查可能启动本机程序并联网，不发送对话。</p>
           </fieldset>
           <div id="provider-detail" tabindex="0">
           <div role="status">
@@ -598,11 +597,6 @@
           </div>
           <form id="setup-form" autocomplete="off" spellcheck="false" novalidate hidden>
             <fieldset id="setup-fields" aria-labelledby="settings-title">
-              <aside id="setup-directory" aria-label="选择提供方" data-en-aria-label="Choose a provider">
-                <input id="setup-search" type="search" placeholder="搜索产品或协议" data-en-placeholder="Search products or protocols" aria-label="搜索产品或协议" data-en-aria-label="Search products or protocols" />
-                <p id="setup-network" class="setup-hint" data-en="Selecting Codex, Claude Code or Antigravity CLI starts the local program to fetch models. It may go online. No chat messages are sent.">点选 Codex、Claude Code 或 Antigravity CLI 会启动本机程序获取模型，可能联网，不发送对话。</p>
-                <div id="setup-sources"></div>
-              </aside>
               <section id="setup-detail" aria-labelledby="setup-provider-name">
                 <div class="line provider-heading">
                   <bdi id="setup-provider-name"></bdi>

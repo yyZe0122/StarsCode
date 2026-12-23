@@ -4,15 +4,18 @@ import { bindContextMenu, controlItem, copyModel } from "./context-menu";
 import { t, locale } from "./i18n";
 import { appendInspectionFailure, credentialFailure, failureCapsule, failureInfo, inspectionFailure, inspectionIDs } from "./failure";
 import { config_get, provider_models_discover, provider_probe } from "./bridge";
-import { choiceButton } from "./choice";
+import { choiceButton, createChoice, type ChoiceItem } from "./choice";
+import { effortChoices } from "./model-editor";
 import { createBindingEditor } from "./binding-editor";
-import { httpCredentialsReady, inspectionSlot, type DiscoveryState } from "./discovery-cache";
+import { displayReport, httpCredentialsReady, inspectionSlot, type DiscoveryState } from "./discovery-cache";
+import { automaticPreference, customConnection, observeRefreshPreference, setAutoEnabled } from "./provider-refresh";
+import { currentCatalog } from "./provider-catalog";
 import { watchInspection } from "./foreground-inspections";
 import { catalogTools, tableHead } from "./official-list";
-import { checking, failed, unsupported, type ProviderConsole } from "./provider-console";
+import { checking, failed, unchecked, unsupported, type ProviderConsole } from "./provider-console";
 import { invalid, validBaseURL } from "./first-setup";
-import { addModels, firstModelNotice, httpModelTable, slotNames, type SavedCatalog } from "./settings-choices";
-import { localModels, presetFor, presets } from "./model-presets";
+import { addModels, firstModelNotice, httpModelTable, loadChoices, slotNames, type SavedCatalog } from "./settings-choices";
+import { httpProtocol, localModels, presetFor, presets } from "./model-presets";
 import { element } from "./turn";
 import type {
   BridgeError, ConfigApplyParams, ConfigOperation, ConfigSlot, ConfigView, InspectionReason, Negotiated,
@@ -143,7 +146,7 @@ export function createHttpModels({
   const header = element("div", "", "line");
   const heading = element("h3", t("模型", "Models"));
   const add = choiceButton(selecting ? t("＋ 添加并选用", "＋ Add and use") : t("＋ 添加模型", "＋ Add model"));
-  const refresh = iconButton(choiceButton(""), "refresh", t("重新获取账号模型，跳过缓存", "Refresh account models, bypassing the cache"));
+  const refresh = iconButton(choiceButton(""), "refresh", t("刷新账号模型", "Refresh account models"));
   refresh.disabled = add.disabled = true;
   header.append(heading, add);
   if (ui) refresh.classList.add("mini-action");
@@ -157,7 +160,9 @@ export function createHttpModels({
   list.setAttribute("aria-label", t("实例模型", "Instance models"));
   const dialog = element("dialog", "", "provider-dialog http-model-confirm");
   dialog.onclose = () => { if (!dialog.open) dialog.replaceChildren(); };
-  const columns = tableHead(false);
+  const effortColumn = !!ui && !selecting && !!onApply && !!catalog && ["openai-chat", "openai-responses"].includes(httpProtocol(provider));
+  root.classList.toggle("with-effort", effortColumn);
+  const columns = tableHead(effortColumn);
   columns.hidden = true;
   const empty = element("p", t("没有匹配的模型。", "No matching models."), "setup-hint");
   empty.hidden = true;
@@ -169,6 +174,7 @@ export function createHttpModels({
   let table: ModelTable | undefined;
   let discovered: readonly string[] = [];
   let inspection: ReturnType<typeof watchInspection> | undefined;
+  let stopAutoRefresh: (() => void) | undefined;
   let disposed = false;
   const live = () => !disposed && root.isConnected && current();
   const validKey = (key: string) => !!key && key === key.trim() && !/\p{Cc}/u.test(key);
@@ -225,6 +231,48 @@ export function createHttpModels({
       selecting ? t("添加并选用", "Add and use") : t("确认添加", "Confirm addition"), () => ops, key);
   }
 
+  // Preferences live in individual declarations. Read the selected row at
+  // the catalog revision instead of probing every model while browsing.
+  const effortLevels = new Map(Object.entries(provider.supported_efforts ?? {}));
+  function effortControl(key: string) {
+    const supported = effortLevels.get(key) ?? [];
+    let items: ChoiceItem[] = [];
+    let value = "";
+    const label = t("强度", "Effort");
+    const choice = createChoice({
+      label, value: () => value, items: () => items, current: live,
+      onOpen(panel) {
+        items = [];
+        panel.refresh();
+        void loadChoices(panel, async () => {
+          const saved = await catalog!.get({ provider_id, model_key: key });
+          if (!panel.current()) return;
+          if (!saved.model || saved.provider?.id !== provider_id || saved.saved_revision !== expected_revision) throw new Error();
+          value = saved.model.reasoningEffort ?? "";
+          const levels = effortChoices(supported, value);
+          function options() {
+            const text = panel.search.value;
+            const custom = !supported.length && validKey(text) && !text.includes("{file:") && text !== value;
+            items = custom ? [{ value: text, label: t("使用自定义强度 · ", "Use custom effort · ") + text }, ...levels] : levels;
+            panel.refresh();
+          }
+          if (!supported.length) {
+            panel.search.placeholder = t("输入自定义强度", "Enter a custom effort");
+            panel.search.addEventListener("input", options);
+          }
+          options();
+          choice.refresh();
+        });
+      },
+      onPick(reasoningEffort) {
+        if (value !== reasoningEffort) apply([{ op: "put_model", provider_id, model_key: key, fields: { reasoningEffort } }]);
+      },
+    });
+    choice.trigger.setAttribute("aria-label", label + " · " + prefix + key);
+    choice.root.classList.add("catalog-effort");
+    return choice.root;
+  }
+
   function render() {
     if (!table && add.disabled) return;
     const rows = new Map<string, ModelRow>();
@@ -255,6 +303,8 @@ export function createHttpModels({
       const label = element("label", "", "official-choice");
       const box = element("input");
       box.type = "checkbox";
+      box.setAttribute("role", "switch");
+      box.className = "catalog-toggle";
       box.checked = saved;
       box.disabled = !table || !onApply || saved && selecting;
       box.setAttribute("aria-label", (saved ? t("移除模型 · ", "Remove model · ") : t("添加模型 · ", "Add model · ")) + key);
@@ -275,27 +325,23 @@ export function createHttpModels({
       const badge = element("span", source || t("已保存", "Saved"), "sc-badge");
       if (saved) badge.dataset.tone = "ok";
       else if (discovered.includes(key)) badge.dataset.tone = "running";
-      entry.append(copy, badge, actions);
+      entry.append(copy, badge);
+      if (effortColumn) entry.append(saved ? effortControl(key) : element("span", "—", "catalog-effort"));
+      entry.append(actions);
       const menu = [copyModel(prefix + (via ?? key))];
-      if (!selecting && onApply && (saved || table?.manual && slots.length) && provider.enabled !== false && !slots.includes("main")) {
-        const main = choiceButton(t("设为主模型", "Set as main"));
-        const ref = prefix + (via ?? key);
-        main.setAttribute("aria-label", main.textContent + " · " + ref);
-        const setMain = (event: MouseEvent | KeyboardEvent) => {
-          if (event.isTrusted && event.detail <= 1 && entry.isConnected) apply([{ op: "set_binding", slot: "main", ref }]);
-        };
-        main.onclick = setMain;
-        menu.push(controlItem(main, main.textContent!, setMain));
-        actions.append(main);
+      if (ui && !selecting && onApply && (saved || table?.manual && slots.length)) {
+        for (const button of ui.modelActions(via ?? key, slots.includes("main"))) {
+          actions.append(button);
+          menu.push(controlItem(button));
+        }
       }
       if (onSelect) {
-        const edit = choiceButton(t("高级编辑", "Advanced"));
-        edit.setAttribute("aria-label", edit.textContent + " · " + key);
+        const edit = iconButton(choiceButton(""), "tune", t("高级编辑 · ", "Advanced · ") + key);
         const inspect = (event: MouseEvent | KeyboardEvent) => {
           if (event.isTrusted && event.detail <= 1 && live() && entry.isConnected) onSelect(via ?? key, expected_revision, discovered, saved);
         };
         edit.onclick = inspect;
-        menu.push(controlItem(edit, edit.textContent!, inspect));
+        menu.push(controlItem(edit, edit.title, inspect));
         actions.append(edit);
       }
       actions.append(label);
@@ -337,10 +383,10 @@ export function createHttpModels({
     refresh.setAttribute("aria-busy", String(busy));
     iconReason(refresh, busy ? checking : "");
     ui?.issue("discovery");
-    discovered = [];
+    const displayed = displayReport(state);
+    discovered = displayed && "ids" in displayed ? displayed.ids : [];
     if (state.status === "ready" && "ids" in state.report) {
       const { report } = state;
-      discovered = report.ids;
       const summary = discoverySummary(report);
       const count = report.ids.length.toLocaleString(locale);
       if (report.state === "unsupported") ui?.status("models", unsupported, "muted", report.checked_at);
@@ -355,16 +401,57 @@ export function createHttpModels({
     } else if (state.status === "failed") {
       ui?.status("models", failed, "error");
       unavailable(inspectionSummary(state.error), state.error);
+      if (displayed) status.append(t(" 显示上次结果。", " Showing previous results."));
     } else {
+      if (!busy) {
+        ui?.status("program", unchecked);
+        ui?.status("account", unchecked);
+      }
       ui?.status("models", busy ? checking : t("未查询", "Not checked"), busy ? "running" : "muted");
       status.textContent = busy ? t("正在获取账号模型…", "Fetching account models…")
-        : preset ? "" : t("自定义地址或请求头仅按需查询。", "Custom endpoints and headers are checked manually.");
+        : t("尚未获取账号模型，可手动刷新。", "No account models fetched yet. Refresh to check now.");
     }
     render();
   }
   refresh.onclick = event => {
     if (event.isTrusted && event.detail <= 1 && !refresh.disabled && refresh.ariaDisabled !== "true") void inspection?.refresh(true);
   };
+
+  async function autoRefresh() {
+    const id = await customConnection(provider).catch(() => undefined);
+    if (!live()) return;
+    const row = element("div", "", "provider-auto-refresh");
+    const label = element("label", "", "provider-toggle");
+    const toggle = element("input");
+    toggle.type = "checkbox";
+    const available = !view?.failure && httpCredentialsReady(provider) && supportsMethod(ack, "provider_models_discover");
+    toggle.disabled = true;
+    label.append(toggle, t("允许自动获取此连接的模型", "Automatically fetch models for this connection"));
+    const hint = element("small", t("无法核实完整地址或凭据引用，不能开启自动获取。",
+      "Automatic discovery requires a verifiable address and credential reference."));
+    hint.setAttribute("role", "status");
+    row.append(label, hint);
+    header.after(row);
+    if (!id) return;
+    const sync = () => {
+      const preference = automaticPreference(id);
+      toggle.checked = preference === "on";
+      toggle.indeterminate = preference === "unavailable";
+      toggle.disabled = !toggle.checked && !available;
+      hint.textContent = preference === "unsaved"
+        ? t("偏好未能保存。此窗口已关闭自动获取，其他窗口或重启后仍可能自动获取。请检查本机存储。",
+          "Preference not saved. Automatic discovery is off in this window, but may still run in other windows or after restart. Check local storage.")
+        : preference === "unavailable"
+          ? t("无法读取本机偏好，核实授权前不会自动获取。", "Can’t read local preferences. Automatic discovery requires a verified opt-in.")
+          : t("启动、定时和刷新全部时，将使用已保存的凭据访问此地址。", "Use saved credentials at this address on startup, scheduled checks and Refresh all.");
+    };
+    stopAutoRefresh = observeRefreshPreference(sync, id);
+    toggle.onchange = event => {
+      event.stopPropagation();
+      if (!event.isTrusted || !live() || currentCatalog(ack)?.revision !== expected_revision) return sync();
+      setAutoEnabled(ack, id, toggle.checked);
+    };
+  }
 
   async function start() {
     if (!live()) return;
@@ -379,6 +466,7 @@ export function createHttpModels({
         return;
       }
       provider = view.provider;
+      if (!preset && !selecting) void autoRefresh();
       if (selecting && document.activeElement?.id === "settings-title") search.focus({ preventScroll: true });
       if (provider.enabled === false) unavailable(t("实例已停用，无法发现模型", "Instance disabled. Discovery is unavailable"));
       else if (view.failure || !httpCredentialsReady(provider)) unavailable(t("凭据未就绪，无法发现模型", "Credentials unavailable"), view);
@@ -387,10 +475,8 @@ export function createHttpModels({
         ui?.status("models", unsupported);
         unavailable(t("本次连接不支持模型发现", "Discovery is unavailable on this connection"));
       } else {
-        const automatic = !!presetFor(provider);
         inspection = watchInspection({ ack, id: provider_id, driver: "native", revision: expected_revision, current: live },
-          "models", showDiscovery, automatic);
-        showDiscovery({ status: "idle" });
+          "models", showDiscovery);
         void inspection.refresh();
       }
       if (catalog) {
@@ -414,6 +500,7 @@ export function createHttpModels({
     element: root,
     dispose() {
       disposed = true;
+      stopAutoRefresh?.();
       inspection?.dispose();
       if (dialog.open) dialog.close();
       refresh.remove();

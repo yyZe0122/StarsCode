@@ -32,7 +32,8 @@ export function providerMetadata(saved: ProviderMetadata & { id?: string; driver
   // belongs to the saved declaration and must survive by omission.
   const usage = saved.driver && toggle(t("用量访问", "Usage access"),
     t("读取官方配额与用量", "Read official quotas and usage"), saved.usage_access ?? true);
-  if (usage) usage.title = t("打开配额或会话状态时，允许本机官方程序查询。", "Allow the official program to query usage when you open quotas or session status.");
+  if (usage) usage.title = t("允许本机官方程序在启动、定时刷新或手动刷新时查询配额与用量。",
+    "Allow the official program to check quotas and usage at startup and during scheduled or manual refreshes.");
 
   draftFields({ display_name: name, enabled, ...(usage && { usage_access: usage }) });
   function read(): ProviderMetadata {

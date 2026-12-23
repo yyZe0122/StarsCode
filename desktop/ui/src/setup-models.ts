@@ -1,5 +1,6 @@
 import { supportsMethod } from "./protocol-helpers";
 import { t, locale } from "./i18n";
+import { iconButton } from "./star-icons";
 import { credentialFailure, inspectionFailure, failureSlot, focusRepairField } from "./failure";
 import { inspectionSlot } from "./discovery-cache";
 import { createChoice, type ChoiceItem } from "./choice";
@@ -25,7 +26,7 @@ export function setupModels(
 ) {
   const password = form.querySelector<HTMLInputElement>("#setup-password")!;
   const choices = form.querySelector<HTMLSelectElement>("#setup-models")!;
-  const manual = new Option(t("手填模型名…", "Enter a model name…"), "");
+  const manual = new Option(t("手动输入…", "Enter manually…"), "");
   const field = form.querySelector<HTMLInputElement>("#setup-model")!;
   const list = form.querySelector<HTMLElement>("#setup-live-models")!;
   const provider = form.querySelector<HTMLInputElement>("#setup-id")!;
@@ -42,8 +43,8 @@ export function setupModels(
   const title = form.querySelector<HTMLElement>("#setup-manual-title")!;
   const help = element("span", "?", "setting-help");
   help.tabIndex = 0;
-  help.title = t("最多可选 128 个模型。手填时每次添加一个 ID。离线建议不代表账号权限。",
-    "Select up to 128 models. Enter custom IDs one at a time. Offline suggestions don’t guarantee access.");
+  help.title = t("可多选，最多 128 项。手填时每次一个 ID。离线建议不代表账号权限。",
+    "Select up to 128 models or enter IDs one at a time. Offline suggestions don’t guarantee access.");
   help.setAttribute("aria-label", help.title);
   const hint = form.querySelector<HTMLElement>("#setup-source")!;
   const status = form.querySelector<HTMLElement>("#setup-discovery")!;
@@ -68,7 +69,7 @@ export function setupModels(
   const manualEntry = () => !list.hidden || choices.selectedOptions[0] === manual;
   let saved: ChoiceItem[] = [];
   const reuse = createChoice({
-    label: t("从已保存的连接选模型名", "Reuse a model name from saved connections"),
+    label: t("复用已有模型名", "Reuse a saved model name"),
     value: () => "", items: () => saved, modelMenu: true,
     current: () => !!connection() && !!sourceOf(),
     onOpen(panel) {
@@ -117,7 +118,9 @@ export function setupModels(
       const row = box.closest<HTMLElement>(".sc-table-row")!;
       const active = id === target && box.checked && !!role;
       const action = row.querySelector("button")!;
-      action.hidden = active || !box.checked || !role;
+      action.hidden = !box.checked;
+      action.disabled = active;
+      action.setAttribute("aria-pressed", String(active));
       if (row.dataset.bound !== String(active) || active) catalogRole(row, active ? role : "");
     }
     table.apply();
@@ -160,13 +163,19 @@ export function setupModels(
         };
         const kind = found.has(id) ? "reported" : local.includes(id) ? "offline" : "draft";
         const source = kind === "reported" ? t("官方发现", "Reported") : kind === "offline" ? t("离线建议", "Offline") : t("草稿", "Draft");
-        return catalogRow(model, box, source, "", kind, () => provider.value.trim() + "/" + id, () => {
-          if (!checked.has(id)) return;
+        const use = selecting();
+        const action = iconButton(element("button", "", use ? "quiet" : "quiet default-model"), use ? "check" : "star",
+          (use ? t("创建后选用 · ", "Use after creation · ") : t("设为默认主模型 · ", "Set as default main model · ")) + id);
+        action.type = "button";
+        action.onclick = event => {
+          if (event.detail > 1 || !action.isConnected || !checked.has(id)) return;
+          if (!use && !bound()) main.checked = true;
           target = id;
           updateSelection();
           fields.dispatchEvent(new Event("input", { bubbles: true }));
           box.focus({ preventScroll: true });
-        }, selecting() ? t("选用", "Use") : t("设为主模型", "Set as main"));
+        };
+        return catalogRow(model, box, source, "", kind, () => provider.value.trim() + "/" + id, [action]);
       },
       change(id, effort) {
         if (effort) efforts.set(id, effort);
@@ -265,8 +274,8 @@ export function setupModels(
       if (previous) field.value = previous;
       manual.selected = true;
     }
-    hint.textContent = local.length ? t("离线建议来自内置目录。列表不代表账号权限、模型能力或限额。",
-        "Offline suggestions come from the built-in catalog. The list doesn’t guarantee account access, model capabilities or limits.") : "";
+    hint.textContent = local.length ? t("列表不保证账号权限、模型能力或限额。",
+      "The list doesn’t guarantee account access, model capabilities or limits.") : "";
     sync();
   }
 
@@ -298,7 +307,7 @@ export function setupModels(
     list.hidden = add.hidden = !driver;
     statusCell("models", offline);
     choices.closest("label")!.hidden = !list.hidden;
-    title.textContent = list.hidden ? t("手填模型名", "Enter model name") : t("手填模型 ID", "Custom model ID");
+    title.textContent = list.hidden ? t("模型名", "Model name") : t("手填模型 ID", "Custom model ID");
     if (!list.hidden) {
       title.append(help);
       choices.replaceChildren();

@@ -151,10 +151,10 @@ export function modelHint(code?: string) {
     "The official driver cannot enforce the selected permissions or custom rules. Check connection limits and official policy, or use Native.");
   if (code === "session_binding_missing" || code === "session_connection_changed") return t("原连接已删除、变更或无法核实。草稿已保留，可选择新模型接手历史。",
     "The original connection changed or cannot be verified. Your draft is safe. Choose a model to take over the history.");
-  if (code === "credential_unavailable") return t("凭据不可用。请在「设置 → 提供方」核对原连接的凭据，进程环境变量优先。",
-    "Credentials unavailable. Check the original connection under Settings → Providers. Process environment variables take priority.");
-  if (code === "model_unavailable") return t("模型不可用。请在「设置 → 提供方」核对模型和凭据。",
-    "Model unavailable. Check the model and credentials under Settings → Providers.");
+  if (code === "credential_unavailable") return t("凭据不可用。请在「设置 → 模型与连接」核对原连接的凭据，进程环境变量优先。",
+    "Credentials unavailable. Check the original connection under Settings → Models & connections. Process environment variables take priority.");
+  if (code === "model_unavailable") return t("模型不可用。请在「设置 → 模型与连接」核对模型和凭据。",
+    "Model unavailable. Check the model and credentials under Settings → Models & connections.");
   if (code === "profile_candidates_exhausted") return t("角色候选已耗尽。", "Role candidates exhausted. ") + candidateAdvice;
   if (code === "config_error") return t("配置检查未通过。请核对所选连接的密钥或登录方式，以及已启用功能的配置。",
     "Configuration check failed. Check the key or sign-in method for this connection and the settings for enabled features.");

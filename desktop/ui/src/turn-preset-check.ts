@@ -157,8 +157,9 @@ export async function checkPreset(session: ThreadSession, preset: TurnPreset, dr
           || config.provider.enabled === false || config.runtime_revision !== (page!.basis === "running" ? config.saved_revision : null)) {
           return label + t("无法核实提供方。", "Couldn’t verify the provider.");
         }
-        const report = cachedOfficial(ack, provider_id, driver, config.saved_revision, page!.basis);
-        item = reportedLevels(ack, page!.basis, report).withLevels(item);
+        // Applying a preset only fills the draft. Sending still verifies the selected level.
+        const report = cachedOfficial(ack, provider_id, driver, config.saved_revision, page!.basis, true);
+        item = reportedLevels(ack, page!.basis, report, config.saved_revision).withLevels(item);
       }
       if (!item.efforts?.includes(effort)) return label + t("档位不可用，请在模型目录核实后重选。",
         "Level unavailable. Check the model catalog and reselect the effort.");

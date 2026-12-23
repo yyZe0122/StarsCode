@@ -1,22 +1,49 @@
 import { supportsMethod } from "./protocol-helpers";
-import { iconButton } from "./star-icons";
+import { commandPresets } from "./acp-command";
 import { bindContextMenu, controlItem, copyItem, copyModel } from "./context-menu";
 import { t } from "./i18n";
-import { agentNames, driverAgent, markModel, type Agent } from "./agent-mark";
+import { driverAgent, markModel, type Agent } from "./agent-mark";
+import { officialProducts, presetFor, presets } from "./model-presets";
 import { readCatalog } from "./model-candidates";
-import { invalid } from "./first-setup";
+import { invalid, productGroups } from "./first-setup";
 import { element } from "./turn";
 import { modelBindings, slotNames, type SavedCatalog } from "./settings-choices";
-import type { CatalogItem, CatalogPage, ConfigGetParams, ConfigView } from "./types";
+import type { CatalogItem, CatalogPage, ConfigGetParams, ConfigView, PresetId, ProviderView } from "./types";
 
-const groups = [t("官方 Agent", "Official agents"), t("直连 API", "Direct API"), t("其他 ACP", "Other ACP")];
+// Product grouping is presentational only. Always open the exact instance ID.
+// Generic ACP declarations have no preset field. Require both program and
+// arguments to match a known preset, otherwise keep the custom connection.
+export function productKey(provider: ProviderView): string {
+  if (!provider.driver) return presetFor(provider) ?? "custom";
+  if (provider.driver !== "acp") return provider.driver;
+  if (provider.acp_profile === "kimi-code") return "kimi-code";
+  const name = provider.executable.split(/[\\/]/).pop()!.toLowerCase().replace(/\.exe$/, "");
+  const product = name === "copilot" ? "github-copilot" : name === "gemini" ? "gemini-cli" : name;
+  const match = Object.entries(commandPresets).find(([id, preset]) => id === product
+    && JSON.stringify(provider.acp_args) === JSON.stringify(preset.args));
+  return match?.[0] ?? "local-command";
+}
 
-type Entry = { agent: Agent; items: CatalogItem[] };
+type Entry = { agent: Agent; product: string; items: CatalogItem[] };
 export interface VersionBadge { version: string; upgrade: string; account: string; busy: boolean }
 
 export function createSettingsDirectory(root: HTMLFieldSetElement, open: (params: ConfigGetParams, create: boolean) => void,
-  setMain: (model: string) => void, toggle: (id: string, value: boolean) => boolean,
-  update: (id: string) => void, ready: (first?: string) => void) {
+  setMain: (model: string) => void, add: (product: string) => void, ready: (first?: string) => void) {
+  const groups = productGroups();
+  const captions = new Map(groups.flatMap(group => Object.entries(group.products)));
+  const network = document.getElementById("setup-network")!;
+  const localChecks = new Set(["codex", "claude", "antigravity"]);
+  const instances = element("select", "", "connection-instances");
+  instances.setAttribute("aria-label", t("切换或新建连接", "Switch or add a connection"));
+  instances.oninput = event => event.stopPropagation();
+  instances.onchange = event => {
+    event.stopPropagation();
+    const next = instances.value;
+    instances.value = selected;
+    if (!event.isTrusted || root.disabled || !product || next === selected) return;
+    if (next) open({ provider_id: next }, false);
+    else add(product);
+  };
   const search = document.getElementById("provider-search") as HTMLInputElement;
   const list = document.getElementById("provider-list")!;
   const models = document.getElementById("provider-models")!;
@@ -41,15 +68,22 @@ export function createSettingsDirectory(root: HTMLFieldSetElement, open: (params
   let generation = 0;
   let page: CatalogPage | undefined;
   let selected = "";
+  let product = "";
+  let createOnly = false;
+  let loading = false;
   let showModels = false;
   const entries = new Map<string, Entry>();
   const versions = new Map<string, VersionBadge>();
   const buttons = new Map<string, HTMLButtonElement>();
-  const pending = new Map<string, boolean>();
   const editable = () => current && current !== "readonly" && current.state === "editable";
-  list.onkeydown = event => {
-    if (!(event.target instanceof HTMLButtonElement) || event.isComposing) return;
+  function move(event: KeyboardEvent) {
+    if (event.isComposing || event.keyCode === 229 || event.repeat) return;
     const controls = Array.from(rows.querySelectorAll<HTMLButtonElement>(".provider-row:enabled"));
+    if (event.target === search && (event.key === "Enter" || event.key === "ArrowDown")) {
+      event.preventDefault();
+      return controls[0]?.focus();
+    }
+    if (!(event.target instanceof HTMLButtonElement)) return;
     const index = controls.indexOf(event.target);
     if (index < 0) return;
     const next = event.key === "ArrowDown" ? index + 1 : event.key === "ArrowUp" ? index - 1
@@ -57,7 +91,8 @@ export function createSettingsDirectory(root: HTMLFieldSetElement, open: (params
     if (!controls[next]) return;
     event.preventDefault();
     controls[next].focus();
-  };
+  }
+  list.onkeydown = search.onkeydown = move;
 
   function lookupId() {
     if (!current || root.disabled || current === "readonly") return;
@@ -81,95 +116,127 @@ export function createSettingsDirectory(root: HTMLFieldSetElement, open: (params
     if (event.key === "Enter" && !event.isComposing && !event.repeat) lookupId();
   };
 
-  function updateRow(provider: string) {
-    const button = buttons.get(provider);
+  function connections(key: string) {
+    return [...entries].filter(([, entry]) => entry.product === key);
+  }
+
+  function preferred() {
+    const main = page?.main?.split("/", 1)[0];
+    return main && entries.has(main) ? main : entries.keys().next().value;
+  }
+
+  function updateRow(key: string) {
+    const button = buttons.get(key);
     if (!button) return;
-    const badge = versions.get(provider);
-    const { agent, items: [item] } = entries.get(provider)!;
-    const enabled = pending.get(provider) ?? item.enabled !== false;
-    const title = item.display_name?.trim() || provider;
-    const source = agent === "native" ? "API" : agentNames[agent];
-    const state = !enabled ? t("已停用", "Disabled") : badge?.account || (badge?.busy ? t("检查中…", "Checking…") : "");
-    const copy = element("span", "", "provider-copy");
-    const name = element("span", "", "provider-name");
-    name.append(element("bdi", title));
-    if (enabled && badge?.version) name.append(element("small", badge.version));
-    copy.append(name);
-    if (state) copy.append(element("small", state));
-    button.setAttribute("aria-pressed", String(provider === selected));
-    button.title = Array.from(new Set([title, provider, source, enabled && badge?.version, state].filter(Boolean))).join(" · ");
-    button.replaceChildren(copy);
-    markModel(button, agent);
-    const row = button.parentElement!;
-    const box = row.querySelector("input")!;
-    box.checked = enabled;
-    box.setAttribute("aria-label", t("启用 ", "Enable ") + title);
-    const upgrade = row.querySelector<HTMLButtonElement>(".provider-upgrade")!;
-    upgrade.hidden = !enabled || !badge?.upgrade;
-    upgrade.title = t("预览更新 · ", "Preview update · ") + (badge?.upgrade ?? "");
-    upgrade.setAttribute("aria-label", title + " · " + upgrade.title);
+    const saved = connections(key);
+    const state = button.querySelector("small")!;
+    const enabled = saved.some(([, entry]) => entry.items[0].enabled !== false);
+    const label = enabled ? t("已配置", "Configured") : t("已停用", "Disabled");
+    state.hidden = !saved.length;
+    state.textContent = !saved.length ? "" : saved.length > 1 ? String(saved.length) : label;
+    state.dataset.tone = enabled ? "ok" : "muted";
+    if (saved.length) state.setAttribute("aria-label", label + " · " + saved.length);
+    else state.removeAttribute("aria-label");
+    button.setAttribute("aria-pressed", String(product === key));
+    button.title = [captions.get(key), ...saved.map(([id, { items }]) => {
+      const version = versions.get(id);
+      return [items[0].display_name, id, version?.version, version?.account].filter(Boolean).join(" · ");
+    })].join("\n");
+  }
+
+  function renderInstances() {
+    const options = connections(product).map(([id, { items }]) => {
+      const name = items[0].display_name;
+      const label = name && name !== id ? name + " · " + id : id;
+      return new Option(label + (items[0].enabled === false ? t("（已停用）", " (disabled)") : ""), id);
+    });
+    if (selected && !entries.has(selected)) options.unshift(new Option(selected, selected));
+    options.push(new Option(t("＋ 新建连接", "＋ New connection"), ""));
+    instances.replaceChildren(...options);
+    instances.value = selected;
+    instances.title = instances.selectedOptions[0]?.text ?? "";
+    instances.hidden = createOnly || !selected && options.length === 1;
+    instances.disabled = loading || root.disabled || !editable();
   }
 
   function filter() {
-    const query = search.value.trim().toLowerCase();
-    const matches = (value: string | undefined) => value?.toLowerCase().includes(query);
+    const words = search.value.trim().toLowerCase().split(/\s+/);
     buttons.clear();
     rows.replaceChildren();
     for (const [index, group] of groups.entries()) {
       const section = element("section");
-      for (const [provider_id, { agent, items }] of entries) {
-        const kind = agent === "native" ? 1 : agent === "local-command" || agent === "acp" ? 2 : 0;
-        if (index !== kind) continue;
-        if (![group, agentNames[agent], provider_id, items[0].display_name, items[0].driver].some(matches)
-          && !items.some(item => matches(item.model) || matches(item.name))) continue;
-        const button = element("button", "", "quiet provider-row");
-        button.disabled = current === "readonly";
-        button.onclick = () => open({ provider_id }, false);
+      for (const [key, caption] of Object.entries(group.products)) {
+        const saved = connections(key);
+        const common = [group.name, key, caption, key === "antigravity" ? "agy" : "",
+          key === "local-command" ? commandPresets[key].name : "",
+          Object.hasOwn(presets, key) ? presets[key as PresetId].protocol : ""].join(" ").toLowerCase();
+        const matches = saved.filter(([id, entry]) => {
+          const values = [common, id, entry.items[0].display_name, entry.items[0].driver,
+            ...entry.items.flatMap(item => [item.model, item.name])].join(" ").toLowerCase();
+          return words.every(word => values.includes(word));
+        });
+        if (!matches.length && !words.every(word => common.includes(word))) continue;
+        if (current === "readonly" && !matches.length) continue;
         const row = element("div", "", "provider-entry");
-        const upgrade = iconButton(element("button", "", "quiet provider-upgrade"), "up", t("预览更新", "Preview update"));
-        upgrade.onclick = event => { if (event.isTrusted && event.detail <= 1) update(provider_id); };
-        const box = element("input");
-        box.type = "checkbox";
-        box.setAttribute("role", "switch");
-        box.disabled = !editable() || !page;
-        box.oninput = () => {
-          const enabled = box.checked;
-          if (toggle(provider_id, enabled)) pending.set(provider_id, enabled);
-          updateRow(provider_id);
-        };
-        row.append(button, upgrade, box);
-        const catalog = page;
-        bindContextMenu(row, () => ({
-          current: () => !!catalog && catalog === page && buttons.get(provider_id) === button,
-          items: [controlItem(button, t("查看实例详情", "View instance details")),
-            copyItem(t("复制实例 ID", "Copy instance ID"), provider_id)],
-        }));
-        section.append(row);
-        if (current === "readonly") for (const item of items) {
-          if (!item.model) continue;
-          const ref = item.model;
-          const model = element("bdi", ref, "readonly-model");
-          model.tabIndex = 0;
-          bindContextMenu(model, () => ({ current: () => catalog === page, items: [copyModel(ref)] }));
-          section.append(model);
+        const button = element("button", "", "quiet provider-row");
+        button.type = "button";
+        button.append(element("bdi", current === "readonly" && index !== 0 ? group.name : caption), element("small", "", "sc-dot"));
+        markModel(button, index === 0 ? key as keyof typeof officialProducts : index === 1 ? "native" : "local-command");
+        if (localChecks.has(key) && (!saved.length || createOnly)) {
+          button.setAttribute("aria-describedby", "setup-network");
         }
-        buttons.set(provider_id, button);
-        updateRow(provider_id);
+        button.disabled = loading || !current || current === "readonly" || current.state === "invalid";
+        const owner = page;
+        const destination = () => matches.find(([id]) => id === selected)?.[0] ?? matches[0]?.[0];
+        button.onclick = event => {
+          if (!event.isTrusted || event.detail > 1 || root.disabled || !button.isConnected || owner !== page) return;
+          const provider_id = destination();
+          if (provider_id && !createOnly) open({ provider_id }, false);
+          else add(key);
+        };
+        row.append(button);
+        section.append(row);
+        if (current === "readonly") for (const [id, { items }] of matches) {
+          for (const item of items) {
+            const ref = item.model ?? id;
+            const model = element("bdi", ref, "readonly-model");
+            model.tabIndex = 0;
+            bindContextMenu(model, () => ({ current: () => owner === page,
+              items: [item.model ? copyModel(ref) : copyItem(t("复制实例 ID", "Copy instance ID"), id)] }));
+            section.append(model);
+          }
+        } else if (matches.length && !createOnly) {
+          bindContextMenu(row, () => ({
+            current: () => owner === page && buttons.get(key) === button,
+            items: [controlItem(button, t("查看连接", "View connection"), () => open({ provider_id: destination()! }, false)),
+              copyItem(t("复制实例 ID", "Copy instance ID"), destination()!)],
+          }));
+        }
+        buttons.set(key, button);
+        updateRow(key);
       }
       if (!section.childElementCount) continue;
-      section.prepend(element("h3", group));
+      section.prepend(element("h3", group.name));
       rows.append(section);
     }
-    if (!rows.childElementCount && page) rows.append(element("p", t("没有匹配项。", "No matches."), "setup-hint"));
+    if (!rows.childElementCount) rows.append(element("p", t("没有匹配项。", "No matches."), "setup-hint"));
   }
   search.oninput = () => { filter(); list.scrollTop = 0; };
 
-  function select(provider: string, detail: boolean) {
-    const previous = selected;
+  function select(provider: string, detail: boolean, key = entries.get(provider)?.product ?? "", after?: HTMLElement) {
+    const last = product;
+    const changed = selected !== provider || last !== key;
     selected = provider;
+    product = key;
+    network.hidden = !!provider || !localChecks.has(key);
     showModels = detail;
-    updateRow(previous);
-    updateRow(provider);
+    if (changed) {
+      updateRow(last);
+      updateRow(key);
+    }
+    if (after && after.nextElementSibling !== instances) after.after(instances);
+    if (changed || !instances.options.length) renderInstances();
+    instances.disabled = loading || root.disabled || !editable();
     models.replaceChildren();
     models.hidden = true;
     const entry = entries.get(provider);
@@ -220,79 +287,73 @@ export function createSettingsDirectory(root: HTMLFieldSetElement, open: (params
       for (const item of result.items) {
         const key = item.provider_id;
         if (!groups.has(key)) {
-          // The catalog carries the driver but not the ACP profile. Only a
-          // revision-checked local declaration can identify the Kimi adapter.
-          const profile = item.driver === "acp" && catalog && supportsMethod(catalog.connection(), "config_get")
-            ? (await catalog.get({ provider_id: key })).provider?.acp_profile : undefined;
+          // Only local declarations from this revision identify an HTTP
+          // preset or an ACP profile. Never infer either from the account.
+          const provider = (item.driver === "native" || item.driver === "acp") && catalog && supportsMethod(catalog.connection(), "config_get")
+            ? (await catalog.get({ provider_id: key })).provider : undefined;
           if (!live()) return;
-          groups.set(key, { agent: driverAgent(item.driver, profile), items: [] });
+          const agent = driverAgent(item.driver, provider?.acp_profile);
+          const product = provider ? productKey(provider) : agent === "native" ? "custom" : agent === "acp" ? "local-command" : agent;
+          groups.set(key, { agent, product, items: [] });
         }
-        groups.get(key)!.items.push(item);
+        // Optimistic display changes belong to this directory only.
+        groups.get(key)!.items.push({ ...item });
       }
       page = result;
+      loading = false;
       entries.clear();
       for (const [key, entry] of groups) entries.set(key, entry);
-      status.textContent = entries.size ? "" : t("尚无已保存的提供方。", "No saved providers yet.");
+      status.textContent = entries.size ? "" : t("尚无已保存的连接。", "No saved connections yet.");
       const focus = document.activeElement;
       const focused = [...buttons].find(([, button]) => button.parentElement?.contains(focus));
       filter();
-      if (focused) {
-        const row = buttons.get(focused[0]);
-        const target = focus instanceof HTMLInputElement ? row?.parentElement?.querySelector("input") : row;
-        target?.focus({ preventScroll: true });
-      }
-      select(selected, showModels);
-      if (catalog) ready(entries.keys().next().value);
+      if (focused) buttons.get(focused[0])?.focus({ preventScroll: true });
+      select(selected, showModels, entries.get(selected)?.product ?? product);
+      renderInstances();
+      if (catalog) ready(preferred());
     } catch {
       if (!live()) return;
+      loading = false;
+      filter();
+      renderInstances();
       manual.open = !manual.hidden;
       status.textContent = t("目录读取失败，请刷新或按 ID 打开。", "Catalog unavailable. Refresh or open by ID.");
     }
   }
 
-  function show(view: ConfigView | "readonly" | undefined, catalog?: SavedCatalog) {
+  function show(view: ConfigView | "readonly" | undefined, catalog?: SavedCatalog, addingOnly = false) {
     root.hidden = !view;
-    if (current === view || page && current && current !== "readonly" && view && view !== "readonly"
-      && current.saved_revision === view.saved_revision && current.state === view.state) return;
+    if (createOnly === addingOnly && (current === view || (page || loading) && current && current !== "readonly"
+      && view && view !== "readonly" && current.saved_revision === view.saved_revision && current.state === view.state)) return;
     generation++;
     const preserve = !!current && current !== "readonly" && view && view !== "readonly" && view.state === "editable";
     current = view;
-    if (preserve && catalog) {
-      pending.clear();
-      versions.clear();
-      page = undefined;
-      // The old rows stay visible until the new catalog arrives. Never write
-      // an old provider ID against a newer revision in the meantime.
-      rows.querySelectorAll("input").forEach(box => { box.disabled = true; });
-      void load(catalog);
-      return;
-    }
-    pending.clear();
+    createOnly = addingOnly;
+    loading = view === "readonly" || !!catalog && !!editable();
     entries.clear();
     versions.clear();
     page = undefined;
-    selected = "";
+    selected = product = "";
     showModels = false;
     models.hidden = true;
-    search.value = id.value = "";
+    if (!preserve) search.value = id.value = "";
     id.setCustomValidity("");
-    filter();
     if (!view) return;
-    manual.hidden = view === "readonly";
+    manual.hidden = view === "readonly" || view.state === "missing" || addingOnly;
     manual.open = view !== "readonly" && view.state === "invalid";
     go.textContent = editable() ? t("打开或新建", "Open or create") : t("打开", "Open");
+    filter();
     if (view === "readonly") void load();
     else if (catalog && editable()) void load(catalog);
-    else status.textContent = t("请按 ID 或完整模型引用打开。", "Open by ID or full model reference.");
+    else status.textContent = manual.hidden ? "" : t("请按 ID 或完整模型引用打开。", "Open by ID or full model reference.");
   }
-  return { show, select, search,
+  return { show, select, search, preferred, name: (key: string) => captions.get(key)!,
     settle(id: string, enabled: boolean) {
       for (const item of entries.get(id)?.items ?? []) item.enabled = enabled;
-      if (pending.get(id) === enabled) pending.delete(id);
-      updateRow(id);
+      const entry = entries.get(id);
+      if (entry) updateRow(entry.product);
     },
     reset() {
-      pending.clear();
       versions.clear();
       for (const id of buttons.keys()) updateRow(id);
     },
@@ -303,7 +364,8 @@ export function createSettingsDirectory(root: HTMLFieldSetElement, open: (params
     version(id: string, badge?: VersionBadge) {
       if (badge) versions.set(id, badge);
       else versions.delete(id);
-      updateRow(id);
+      const entry = entries.get(id);
+      if (entry) updateRow(entry.product);
     },
     official() {
       if (!page) return;

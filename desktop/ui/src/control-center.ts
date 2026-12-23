@@ -5,7 +5,7 @@ import { createAppearance } from "./appearance";
 import { createWorkbenchPreferences } from "./preference-page";
 import type { Panels } from "./workbench-preferences";
 import { permissionNames } from "./profile-presets";
-import { createSettingsSaves } from "./settings-autosave";
+import { createSettingsSaves, type SettingsSaves } from "./settings-autosave";
 import { editConnection, retainedEdits } from "./edit-queue";
 import { completedConflict, editReceipt, readConfigReceipt } from "./edit-receipt";
 import { bindContextMenu, controlItem, copyItem } from "./context-menu";
@@ -38,11 +38,12 @@ export function createControlCenter(session: ThreadSession, composer: ReturnType
   const entry = byId("open-settings");
   const manage = byId<HTMLButtonElement>("settings-manage");
   const diagnostics = createDiagnostics(session);
-  const saves = createSettingsSaves();
+  const promptPage = byId("prompts-page");
+  const saves: SettingsSaves = createSettingsSaves(() => promptPage.hidden ? undefined : prompts.badge());
   const bindings = byId<HTMLButtonElement>("settings-edit-bindings");
+  const refreshTaskTabs = composer.attachDefaults(panel, after => close(false, after));
   const prompts = createModelPrompts(saves);
   const promptButton = byId<HTMLButtonElement>("settings-prompts");
-  const promptPage = byId("prompts-page");
   promptPage.append(prompts.element);
   let temporary = false;
   const appearance = createAppearance(byId("appearance-page"), error => {
@@ -52,7 +53,10 @@ export function createControlCenter(session: ThreadSession, composer: ReturnType
   const links = composer.modelLinks;
   const models = createSettings(links, composer.refreshModels, () => show(manage),
     (text, assigned) => select(assigned ? bindings : manage, text), () => session.workspace, saves,
-    event => close(false, () => pickWorkspace(event)), finishAddition);
+    event => close(false, () => pickWorkspace(event)), finishAddition, (selection, revision) => {
+      show(promptButton);
+      if (active === promptButton) prompts.selectModel(selection, revision);
+    });
   const mcp = createMCPSettings(byId("settings-mcp-root"),
     () => session.connection.status === "connected" ? session.connection.negotiated : undefined,
     () => session.workspace, composer.refreshModels);
@@ -68,6 +72,8 @@ export function createControlCenter(session: ThreadSession, composer: ReturnType
     active?.removeAttribute("aria-current");
     active = button;
     active.setAttribute("aria-current", "page");
+    panel.classList.toggle("agent-defaults", button === bindings);
+    if (button === bindings) refreshTaskTabs();
     title.textContent = heading;
   }
 
@@ -194,7 +200,7 @@ export function createControlCenter(session: ThreadSession, composer: ReturnType
     if (!confirmed && isModels() && models.protect(() => show(button, shortcut, true))) return;
     if (isModels() && (button === manage || button === bindings)) return models.open(typeof shortcut === "function", shortcut, button === bindings);
     if (active === button || !leave(true)) return;
-    saves.status();
+    if (button !== promptButton) saves.status();
     select(button, button.textContent!.trim());
     if (!panel.open) panel.showModal();
     title.focus();
@@ -243,6 +249,7 @@ export function createControlCenter(session: ThreadSession, composer: ReturnType
       if (previous) {
         select(previous, heading);
         byId(previous.getAttribute("aria-controls")!).hidden = false;
+        if (previous === promptButton) saves.status();
       } else if (panel.open) panel.close();
       done(model);
     };
@@ -267,7 +274,6 @@ export function createControlCenter(session: ThreadSession, composer: ReturnType
       request.trigger.focus({ preventScroll: true });
     });
     select(promptButton, promptButton.textContent!.trim());
-    saves.status();
     promptPage.hidden = false;
     promptPage.scrollTop = 0;
     title.focus();
@@ -314,8 +320,9 @@ export function createControlCenter(session: ThreadSession, composer: ReturnType
   });
   nav.onkeydown = event => {
     if (!(event.target instanceof HTMLButtonElement) || event.isComposing) return;
-    const buttons = Array.from(nav.querySelectorAll<HTMLButtonElement>("button:enabled"));
+    const buttons = Array.from(nav.querySelectorAll<HTMLButtonElement>("button:enabled:not([hidden])"));
     const index = buttons.indexOf(event.target);
+    if (index < 0) return;
     const next = event.key === "ArrowDown" ? (index + 1) % buttons.length
       : event.key === "ArrowUp" ? (index + buttons.length - 1) % buttons.length
       : event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1 : -1;
@@ -324,6 +331,24 @@ export function createControlCenter(session: ThreadSession, composer: ReturnType
     buttons[next].focus();
   };
   byId("settings-dismiss").onclick = closeButton.onclick = event => { if (event.detail <= 1) close(); };
+  // A drag from the editor or a light-dismiss of another layer must not
+  // propagate to the settings backdrop. Require the same primary pointer.
+  let backdropPointer: PointerEvent | undefined;
+  function backdrop(event: PointerEvent) {
+    if (event.target !== panel || !event.isPrimary || event.button !== 0 || panel.querySelector("dialog[open], :popover-open")) return false;
+    const { left, right, top, bottom } = panel.getBoundingClientRect();
+    return event.clientX < left || event.clientX >= right || event.clientY < top || event.clientY >= bottom;
+  }
+  panel.addEventListener("pointerdown", event => {
+    backdropPointer = backdrop(event) ? event : undefined;
+  }, true);
+  panel.addEventListener("pointercancel", () => { backdropPointer = undefined; });
+  panel.addEventListener("pointerup", event => {
+    const start = backdropPointer;
+    backdropPointer = undefined;
+    if (start?.pointerId === event.pointerId && backdrop(event)
+      && Math.hypot(event.clientX - start.clientX, event.clientY - start.clientY) <= 5) close();
+  });
   // Manual ACP checks can change attachment limits without a config edit.
   panel.onclose = () => {
     if (panel.open) return;
@@ -338,7 +363,11 @@ export function createControlCenter(session: ThreadSession, composer: ReturnType
   panel.oncancel = event => {
     if (event.target !== panel) return;
     event.preventDefault();
-    if (isModels() && !panel.querySelector("dialog[open]") && models.goBack(true)) return;
+    if (panel.querySelector(":popover-open, dialog:modal")) return;
+    // Inline editors use show() and do not receive a native Escape cancel.
+    const child = panel.querySelector<HTMLDialogElement>("dialog[open]:not(:has(dialog[open]))");
+    if (child) return child.requestClose();
+    if (isModels() && models.goBack(true)) return;
     close();
   };
   window.addEventListener("pagehide", () => {

@@ -12,6 +12,11 @@ const names = {
   compact: t("上下文压缩", "Context compression"), web: t("网页任务", "Web tasks"), image: t("专用绘图模型", "Dedicated drawing model"),
 } satisfies Record<ConfigSlot, string>;
 
+const defaults = {
+  main: t("主模型 · 必填", "Main · Required"), subagent: names.subagent, web: t("网页", "Web"),
+  compact: t("压缩", "Compression"), image: t("绘图", "Drawing"),
+} satisfies Record<ConfigSlot, string>;
+
 export const drawingNotice = t("对话中按需绘图，优先用专用模型。留空时仅用支持绘图的当前模型。绘图模型会收到绘图指令和本轮选用的图片，可能另行计费。失败后不会自动换模型。",
   "Drawing is available on demand. A dedicated model takes priority. Leave blank to use only the current model, if it supports drawing. The drawing model receives the instructions and images selected for this turn. Extra charges may apply. Failures won’t switch models automatically.");
 
@@ -91,10 +96,13 @@ export function bindingFields(root: HTMLElement, view: ConfigView, catalog?: Sav
     }
     return options;
   }
-  const optional = element("details");
-  optional.open = !!removed || view.state === "invalid";
-  optional.append(element("summary", t("高级用途绑定", "Advanced assignments")));
-  for (const slot of Object.keys(names) as ConfigSlot[]) {
+  // Keep the grouped reassignment controls for model creation and deletion.
+  const optional = pending || removed ? element("details") : undefined;
+  if (optional) {
+    optional.open = !!removed || view.state === "invalid";
+    optional.append(element("summary", t("高级用途绑定", "Advanced assignments")));
+  }
+  for (const slot of Object.keys(optional ? names : defaults) as ConfigSlot[]) {
     const ref = slot === "main" ? view.main : view.models?.[slot] ?? "";
     if (removed && !removed(ref)) continue;
     const field = input(ref, slot === "main" ? t("实例 ID/模型键", "Instance ID/model key")
@@ -103,13 +111,14 @@ export function bindingFields(root: HTMLElement, view: ConfigView, catalog?: Sav
     draftFields({ ["binding." + slot]: field });
     field.required = slot === "main";
     if (field.required && mainModel) field.value = mainModel;
-    const group = label(names[slot] + (field.required ? t(" · 必填", " · Required") : ""), field);
+    const caption = optional ? names[slot] + (field.required ? t(" · 必填", " · Required") : "") : defaults[slot];
+    const group = label(caption, field);
     if (removed) {
       const previous = element("span", t("原绑定 · ", "Previous binding · "), "setup-hint");
       previous.append(element("bdi", ref));
       group.append(previous);
     }
-    const target = field.required ? root : optional;
+    const target = field.required || !optional ? root : optional;
     target.append(group);
     const picker = offer(field, names[slot], () => choices(slot), {
       load: live => load(slot, live), custom: slot !== "image" || !catalog,
@@ -126,7 +135,7 @@ export function bindingFields(root: HTMLElement, view: ConfigView, catalog?: Sav
     }
     entries.push({ slot, field });
   }
-  if (entries.some(({ slot }) => slot !== "main")) root.append(optional);
+  if (optional && entries.some(({ slot }) => slot !== "main")) root.append(optional);
   if (!entries.length) root.append(element("p", t("主模型和高级用途均未引用此项。",
     "No main model or advanced assignment refers to this item."), "setup-hint"));
   else if (pending || removed) root.append(element("p", t("压缩模型仅支持 HTTP，ACP 和 Antigravity 仅可作主模型。自定义透传请填完整引用，如 router/vendor/model。",
@@ -162,7 +171,8 @@ export function createBindingEditor(view: ConfigView, catalog?: SavedCatalog, { 
 } = {}) {
   const model = deletion?.op === "delete_model";
   const target = model ? deletion.provider_id + "/" + deletion.model_key : deletion?.provider_id;
-  const form = editorForm(!deletion ? t("模型用途分配", "Model assignments") : model ? t("删除模型", "Delete model") : t("删除实例", "Delete instance"), target);
+  const form = editorForm(!deletion ? t("已有会话保留原绑定，本轮手选优先。", "Existing bindings stay in place. Turn choices take priority.")
+    : model ? t("删除模型", "Delete model") : t("删除实例", "Delete instance"), target);
   const { fields } = form;
   if (deletion) {
     const scope = model ? lastModel ? t("这是最后一个模型。删除后此实例将恢复透传，仍须处理下方绑定。",
@@ -177,20 +187,17 @@ export function createBindingEditor(view: ConfigView, catalog?: SavedCatalog, { 
       element("h3", t("受影响的绑定（含未启用的用途）", "Affected bindings (including disabled assignments)")),
       element("p", t("请逐项改绑，主模型以外也可清空。所有修改与删除将一起保存。",
         "Reassign each binding or clear optional ones. Changes and deletions are saved together."), "setup-hint"));
-  } else {
-    fields.append(element("p", t("已有会话保留原绑定。新对话和交接时使用以下分配。",
-      "Existing sessions keep their assignments. New conversations and handoffs use the following choices."), "setup-hint"));
   }
   const { read } = bindingFields(fields, view, catalog, undefined, deletion
     ? (ref) => model ? ref === target || ref === alias : ref.startsWith(deletion.provider_id + "/")
     : undefined, mainModel);
   if (!deletion) {
     const help = element("details");
-    help.append(element("summary", t("可用模型、回退与用量说明", "Eligible models, fallbacks and usage")),
+    help.append(element("summary", t("模型限制与用量", "Model limits and usage")),
       element("p", t("压缩仅支持 HTTP。ACP 与 Antigravity 仅可作主模型。子任务留空时沿用当前模型，网页任务优先沿用子任务模型。",
         "Compression requires HTTP. ACP and Antigravity are main models only. Subtasks default to the current model and web tasks prefer the subtask model.")),
-      element("p", t("压缩留空时交接资料在本地精简。专用绘图模型须启用 Responses 图片输出。",
-        "Leave compression blank to compact handoffs locally. Dedicated drawing requires Responses with image output.") + drawingNotice));
+      element("p", t("压缩留空时交接资料在本地精简。指定模型且开启自动压缩时，新线程交接可能向它发送选定资料并另行计费。专用绘图模型须启用 Responses 图片输出。",
+        "Leave compression blank to compact handoffs locally. With automatic compression enabled, new threads may send selected material to the assigned model at extra cost. Drawing requires Responses with image output. ") + drawingNotice));
     fields.append(help);
   }
   if (mainModel) form.changed();

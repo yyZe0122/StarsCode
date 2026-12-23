@@ -228,7 +228,7 @@ export function failureFields(f: Failure) {
 }
 
 const destinations = {
-  providers: ["settings-manage", t("提供方设置", "Providers")],
+  providers: ["settings-manage", t("模型与连接", "Models & connections")],
   diagnostics: ["settings-diagnostics", t("诊断日志", "Diagnostics")],
   reconnect: ["retry", t("重新连接 Core", "Reconnect Core")],
 };

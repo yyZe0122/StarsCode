@@ -119,7 +119,7 @@ export async function syncUpdateCatalog(call: Options & { signal: AbortSignal },
   } catch (error) {
     const code = (error as BridgeError | null)?.code;
     if (code === "unsupported_command") return show(t("当前连接没有刷新权限。", "This connection can’t refresh the catalog."));
-    if (code === "run_unresolved") return show(t("请在“智能体提供方”核实上次刷新结果。", "Verify the last refresh in Agent providers."), true);
+    if (code === "run_unresolved") return show(t("请在“模型与连接”核实上次刷新结果。", "Verify the last refresh in Models & connections."), true);
     show(messages.get(code ?? "") ?? t("刷新失败。", "Refresh failed."), true);
   }
 }

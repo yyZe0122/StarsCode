@@ -19,7 +19,7 @@
 .official-choice span { font-size: 0.75rem; text-align: right; }
 .official-models :focus-visible { outline-offset: -2px; }
 
-.official-table { --columns: minmax(0, 1fr) minmax(0, 17%) minmax(0, 19%) minmax(0, 22%); }
+.official-table { --columns: minmax(0, 1fr) minmax(0, 17%) minmax(0, 19%) minmax(7rem, 20%); }
 .catalog-tools { flex-wrap: wrap; gap: 0.5rem; margin-block: var(--field-gap); }
 .catalog-tools input { min-width: 0; flex: 1 1 10rem; }
 .catalog-tools select { flex: 0 1 auto; max-width: 100%; }
@@ -52,6 +52,10 @@
   font-size: var(--text-meta);
   overflow-wrap: anywhere;
 }
+.catalog-actions button.icon { width: 1.75rem; height: 1.75rem; padding: 0.25rem; color: var(--ink-secondary); }
+.catalog-actions button.icon:enabled:hover { color: var(--accent); background: var(--hover); }
+.catalog-actions button[aria-pressed=true] { color: var(--accent); opacity: 1; }
+.catalog-actions .default-model[aria-pressed=true] svg { fill: currentColor; }
 @container provider (max-width: 32rem) {
   .sc-table-head { display: none; }
   .sc-table .sc-table-row { grid-template-columns: minmax(0, 1fr) minmax(0, 42%); gap: 0.375rem; }

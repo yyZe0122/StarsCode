@@ -1,6 +1,6 @@
 import { t, locale } from "./i18n";
 import { draftFields } from "./settings-draft";
-import { agentMark, markModel } from "./agent-mark";
+import { agentMark } from "./agent-mark";
 import { commandFields, commandPresets, managedByProgram } from "./acp-command";
 import { canConfigureACP, type WriteGuard } from "./bridge";
 import type { CredentialSaved } from "./credential-editor";
@@ -11,7 +11,7 @@ import { providerMetadata } from "./provider-metadata";
 import { providerPanels, unchecked } from "./provider-console";
 import { filePicker } from "./path-picker";
 import { setupModels, validSecret } from "./setup-models";
-import { instanceChoice, offerOption, type SavedSource } from "./settings-choices";
+import { offerOption, type SavedSource } from "./settings-choices";
 import { element } from "./turn";
 import "./setup-directory.css";
 import type {
@@ -129,7 +129,6 @@ export function officialPermissions(connection: () => Negotiated | undefined, sa
     mode.setAttribute("aria-description", text);
     help.title = mode.title = text;
     help.setAttribute("aria-label", text);
-    hint.hidden = !!saved && !mode.disabled;
     mode.onchange = () => show(driver);
   }
 
@@ -285,13 +284,28 @@ export function protocolOptions(advanced: HTMLDetailsElement | HTMLFieldSetEleme
   return { update, valid };
 }
 
+export function productGroups(): { name: string; products: Record<string, string> }[] {
+  const { "local-command": other, ...builtins } = officialProducts;
+  return [
+    { name: t("官方 Agent", "Official agents"), products: builtins },
+    { name: t("直连 API", "Direct API"), products: {
+      ...Object.fromEntries(Object.entries(presets).map(([id, value]) => [id, value.name])),
+      custom: t("自定义 URL", "Custom URL"),
+    } },
+    { name: t("其他 ACP", "Other ACP"), products: {
+      ...Object.fromEntries(Object.entries(commandPresets).map(([id, value]) => [id, value.name])),
+      "local-command": other,
+    } },
+  ];
+}
+
 export function createFirstSetup(form: HTMLFormElement, connection: () => Negotiated | undefined,
   buildHeaders: (root: HTMLElement, sourceOf: SavedSource) => (options: OptionsFields) => boolean | undefined,
-  sourceOf: SavedSource, reuse: (id: string) => void, selecting: () => boolean, activate: () => boolean,
+  sourceOf: SavedSource, selecting: () => boolean, activate: () => void,
   onCredentialSaved?: CredentialSaved) {
   const get = <T extends HTMLElement = HTMLElement>(name: string) => form.querySelector<T>("#setup-" + name)!;
   const input = (name: string) => get<HTMLInputElement>(name);
-  const sources = get("sources");
+  const products = new Map(productGroups().flatMap(group => Object.entries(group.products)));
   const detail = get("detail");
   const ui = providerPanels("setup");
   const name = get("provider-name");
@@ -333,9 +347,6 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
   let dirty = false;
   let requested = "";
   let generatedKey = "";
-  const reusePicker = instanceChoice(t("复用已有连接", "Reuse a saved connection"),
-    () => !!connection() && !initial && !requested && !selecting(), async () => sourceOf()?.read(), reuse);
-  sources.before(reusePicker.root);
   const keyChoice = offerOption(key, "key", sourceOf, () => [generatedKey]);
   const advancedChoices = [keyChoice, offerOption(url, "baseURL", sourceOf),
     offerOption(path, "completionPath", sourceOf, () => [requestPaths[protocol.value]]),
@@ -370,85 +381,16 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
     program.focus();
   };
 
-  const search = input("search");
-  const empty = element("p", t("没有匹配项，请换个关键词。", "No matches. Try another keyword."), "setup-hint");
-  empty.setAttribute("role", "status");
-  const buttons = new Map<string, HTMLButtonElement>();
-
-  function browse() {
-    const query = search.value.toLowerCase().trim().split(/\s+/);
-    for (const button of buttons.values()) {
-      button.parentElement!.hidden = !query.every(word => button.dataset.keywords!.includes(word));
-    }
-    sources.querySelectorAll("section").forEach(group => { group.hidden = !group.querySelector(".provider-entry:not([hidden])"); });
-    empty.hidden = !!sources.querySelector("section:not([hidden])");
-    sources.scrollTop = 0;
+  function selectProduct() {
+    activate();
+    if (!connection()) return;
+    showProduct();
+    if (adapter) command.program.focus();
+    else if (preset) models.password.focus();
+    else if (driver === "native") protocol.focus();
+    else if (ui.active() === "connection") program.focus();
+    else ui.focus();
   }
-  search.oninput = event => {
-    event.stopPropagation();
-    browse();
-  };
-  get("directory").onkeydown = event => {
-    if (event.isComposing || event.keyCode === 229 || event.repeat) return;
-    const visible = [...buttons.values()].filter(button => !button.parentElement!.hidden);
-    const index = visible.indexOf(event.target as HTMLButtonElement);
-    const next = event.target === search ? (event.key === "Enter" || event.key === "ArrowDown" ? 0 : -1)
-      : index < 0 ? -1 : event.key === "ArrowDown" ? index + 1 : event.key === "ArrowUp" ? index - 1
-      : event.key === "Home" ? 0 : event.key === "End" ? visible.length - 1 : -1;
-    if (!visible[next]) return;
-    event.preventDefault();
-    visible[next].focus();
-  };
-  function sourceGroup(title: string, items: Record<string, string>) {
-    const section = element("section");
-    section.append(element("h3", title));
-    for (const [value, caption] of Object.entries(items)) {
-      const row = element("div", "", "provider-entry");
-      const button = element("button", caption, "quiet provider-row");
-      markModel(button, Object.hasOwn(officialProducts, value) ? value as keyof typeof officialProducts
-        : Object.hasOwn(commandPresets, value) ? "local-command" : "native");
-      if (localProduct(value, "local")) button.setAttribute("aria-describedby", "setup-network");
-      button.type = "button";
-      button.dataset.keywords = [value, caption, title, Object.hasOwn(commandPresets, value) ? "ACP" : "",
-        value === "local-command" ? commandPresets["local-command"].name : "",
-        Object.hasOwn(presets, value) ? presets[value as PresetId].protocol : "", value === "antigravity" ? "agy" : ""].join(" ").toLowerCase();
-      button.onclick = event => {
-        if (!event.isTrusted || event.detail > 1 || !connection() || section.hidden || row.hidden) return;
-        if (provider !== value) {
-          provider = value;
-          dirty = false;
-          chooseProvider();
-        }
-        // Mount any retained draft and check its revision, omitted fields and
-        // receipt before this explicit click can run a local program.
-        const allowed = activate();
-        if (!connection()) return;
-        showProduct();
-        if (allowed) live.activate();
-        if (adapter) command.program.focus();
-        else if (preset) models.password.focus();
-        else if (driver === "native") protocol.focus();
-        else if (ui.active() === "connection") program.focus();
-        else ui.focus();
-      };
-      buttons.set(value, button);
-      row.append(button);
-      section.append(row);
-    }
-    sources.append(section);
-  }
-  const { "local-command": other, ...builtins } = officialProducts;
-  sourceGroup(t("官方 Agent", "Official agents"), builtins);
-  sourceGroup(t("直连 API", "Direct API"), {
-    ...Object.fromEntries(Object.entries(presets).map(([id, preset]) => [id, preset.name])),
-    custom: t("自定义 URL", "Custom URL"),
-  });
-  sourceGroup(t("其他 ACP", "Other ACP"), {
-    ...Object.fromEntries(Object.entries(commandPresets).map(([id, preset]) => [id, preset.name])),
-    "local-command": other,
-  });
-  sources.append(empty);
-
   function showProduct() {
     detail.scrollTop = 0;
     ui.select(driver === "native" || driver === "acp" || !program.value ? "connection" : "catalog");
@@ -526,29 +468,31 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
       : !bind && !segment ? t("仅添加连接", "Add connection only")
       : mainOnly ? t("仅设为主模型", "Set as main model only")
       : bind ? t("添加并设为主模型", "Add and set as main model") : t("添加模型", "Add models");
-    get("model-title").textContent = initial ? t("选择默认主模型", "Choose default main model") : t("选择模型", "Choose model");
+    get("model-title").textContent = initial ? t("默认主模型", "Default main model") : t("模型", "Model");
     const reference = get("reference");
     reference.classList.toggle("warning", noList || unavailable);
-    const selected = !official.hidden && count ? t("已选 ", "Selected · ") + count + t(" 项 · ", " · ") : "";
-    const summary = bind ? t("主模型 · ", "Main model · ") + ref
-      : t("原主模型不变", "Current main model unchanged") + (driver === "native" && segment
-        ? t(" · 将添加 ", " · Add ") + ref + t("，此连接仅接受已添加的模型。", ". Only saved models will be accepted.") : "");
+    const selected = !official.hidden && count ? t(`已选 ${count} 项`, `${count} selected`) : "";
+    const restricted = driver === "native" && !bind && !!segment;
+    const mainStatus = bind ? t("主模型", "Main model") : t("原主模型不变", "Main model unchanged");
+    const action = selecting() ? t("创建后选用", "Use after creation") : restricted ? t("添加", "Add") : "";
     reference.textContent = unavailable ? enableFirst
       : mainOnly ? t("本次仅设为主模型，无法保存目录 · ", "Main model only, catalog unavailable · ") + ref
       : noList ? t("本次连接不支持保存官方目录。请使用持久 Core，或在首次隔离登录时仅选择一个主模型。",
         "This connection can’t save the official catalog. Use a persistent Core or select just one main model for isolated first setup.")
-      : segment ? selected + summary + (selecting() ? t(" · 创建后选用 ", " · Use after creation · ") + ref : "")
-      : selecting() ? t("请选择要带回原草稿的模型，不会发送任务。", "Choose a model to take back to your draft. No task will be sent.")
-      : bind ? !official.hidden ? t("第一个选中的模型将作为主模型，可在其他已选模型行改选。", "The first selection becomes the main model. Change it on another selected row.")
-        : t("请在「模型目录」选择主模型或手填模型名。", "Choose or enter a main model in Model catalog.")
-      : t("不选模型时仅添加连接，保留原主模型和模型名透传。", "Leave models blank to add just the connection and keep the current main model and pass-through.");
+      : segment ? [selected, mainStatus, action, (bind || action) && ref,
+        restricted && t("此连接仅接受目录内模型", "This connection will only accept models in its catalog")].filter(Boolean).join(" · ")
+      : selecting() ? t("选择带回草稿的模型，不会发送任务。", "Choose a model for your draft. No task will be sent.")
+      : bind ? !official.hidden ? t("首个选中的模型为主模型，可点星标改选。", "The first selection is the main model. Use the star to change it.")
+        : t("请选择或输入主模型。", "Choose or enter a main model.")
+      : driver === "native" ? t("留空时主模型不变，模型名直接透传。", "Leave blank to keep the main model and pass model names through.")
+      : mainStatus;
     const fetch = automatic() ? t("输入密钥后，点「获取账号模型」向上方地址查询。",
       "After entering your key, click Fetch account models to query the URL above.") : t("自定义配置生效后可按需联网发现。",
       "Once the custom configuration is active, you can request model discovery.");
     get("key-hint").textContent = fetch + (secret
       ? t("确认添加后再保存本地密钥，不覆盖已有值。",
         " The local key will be saved after you confirm the addition. Existing values won’t be overwritten.")
-      : t("密钥可稍后补充。", " You can add a key later."));
+      : "");
   }
 
   function newKey() {
@@ -566,9 +510,7 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
   function chooseProvider() {
     live.reset();
     const value = provider;
-    reusePicker.root.hidden = initial || !!requested || selecting() || !sourceOf();
-    for (const [id, button] of buttons) button.setAttribute("aria-pressed", String(id === value));
-    name.textContent = buttons.get(value)!.textContent;
+    name.textContent = products.get(value)!;
     const product = Object.hasOwn(officialProducts, value) ? value as keyof typeof officialProducts : undefined;
     preset = Object.hasOwn(presets, value) ? value as PresetId : undefined;
     adapter = Object.hasOwn(commandPresets, value);
@@ -738,14 +680,7 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
   }
 
   return {
-    read, focus: () => search.focus(), target: segmentValue,
-    back() {
-      if (!connection() || !search.value || !get("directory").contains(document.activeElement)) return false;
-      search.value = "";
-      browse();
-      search.focus();
-      return true;
-    },
+    read, selectProduct, target: segmentValue,
     dirty: () => dirty || !http.hidden && !!models.password.value, update,
     source: () => provider, authorizeCommand: command.authorized,
     generatedKey: () => generatedKey,
@@ -783,13 +718,11 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
       onCredentialSaved?.(saved);
       return saved;
     },
-    begin(first: boolean, requestedId = "") {
+    begin(first: boolean, requestedId = "", product = "codex") {
       initial = first;
       requested = requestedId;
       dirty = false;
-      provider = "codex";
-      search.value = "";
-      browse();
+      provider = product;
       chooseProvider();
     },
     duplicate() {

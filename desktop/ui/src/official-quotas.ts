@@ -1,11 +1,11 @@
 import { agentMark, agentNames, driverAgent } from "./agent-mark";
 import { iconButton, iconReason } from "./star-icons";
 import { config_get } from "./bridge";
-import { clearInspections, inspectionExpiry, permittedInspection, retainQuotas, type InspectionState } from "./discovery-cache";
+import { displayReport, permittedInspection, type InspectionState } from "./discovery-cache";
 import { watchInspection } from "./foreground-inspections";
 import { diagnosticBlock, failureCapsule, failureInfo, inspectionFailure, inspectionFields, receipt } from "./failure";
 import { locale, t } from "./i18n";
-import { readCatalog } from "./model-candidates";
+import { catalogSnapshot, observeCatalogRevision, onCatalogChange } from "./provider-catalog";
 import { action } from "./panel-home";
 import { inspectionProblem } from "./provider-inspection";
 import type { ThreadSession } from "./session";
@@ -138,14 +138,14 @@ function showError(host: HTMLElement, error: unknown) {
 }
 
 function readings(host: HTMLElement, state: InspectionState<QuotaReport>, remaining?: HTMLElement) {
-  const previous = state.status === "failed" && state.previousQuota;
-  const report = state.status === "ready" ? state.report : previous;
+  const previous = state.status === "failed" && state.previous;
+  const report = displayReport(state);
   if (state.status === "failed") showError(host, state.error);
   if (!report) return;
   const buckets = report.groups.flatMap(group => group.buckets);
   const known = () => buckets.find(b => b.remaining_percent !== null && !(resetAt(b) <= Date.now()));
   if (previous) {
-    if (!known()) return;
+    if (buckets.length && !known()) return;
     const stale = element("time", t("上次读数已过期 · ", "Stale reading · ") + time(report.checked_at), "usage-warning");
     stale.dateTime = report.checked_at;
     host.append(stale);
@@ -173,46 +173,6 @@ function loading(button: HTMLButtonElement, busy: boolean, reason: string) {
   iconReason(button, busy ? reason : "");
 }
 
-type QuotaObserver = { current(): boolean; render(state: InspectionState<QuotaReport>): void; revision?: string };
-type SharedQuota = {
-  driver: string;
-  watch: ReturnType<typeof watchInspection>;
-  observers: Set<QuotaObserver>;
-};
-const watches = new WeakMap<Negotiated, Map<string, SharedQuota>>();
-
-// Share the whole operation, including the wait for a slot and config_get.
-// On a view change the incoming subscriber takes over before the old one leaves.
-function subscribe(ack: Negotiated, id: string, driver: string, observer: QuotaObserver) {
-  let pool = watches.get(ack);
-  if (!pool) watches.set(ack, pool = new Map());
-  let entry = pool.get(id);
-  if (!entry || entry.driver !== driver || observer.revision && entry.watch.revision && entry.watch.revision !== observer.revision) {
-    const observers = new Set<QuotaObserver>();
-    const watch = watchInspection({ ack, id, driver,
-      get revision() { return [...observers].find(item => item.revision)?.revision; },
-      current: () => [...observers].some(item => item.current()),
-    }, "quota", state => {
-      for (const item of observers) if (item.current()) item.render(state);
-    });
-    pool.set(id, entry = { driver, watch, observers });
-  }
-  const { watch, observers } = entry;
-  observers.add(observer);
-  if (watch.pending) observer.render({ status: "pending" });
-  return {
-    get pending() { return watch.pending; },
-    get revision() { return watch.revision; },
-    refresh: watch.refresh,
-    dispose() {
-      observers.delete(observer);
-      if (observers.size) return;
-      watch.dispose();
-      if (pool.get(id) === entry) pool.delete(id);
-    },
-  };
-}
-
 function syncedSelection(session: ThreadSession) {
   const { root } = session;
   return root && session.caughtUp && root.handoff_state !== "pending" && root.handoff_state !== "unconfirmed"
@@ -220,7 +180,7 @@ function syncedSelection(session: ThreadSession) {
 }
 
 const reading = t("正在读取配额…", "Reading quota…");
-const unsupported = t("当前实例未使用受支持的本机登录。", "No supported local sign-in for this provider.");
+const unqueried = t("暂无读数，请核对本机登录和用量访问，或手动刷新。", "No reading yet. Check local sign-in and usage access or refresh manually.");
 const unavailable = t("当前连接不支持官方配额查询。", "Official quotas are unavailable on this connection.");
 
 export function createSessionQuota(session: ThreadSession, remaining: HTMLElement, note = element("p")) {
@@ -232,7 +192,7 @@ export function createSessionQuota(session: ThreadSession, remaining: HTMLElemen
   const overview = document.getElementById("status-card")!;
   const visible = () => !settings.open && (main.dataset.panel === "agent" || main.dataset.panel === "workflow" && !overview.hidden);
   host.setAttribute("role", "status");
-  let watcher: ReturnType<typeof subscribe> | undefined;
+  let watcher: ReturnType<typeof watchInspection> | undefined;
   let owner: ThreadSession["connection"] | undefined;
   let target = "";
   let stopClock: (() => void) | undefined;
@@ -253,6 +213,7 @@ export function createSessionQuota(session: ThreadSession, remaining: HTMLElemen
     if (state.status === "pending") {
       host.textContent = reading;
       loading(refresh, true, reading);
+      stopClock = readings(host, state, remaining);
       return;
     }
     if (state.status === "failed") {
@@ -260,7 +221,7 @@ export function createSessionQuota(session: ThreadSession, remaining: HTMLElemen
       return;
     }
     if (state.status !== "ready") {
-      if (!document.hidden) note.textContent = unsupported;
+      note.textContent = unqueried;
       return;
     }
     const { report } = state;
@@ -296,7 +257,7 @@ export function createSessionQuota(session: ThreadSession, remaining: HTMLElemen
     if (!active) return;
     const current = () => owner === connection && connection === session.connection && target === key && visible()
       && syncedSelection(session)?.provider === id && syncedSelection(session)?.driver === driver;
-    watcher = subscribe(ack, id, driver, { current, render });
+    watcher = watchInspection({ ack, id, driver, current }, "quota", render);
     void watcher.refresh();
   }
   const observer = new MutationObserver(update);
@@ -319,9 +280,6 @@ export function mountQuotas(session: ThreadSession, host: HTMLElement, owner: ()
   const problem = element("div", "", "quota-content");
   let disposed = false;
   let batch: Map<string, Promise<void>> | undefined;
-  let retry: number | undefined;
-  let recheck = false;
-  let handoff: ReturnType<typeof subscribe> | undefined;
   const current = () => !disposed && owner() && !settings.open && connection === session.connection;
   const focusTab = () => document.getElementById("quota-tab")!.focus({ preventScroll: true });
 
@@ -338,38 +296,23 @@ export function mountQuotas(session: ThreadSession, host: HTMLElement, owner: ()
     progress?.("", false);
   }
 
-  function releaseHandoff() {
-    handoff?.dispose();
-    handoff = undefined;
-  }
-
-  function pause() {
-    window.clearTimeout(retry);
-    retry = undefined;
-    recheck = false;
-    finish();
-    releaseHandoff();
-  }
-
   function dispose() {
     disposed = true;
-    pause();
-    document.removeEventListener("visibilitychange", visibility);
-    window.removeEventListener("pagehide", pause);
-    window.removeEventListener("pageshow", visibility);
+    unsubscribe?.();
+    finish();
     for (const id of cards.keys()) remove(id);
     if (host.contains(document.activeElement)) focusTab();
     host.replaceChildren();
   }
 
   function guide() {
-    const manage = action("settings", t("前往提供方设置", "Open provider settings"), () => {
+    const manage = action("settings", t("打开模型与连接", "Open Models & connections"), () => {
       document.getElementById("settings-manage")!.click();
     }, "primary");
     const card = element("section", "", "quota-card quota-guide");
     card.append(element("h3", t("尚未授权读取配额", "Quota access is off")),
-      element("p", t("请为本机登录的 Codex 或 Antigravity 实例开启「用量访问」。本页可见时每 5 分钟自动检查一次。",
-        "Enable Usage access for Codex or Antigravity with local sign-in. This page checks quotas every 5 minutes while visible.")), manage);
+      element("p", t("请为本机登录的 Codex 或 Antigravity 实例开启「用量访问」。刷新间隔可在「模型与连接」中调整。",
+        "Enable Usage access for Codex or Antigravity with local sign-in. Change the refresh interval in Models & connections.")), manage);
     host.replaceChildren(card);
   }
 
@@ -395,89 +338,57 @@ export function mountQuotas(session: ThreadSession, host: HTMLElement, owner: ()
       refresh.ariaDisabled = String(busy || !!batch);
       if (!busy) iconReason(refresh, batch ? t("正在刷新全部配额", "Refreshing all quotas") : "");
     }
-    const watch = subscribe(ack, id, driver, { revision, current, render });
+    const watch = watchInspection({ ack, id, driver, revision, current }, "quota", render);
     function clear(message: string) {
       stopClock?.();
       if (body.contains(document.activeElement)) refresh.focus({ preventScroll: true });
       body.textContent = message;
     }
     function render(state: InspectionState<QuotaReport>) {
-      if (state.status === "failed" && watch.revision && watch.revision !== revision) {
-        // All cards belong to one saved revision. Withdraw it immediately,
-        // even if an older batch is still waiting for another ticket.
-        pause();
-        for (const key of cards.keys()) remove(key);
-        retainQuotas(ack, watch.revision);
-        void open(false, true, revision);
-        return;
-      }
       const busy = state.status === "pending";
-      const pending = cards.get(id)?.watch.pending;
-      if (busy && pending) batch?.set(id, pending);
       loading(refresh, busy, reading);
       lock();
-      clear(busy ? reading : state.status === "idle" && !document.hidden ? unsupported : "");
-      if (state.status === "ready" || state.status === "failed") stopClock = readings(body, state);
-      if (state.status === "failed" && retry === undefined) {
-        const code = (state.error as BridgeError)?.code;
-        if (code === "config_conflict" || code === "forbidden" || code === "unknown_provider") {
-          // Coalesce changes discovered by several cards into one catalog read.
-          if (batch) recheck = true;
-          else void open(false, true);
-        }
-      }
+      clear(busy ? reading : state.status === "idle" ? unqueried : "");
+      stopClock = readings(body, state);
     }
-    return { node, watch, revision, driver, lock, clear, dispose() { stopClock?.(); watch.dispose(); node.remove(); } };
+    return { node, watch, revision, driver, lock, dispose() { stopClock?.(); watch.dispose(); node.remove(); } };
   }
 
-  async function open(force = false, reconcile = false, retired?: string) {
-    if (batch || !current() || document.hidden) return;
-    window.clearTimeout(retry);
-    retry = undefined;
+  async function open(force = false) {
+    if (batch || !current()) return;
     if (problem.contains(document.activeElement) || !cards.size && host.contains(document.activeElement)) focusTab();
     problem.remove();
     if (!ack || !permittedInspection(ack, "quota")) {
-      if (ack) clearInspections(ack, undefined, "quota");
       for (const id of cards.keys()) remove(id);
       host.textContent = unavailable;
       return;
     }
-    // Account for reads already underway even if they finish before the
-    // catalog arrives. The batch must not submit those cards a second time.
     const reads = new Map<string, Promise<void>>();
     batch = reads;
     for (const [id, { watch, lock }] of cards) {
       lock();
       if (watch.pending) reads.set(id, watch.pending);
     }
-    const live = () => current() && !document.hidden && batch === reads;
+    const live = () => current() && batch === reads;
     const checking = t("正在核对用量访问…", "Checking usage access…");
     progress?.(checking, true);
     if (!cards.size) host.textContent = checking;
     try {
       const saved = await config_get({ params: {} });
       if (!live()) return;
+      observeCatalogRevision(ack, saved.saved_revision, saved.runtime_revision);
+      if (!live()) return;
       if (saved.state === "missing") {
-        clearInspections(ack, undefined, "quota");
         for (const id of cards.keys()) remove(id);
         return guide();
       }
-      if (saved.state !== "editable" || !saved.saved_revision) throw { code: "config_invalid", failure: saved.failure };
-      if (saved.saved_revision === retired) throw { code: "config_conflict" };
-      retainQuotas(ack, saved.saved_revision);
-      for (const [id, card] of cards) {
-        if (card.revision === saved.saved_revision) continue;
-        remove(id);
-        reads.delete(id);
-      }
-      const catalog = await readCatalog("saved", live);
+      const catalog = await catalogSnapshot("saved", live, undefined, true, ack);
       if (!live() || !catalog) return;
-      if (saved.main !== undefined && saved.main !== catalog.main) throw { code: "config_conflict" };
-      const items = new Map(catalog.items.filter(item => quotaDriver(item.driver) && permitted(item))
+      if (saved.state !== "editable" || saved.saved_revision !== catalog.revision) throw { code: "config_conflict" };
+      const items = new Map(catalog.page.items.filter(item => quotaDriver(item.driver) && permitted(item))
         .map(item => [item.provider_id, item]));
-      retainQuotas(ack, saved.saved_revision, items);
       for (const [id, card] of cards) {
-        if (items.get(id)?.driver !== card.driver) {
+        if (card.revision !== catalog.revision || items.get(id)?.driver !== card.driver) {
           remove(id);
           reads.delete(id);
         }
@@ -485,68 +396,38 @@ export function mountQuotas(session: ThreadSession, host: HTMLElement, owner: ()
       if (!items.size) return guide();
       if (!cards.size) host.replaceChildren();
       for (const [id, item] of items) {
-        // A directory reconciliation only starts new or replaced watches.
-        // Unchanged cards keep their own deadlines, including a terminal denial.
-        if (reconcile && cards.has(id)) continue;
         if (!cards.has(id)) cards.set(id, instance(ack, item, saved.saved_revision));
-        if (!reads.has(id)) reads.set(id, cards.get(id)!.watch.refresh(force));
+        const { watch } = cards.get(id)!;
+        if (!reads.has(id)) reads.set(id, watch.refresh(force));
       }
-      releaseHandoff();
-      if (!reads.size) return;
-      let done = 0;
-      const count = () => progress?.(t(`正在读取配额… ${done}/${reads.size}`, `Reading quotas… ${done}/${reads.size}`), true);
-      count();
-      await Promise.all([...reads.values()].map(async read => {
-        await read;
-        if (live()) { done++; count(); }
-      }));
+      if (force) {
+        let done = 0;
+        const count = () => progress?.(t(`正在读取配额… ${done}/${reads.size}`, `Reading quotas… ${done}/${reads.size}`), true);
+        count();
+        await Promise.all([...reads.values()].map(async read => {
+          await read;
+          if (live()) { done++; count(); }
+        }));
+      }
     } catch (error) {
       if (!live()) return;
-      recheck = false;
-      const due = inspectionExpiry({ status: "failed", at: Date.now(), error });
-      if (!Number.isFinite(due)) {
-        clearInspections(ack, undefined, "quota");
-        for (const id of cards.keys()) remove(id);
-      } else {
-        // Hide unverified samples. Each in-flight read still verifies its own
-        // saved declaration and access before it can publish a result.
-        for (const card of cards.values()) if (!card.watch.pending) {
-          card.clear(t("尚未核实用量访问。", "Usage access has not been verified."));
-        }
-        retry = window.setTimeout(() => void open(), Math.max(0, due - Date.now()));
-      }
-      if (!cards.size) host.replaceChildren();
+      for (const id of cards.keys()) remove(id);
       showError(problem, error);
-      host.prepend(problem);
+      host.replaceChildren(problem);
     } finally {
-      if (batch === reads) {
-        finish();
-        if (retry === undefined) releaseHandoff();
-        if (recheck) {
-          recheck = false;
-          if (!reconcile) void open(false, true);
-        }
-      }
+      if (batch === reads) finish();
     }
   }
 
-  function visibility() {
-    if (document.hidden) pause();
-    else void open();
-  }
-
-  // Retain just the existing request while the directory is being checked.
-  // No session or selected provider is needed to open or refresh this page.
-  const selection = syncedSelection(session);
-  if (ack && selection && current() && !document.hidden && watches.get(ack)?.get(selection.provider)?.watch.pending) {
-    handoff = subscribe(ack, selection.provider, selection.driver, { current,
-      render(state) { if (state.status !== "pending") releaseHandoff(); },
-    });
-  }
+  // A revision change replaces the cards locally. Their shared reads belong
+  // to the application, whether or not this panel is open.
+  const unsubscribe = ack && onCatalogChange(ack, () => {
+    if (!current()) return;
+    finish();
+    for (const id of cards.keys()) remove(id);
+    void open();
+  });
   snapshot();
-  document.addEventListener("visibilitychange", visibility);
-  window.addEventListener("pagehide", pause);
-  window.addEventListener("pageshow", visibility);
   void open(forceRead);
   return Object.assign(dispose, { refresh: () => open(true) });
 }

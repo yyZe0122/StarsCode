@@ -12,7 +12,7 @@ import { editorForm, input, label, officialFields } from "./provider-editor";
 import { providerMetadata } from "./provider-metadata";
 import { element } from "./turn";
 import type {
-  ConfigOperation, ConfigView, Negotiated, OfficialAccountReport, OfficialCLICheckReport, OfficialModel, OfficialProviderFields, ProviderView,
+  ConfigOperation, ConfigView, Negotiated, OfficialCLICheckReport, OfficialModel, OfficialProviderFields, ProviderView,
 } from "./types";
 
 export function createOfficialModels(provider: ProviderView, view: ConfigView,
@@ -99,8 +99,8 @@ export function createOfficialModels(provider: ProviderView, view: ConfigView,
         const kind = available.has(id) ? "reported" : added || assigned ? "saved" : local.includes(id) ? "offline" : "draft";
         const source = kind === "reported" ? t("官方发现", "Reported") : kind === "saved" ? t("已保存", "Saved")
           : kind === "offline" ? t("离线建议", "Offline") : t("草稿", "Draft");
-        const makeMain = !main && (added || assigned) && provider.enabled !== false ? ui?.makeMain(id) : undefined;
-        return catalogRow(model, toggle, source, role, kind, prefix + id, makeMain);
+        const actions = added || assigned ? ui?.modelActions(id, main) : undefined;
+        return catalogRow(model, toggle, source, role, kind, prefix + id, actions);
       },
       change(id, value) {
         if (value) {
@@ -171,15 +171,8 @@ export function createOfficialModels(provider: ProviderView, view: ConfigView,
     }
     models.stage(ops);
   }
-  let lastAccount: OfficialAccountReport | undefined;
-  function version(cli?: OfficialCLICheckReport, account?: OfficialAccountReport) {
+  function version(cli?: OfficialCLICheckReport) {
     info.version(cli);
-    if (!account || account === lastAccount || account.provider_id !== provider.id || account.saved_revision !== view.saved_revision) return;
-    const discovered = live.result();
-    const signedOut = lastAccount?.state === "signed_out" || discovered?.state === "signed_out"
-      && Date.parse(discovered.checked_at) < Date.parse(account.checked_at);
-    lastAccount = account;
-    if (signedOut && account.state === "ok") void live.update(true);
   }
   return { ...form, operations, live, stage, removal: models.removal, version,
     ...(runtime && { permissionBlocked: runtime.permissionBlocked }),

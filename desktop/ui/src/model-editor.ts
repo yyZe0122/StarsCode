@@ -25,6 +25,14 @@ function capability(value?: boolean) {
   return field;
 }
 
+export function effortChoices(supported: string[], value: string) {
+  const levels = values(supported, t("继承默认", "Inherit default"));
+  if (value && !supported.includes(value)) {
+    levels.push({ value, label: value + t(" · 未核实", " · Unverified"), disabled: true });
+  }
+  return levels;
+}
+
 export function createModelEditor(id: string, key: string, view: ConfigView, {
   selected = key, catalog, discovered = [], saveLimits,
 }: {
@@ -175,10 +183,7 @@ export function createModelEditor(id: string, key: string, view: ConfigView, {
   });
   const supported = new Map(Object.entries(provider.supported_efforts ?? {})).get(key) ?? [];
   const effort = text.reasoningEffort;
-  const levels = values(openAI ? supported : [], t("继承默认", "Inherit default"));
-  if (effort.value && !levels.some(item => item.value === effort.value)) {
-    levels.push({ value: effort.value, label: effort.value + t(" · 未核实", " · Unverified"), disabled: true });
-  }
+  const levels = effortChoices(openAI ? supported : [], effort.value);
   if (openAI || repairing && effort.value) {
     fields.append(label(t("推理强度", "Reasoning effort"), effort));
     offer(effort, t("推理强度", "Reasoning effort"), () => levels, { custom: openAI && !supported.length });

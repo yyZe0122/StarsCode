@@ -216,11 +216,16 @@ export function createCommandPalette(session: ThreadSession, desk: ReturnType<ty
         "settings-appearance": t("语言、配色与字体", "Language, themes and fonts"),
         "settings-workbench": t("布局、快捷键与输入区", "Layouts, shortcuts and composer"),
         "settings-about": t("版本与更新", "Version and updates"),
-        "settings-edit-bindings": t("模型绑定", "Model bindings"),
         "settings-manage": t("模型管理", "Manage models"),
       };
       document.querySelectorAll<HTMLButtonElement>("#settings-home button:enabled").forEach(button => {
         const label = button.textContent!.trim();
+        if (button.id === "settings-edit-bindings") {
+          options.push({ id: button.id, label, detail: t("Agent 选项 · 全局设置", "Agent options · Global settings"),
+            keywords: "模型用途分配 模型绑定 用途绑定 主模型 子任务 网页 压缩 绘图 model assignments bindings defaults",
+            run: () => settings.show(button) });
+          return;
+        }
         const keywords = button.id === "settings-appearance" ? "主题 强调色 导入 导出 布局密度 语言 字号 JSON theme accent import export density language"
           : button.id === "settings-about" ? "检查更新 自动更新 下载 版本 check for updates auto update download version" : "";
         options.push({ id: button.id, label, detail: [shortcuts.settings, aliases[button.id]].filter(Boolean).join(" · "), keywords, run: () => settings.show(button) });

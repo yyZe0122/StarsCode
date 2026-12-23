@@ -115,14 +115,10 @@ export function catalogTools(http: boolean, state = { query: "", filter: "all" }
   return { tools, search, filter };
 }
 
-const catalogHint = t("可多选。选中模型可加入目录，取消选择可移出目录。",
-  "Select one or more models to add to the catalog. Deselect to remove them.");
-
 export function catalogTable(state?: { query: string; filter: string }) {
   const root = element("div", "", "sc-table official-table");
   const list = element("div");
   const { tools, search, filter } = catalogTools(false, state);
-  tools.append(element("small", catalogHint));
   const empty = element("p", t("没有匹配的模型。", "No matching models."), "setup-hint");
   root.append(tools, tableHead(), list, empty);
   function apply() {
@@ -155,8 +151,7 @@ export function catalogRole(row: HTMLElement, role: string) {
 }
 
 export function catalogRow(model: OfficialModel, toggle: HTMLInputElement, source: string, role: string,
-  kind: "saved" | "reported" | "offline" | "draft", ref: string | (() => string), makeMain?: () => void,
-  action = t("设为主模型", "Set as main")) {
+  kind: "saved" | "reported" | "offline" | "draft", ref: string | (() => string), buttons: HTMLButtonElement[] = []) {
   const row = element("div", "", "sc-table-row");
   row.dataset.source = kind;
   const name = element("bdi", model.id);
@@ -167,25 +162,18 @@ export function catalogRow(model: OfficialModel, toggle: HTMLInputElement, sourc
   const actions = element("div", "", "catalog-actions");
   const label = element("label", "", "official-choice");
   toggle.classList.add("catalog-toggle");
-  toggle.title = catalogHint;
+  toggle.setAttribute("role", "switch");
+  toggle.title = t("加入或移出目录（可多选）", "Add or remove models from the catalog. Multiple selections allowed.");
   toggle.setAttribute("aria-label", t("加入模型目录 · ", "Include in catalog · ") + model.id);
   toggle.onclick = event => { if (event.detail > 1) event.preventDefault(); };
   label.append(toggle);
-  if (makeMain) {
-    const main = element("button", action, "quiet");
-    main.setAttribute("aria-label", main.textContent + " · " + model.id);
-    main.type = "button";
-    main.onclick = event => { if (event.detail <= 1 && main.isConnected) makeMain(); };
-    actions.append(main);
-  }
-  actions.append(label);
+  actions.append(...buttons, label);
   row.append(name, badge, element("span", "—", "catalog-effort"), actions);
   catalogRole(row, role);
   bindContextMenu(row, () => {
     const items = [copyModel(typeof ref === "function" ? ref() : ref)];
-    const main = actions.querySelector("button");
     const effort = row.querySelector("select");
-    if (main && !main.hidden) items.push(controlItem(main));
+    actions.querySelectorAll<HTMLButtonElement>("button:not([hidden])").forEach(button => items.push(controlItem(button)));
     if (effort && !effort.matches(":disabled")) items.push({
       label: t("选择推理强度", "Choose reasoning effort"),
       run(event) {

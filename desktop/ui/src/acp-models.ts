@@ -200,8 +200,8 @@ export function commandModels(provider: ProviderView, view: ConfigView, connecti
         const kind = available.has(id) ? "reported" : added || assigned ? "saved" : id === "@default" ? "offline" : "draft";
         const source = kind === "reported" ? model?.current_value === id ? t("程序当前", "Current") : t("程序报告", "Reported")
           : kind === "saved" ? t("已保存", "Saved") : kind === "offline" ? t("默认", "Default") : t("草稿", "Draft");
-        const makeMain = view.main !== prefix + id && (added || assigned) && provider.enabled !== false ? ui?.makeMain(id) : undefined;
-        return catalogRow(item, toggle, source, assigned?.map(slot => slotNames[slot]).join(" · ") ?? "", kind, prefix + id, makeMain);
+        const actions = added || assigned ? ui?.modelActions(id, view.main === prefix + id) : undefined;
+        return catalogRow(item, toggle, source, assigned?.map(slot => slotNames[slot]).join(" · ") ?? "", kind, prefix + id, actions);
       },
       change(id, value) {
         if (value) {

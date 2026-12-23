@@ -1,7 +1,7 @@
-import { agentMark, driverAgent } from "./agent-mark";
 import { iconButton, iconReason, starIcon } from "./star-icons";
-import { clearInspections, permittedInspection, supportsInspection } from "./discovery-cache";
+import { clearInspections, displayReport, permittedInspection, supportsInspection } from "./discovery-cache";
 import { watchInspection } from "./foreground-inspections";
+import { intervals, observeRefreshPreference, refreshMinutes, refreshProviders, setRefreshMinutes } from "./provider-refresh";
 import { inspectionFailure, inspectionFields, inspectionIDs } from "./failure";
 import { t } from "./i18n";
 import { versionResult } from "./inspection-updates";
@@ -17,7 +17,6 @@ function problem(error: unknown, ids = inspectionIDs(error)) {
 }
 
 type Snapshot = {
-  at: number;
   checkingCLI?: boolean;
   checkingAccount?: boolean;
   cli?: OfficialCLICheckReport;
@@ -58,8 +57,30 @@ export function createProviderManagement(directory: Directory) {
   const checkAll = document.getElementById("provider-check-all") as HTMLButtonElement;
   checked.setAttribute("role", "status");
   const updateAll = document.getElementById("provider-update-all") as HTMLButtonElement;
-  checkAll.title = t("强制检查已启用官方程序、上游版本与脱敏账户", "Refresh enabled official programs, upstream versions and masked accounts");
+  checkAll.title = t("刷新本机目录及获准的模型、官方版本、脱敏账户和配额。自定义连接须先逐个开启。",
+    "Refresh local catalogs, models, official versions, masked accounts and quotas. Enable custom connections individually first.");
   checkAll.prepend(starIcon("refresh"));
+  const interval = element("label", t("定时刷新", "Refresh interval"), "provider-refresh-interval");
+  const frequency = element("select");
+  for (const value of intervals) frequency.add(new Option(value ? t(`${value} 分钟`, `${value} min`) : t("关闭", "Off"), String(value)));
+  interval.append(frequency);
+  interval.title = t("启动时仍会刷新获准的连接。关闭定时刷新不会影响发送前的强度核实。",
+    "Approved connections still refresh on startup. Turning the timer off keeps pre-send effort checks enabled.");
+  const note = element("small", "", "provider-refresh-note");
+  note.setAttribute("role", "status");
+  checkAll.before(interval);
+  checkAll.after(note);
+  const unsaved = t("刷新间隔仅在本窗口生效，未能保存本机偏好。", "Refresh interval changed for this window only. Couldn’t save the local preference.");
+  // The toolbar is created once for the window and shared by all panels.
+  observeRefreshPreference(() => {
+    const minutes = refreshMinutes();
+    frequency.disabled = minutes === undefined;
+    frequency.value = String(minutes ?? 0);
+    if (note.textContent === unsaved) note.textContent = "";
+  });
+  frequency.onchange = () => {
+    note.textContent = setRefreshMinutes(Number(frequency.value)) ? "" : unsaved;
+  };
   updateAll.title = t("预览共享安装及目标版本", "Preview shared installations and target versions");
   const number = element("small");
   const refresh = actionIcon("refresh", t("重新检查版本和账户", "Refresh version and account"));
@@ -67,6 +88,9 @@ export function createProviderManagement(directory: Directory) {
   upgrade.type = "button";
   const account = element("small", "", "provider-identity");
   const versionDetails = element("details", "", "provider-version");
+  const secondary = element("div", "", "line provider-secondary");
+  secondary.setAttribute("role", "group");
+  secondary.setAttribute("aria-label", t("实例操作", "Instance actions"));
   const snapshots = new Map<string, Snapshot>();
   const watches = new Map<string, { cli: ReturnType<typeof watchInspection>; account?: ReturnType<typeof watchInspection> }>();
   let owner: Negotiated | undefined;
@@ -74,8 +98,7 @@ export function createProviderManagement(directory: Directory) {
   let selected: Selected | undefined;
   let current: (() => boolean) | undefined;
   let stopPreview: (() => void) | undefined;
-  let clock: number | undefined;
-  let batch: { total: number; done: number } | undefined;
+  let batch: Promise<unknown> | undefined;
   const has = (key: Negotiated["capabilities"][number]) => !!owner?.capabilities.includes(key);
   const accountAllowed = () => has("profiles") && has("inspection");
   const canPreview = () => has("profiles") && has("inspection");
@@ -91,24 +114,15 @@ export function createProviderManagement(directory: Directory) {
     iconReason(refresh, pending || batch ? t("正在检查", "Checking") : refresh.disabled ? t("请先核实配置", "Verify settings first") : "");
   }
 
-  function timestamp() {
-    window.clearTimeout(clock);
+  function updateActions() {
     const ids = directory.official() ?? [];
-    if (document.hidden) batch = undefined;
     if (selected) lockRefresh(selected.provider.id);
-    const active = !!batch || ids.some(busy);
-    const at = Math.max(0, ...ids.map(id => snapshots.get(id)?.at ?? 0));
-    const minutes = Math.floor((Date.now() - at) / 60_000);
-    checked.textContent = batch ? t(`检查中… ${batch.done}/${batch.total}`, `Checking… ${batch.done}/${batch.total}`)
-      : active ? t("检查中…", "Checking…") : !at ? t("立即检查", "Check now")
-      : minutes < 1 ? t("刚刚检查", "Checked just now") : t(`检查于 ${minutes} 分钟前`, `Checked ${minutes} min ago`);
-    checkAll.setAttribute("aria-busy", String(active));
+    checked.textContent = batch ? t("正在刷新…", "Refreshing…") : t("刷新全部", "Refresh all");
+    checkAll.setAttribute("aria-busy", String(!!batch));
     checkAll.ariaDisabled = String(!!batch);
-    checkAll.disabled = !ids.length || !current?.() || !has("inspection") && !accountAllowed();
+    checkAll.disabled = !current?.() || !has("profiles");
     updateAll.hidden = !canPreview() || !ids.length;
     updateAll.disabled = !current?.();
-    // Only repaint elapsed time. Expiry never starts a network request.
-    if (at && current?.() && !document.hidden) clock = window.setTimeout(timestamp, 60_000);
   }
 
   function render(id: string) {
@@ -152,15 +166,17 @@ export function createProviderManagement(directory: Directory) {
         : state === "unsafe" ? t("文件或路径被拒绝", "File or path rejected") : t("未知", "Unknown");
       const tone = blocked ? "warn" : state === "missing" || state === "unsafe" ? "error"
         : cli.compatibility === "verified" ? "ok" : "muted";
-      ui.status("program", text, tone, cli.checked_at);
+      ui.status("program", item?.cliError ? text + t(" · 刷新失败", " · Refresh failed") : text,
+        item?.cliError ? "warn" : tone, cli.checked_at);
       versionDetails.append(element("summary", t("版本与兼容性", "Version and compatibility")), versionResult(cli));
     } else if (item?.cliError) ui.status("program", failed, "error");
     else if (!has("inspection")) ui.status("program", unsupported);
     else ui.status("program", item?.checkingCLI ? checking : unchecked, item?.checkingCLI ? "running" : "muted");
     if (identityReport) {
       const state = identityReport.state;
-      ui.status("account", state === "unsupported" ? unsupported : accountStates[state],
-        state === "ok" ? "ok" : identityReport.failure ? "error" : state === "signed_out" ? "warn" : "muted", identityReport.checked_at);
+      ui.status("account", item?.accountError ? t("上次账户 · 刷新失败", "Previous account · Refresh failed")
+        : state === "unsupported" ? unsupported : accountStates[state],
+        item?.accountError ? "warn" : state === "ok" ? "ok" : identityReport.failure ? "error" : state === "signed_out" ? "warn" : "muted", identityReport.checked_at);
     } else if (item?.accountError) ui.status("account", failed, "error");
     else if (!withAccount) ui.status("account", unsupported);
     else ui.status("account", item?.checkingAccount ? checking : unchecked, item?.checkingAccount ? "running" : "muted");
@@ -173,62 +189,63 @@ export function createProviderManagement(directory: Directory) {
   }
 
   function observe(ack: Negotiated, id: string, live: () => boolean) {
-    const automatic = selected?.provider.id === id;
     const target = { ack, id, revision, current: () => current === live && live() && owner === ack };
-    const item: Snapshot = { at: 0 };
+    const item: Snapshot = {};
     snapshots.set(id, item);
-    const show = (at?: number) => {
-      if (at) item.at = at;
-      render(id);
-      timestamp();
-    };
     const cli = watchInspection(target, "cli", state => {
       item.checkingCLI = state.status === "pending";
       delete item.cli;
       delete item.cliError;
-      if (state.status === "ready") item.cli = state.report;
+      const displayed = displayReport(state);
+      if (displayed) item.cli = displayed;
       if (state.status === "failed") item.cliError = problem(state.error, inspectionFields(state.error));
-      show("at" in state ? state.at : undefined);
-    }, automatic);
-    // For an explicit batch the local declaration is checked separately
-    // for each ID. Only supported local logins can get an account ticket.
-    if (!accountAllowed() || automatic && !supportsAccount(selected!.provider)) return { cli };
+      render(id);
+    });
+    if (!accountAllowed() || selected?.provider.id === id && !supportsAccount(selected.provider)) return { cli };
     const account = watchInspection(target, "account", state => {
       item.checkingAccount = state.status === "pending";
       delete item.account;
       delete item.accountError;
-      if (state.status === "ready") item.account = state.report;
+      const displayed = displayReport(state);
+      if (displayed) item.account = displayed;
       if (state.status === "failed") item.accountError = problem(state.error);
-      show("at" in state ? state.at : undefined);
-    }, automatic);
+      render(id);
+    });
     return { cli, account };
   }
 
-  function inspect(force = false, only?: string) {
-    timestamp();
-    if (!owner || !current?.() || force && (document.hidden || batch) || !permittedInspection(owner, "cli")) return;
-    const provider = selected?.provider;
-    const active = provider && supportsInspection(provider, "cli") ? [provider.id] : [];
-    const ids = force && !only ? directory.official() ?? active : active;
-    const group = force && !only && ids.length ? { total: ids.length, done: 0 } : undefined;
-    if (group) {
-      batch = group;
-      timestamp();
-    }
+  function inspect() {
+    updateActions();
+    if (!owner || !current?.() || !permittedInspection(owner, "cli")) return;
+    const ids = new Set(directory.official());
+    if (selected && supportsInspection(selected.provider, "cli")) ids.add(selected.provider.id);
     for (const id of ids) {
-      if (only && only !== id) continue;
-      let watch = watches.get(id);
-      if (!watch) {
-        watch = observe(owner, id, current);
-        watches.set(id, watch);
-      } else if (!force) continue;
-      const pending = busy(id) ? [watch.cli.pending, watch.account?.pending]
-        : [watch.cli.refresh(force), watch.account?.refresh(force)];
-      if (group) void Promise.all(pending).then(() => {
-        if (batch !== group) return;
-        if (++group.done === group.total) batch = undefined;
-        timestamp();
-      });
+      if (watches.has(id)) continue;
+      const watch = observe(owner, id, current);
+      watches.set(id, watch);
+      void watch.cli.refresh();
+      void watch.account?.refresh();
+    }
+  }
+
+  async function refreshAll() {
+    if (!owner || !current?.() || batch) return;
+    const work = refreshProviders(owner, true);
+    batch = work;
+    updateActions();
+    note.textContent = "";
+    try {
+      const { checked, failed } = await work;
+      if (batch === work) note.textContent = failed
+        ? t(`有 ${failed} 项刷新失败，请在对应连接中核对。`, `${failed} checks failed. Review the affected connections.`)
+        : t(`目录已刷新，完成 ${checked} 项检查。`, `Catalog refreshed. ${checked} checks completed.`);
+    } catch (error) {
+      if (batch === work) note.textContent = inspectionProblem(error);
+    } finally {
+      if (batch === work) {
+        batch = undefined;
+        updateActions();
+      }
     }
   }
 
@@ -241,7 +258,7 @@ export function createProviderManagement(directory: Directory) {
     watches.clear();
     snapshots.clear();
     directory.clearVersions();
-    window.clearTimeout(clock);
+    note.textContent = "";
   }
 
   function dispose() {
@@ -250,9 +267,12 @@ export function createProviderManagement(directory: Directory) {
     stopPreview = undefined;
     current = undefined;
     selected = undefined;
+    updateActions();
     root.hidden = checkAll.disabled = updateAll.disabled = true;
     root.replaceChildren();
     versionDetails.remove();
+    secondary.remove();
+    refresh.remove();
   }
 
   function invalidate() {
@@ -261,14 +281,14 @@ export function createProviderManagement(directory: Directory) {
     current = undefined;
     checkAll.disabled = updateAll.disabled = true;
     if (selected) render(selected.provider.id);
-    checked.textContent = t("需检查", "Check required");
+    checked.textContent = t("刷新全部", "Refresh all");
     checkAll.setAttribute("aria-busy", "false");
   }
 
   function clear() {
     dispose();
     owner = undefined;
-    checked.textContent = t("立即检查", "Check now");
+    checked.textContent = t("刷新全部", "Refresh all");
   }
 
   function preview(id?: string) {
@@ -278,15 +298,18 @@ export function createProviderManagement(directory: Directory) {
       if (!receipt || !live()) return;
       for (const item of report.items) for (const key of item.provider_ids) {
         if (item.state === "skipped") continue;
-        clearInspections(owner!, key, undefined, "changed");
+        clearInspections(owner!, key);
       }
-      timestamp();
+      updateActions();
     });
   }
-  checkAll.onclick = event => { if (event.isTrusted && event.detail <= 1) inspect(true); };
+  checkAll.onclick = event => { if (event.isTrusted && event.detail <= 1) void refreshAll(); };
   updateAll.onclick = event => { if (event.isTrusted && event.detail <= 1) preview(); };
   refresh.onclick = event => {
-    if (event.isTrusted && event.detail <= 1 && selected && !busy(selected.provider.id)) inspect(true, selected.provider.id);
+    if (!event.isTrusted || event.detail > 1 || !selected || batch || busy(selected.provider.id)) return;
+    const watch = watches.get(selected.provider.id);
+    void watch?.cli.refresh(true);
+    void watch?.account?.refresh(true);
   };
   upgrade.onclick = event => { if (event.isTrusted && event.detail <= 1 && selected) preview(selected.provider.id); };
 
@@ -296,32 +319,18 @@ export function createProviderManagement(directory: Directory) {
     revision = expected_revision;
     current = live;
     selected = target;
-    root.hidden = !target;
+    root.hidden = true;
     root.replaceChildren();
     versionDetails.remove();
     if (target) {
       const { provider, remove, reset, ui } = target;
       ui.saved();
-      const header = element("div", "", "line provider-heading");
-      const name = element("bdi", provider.display_name || provider.id);
-      name.title = provider.id;
-      const kind = provider.driver === "acp" ? "ACP" : provider.options ? "HTTP API" : "LOCAL CLI";
-      const enabled = provider.enabled !== false;
-      const badge = element("span", enabled ? t("已启用", "Enabled") : t("已停用", "Disabled"), "sc-badge sc-dot");
-      badge.dataset.tone = enabled ? "ok" : "muted";
-      const secondary = element("div", "", "line provider-secondary");
-      secondary.setAttribute("role", "group");
-      secondary.setAttribute("aria-label", t("实例操作", "Instance actions"));
-      secondary.append(reset, remove);
       const endpoint = element("bdi", provider.options ? provider.options.baseURL || t("地址已脱敏", "Redacted URL")
         : provider.executable || t("默认路径", "Default path"), "sc-data provider-endpoint");
       endpoint.dir = "ltr";
-      header.append(agentMark(driverAgent(provider.driver ?? "native", provider.acp_profile)), name,
-        element("span", kind, "sc-badge sc-data"), badge, number, upgrade, ui.actions, refresh, secondary);
-      const address = element("div", "", "line provider-address");
-      address.append(endpoint, account);
-      root.append(header, address);
-      ui.advanced.append(versionDetails);
+      ui.heading.append(ui.actions, refresh);
+      secondary.replaceChildren(endpoint, account, number, upgrade, reset, remove);
+      ui.advanced.append(secondary, versionDetails);
       render(provider.id);
     }
     inspect();

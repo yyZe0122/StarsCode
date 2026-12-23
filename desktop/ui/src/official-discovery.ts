@@ -2,7 +2,7 @@ import { t, locale } from "./i18n";
 import { inspectionFailure, inspectionFields, failureSlot, programRepair } from "./failure";
 import { official_models_discover } from "./bridge";
 import { reselectProgram } from "./cli-verification";
-import { canDiscover, discoveryState, localProduct, officialSlot } from "./discovery-cache";
+import { canDiscover, displayReport, discoveryState, localProduct, officialSlot } from "./discovery-cache";
 import { watchInspection } from "./foreground-inspections";
 import { officialProducts, officialPrograms } from "./model-presets";
 import { checking, failed, offline, rejected, unchecked, unsupported, verificationCause, verificationFailure, type ProviderConsole } from "./provider-console";
@@ -71,7 +71,7 @@ interface Options {
   ui?: ProviderConsole;
   setup?: { versions: HTMLElement; status: ProviderConsole["status"] };
   models?(models: OfficialModel[], switched: boolean): void;
-  check?: { stop(): void; update(selected?: boolean): Promise<void> };
+  check?: { stop(): void; update(): Promise<void> };
 }
 
 export function officialDiscovery({ connection, product, saved, program, models, check, ui, setup }: Options) {
@@ -97,7 +97,6 @@ export function officialDiscovery({ connection, product, saved, program, models,
   root.hidden = label.hidden = browse.hidden = true;
   let pending: AbortController | undefined;
   let inspection: ReturnType<typeof watchInspection> | undefined;
-  let checkingSaved = false;
   let report: OfficialModelsDiscoverReport | undefined;
   let preview: OfficialModelsDiscoverReport | undefined;
   let selected: string | undefined;
@@ -110,15 +109,15 @@ export function officialDiscovery({ connection, product, saved, program, models,
   let paused = false;
   function pause() {
     paused = true;
-    inspection?.dispose();
-    inspection = undefined;
-    if (checkingSaved) {
+    if (inspection?.pending) {
       retry.textContent = t("获取模型", "Fetch models");
       browse.disabled = false;
       ui?.status("models", offline);
       status.textContent = "";
     }
-    checkingSaved = false;
+    inspection?.dispose();
+    inspection = undefined;
+    retry.ariaDisabled = "false";
   }
   function clear(switched = false) {
     pause();
@@ -246,7 +245,7 @@ export function officialDiscovery({ connection, product, saved, program, models,
     if (attempted && attempted !== ack) stop();
     root.hidden = false;
     const available = canDiscover(ack);
-    if ((pending || checkingSaved) && available) return;
+    if ((pending || inspection?.pending) && available) return;
     const original = saved && saved.provider.driver === driver && localProduct(driver, saved.provider.auth_mode)
       && (!program || program.value === saved.provider.executable);
     const manual = !selected && !original && program && program.value !== officialPrograms[driver];
@@ -281,22 +280,32 @@ export function officialDiscovery({ connection, product, saved, program, models,
       && program?.value === path && root.isConnected && !root.hidden;
     if (original && saved && !browsing && !selected) {
       inspection = watchInspection({ ack, driver, id: saved.provider.id, revision: saved.revision, current: sameTarget }, "models", state => {
-        checkingSaved = state.status === "pending";
+        const checkingSaved = state.status === "pending";
         browse.disabled = checkingSaved;
-        retry.textContent = checkingSaved ? t("取消查询", "Cancel query") : t("重新获取", "Fetch again");
+        retry.textContent = checkingSaved ? t("正在获取…", "Fetching…") : t("重新获取", "Fetch again");
+        retry.ariaDisabled = String(checkingSaved);
         ui?.issue("discovery");
         status.classList.remove("warning");
         status.textContent = "";
         problem.show();
-        if (state.status === "ready" && "models" in state.report) return show(state.report, false);
-        if (report) {
-          report = undefined;
-          models?.([], false);
+        const displayed = displayReport(state);
+        if (displayed && "models" in displayed) {
+          show(displayed, false);
+          if (state.status === "ready") return;
+        } else {
+          if (report) {
+            report = undefined;
+            models?.([], false);
+          }
+          programs = [];
+          choices.replaceChildren();
+          label.hidden = true;
         }
-        programs = [];
-        choices.replaceChildren();
-        label.hidden = true;
-        if (state.status === "failed") return showError(state.error, false);
+        if (state.status === "failed") {
+          showError(state.error, false);
+          if (displayed) status.textContent += t(" 显示上次结果。", " Showing previous results.");
+          return;
+        }
         ui?.status("models", checkingSaved ? checking : offline, checkingSaved ? "running" : "muted");
         if (checkingSaved) status.textContent = t("正在获取模型…", "Fetching models…");
       });
@@ -359,10 +368,13 @@ export function officialDiscovery({ connection, product, saved, program, models,
       browse.hidden = true;
       show(preview, false);
       preview = undefined;
-    } else if (!same) void fetchModels(true);
+    } else if (!same) {
+      retry.hidden = false;
+      status.textContent = t("已选择安装版本。点击「获取模型」查询此版本。", "Installation selected. Click Fetch models to query this version.");
+    }
   };
   browse.onclick = event => {
-    if (!event.isTrusted || event.detail > 1 || checkingSaved) return;
+    if (!event.isTrusted || event.detail > 1 || inspection?.pending) return;
     if (setup && pending) cancel();
     else if (!pending) void fetchModels(true, true);
   };
@@ -370,8 +382,8 @@ export function officialDiscovery({ connection, product, saved, program, models,
     if ((event.repeat || event.isComposing) && (event.key === "Enter" || event.key === " ")) event.preventDefault();
   };
   retry.onclick = event => {
-    if (!event.isTrusted || event.detail > 1) return;
-    if (!pending && !checkingSaved) return void fetchModels(true);
+    if (!event.isTrusted || event.detail > 1 || inspection?.pending) return;
+    if (!pending) return void fetchModels(true);
     cancel();
   };
   function cancel() {
@@ -383,12 +395,9 @@ export function officialDiscovery({ connection, product, saved, program, models,
     if (!report || !attempted || attempted !== connection() || report.product !== product() || !canDiscover(attempted)) return;
     if (saved && report.provider_id) {
       const cached = discoveryState({ ack: attempted, provider: saved.provider, saved_revision: saved.revision });
-      if (cached.status !== "ready" || cached.report !== report) return;
+      if (cached.status !== "ready" || cached.displayOnly || cached.report !== report || report.expected_revision !== saved.revision) return;
     }
     return report;
   }
-  function activate() {
-    if (setup && !attempted && isDefault() && canDiscover(connection())) void fetchModels(true);
-  }
-  return { root, update: (force = false) => fetchModels(force), activate, stop, pause, reset, isDefault, result, automaticProgram };
+  return { root, update: () => fetchModels(), stop, pause, reset, isDefault, result, automaticProgram };
 }
