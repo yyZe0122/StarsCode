@@ -49,6 +49,12 @@ profile_object!(ModelUsageSummary {
     #[serde(deserialize_with = "token_count")]
     total_tokens: Option<Sequence>,
     costs_micros: HashMap<String, Sequence>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    reported_cost_calls: Option<Sequence>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    estimated_cost_calls: Option<Sequence>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    estimated_usd_micros: Option<Sequence>,
 });
 
 profile_object!(ModelUsagePage {
@@ -73,6 +79,30 @@ pub(super) fn purpose(s: &str) -> bool {
 
 fn cursor(s: &str) -> bool {
     s.strip_prefix(['r', 't']).is_some_and(is_hex_id)
+}
+
+pub(super) fn valid_costs(
+    costs: Option<&HashMap<String, Sequence>>,
+    reported: Option<Sequence>,
+    estimated: Option<Sequence>,
+    usd: Option<Sequence>,
+    usage: Sequence,
+) -> bool {
+    if costs.is_some_and(|map| {
+        map.keys()
+            .any(|k| k.len() != 3 || !k.bytes().all(|b| b.is_ascii_uppercase()))
+    }) || estimated == Some(Sequence::ZERO)
+        || estimated.is_some() != usd.is_some()
+    {
+        return false;
+    }
+    let currencies = costs.map_or(0, HashMap::len) as u64;
+    if reported.is_none() && currencies > 0 {
+        return currencies == usage.get() && estimated.is_none();
+    }
+    (currencies > 0) == reported.is_some()
+        && reported.unwrap_or_default().get() >= currencies
+        && reported.unwrap_or_default().get() + estimated.unwrap_or_default().get() <= usage.get()
 }
 
 impl ModelUsageParams {
@@ -145,9 +175,14 @@ impl ModelUsagePage {
                         || !r
                             .cache_read_tokens
                             .is_some_and(|n| n >= r.cache_sample_read_tokens))
-                || r.costs_micros
-                    .keys()
-                    .any(|k| k.len() != 3 || !k.bytes().all(|b| b.is_ascii_uppercase()))
+                || !valid_costs(
+                    Some(&r.costs_micros),
+                    r.reported_cost_calls,
+                    r.estimated_cost_calls,
+                    r.estimated_usd_micros,
+                    r.usage_reported_calls,
+                )
+                || r.estimated_cost_calls.is_some() && (r.purpose == "drawing" || r.output_tokens.is_none())
             {
                 return Err(BridgeError::protocol("invalid model usage summary"));
             }

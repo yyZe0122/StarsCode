@@ -1461,24 +1461,28 @@ type TurnUsageRow struct {
 
 // Token fields are subtotals of reported values only. Each companion count is the number of calls contributing to that subtotal.
 type TurnUsageSummary struct {
-	Calls                        int64  `json:"calls,string"`
-	UsageReportedCalls           int64  `json:"usage_reported_calls,string"`
-	CacheSampleCalls             int64  `json:"cache_sample_calls,string"`
-	CacheSampleReadTokens        int64  `json:"cache_sample_read_tokens,string"`
-	CacheSampleDenominatorTokens int64  `json:"cache_sample_denominator_tokens,string"`
-	UnsplitPromptCalls           int64  `json:"unsplit_prompt_calls,string"`
-	UncachedInputTokens          *int64 `json:"uncached_input_tokens,string"`
-	UncachedInputTokensCalls     int64  `json:"uncached_input_tokens_calls,string"`
-	CacheReadTokens              *int64 `json:"cache_read_tokens,string"`
-	CacheReadTokensCalls         int64  `json:"cache_read_tokens_calls,string"`
-	CacheWriteTokens             *int64 `json:"cache_write_tokens,string"`
-	CacheWriteTokensCalls        int64  `json:"cache_write_tokens_calls,string"`
-	OutputTokens                 *int64 `json:"output_tokens,string"`
-	OutputTokensCalls            int64  `json:"output_tokens_calls,string"`
-	ReasoningTokens              *int64 `json:"reasoning_tokens,string"`
-	ReasoningTokensCalls         int64  `json:"reasoning_tokens_calls,string"`
-	TotalTokens                  *int64 `json:"total_tokens,string"`
-	TotalTokensCalls             int64  `json:"total_tokens_calls,string"`
+	Calls                        int64             `json:"calls,string"`
+	UsageReportedCalls           int64             `json:"usage_reported_calls,string"`
+	CacheSampleCalls             int64             `json:"cache_sample_calls,string"`
+	CacheSampleReadTokens        int64             `json:"cache_sample_read_tokens,string"`
+	CacheSampleDenominatorTokens int64             `json:"cache_sample_denominator_tokens,string"`
+	UnsplitPromptCalls           int64             `json:"unsplit_prompt_calls,string"`
+	UncachedInputTokens          *int64            `json:"uncached_input_tokens,string"`
+	UncachedInputTokensCalls     int64             `json:"uncached_input_tokens_calls,string"`
+	CacheReadTokens              *int64            `json:"cache_read_tokens,string"`
+	CacheReadTokensCalls         int64             `json:"cache_read_tokens_calls,string"`
+	CacheWriteTokens             *int64            `json:"cache_write_tokens,string"`
+	CacheWriteTokensCalls        int64             `json:"cache_write_tokens_calls,string"`
+	OutputTokens                 *int64            `json:"output_tokens,string"`
+	OutputTokensCalls            int64             `json:"output_tokens_calls,string"`
+	ReasoningTokens              *int64            `json:"reasoning_tokens,string"`
+	ReasoningTokensCalls         int64             `json:"reasoning_tokens_calls,string"`
+	TotalTokens                  *int64            `json:"total_tokens,string"`
+	TotalTokensCalls             int64             `json:"total_tokens_calls,string"`
+	CostsMicros                  map[string]string `json:"costs_micros,omitempty"`
+	ReportedCostCalls            int64             `json:"reported_cost_calls,string,omitempty"`
+	EstimatedCostCalls           int64             `json:"estimated_cost_calls,string,omitempty"`
+	EstimatedUSDMicros           *int64            `json:"estimated_usd_micros,string,omitempty"`
 }
 
 // Dates include both endpoints in UTC. WorkspaceID is the workspace index's opaque workspace_key, never a filesystem path or an OS identity.
@@ -1514,6 +1518,9 @@ type ModelUsageSummary struct {
 	ReasoningTokens              *int64            `json:"reasoning_tokens,string"`
 	TotalTokens                  *int64            `json:"total_tokens,string"`
 	CostsMicros                  map[string]string `json:"costs_micros"`
+	ReportedCostCalls            int64             `json:"reported_cost_calls,string,omitempty"`
+	EstimatedCostCalls           int64             `json:"estimated_cost_calls,string,omitempty"`
+	EstimatedUSDMicros           *int64            `json:"estimated_usd_micros,string,omitempty"`
 }
 
 type ModelUsagePage struct {

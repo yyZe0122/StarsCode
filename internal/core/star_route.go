@@ -147,7 +147,7 @@ func (c *Core) routeStar(roots []rootChoice, p localipc.StartTurnParams, media *
 	}()
 	var reply string
 	if adapter.kind == nativeDriver {
-		reply, err = routeNativeStar(ctx, snapshot, prompt, &meter, &record.Inclusive)
+		reply, err = routeNativeStar(ctx, snapshot, prompt, &meter, &record)
 	} else {
 		record.Inclusive = adapter.routeInclusive
 		reply, err = c.routeOfficial(ctx, adapter, snapshot, first.spec.Workspace, prompt, first.spec.PromptLanguage, &meter)
@@ -169,7 +169,7 @@ func (c *Core) routeStar(roots []rootChoice, p localipc.StartTurnParams, media *
 	return rootChoice{}, errStarRoute
 }
 
-func routeNativeStar(ctx context.Context, snapshot *providerconfig.Snapshot, prompt string, meter *driver.RouteUsage, inclusive *bool) (string, error) {
+func routeNativeStar(ctx context.Context, snapshot *providerconfig.Snapshot, prompt string, meter *driver.RouteUsage, record *session.RoutingUsage) (string, error) {
 	model, err := snapshot.Resolve(snapshot.Main)
 	if err != nil {
 		return "", publicFailure(errStarRoute, err)
@@ -181,9 +181,10 @@ func routeNativeStar(ctx context.Context, snapshot *providerconfig.Snapshot, pro
 	if err != nil {
 		return "", publicFailure(errStarRoute, err)
 	}
-	*inclusive = model.Protocol != providerconfig.ProtocolAnthropicMessages
+	record.Inclusive = model.Protocol != providerconfig.ProtocolAnthropicMessages
 	ctx = providers.WithModelDispatch(ctx, func() error {
 		meter.Started, meter.ModelID = time.Now().UTC(), model.ModelID
+		record.Price = dispatchPrice(model)
 		return nil
 	})
 	result, err := providers.CompleteMeasured(ctx, provider, providerapi.CompletionRequest{

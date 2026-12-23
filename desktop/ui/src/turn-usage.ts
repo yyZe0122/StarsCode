@@ -9,7 +9,7 @@ import { element, handoffBinding, handoffStatus } from "./turn";
 import { continuesUsage } from "./turn-usage-wire";
 import { tokens, type BridgeError, type TurnUsagePage, type TurnUsageRow,
   type TurnUsageSelection, type TurnUsageSummary } from "./types";
-import { percent, purposeLabels, tokenLabels, usageChart, usageRates } from "./usage-display";
+import { costLines, percent, purposeLabels, tokenLabels, usageChart, usageRates } from "./usage-display";
 
 const unknown = t("未知", "Unknown");
 const number = (value: string) => BigInt(value).toLocaleString(locale);
@@ -74,9 +74,12 @@ function overview(page: TurnUsagePage) {
   const totals = element("div", "", "turn-usage-totals");
   totals.append(element("span", t("调用 ", "Calls ") + number(summary.calls)),
     element("strong", t("已报总 Token ", "Reported total tokens ") + reportedTotal(summary)));
+  for (const [label, value, coverage] of costLines(summary)) {
+    totals.append(element("span", label + " " + value + (coverage ? " · " + coverage : "")));
+  }
   const detail = metrics(summary);
-  detail.append(element("p", t("小计只含有值的调用。未知不计作零，仅上报费用也可能没有 Token。",
-      "Subtotals include only reported values. Missing counts stay unknown, even if costs were reported.")),
+  detail.append(element("p", t("Token 小计只含已上报的字段。未知不计作零，仅上报费用也可能没有 Token。只有未上报费用且能核对价格和用量的直连调用才有估算。",
+      "Subtotals include only reported values for each token field. Missing counts stay unknown, even if costs were reported. Estimates cover direct calls with known rates and usage but no reported cost.")),
     element("p", t("按任务 ID 和尝试起始序号核对规则。实例指提供方 ID，调用记录不能证明实际账号、底层模型、交接签收或执行成功。",
       "Match rule sources by task ID and attempt start. Instance means provider ID. Calls cannot verify the account, underlying model, handoff or success.")));
   view.append(element("strong", t("主任务生效绑定 · 截至 #", "Active main task binding · As of #") + head_seq),
@@ -123,6 +126,7 @@ function attempt(row: TurnUsageRow, page: TurnUsagePage, previous: TurnUsageRow 
     if (auxiliary) field(list, t("调用实例", "Call instance"), call.provider_id);
     field(list, t("调用引用", "Call reference"), call.model_ref);
     field(list, t("记录的模型 ID", "Recorded model ID"), call.model_id);
+    for (const [label, value, coverage] of costLines(summary)) field(list, label, value + " · " + coverage);
   }
   view.append(title, list);
   if (call) view.append(metrics(summary));

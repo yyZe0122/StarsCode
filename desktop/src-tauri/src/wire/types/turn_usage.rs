@@ -1,4 +1,4 @@
-use super::model_usage::{model_text, purpose, token_count};
+use super::model_usage::{model_text, purpose, token_count, valid_costs};
 use super::profiles::profile_object;
 use super::*;
 
@@ -52,6 +52,14 @@ profile_object!(TurnUsageSummary {
     #[serde(deserialize_with = "token_count")]
     total_tokens: Option<Sequence>,
     total_tokens_calls: Sequence,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    costs_micros: Option<HashMap<String, Sequence>>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    reported_cost_calls: Option<Sequence>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    estimated_cost_calls: Option<Sequence>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    estimated_usd_micros: Option<Sequence>,
 });
 
 wire_enum!(
@@ -135,7 +143,18 @@ impl TurnUsageSummary {
     fn valid(&self) -> bool {
         let samples = self.cache_sample_calls;
         let denominator = self.cache_sample_denominator_tokens;
+        let estimated = self.estimated_cost_calls.unwrap_or_default();
         self.usage_reported_calls <= self.calls
+            && !self.costs_micros.as_ref().is_some_and(HashMap::is_empty)
+            && valid_costs(
+                self.costs_micros.as_ref(),
+                self.reported_cost_calls,
+                self.estimated_cost_calls,
+                self.estimated_usd_micros,
+                self.usage_reported_calls,
+            )
+            && estimated <= self.output_tokens_calls
+            && estimated.get() <= self.uncached_input_tokens_calls.get() + self.unsplit_prompt_calls.get()
             && self.unsplit_prompt_calls.get()
                 + self
                     .uncached_input_tokens_calls
@@ -217,6 +236,8 @@ impl TurnUsageRow {
                 first > start
             };
             if !valid_first
+                || self.summary.estimated_cost_calls.is_some()
+                    && (self.scope == TurnUsageScope::Official || call.purpose == "drawing")
                 || !identity(&call.provider_id, &call.model_ref)
                 || !model_text(&call.model_ref)
                 || !model_text(&call.model_id)

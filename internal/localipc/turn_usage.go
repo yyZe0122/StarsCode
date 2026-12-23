@@ -150,6 +150,10 @@ func (s *TurnUsageSummary) UnmarshalJSON(raw []byte) error {
 		return errTurnUsage
 	}
 	var v TurnUsageSummary
+	v.CostsMicros, err = takeUsageCosts(o, false, &v.ReportedCostCalls, &v.EstimatedCostCalls, &v.EstimatedUSDMicros)
+	if err != nil {
+		return errTurnUsage
+	}
 	for _, t := range v.subtotals() {
 		if o.take(t.name+"_calls", (*wireSequence)(t.calls)) != nil {
 			return errTurnUsage
@@ -182,6 +186,8 @@ func (s TurnUsageSummary) valid() bool {
 		}
 	}
 	return s.UsageReportedCalls <= s.Calls && s.UnsplitPromptCalls >= 0 &&
+		validUsageCosts(s.CostsMicros, s.ReportedCostCalls, s.EstimatedCostCalls, s.UsageReportedCalls) &&
+		s.EstimatedCostCalls <= s.OutputTokensCalls && s.EstimatedCostCalls-s.UnsplitPromptCalls <= s.UncachedInputTokensCalls &&
 		s.UnsplitPromptCalls <= s.UsageReportedCalls-max(s.UncachedInputTokensCalls, s.CacheReadTokensCalls) &&
 		s.CacheSampleCalls >= 0 && s.CacheSampleCalls <= min(s.UncachedInputTokensCalls, s.CacheReadTokensCalls) &&
 		s.CacheSampleCalls <= s.CacheSampleDenominatorTokens && (s.CacheSampleCalls == 0) == (s.CacheSampleDenominatorTokens == 0) &&
@@ -251,6 +257,7 @@ func (r TurnUsageRow) valid(tree string, start, head int64) bool {
 		return r.Summary.Calls == 0 && r.FirstCallSeq == 0
 	}
 	if r.StartSeq == 0 || r.Summary.Calls < 1 || r.FirstCallSeq > head || !k.Valid() ||
+		r.Summary.EstimatedCostCalls > 0 && (r.Scope == "official" || k.Purpose == "drawing") ||
 		!ValidSessionModel(k.ModelRef) || !ValidSessionModel(k.ProviderID+"/"+k.ModelID) {
 		return false
 	}

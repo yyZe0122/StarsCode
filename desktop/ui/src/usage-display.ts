@@ -1,7 +1,7 @@
 import { locale, t } from "./i18n";
 import { starIcon } from "./star-icons";
 import { element } from "./turn";
-import type { counts } from "./types";
+import type { counts, TurnUsageSummary } from "./types";
 
 export const purposeLabels = {
   chat: t("对话", "Chat"), role: t("角色", "Role"), subtask: t("子任务", "Subtask"), workflow: t("工作流", "Workflow"),
@@ -10,8 +10,37 @@ export const purposeLabels = {
 export const tokenLabels = {
   uncached_input_tokens: t("非缓存输入", "Uncached input"), cache_read_tokens: t("缓存读", "Cache read"),
   cache_write_tokens: t("缓存写", "Cache write"), output_tokens: t("输出", "Output"),
-  reasoning_tokens: t("推理（含在输出中）", "Reasoning (within output)"), total_tokens: t("总 Token", "Total tokens"),
+  reasoning_tokens: t("推理", "Reasoning"), total_tokens: t("总 Token", "Total tokens"),
 };
+
+export type CostTotals = {
+  calls: bigint;
+  costs_micros: Record<string, bigint>;
+  reported_cost_calls: bigint;
+  estimated_cost_calls: bigint;
+  estimated_usd_micros?: bigint;
+};
+
+function money(unit: string, micros: bigint) {
+  const fraction = (micros % 1000000n).toString().padStart(6, "0").replace(/0+$/, "");
+  return (unit === "USD" ? "$" : unit + " ") + (micros / 1000000n).toLocaleString(locale) + (fraction ? "." + fraction : "");
+}
+
+export function costLines(s: CostTotals | TurnUsageSummary) {
+  const amounts = Object.entries<string | bigint>(s.costs_micros ?? {}).sort(([a], [b]) => a.localeCompare(b));
+  const reported = amounts.map(([unit, amount]) => money(unit, BigInt(amount)));
+  const unknown = t("未知", "Unknown");
+  const calls = BigInt(s.calls);
+  const coverage = (n: bigint) => calls
+    ? n.toLocaleString(locale) + " / " + calls.toLocaleString(locale) + t(" 次调用", " calls") : "";
+  return [
+    [t("服务商上报费用", "Provider-reported cost"), reported.join(" · ") || unknown,
+      coverage(BigInt(s.reported_cost_calls ?? amounts.length))],
+    [t("估算费用（USD）", "Estimated cost (USD)"),
+      s.estimated_usd_micros === undefined ? unknown : money("USD", BigInt(s.estimated_usd_micros)),
+      coverage(BigInt(s.estimated_cost_calls ?? "0"))],
+  ] as const;
+}
 
 export function percent(n: bigint, d: bigint) {
   if (!d) return "—";

@@ -6,6 +6,7 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
+	"github.com/yyZe0122/starscode/v2/internal/session"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
@@ -22,6 +23,7 @@ type modelCallRecord struct {
 	AdmissionSeq int64  `json:"admission_seq"`
 	localipc.ModelUsageKey
 	Inclusive bool                  `json:"inclusive_prompt"`
+	Price     *session.UsagePrice   `json:"price,omitempty"`
 	Budget    *localipc.ModelBudget `json:"budget,omitempty"`
 	Followup  *workflowAskBinding   `json:"followup,omitempty"`
 }
@@ -73,6 +75,9 @@ func (s *treeState) validModelCall(row modelCallRecord) bool {
 	id := row.TaskID
 	call := s.calls[id]
 	if row.RunID == "" || row.RunID != s.active || row.AdmissionSeq != call.seq || call.state != running || !call.started || s.cancelledScope(id) || !row.ModelUsageKey.Valid() {
+		return false
+	}
+	if row.Price != nil && (!row.Price.ValidFor(row.Inclusive) || !s.textPriceEligible(row)) {
 		return false
 	}
 	if row.Followup != nil {
@@ -189,12 +194,18 @@ func (c *Core) recordModelCall(call *scheduledCall, attempt int) driver.NativeCa
 		provider, key, _ := driver.SplitModelRef(model)
 		row := modelCallRecord{RunID: ref.RunID, TaskID: ref.TaskID, AdmissionSeq: ref.Seq, Inclusive: inclusive,
 			ModelUsageKey: localipc.ModelUsageKey{ProviderID: provider, ModelRef: model, ModelID: cmp.Or(modelID, key), Purpose: cmp.Or(purpose, s.modelPurpose(ref.TaskID))}}
-		// Only the ordinary Native stream uses the selected model's full
-		// allowance. Bind it to this attempt's snapshot and actual wire ID.
-		if row.Purpose == "workflow" && current.selection.Driver == driver.NativeID {
+		if current.selection.Driver == driver.NativeID || row.Purpose == "handoff" {
 			m, err := call.run.snapshot.Resolve(model)
 			if err == nil && m.ModelID == row.ModelID {
-				row.Budget = new(localipc.ModelBudget(m.Budget))
+				// rootMedia includes earlier attachments authorized for replay.
+				hasMedia := call.parent == nil && len(call.run.rootMedia) != 0 && row.Purpose != "compact" && row.Purpose != "handoff"
+				if modelID != "" && !hasMedia && s.textPriceEligible(row) {
+					row.Price = dispatchPrice(m)
+				}
+				// Only the ordinary Native workflow stream uses the full allowance.
+				if row.Purpose == "workflow" {
+					row.Budget = new(localipc.ModelBudget(m.Budget))
+				}
 			}
 		}
 		if err := c.commitRunning(call, modelCalled, row); err != nil {

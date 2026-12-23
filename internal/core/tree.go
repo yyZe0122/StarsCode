@@ -576,7 +576,7 @@ func decodeVersionedTreeRecord(row session.TreeEvent, interactions int) (any, er
 		}
 		err := decodeRecordFields(row.Payload, map[string]any{"run_id": &r.RunID, "task_id": &r.TaskID, "admission_seq": &r.AdmissionSeq,
 			"provider_id": &r.ProviderID, "model_ref": &r.ModelRef, "model_id": &r.ModelID, "purpose": &r.Purpose, "inclusive_prompt": &r.Inclusive},
-			map[string]any{"budget": &r.Budget, "followup": &r.Followup})
+			map[string]any{"budget": &r.Budget, "followup": &r.Followup, "price": &r.Price})
 		return r, err
 	case modelMeasured:
 		var r modelMeasureRecord

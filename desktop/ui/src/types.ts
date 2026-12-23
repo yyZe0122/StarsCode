@@ -877,6 +877,10 @@ export interface TurnUsageSummary {
   reasoning_tokens_calls: Sequence;
   total_tokens: Sequence | null;
   total_tokens_calls: Sequence;
+  costs_micros?: Record<string, Sequence>;
+  reported_cost_calls?: Sequence;
+  estimated_cost_calls?: Sequence;
+  estimated_usd_micros?: Sequence;
 }
 
 export interface ModelUsageParams {
@@ -2216,7 +2220,8 @@ export interface UsageIdentity {
 }
 
 export type ModelUsage = UsageIdentity & Record<typeof counts[number], Sequence>
-  & Record<typeof tokens[number], Sequence | null> & { costs_micros: Record<string, Sequence> };
+  & Record<typeof tokens[number], Sequence | null> & { costs_micros: Record<string, Sequence>,
+    reported_cost_calls?: Sequence, estimated_cost_calls?: Sequence, estimated_usd_micros?: Sequence };
 
 export interface GitStats {
   additions: number;

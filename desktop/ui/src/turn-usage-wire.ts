@@ -3,6 +3,7 @@ import { validThoughtLevel } from "./effort";
 import { validRuleCursor as decimal } from "./turn-rule-wire";
 import { counts, purposes, tokens, type TurnUsageParams, type TurnUsagePage, type TurnUsageRow,
   type TurnUsageSelection, type TurnUsageSummary } from "./types";
+import { costKeys, validCosts } from "./usage-wire";
 import { validWorkflowModel } from "./workflow-types";
 
 const id = (value: string) => typeof value === "string" && /^[0-9a-f]{32}$/.test(value);
@@ -13,7 +14,7 @@ const positive = (value: string) => decimal(value) && value !== "0";
 const fields = (value: unknown, allowed: readonly string[]) => !!value && typeof value === "object" && !Array.isArray(value)
   && Object.keys(value).every(key => allowed.includes(key));
 const selectionKeys = ["driver", "provider_id", "model_ref", "role", "effort"] as const;
-const summaryKeys = [...counts, "unsplit_prompt_calls", ...tokens, ...tokens.map(k => `${k}_calls` as const)] as const;
+const summaryKeys = [...counts, ...costKeys, "unsplit_prompt_calls", ...tokens, ...tokens.map(k => `${k}_calls` as const)] as const;
 
 export function validTurnUsageParams(p: TurnUsageParams) {
   return fields(p, ["workspace", "tree_id", "run_id", "head_seq", "offset"])
@@ -43,11 +44,15 @@ function summary(s: TurnUsageSummary) {
   const samples = BigInt(s.cache_sample_calls);
   const read = BigInt(s.cache_sample_read_tokens);
   const denominator = BigInt(s.cache_sample_denominator_tokens);
+  if (!validCosts(s, false)) return false;
+  const estimated = BigInt(s.estimated_cost_calls ?? "0");
   return reported <= BigInt(s.calls) && tokens.every(key => {
     const count = s[`${key}_calls`];
     return decimal(count) && BigInt(count) <= reported && (count === "0" ? s[key] === null : decimal(s[key]!));
-  }) && [s.uncached_input_tokens_calls, s.cache_read_tokens_calls].every(count =>
-    samples <= BigInt(count) && BigInt(count) + BigInt(s.unsplit_prompt_calls) <= reported)
+  }) && estimated <= BigInt(s.output_tokens_calls)
+    && estimated <= BigInt(s.uncached_input_tokens_calls) + BigInt(s.unsplit_prompt_calls)
+    && [s.uncached_input_tokens_calls, s.cache_read_tokens_calls].every(count =>
+      samples <= BigInt(count) && BigInt(count) + BigInt(s.unsplit_prompt_calls) <= reported)
     && (samples === 0n) === (denominator === 0n) && samples <= denominator
     && read <= denominator && read <= BigInt(s.cache_read_tokens ?? "0");
 }
@@ -75,6 +80,7 @@ function rowValid(r: TurnUsageRow, p: TurnUsagePage) {
   const c = r.call;
   if (!r.start_seq || !positive(r.first_call_seq!) || BigInt(r.first_call_seq!) > head || r.summary.calls === "0"
     || !fields(c, ["provider_id", "model_ref", "model_id", "purpose"]) || !identity(c)
+    || r.summary.estimated_cost_calls && (r.scope === "official" || c.purpose === "drawing")
     || typeof c.model_id !== "string" || !sessionModel(c.provider_id + "/" + c.model_id) || !purposes.includes(c.purpose)
     || utf8.encode(c.model_ref).length > 4096 || utf8.encode(c.model_id).length > 4096) return false;
   if (c.purpose === "routing") return root && aux && r.start_seq === p.start_seq && r.first_call_seq === p.start_seq && r.summary.calls === "1";
@@ -109,9 +115,13 @@ export function validTurnUsage(page: TurnUsagePage, p: TurnUsageParams) {
 
 // The cursor, totals and effective binding belong to the same immutable head.
 export function continuesUsage(previous: TurnUsagePage, page: TurnUsagePage) {
+  const before = previous.summary.costs_micros ?? {};
+  const after: Record<string, string> = page.summary.costs_micros ?? {};
   return previous.next_offset === page.offset && previous.head_seq === page.head_seq
     && previous.start_seq === page.start_seq && previous.state === page.state && previous.handoff_state === page.handoff_state
     && selectionKeys.every(key => previous.selection[key] === page.selection[key])
-    && summaryKeys.every(key => previous.summary[key] === page.summary[key])
+    && summaryKeys.every(key => key === "costs_micros" || previous.summary[key] === page.summary[key])
+    && Object.keys(before).length === Object.keys(after).length
+    && Object.entries(before).every(([unit, amount]) => after[unit] === amount)
     && advances(previous.rows.at(-1)!, page.rows[0]);
 }

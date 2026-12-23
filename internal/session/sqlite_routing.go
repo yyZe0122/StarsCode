@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"encoding/json"
+	"reflect"
 	"time"
 )
 
@@ -31,7 +32,7 @@ func (s *SQLiteStore) SaveRoutingUsage(ctx context.Context, r RoutingUsage) erro
 	if err != nil {
 		return err
 	}
-	if old != r {
+	if !reflect.DeepEqual(old, r) {
 		return ErrTreeSeqConflict
 	}
 	return nil

@@ -6,14 +6,13 @@ import type { ThreadSession } from "./session";
 import { element } from "./turn";
 import type { BridgeError, ModelUsage, ModelUsageParams, UsageIdentity, UsagePurpose } from "./types";
 import { counts, purposes, tokens, usageKey } from "./usage-wire";
-import { percent, purposeLabels, tokenLabels, usageChart, usageRates, visualHint } from "./usage-display";
+import { costLines, percent, purposeLabels, tokenLabels, usageChart, usageRates, visualHint, type CostTotals } from "./usage-display";
 
-type Totals = Record<typeof counts[number], bigint> & Partial<Record<typeof tokens[number], bigint>>
-  & { costs: Map<string, bigint> };
+type Totals = Record<typeof counts[number], bigint> & Partial<Record<typeof tokens[number], bigint>> & CostTotals;
 
 function zero(): Totals {
   return { calls: 0n, usage_reported_calls: 0n, cache_sample_calls: 0n, cache_sample_read_tokens: 0n,
-    cache_sample_denominator_tokens: 0n, costs: new Map() };
+    cache_sample_denominator_tokens: 0n, costs_micros: {}, reported_cost_calls: 0n, estimated_cost_calls: 0n };
 }
 
 function add(target: Totals, row: ModelUsage) {
@@ -21,19 +20,19 @@ function add(target: Totals, row: ModelUsage) {
   for (const k of tokens) {
     if (row[k] !== null) target[k] = (target[k] ?? 0n) + BigInt(row[k]);
   }
-  for (const [unit, value] of Object.entries(row.costs_micros)) {
-    target.costs.set(unit, (target.costs.get(unit) ?? 0n) + BigInt(value));
+  const reported = Object.entries(row.costs_micros);
+  for (const [unit, value] of reported) {
+    target.costs_micros[unit] = (target.costs_micros[unit] ?? 0n) + BigInt(value);
+  }
+  target.reported_cost_calls += BigInt(row.reported_cost_calls ?? reported.length);
+  if (row.estimated_usd_micros !== undefined) {
+    target.estimated_cost_calls += BigInt(row.estimated_cost_calls!);
+    target.estimated_usd_micros = (target.estimated_usd_micros ?? 0n) + BigInt(row.estimated_usd_micros);
   }
 }
 
-function money(unit: string, micros: bigint) {
-  const fraction = (micros % 1000000n).toString().padStart(6, "0").replace(/0+$/, "");
-  return (unit === "USD" ? "$" : unit + " ") + (micros / 1000000n).toLocaleString(locale) + (fraction ? "." + fraction : "");
-}
-
-function costsMetric(total: Totals) {
-  const costs = [...total.costs].sort(([a], [b]) => a.localeCompare(b)).map(([unit, amount]) => money(unit, amount));
-  return metric(t("费用", "Costs"), costs.join(" · ") || "—");
+function costMetrics(total: Totals) {
+  return costLines(total).map(([label, value, coverage]) => metric(label, value, coverage));
 }
 
 function tokenFields(total: Totals) {
@@ -46,10 +45,10 @@ function overview(total: Totals) {
   const stats = element("dl", "", "model-metrics");
   stats.append(metric(t("模型调用", "Model calls"), total.calls.toLocaleString(locale)),
     metric(t("已报总 Token", "Reported total tokens"), total.total_tokens?.toLocaleString(locale) ?? "—"),
-    costsMetric(total));
+    ...costMetrics(total));
   const detail = element("div", "", "model-breakdown");
-  detail.append(tokenFields(total), element("p", t("仅累加已上报字段。— 表示未知。命中率按有效样本的缓存读量和输入总量计算。",
-    "Only reported values are summed. — means unknown. The hit rate uses cache reads and total input across valid samples."), "usage-note"));
+  detail.append(tokenFields(total), element("p", t("费用优先采用服务商上报值。仅对未上报费用且有足够用量数据的直连调用，按当时的公开价格估算。— 表示未知。命中率按有效样本的缓存读量和输入总量计算。",
+    "Provider charges take priority. Only direct calls without reported costs and with sufficient usage data are estimated at the public prices for that call. — means unknown. The hit rate uses cache reads and total input across valid samples."), "usage-note"));
   return [stats, usageChart(usageRates(total, true), detail), detail];
 }
 
@@ -64,7 +63,7 @@ function modelDetail(row: UsageIdentity & Totals) {
     element("span", t("缓存命中 ", "Cache hit ") + hit, "model-hit"), element("code", row.model_ref));
   visualHint(summary, [calls + " · " + total, rates.text].join("\n"));
   const fields = tokenFields(row);
-  fields.append(costsMetric(row));
+  fields.append(...costMetrics(row));
   details.append(summary, rates.bars, fields);
   return details;
 }

@@ -249,7 +249,7 @@ func (c *Core) askWorkflow(ctx context.Context, root *scheduledCall, work driver
 	defer stop()
 	origin := s.workflowResults[e.ResultSeq].producer
 	row := modelCallRecord{RunID: ref.RunID, TaskID: ref.TaskID, AdmissionSeq: ref.Seq, ModelUsageKey: origin.ModelUsageKey,
-		Inclusive: origin.Inclusive, Followup: &b}
+		Inclusive: origin.Inclusive, Followup: &b, Price: dispatchPrice(model)}
 	var callSeq int64
 	query = providers.WithModelDispatch(query, func() error {
 		t.mu.Lock()

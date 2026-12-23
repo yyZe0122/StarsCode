@@ -1815,6 +1815,7 @@ fn decode_reply(raw: &RawValue, frame_size: usize, id: &RequestId) -> BridgeResu
             .optional::<TurnUsagePage>("turn_usage")
             .map_err(history_error)?
         {
+            decode_json::<UniqueKeys>(raw)?;
             page.validate()?;
             return Ok(Reply::TurnUsage(page));
         }

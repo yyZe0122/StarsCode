@@ -351,7 +351,6 @@ func (b *turnMeter) summarize(ctx context.Context) error {
 				groups[key] = g
 			}
 			summary := s.summary()
-			summary.CostsMicros = nil
 			unsplit := s.inclusive && s.usage.UnsplitPrompt()
 			if !g.totals.add(summary, unsplit) || !total.add(summary, unsplit) {
 				return errStorage
@@ -417,5 +416,9 @@ func (t turnUsageTotals) summary() localipc.TurnUsageSummary {
 	s.CacheSampleReadTokens, s.CacheSampleDenominatorTokens = v.CacheSampleReadTokens, v.CacheSampleDenominatorTokens
 	s.TotalTokens, s.ReasoningTokens, s.OutputTokens = v.TotalTokens, v.ReasoningTokens, v.OutputTokens
 	s.UncachedInputTokens, s.CacheReadTokens, s.CacheWriteTokens = v.UncachedInputTokens, v.CacheReadTokens, v.CacheWriteTokens
+	if v.ReportedCostCalls > 0 {
+		s.CostsMicros, s.ReportedCostCalls = v.CostsMicros, v.ReportedCostCalls
+	}
+	s.EstimatedUSDMicros, s.EstimatedCostCalls = v.EstimatedUSDMicros, v.EstimatedCostCalls
 	return s
 }

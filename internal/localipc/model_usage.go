@@ -63,25 +63,60 @@ func decodeModelUsageParams(o object) (ModelUsageParams, error) {
 	return p, nil
 }
 
+// Each amount is a canonical count of millionths. An estimate and its
+// contributing call count are inseparable, including a zero amount.
+func takeUsageCosts(o object, model bool, reported, estimated *int64, estimate **int64) (map[string]string, error) {
+	for key, dst := range map[string]*int64{"reported_cost_calls": reported, "estimated_cost_calls": estimated} {
+		if o[key] != nil && (o.take(key, (*wireSequence)(dst)) != nil || *dst == 0) {
+			return nil, errIndexPage
+		}
+	}
+	if *estimated != 0 {
+		var amount wireSequence
+		if o.take("estimated_usd_micros", &amount) != nil {
+			return nil, errIndexPage
+		}
+		*estimate = new(int64(amount))
+	}
+	if !model && o["costs_micros"] == nil {
+		return nil, nil
+	}
+	costs, err := parseObject(o["costs_micros"])
+	if err != nil || !model && len(costs) == 0 {
+		return nil, errIndexPage
+	}
+	delete(o, "costs_micros")
+	amounts := make(map[string]string, len(costs))
+	for currency, v := range costs {
+		var n wireSequence
+		if json.Unmarshal(v, &n) != nil || currency == "" || !(providerapi.Cost{Currency: currency}).Valid() {
+			return nil, errIndexPage
+		}
+		amounts[currency] = strconv.FormatInt(int64(n), 10)
+	}
+	return amounts, nil
+}
+
+func validUsageCosts(costs map[string]string, reported, estimated, usage int64) bool {
+	currencies := int64(len(costs))
+	// A count is implicit only if every measured call has a distinct currency.
+	if reported == 0 && currencies > 0 {
+		return currencies == usage && estimated == 0
+	}
+	return (currencies == 0) == (reported == 0) && reported >= currencies && estimated <= usage-reported
+}
+
 func (r *ModelUsageSummary) UnmarshalJSON(raw []byte) error {
 	o, err := parseObject(raw)
 	if err != nil {
 		return errIndexPage
 	}
-	costs, err := parseObject(o["costs_micros"])
+	*r = ModelUsageSummary{}
+	r.CostsMicros, err = takeUsageCosts(o, true, &r.ReportedCostCalls, &r.EstimatedCostCalls, &r.EstimatedUSDMicros)
 	if err != nil {
 		return errIndexPage
 	}
-	delete(o, "costs_micros")
-	r.CostsMicros = make(map[string]string, len(costs))
-	for currency, v := range costs {
-		var n wireSequence
-		if json.Unmarshal(v, &n) != nil || currency == "" || !(providerapi.Cost{Currency: currency}).Valid() {
-			return errIndexPage
-		}
-		r.CostsMicros[currency] = strconv.FormatInt(int64(n), 10)
-	}
-	reported := len(costs) > 0
+	reported := len(r.CostsMicros) > 0
 	for field, dst := range map[string]**int64{
 		"uncached_input_tokens": &r.UncachedInputTokens, "cache_read_tokens": &r.CacheReadTokens, "cache_write_tokens": &r.CacheWriteTokens,
 		"output_tokens": &r.OutputTokens, "reasoning_tokens": &r.ReasoningTokens, "total_tokens": &r.TotalTokens,
@@ -103,6 +138,8 @@ func (r *ModelUsageSummary) UnmarshalJSON(raw []byte) error {
 		"calls": (*wireSequence)(&r.Calls), "usage_reported_calls": (*wireSequence)(&r.UsageReportedCalls), "cache_sample_calls": (*wireSequence)(&r.CacheSampleCalls),
 		"cache_sample_read_tokens": (*wireSequence)(&r.CacheSampleReadTokens), "cache_sample_denominator_tokens": (*wireSequence)(&r.CacheSampleDenominatorTokens),
 	}, nil) != nil || !r.ModelUsageKey.Valid() || r.Calls == 0 || r.UsageReportedCalls > r.Calls || reported && r.UsageReportedCalls == 0 ||
+		!validUsageCosts(r.CostsMicros, r.ReportedCostCalls, r.EstimatedCostCalls, r.UsageReportedCalls) ||
+		r.EstimatedCostCalls > 0 && (r.Purpose == "drawing" || r.OutputTokens == nil) ||
 		r.CacheSampleCalls > r.UsageReportedCalls || r.CacheSampleReadTokens > r.CacheSampleDenominatorTokens || r.CacheSampleCalls > r.CacheSampleDenominatorTokens ||
 		(r.CacheSampleCalls == 0) != (r.CacheSampleDenominatorTokens == 0) || r.CacheSampleCalls > 0 && (r.UncachedInputTokens == nil || r.CacheReadTokens == nil || r.CacheSampleReadTokens > *r.CacheReadTokens) {
 		return errIndexPage

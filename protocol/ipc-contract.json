@@ -4114,7 +4114,11 @@
         {"name": "ReasoningTokens", "type": "*int64", "json": "reasoning_tokens,string", "ts": "Sequence | null"},
         {"name": "ReasoningTokensCalls", "type": "int64", "json": "reasoning_tokens_calls,string", "ts": "Sequence"},
         {"name": "TotalTokens", "type": "*int64", "json": "total_tokens,string", "ts": "Sequence | null"},
-        {"name": "TotalTokensCalls", "type": "int64", "json": "total_tokens_calls,string", "ts": "Sequence"}
+        {"name": "TotalTokensCalls", "type": "int64", "json": "total_tokens_calls,string", "ts": "Sequence"},
+        {"name": "CostsMicros", "type": "map[string]string", "json": "costs_micros,omitempty", "ts": "Record<string, Sequence>"},
+        {"name": "ReportedCostCalls", "type": "int64", "json": "reported_cost_calls,string,omitempty", "ts": "Sequence"},
+        {"name": "EstimatedCostCalls", "type": "int64", "json": "estimated_cost_calls,string,omitempty", "ts": "Sequence"},
+        {"name": "EstimatedUSDMicros", "type": "*int64", "json": "estimated_usd_micros,string,omitempty", "ts": "Sequence"}
       ],
       "view": {"wire": true}
     },
@@ -4161,7 +4165,10 @@
         {"name": "OutputTokens", "type": "*int64", "json": "output_tokens,string"},
         {"name": "ReasoningTokens", "type": "*int64", "json": "reasoning_tokens,string"},
         {"name": "TotalTokens", "type": "*int64", "json": "total_tokens,string"},
-        {"name": "CostsMicros", "type": "map[string]string", "json": "costs_micros"}
+        {"name": "CostsMicros", "type": "map[string]string", "json": "costs_micros"},
+        {"name": "ReportedCostCalls", "type": "int64", "json": "reported_cost_calls,string,omitempty"},
+        {"name": "EstimatedCostCalls", "type": "int64", "json": "estimated_cost_calls,string,omitempty"},
+        {"name": "EstimatedUSDMicros", "type": "*int64", "json": "estimated_usd_micros,string,omitempty"}
       ]
     },
     {
@@ -7154,7 +7161,7 @@
     {
       "name": "ModelUsage",
       "view": {
-        "type": "UsageIdentity & Record<typeof counts[number], Sequence>\n  & Record<typeof tokens[number], Sequence | null> & { costs_micros: Record<string, Sequence> }"
+        "type": "UsageIdentity & Record<typeof counts[number], Sequence>\n  & Record<typeof tokens[number], Sequence | null> & { costs_micros: Record<string, Sequence>,\n    reported_cost_calls?: Sequence, estimated_cost_calls?: Sequence, estimated_usd_micros?: Sequence }"
       }
     },
     {

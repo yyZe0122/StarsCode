@@ -2300,7 +2300,7 @@ test("model graphs weight cache hits across pages and keep costs and missing tok
   assert.match(chart.title, /加权缓存命中率 8% · 8 \/ 100 Token/);
   chart.click();
   assert.equal(detail.hidden, false);
-  assert.match(detail.textContent, /缓存写0输出0推理（含在输出中）—总 Token100/);
+  assert.match(detail.textContent, /缓存写0输出0推理—总 Token100/);
   assert.deepEqual(requests("model_usage"), [{}, { after_id: cursor }]);
   const refresh = () => host.querySelector("form").onsubmit({ preventDefault() {} });
   handlers.model_usage = () => { throw { code: "command_failed" }; };

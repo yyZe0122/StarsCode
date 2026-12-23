@@ -21,10 +21,14 @@ type modelSample struct {
 	at, workspace string
 	inclusive     bool
 	usage         providerapi.Usage
+	price         *session.UsagePrice
 }
 
 func routeSample(r session.RoutingUsage) modelSample {
-	return modelSample{localipc.ModelUsageKey{ProviderID: r.ProviderID, ModelRef: r.ModelRef, ModelID: r.ModelID, Purpose: r.Purpose}, r.At, r.WorkspaceKey, r.Inclusive, r.Usage}
+	return modelSample{
+		key: localipc.ModelUsageKey{ProviderID: r.ProviderID, ModelRef: r.ModelRef, ModelID: r.ModelID, Purpose: r.Purpose},
+		at:  r.At, workspace: r.WorkspaceKey, inclusive: r.Inclusive, usage: r.Usage, price: r.Price,
+	}
 }
 
 func validRoute(r session.RoutingUsage) bool {
@@ -45,7 +49,7 @@ func (m modelSamples) observe(s *treeState, event session.TreeEvent, record any)
 			m[event.Seq] = routeSample(*r.Route)
 		}
 	case modelCallRecord:
-		m[event.Seq] = modelSample{key: r.ModelUsageKey, at: event.At, workspace: workspaceKey(s.workspaceID), inclusive: r.Inclusive}
+		m[event.Seq] = modelSample{key: r.ModelUsageKey, at: event.At, workspace: workspaceKey(s.workspaceID), inclusive: r.Inclusive, price: r.Price}
 	case modelMeasureRecord:
 		seq, delta = r.CallSeq, (*providerapi.Usage)(&r.Usage)
 	case outputRecord:
@@ -98,7 +102,10 @@ func (s modelSample) summary() localipc.ModelUsageSummary {
 		r.UsageReportedCalls = 1
 	}
 	if u.Cost.Currency != "" {
+		r.ReportedCostCalls = 1
 		r.CostsMicros[u.Cost.Currency] = strconv.FormatInt(u.Cost.Micros, 10)
+	} else if estimate := s.estimateUSD(); estimate != nil {
+		r.EstimatedCostCalls, r.EstimatedUSDMicros = 1, estimate
 	}
 	field := func(flag providerapi.UsageFields, n providerapi.TokenCount) *int64 {
 		if !u.Has(flag) {
@@ -134,6 +141,7 @@ func sumModelRows(a, b localipc.ModelUsageSummary) (localipc.ModelUsageSummary, 
 	}{
 		{&a.Calls, b.Calls}, {&a.UsageReportedCalls, b.UsageReportedCalls}, {&a.CacheSampleCalls, b.CacheSampleCalls},
 		{&a.CacheSampleReadTokens, b.CacheSampleReadTokens}, {&a.CacheSampleDenominatorTokens, b.CacheSampleDenominatorTokens},
+		{&a.ReportedCostCalls, b.ReportedCostCalls}, {&a.EstimatedCostCalls, b.EstimatedCostCalls},
 	} {
 		if *pair.dst > math.MaxInt64-pair.n {
 			return a, false
@@ -146,6 +154,7 @@ func sumModelRows(a, b localipc.ModelUsageSummary) (localipc.ModelUsageSummary, 
 	}{
 		{&a.UncachedInputTokens, b.UncachedInputTokens}, {&a.CacheReadTokens, b.CacheReadTokens}, {&a.CacheWriteTokens, b.CacheWriteTokens},
 		{&a.OutputTokens, b.OutputTokens}, {&a.ReasoningTokens, b.ReasoningTokens}, {&a.TotalTokens, b.TotalTokens},
+		{&a.EstimatedUSDMicros, b.EstimatedUSDMicros},
 	} {
 		if pair.n == nil {
 			continue
