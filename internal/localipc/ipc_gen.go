@@ -777,7 +777,8 @@ type PresetModelsDiscoverParams struct {
 }
 
 type ModelMetadataRefreshParams struct {
-	TimeoutMS int `json:"timeout_ms,omitempty"`
+	FullCatalog bool `json:"full_catalog,omitempty"`
+	TimeoutMS   int  `json:"timeout_ms,omitempty"`
 }
 
 type OfficialCLICheckParams struct {

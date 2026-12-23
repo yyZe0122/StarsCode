@@ -43,7 +43,8 @@ func lookup(c *index, query string) (Limits, bool) {
 // MatchService and Candidates use the same ranking and ambiguity decision.
 // Only a requested detail view needs the additional keyword scan.
 func (c Catalog) MatchService(base, model string) (Limits, bool) {
-	rows, ok := c.models().search(model, base, services()[model], false)
+	index := c.models()
+	rows, ok := index.search(model, base, index.aliases(model), false)
 	if !ok {
 		return Limits{}, false
 	}
@@ -51,7 +52,8 @@ func (c Catalog) MatchService(base, model string) (Limits, bool) {
 }
 
 func (c Catalog) Candidates(base, model string) []Candidate {
-	rows, _ := c.models().search(model, base, services()[model], true)
+	index := c.models()
+	rows, _ := index.search(model, base, index.aliases(model), true)
 	return rows
 }
 

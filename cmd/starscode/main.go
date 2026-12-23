@@ -66,7 +66,7 @@ const usage = `starscode — local coding agent
   starscode run [--driver native|codex|claude|acp|antigravity] [--model provider/model] [--mode agent|plan] [--role NAME] [--session T|--continue|--ephemeral] [--json] "objective"
   starscode attach [--json] T R
   starscode cancel T R
-  starscode models [refresh]
+  starscode models [refresh [--full-catalog]]
   starscode config validate
   starscode paths
   starscode version
@@ -140,11 +140,15 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 }
 
 func runModels(ctx context.Context, dir string, args []string, out, errOut io.Writer, transport http.RoundTripper) error {
-	if len(args) > 1 || len(args) == 1 && args[0] != "refresh" {
-		return errors.New("usage: starscode models [refresh]")
-	}
-	if len(args) == 1 {
-		result, err := modelcatalog.Refresh(ctx, dir, transport)
+	if len(args) > 0 {
+		if args[0] != "refresh" || len(args) > 2 || len(args) == 2 && args[1] != "--full-catalog" {
+			return errors.New("usage: starscode models [refresh [--full-catalog]]")
+		}
+		refresh := modelcatalog.Refresh
+		if len(args) == 2 {
+			refresh = modelcatalog.RefreshFull
+		}
+		result, err := refresh(ctx, dir, transport)
 		if err != nil {
 			return err
 		}

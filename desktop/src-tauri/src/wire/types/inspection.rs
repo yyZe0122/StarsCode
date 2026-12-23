@@ -160,6 +160,7 @@ impl PresetModelsDiscoverParams {
 }
 
 inspection_object!(ModelMetadataRefreshParams {} optional {
+    full_catalog: bool,
     timeout_ms: u16,
 });
 

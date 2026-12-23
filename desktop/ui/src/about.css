@@ -6,10 +6,10 @@
 #about-updates > :not(h3, label) { grid-column: 1 / -1; }
 #about-updates label, #about-updates .line { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
 #about-updates select { min-width: 0; max-width: 100%; }
-#about-update-checked, #about-update-hint { color: var(--muted); font-size: var(--text-meta); }
-#about-update-hint:empty { display: none; }
-#about-update-status { white-space: pre-line; font-weight: 500; }
-#about-update-status.warning { color: var(--warn); }
+#about-update-checked, #about-update-hint, #about-catalog-hint { color: var(--muted); font-size: var(--text-meta); }
+#about-update-hint:empty, #about-catalog-status:empty { display: none; }
+#about-updates [role="status"] { white-space: pre-line; font-weight: 500; }
+#about-updates .warning { color: var(--warn); }
 #about-page code {
   display: block;
   width: fit-content;

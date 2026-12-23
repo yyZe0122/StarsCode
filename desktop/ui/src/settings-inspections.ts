@@ -1,7 +1,7 @@
 import { supportsMethod, validMainConnection } from "./protocol-helpers";
 import { t, locale } from "./i18n";
 import { invalid } from "./first-setup";
-import { createMetadataRefresh, createOfficialCLICheck, metadataRefreshReceipts } from "./inspection-updates";
+import { catalogTitle, createMetadataRefresh, createOfficialCLICheck, metadataRefreshReceipts } from "./inspection-updates";
 import { input } from "./provider-editor";
 import { readCatalog } from "./model-candidates";
 import { instanceChoice } from "./settings-choices";
@@ -144,7 +144,7 @@ export function createSettingsInspections() {
       }
       if (!saved?.ui) root.append(targets);
     }
-    if (!saved && supportsMethod(ack, "model_metadata_refresh")) clearRefresh = fold(root, t("公共模型限额", "Public model limits"), createMetadataRefresh);
+    if (supportsMethod(ack, "model_metadata_refresh")) clearRefresh = fold(root, catalogTitle, createMetadataRefresh);
   }
 
   return { show, invalidate, dispose };

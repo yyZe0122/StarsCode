@@ -6,7 +6,9 @@ import (
 	"errors"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 const (
@@ -20,6 +22,8 @@ const (
 	CacheDirName      = "cache"
 	SourceURL         = "https://models.dev/models.json"
 	maxCatalogBytes   = 2 << 20
+	fullSourceURL     = "https://models.dev/catalog.json"
+	maxFullBytes      = 32 << 20
 )
 
 // Limits is context length and output cap from models.dev (or defaults).
@@ -30,10 +34,14 @@ type Limits struct {
 
 type catalogModel struct {
 	ID    string `json:"id"`
-	Limit struct {
-		Context int64 `json:"context"`
-		Output  int64 `json:"output"`
+	Limit *struct {
+		Context *int64 `json:"context"`
+		Output  int64  `json:"output,omitempty"`
 	} `json:"limit"`
+}
+
+func (m catalogModel) valid() bool {
+	return strings.TrimSpace(m.ID) != "" && m.Limit != nil && m.Limit.Context != nil && *m.Limit.Context >= 0 && m.Limit.Output >= 0
 }
 
 type entry struct {
@@ -53,6 +61,8 @@ type index struct {
 	bySegment map[string][]entry
 	byFolded  map[string][]entry
 	all       []entry
+	services  map[string][]service
+	prices    map[priceKey]Price
 }
 
 var embedded = sync.OnceValue(func() *index {
@@ -62,35 +72,40 @@ var embedded = sync.OnceValue(func() *index {
 
 func parse(raw []byte) (*index, error) {
 	raw = bytes.TrimSpace(raw)
-	if len(raw) == 0 {
+	if len(raw) == 0 || !utf8.Valid(raw) {
 		return nil, errEmptyCatalog
 	}
 	var doc map[string]catalogModel
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return nil, err
 	}
+	return baseIndex(doc)
+}
+
+func baseIndex(doc map[string]catalogModel) (*index, error) {
 	c := &index{
 		byID:      make(map[string]entry, len(doc)),
 		bySegment: make(map[string][]entry, len(doc)),
 		byFolded:  make(map[string][]entry, len(doc)),
 		all:       make([]entry, 0, len(doc)),
 	}
+	hasWindow := false
 	for key, m := range doc {
-		id := trimLower(m.ID)
-		if id == "" {
-			id = trimLower(key)
-			m.ID = key
+		if strings.TrimSpace(key) == "" || !m.valid() {
+			return nil, errors.New("invalid model catalog entry")
 		}
-		if id == "" {
+		if !publicModel(m.ID) {
 			continue
 		}
+		id := trimLower(m.ID)
 		seg := lastSegment(id)
 		e := entry{
 			id:      m.ID,
 			segment: seg,
 			folded:  fold(seg),
-			limits:  Limits{Context: m.Limit.Context, Output: m.Limit.Output},
+			limits:  Limits{Context: *m.Limit.Context, Output: m.Limit.Output},
 		}
+		hasWindow = hasWindow || e.limits.Context > 0
 		if old, ok := c.byID[id]; ok {
 			if old.limits != e.limits {
 				return nil, errors.New("conflicting model catalog limits")
@@ -98,6 +113,9 @@ func parse(raw []byte) (*index, error) {
 			e.id = min(old.id, e.id)
 		}
 		c.byID[id] = e
+	}
+	if !hasWindow {
+		return nil, errEmptyCatalog
 	}
 	// Rank and deduplicate the full set before limiting display results.
 	for _, id := range slices.Sorted(maps.Keys(c.byID)) {

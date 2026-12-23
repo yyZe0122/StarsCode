@@ -372,6 +372,7 @@ export interface PresetModelsDiscoverParams {
 }
 
 export interface ModelMetadataRefreshParams {
+  full_catalog?: boolean;
   timeout_ms?: number;
 }
 

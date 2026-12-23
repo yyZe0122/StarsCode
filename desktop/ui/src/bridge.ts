@@ -1088,7 +1088,10 @@ function inspectionParams(method: InspectionMethod, params: InspectionParams): I
   }
   const options: Wire.ModelMetadataRefreshParams = {};
   if (params.timeout_ms !== undefined) options.timeout_ms = params.timeout_ms;
-  if (method === "model_metadata_refresh") return options;
+  if (method === "model_metadata_refresh") {
+    if ("full_catalog" in params) options.full_catalog = params.full_catalog;
+    return options;
+  }
   if (management.has(method)) {
     const apply = method === "official_cli_update_apply";
     const fields = ["expected_revision", "timeout_ms", apply ? "plan_id" : "provider_id"];

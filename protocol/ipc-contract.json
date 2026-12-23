@@ -2884,6 +2884,7 @@
     {
       "name": "ModelMetadataRefreshParams",
       "fields": [
+        {"name": "FullCatalog", "type": "bool", "json": "full_catalog,omitempty", "ts": "boolean"},
         {"name": "TimeoutMS", "type": "int", "json": "timeout_ms,omitempty", "ts": "number"}
       ],
       "view": {

@@ -2,6 +2,7 @@ import { Channel } from "@tauri-apps/api/core";
 import { desktop_update, writesInProgress, type UpdateEvent, type UpdateMode, type UpdateOffer } from "./bridge";
 import { checkpoint, editsIdle, freeze, isFrozen, resume } from "./edit-queue";
 import { locale, t } from "./i18n";
+import { syncUpdateCatalog } from "./inspection-updates";
 import { operationCheckpoint } from "./operation-receipts";
 import { iconButton } from "./star-icons";
 import { element } from "./turn";
@@ -131,6 +132,7 @@ export function createDesktopUpdate(session: ThreadSession, drafts: () => Checkp
   details.dataset.visualHint = "";
   const cancelAbout = byId("about-update-cancel") as HTMLButtonElement;
   const aboutStatus = byId("about-update-status");
+  const catalogStatus = byId("about-catalog-status");
   const status = byId("update-status");
   const problem = byId("update-problem");
   let owner: ConnectionState | undefined;
@@ -141,6 +143,7 @@ export function createDesktopUpdate(session: ThreadSession, drafts: () => Checkp
   let currentVersion = false;
   let retryTimer: number | undefined;
   let transfer: Transfer | undefined;
+  let catalog: { ticket: string; controller: AbortController } | undefined;
   let offer: UpdateOffer | undefined;
   let attempt: Attempt | undefined;
   const consumed = new Set<string>();
@@ -400,12 +403,16 @@ export function createDesktopUpdate(session: ThreadSession, drafts: () => Checkp
     if (dialog.open) status.focus();
     submit(attempt);
   }
+  function cancelCatalogCheck() {
+    if (transfer && !transfer.downloading && catalog?.ticket === transfer.ticket) catalog.controller.abort();
+  }
   cancel.onclick = cancelAbout.onclick = event => {
     if (event.detail > 1 || owner !== session.connection) return;
     if (!transfer) return stop();
     if (transfer.cancelling) return;
     const active = transfer;
     active.cancelling = true;
+    cancelCatalogCheck();
     render();
     if (dialog.open) status.focus();
     void desktop_update({ action: "cancel", ticket: active.ticket }).catch(error => {
@@ -455,6 +462,18 @@ export function createDesktopUpdate(session: ThreadSession, drafts: () => Checkp
     submit(attempt);
   }
 
+  function refreshCatalog(ticket: string) {
+    const connection = owner;
+    if (catalog || connection?.status !== "connected" || limited() || !/^[0-9a-f]{32}$/.test(ticket)) return;
+    const ack = connection.negotiated;
+    const controller = new AbortController();
+    catalog = { ticket, controller };
+    const current = () => connection === owner && connection === session.connection
+      && connection.negotiated === ack && controller === catalog?.controller;
+    void syncUpdateCatalog({ ack, current, signal: controller.signal }, catalogStatus)
+      .finally(() => { if (catalog?.controller === controller) catalog = undefined; });
+  }
+
   function receive(event: UpdateEvent) {
     if (event.kind === "state") {
       if (state?.lease && event.lease && state.lease !== event.lease) return;
@@ -481,6 +500,7 @@ export function createDesktopUpdate(session: ThreadSession, drafts: () => Checkp
         issue = "";
         blockers = [];
         transfer = { ticket: event.ticket, downloading: false };
+        refreshCatalog(event.ticket);
         break;
       case "downloading":
         if (!transfer || event.ticket !== transfer.ticket || transfer.cancelling) return;
@@ -519,7 +539,9 @@ export function createDesktopUpdate(session: ThreadSession, drafts: () => Checkp
         progress = phases[event.phase];
         break;
       case "ready": return ready(event.ticket);
-      case "failed": return finish(failures[event.code]);
+      case "failed":
+        if (event.code === "cancelled") cancelCatalogCheck();
+        return finish(failures[event.code]);
     }
     render();
   }
@@ -527,6 +549,9 @@ export function createDesktopUpdate(session: ThreadSession, drafts: () => Checkp
   function sync() {
     const connection = session.connection;
     if (owner === connection) return;
+    catalog?.controller.abort();
+    catalog = undefined;
+    catalogStatus.textContent = "";
     if (channel) channel.onmessage = () => {};
     channel = undefined;
     owner = connection;

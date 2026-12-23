@@ -23,7 +23,11 @@ func (c *Core) ModelMetadataRefresh(ctx context.Context, p localipc.ModelMetadat
 		return result, err
 	}
 
-	refreshed, err := modelcatalog.Refresh(i.ctx, c.configDir, c.anonymousHTTP)
+	refresh := modelcatalog.Refresh
+	if p.FullCatalog {
+		refresh = modelcatalog.RefreshFull
+	}
+	refreshed, err := refresh(i.ctx, c.configDir, c.anonymousHTTP)
 	if err != nil {
 		return result, i.updateFailure(err)
 	}

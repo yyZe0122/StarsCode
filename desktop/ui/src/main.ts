@@ -157,7 +157,7 @@ function updateBlockers() {
     ...media.updateBlockers(), ...sharedUpdateBlockers(), ...updateNotebook.updateBlockers()];
   if (metadataRefreshReceipts.childElementCount) blocks.push({ location: t("设置", "Settings"),
     target: { kind: "providers", row: () => metadataRefreshReceipts },
-    reason: t("请核实公共模型限额刷新结果。", "Verify the public model limit refresh.") });
+    reason: t("请核实公共模型目录刷新结果。", "Verify the public model catalog refresh.") });
   return blocks;
 }
 

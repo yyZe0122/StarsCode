@@ -83,7 +83,7 @@ func decodeInspectionParams(method string, raw json.RawMessage) (any, error) {
 		return decodeACPInspectParams(fields)
 	}
 	var id, revision, key string
-	var upstream bool
+	var upstream, fullCatalog bool
 	scope, timeout := "local", DefaultInspectionTimeoutMS
 	optional := map[string]any{"timeout_ms": &timeout}
 	if method == OfficialSetupCheck {
@@ -106,6 +106,8 @@ func decodeInspectionParams(method string, raw json.RawMessage) (any, error) {
 	switch method {
 	case ProviderProbe:
 		optional["scope"] = &scope
+	case ModelMetadataRefresh:
+		optional["full_catalog"] = &fullCatalog
 	case OfficialCLICheck:
 		optional["check_upstream"] = &upstream
 	}
@@ -121,7 +123,7 @@ func decodeInspectionParams(method string, raw json.RawMessage) (any, error) {
 	case PresetModelsDiscover:
 		return PresetModelsDiscoverParams{PresetID: id, APIKey: key, TimeoutMS: timeout}, nil
 	case ModelMetadataRefresh:
-		return ModelMetadataRefreshParams{TimeoutMS: timeout}, nil
+		return ModelMetadataRefreshParams{FullCatalog: fullCatalog, TimeoutMS: timeout}, nil
 	case OfficialCLICheck:
 		return OfficialCLICheckParams{ProviderID: id, ExpectedRevision: revision, CheckUpstream: upstream, TimeoutMS: timeout}, nil
 	case OfficialSetupCheck:

@@ -13,7 +13,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 )
 
 var errEmptyCatalog = errors.New("model catalog is empty")
@@ -61,25 +60,31 @@ func LoadWithObserver(configDir string, observe LoadObserver) Catalog {
 		}
 		return Catalog{}
 	}
-	file, err := os.Open(cachePath(configDir))
+	raw, err := readCache(configDir)
 	if errors.Is(err, os.ErrNotExist) {
 		return fallback(CacheMissing)
 	}
 	if err != nil {
 		return fallback(CacheReadFailed)
 	}
-	defer file.Close()
-	raw, err := io.ReadAll(io.LimitReader(file, maxCatalogBytes+1))
-	if err != nil {
-		return fallback(CacheReadFailed)
-	}
-	if len(raw) == 0 || int64(len(raw)) > maxCatalogBytes {
+	if len(raw) == 0 || len(raw) > maxFullBytes {
 		return fallback(CacheInvalid)
 	}
 	if observe == nil {
 		observe = logLoad
 	}
-	c, err := parse(raw)
+	var c *index
+	b, err := decodeBundle(raw)
+	switch {
+	case err != nil:
+		return fallback(CacheInvalid)
+	case b.Models != nil || b.Providers != nil:
+		c, err = b.project()
+	case len(raw) <= maxCatalogBytes:
+		c, err = parse(raw)
+	default:
+		return fallback(CacheInvalid)
+	}
 	if err != nil || len(c.all) == 0 {
 		observe(CacheInvalid, 0)
 		return Catalog{}
@@ -128,6 +133,16 @@ func refreshFailure(err error, fallback RefreshError) RefreshError {
 // Refresh publishes metadata for subsequent snapshots. A nil transport uses
 // http.DefaultTransport. The caller's deadline covers the entire operation.
 func Refresh(ctx context.Context, configDir string, transport http.RoundTripper) (RefreshResult, error) {
+	return refresh(ctx, configDir, transport, false)
+}
+
+// RefreshFull publishes the base limits, service index and prices from one
+// anonymous response and one atomic replacement.
+func RefreshFull(ctx context.Context, configDir string, transport http.RoundTripper) (RefreshResult, error) {
+	return refresh(ctx, configDir, transport, true)
+}
+
+func refresh(ctx context.Context, configDir string, transport http.RoundTripper, full bool) (RefreshResult, error) {
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, defaultRefreshTimeout)
@@ -136,7 +151,7 @@ func Refresh(ctx context.Context, configDir string, transport http.RoundTripper)
 	if err := ctx.Err(); err != nil {
 		return RefreshResult{}, refreshFailure(err, "cancelled")
 	}
-	raw, count, err := downloadCatalog(ctx, transport)
+	raw, count, err := downloadCatalog(ctx, transport, full)
 	if stopped := ctx.Err(); stopped != nil {
 		return RefreshResult{}, refreshFailure(stopped, "cancelled")
 	}
@@ -148,7 +163,7 @@ func Refresh(ctx context.Context, configDir string, transport http.RoundTripper)
 		result.Reason = "catalog_too_small"
 		return result, nil
 	}
-	if err := writeCache(ctx, configDir, raw); err != nil {
+	if err := publishCache(ctx, configDir, raw, full); err != nil {
 		if stopped := ctx.Err(); stopped != nil {
 			return RefreshResult{}, refreshFailure(stopped, "cancelled")
 		}
@@ -158,8 +173,12 @@ func Refresh(ctx context.Context, configDir string, transport http.RoundTripper)
 	return RefreshResult{ModelCount: count, Cache: "stored", EffectiveFor: "next_snapshot"}, nil
 }
 
-func downloadCatalog(ctx context.Context, transport http.RoundTripper) ([]byte, int, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, SourceURL, nil)
+func downloadCatalog(ctx context.Context, transport http.RoundTripper, full bool) ([]byte, int, error) {
+	source, limit := SourceURL, int64(maxCatalogBytes)
+	if full {
+		source, limit = fullSourceURL, maxFullBytes
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
 	if err != nil {
 		return nil, 0, RefreshError("remote_unavailable")
 	}
@@ -182,6 +201,9 @@ func downloadCatalog(ctx context.Context, transport http.RoundTripper) ([]byte, 
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		return nil, 0, RefreshError("redirect_blocked")
 	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return nil, 0, RefreshError("rate_limited")
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, 0, RefreshError("remote_unavailable")
 	}
@@ -199,59 +221,48 @@ func downloadCatalog(ctx context.Context, transport http.RoundTripper) ([]byte, 
 	default:
 		return nil, 0, RefreshError("response_invalid")
 	}
-	raw, err := io.ReadAll(io.LimitReader(body, maxCatalogBytes+1))
-	if len(raw) > maxCatalogBytes {
+	raw, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if int64(len(raw)) > limit {
 		return nil, 0, RefreshError("response_too_large")
 	}
 	if err != nil {
 		return nil, 0, refreshFailure(err, "response_invalid")
 	}
-	count := downloadedModelCount(raw)
-	if count == 0 {
+	if full {
+		projected, count, err := projectBundle(raw)
+		if err != nil {
+			return nil, 0, RefreshError("response_invalid")
+		}
+		if len(projected) > maxFullBytes {
+			return nil, 0, RefreshError("response_too_large")
+		}
+		return projected, count, nil
+	}
+	c, err := parse(raw)
+	if err != nil {
 		return nil, 0, RefreshError("response_invalid")
 	}
-	return raw, count, nil
-}
-
-// Check the downloaded entries before publication without building a lookup
-// index. An explicit zero window is valid, but a missing window is not.
-func downloadedModelCount(raw []byte) int {
-	var models map[string]struct {
-		ID    string `json:"id"`
-		Limit struct {
-			Context *int64 `json:"context"`
-			Output  int64  `json:"output"`
-		} `json:"limit"`
-	}
-	if !utf8.Valid(raw) || json.Unmarshal(raw, &models) != nil {
-		return 0
-	}
-	ids := make(map[string]Limits, len(models))
-	hasWindow := false
-	for key, m := range models {
-		id := trimLower(m.ID)
-		if strings.TrimSpace(key) == "" || strings.TrimSpace(id) == "" ||
-			m.Limit.Context == nil || *m.Limit.Context < 0 || m.Limit.Output < 0 {
-			return 0
-		}
-		hasWindow = hasWindow || *m.Limit.Context > 0
-		limits := Limits{Context: *m.Limit.Context, Output: m.Limit.Output}
-		if previous, found := ids[id]; found && previous != limits {
-			return 0
-		}
-		ids[id] = limits
-	}
-	if !hasWindow {
-		return 0
-	}
-	return len(ids)
+	return raw, len(c.all), nil
 }
 
 func cachePath(configDir string) string {
 	return filepath.Join(configDir, CacheDirName, CacheFilename)
 }
 
+func readCache(configDir string) ([]byte, error) {
+	f, err := os.Open(cachePath(configDir))
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(io.LimitReader(f, maxFullBytes+1))
+}
+
 func writeCache(ctx context.Context, configDir string, raw []byte) error {
+	return publishCache(ctx, configDir, raw, false)
+}
+
+func publishCache(ctx context.Context, configDir string, raw []byte, full bool) (err error) {
 	if strings.TrimSpace(configDir) == "" {
 		return errors.New("config directory is required")
 	}
@@ -260,11 +271,24 @@ func writeCache(ctx context.Context, configDir string, raw []byte) error {
 		return err
 	}
 	path := cachePath(configDir)
-	tmp, err := os.CreateTemp(dir, ".models.dev-*.tmp")
+	// The exclusive staging file also serializes CLI and Core publishers.
+	// Read any previous services only after acquiring the publication slot.
+	tmp, err := os.OpenFile(filepath.Join(dir, ".models.dev.tmp"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(tmp.Name())
+	defer func() {
+		if err != nil {
+			os.Remove(tmp.Name())
+		}
+	}()
+	if !full {
+		raw, err = preserveServices(configDir, raw)
+		if err != nil {
+			tmp.Close()
+			return err
+		}
+	}
 	if _, err = tmp.Write(raw); err == nil {
 		err = tmp.Sync()
 	}
@@ -280,4 +304,30 @@ func writeCache(ctx context.Context, configDir string, raw []byte) error {
 		return err
 	}
 	return os.Rename(tmp.Name(), path)
+}
+
+func preserveServices(dir string, models []byte) ([]byte, error) {
+	old, err := readCache(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return models, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	b, err := decodeBundle(old)
+	if err != nil || b.Providers == nil {
+		return models, nil
+	}
+	b.Models = nil
+	if err := json.Unmarshal(models, &b.Models); err != nil {
+		return nil, err
+	}
+	if _, err := b.project(); err != nil {
+		return nil, err
+	}
+	data, err := json.Marshal(b)
+	if len(data) > maxFullBytes {
+		return nil, errors.New("model catalog too large")
+	}
+	return data, err
 }
