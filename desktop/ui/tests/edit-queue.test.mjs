@@ -12,11 +12,11 @@ const extra = 'export { originalFields, draftFields, captureFields, suppliedFiel
 async function setup() {
   const data = new Map(), timers = new Map();
   let sequence = 0;
-  globalThis.window = { __STARSCODE_SYSTEM_LANGUAGE__: "en", setTimeout(run, delay) {
+  globalThis.window = Object.assign(new EventTarget(), { __STARSCODE_SYSTEM_LANGUAGE__: "en", setTimeout(run, delay) {
     assert.equal(delay, 450);
     timers.set(++sequence, run);
     return sequence;
-  }, clearTimeout(id) { timers.delete(id); } };
+  }, clearTimeout(id) { timers.delete(id); } });
   globalThis.localStorage = {
     get length() { return data.size; }, key: i => [...data.keys()][i], getItem: key => data.get(key) ?? null,
     setItem: (key, value) => data.set(key, value), removeItem: key => data.delete(key),
@@ -223,12 +223,13 @@ test("prompt preview and save use the original model, project and profile, and c
     capabilities: ["core", "profiles"] };
   const model = "p/vendor/chat";
   const profile = { profile_id: "role", scope: "project", revision: "d".repeat(64) };
-  let saved = { text: "original", revision: "a".repeat(64), driver: "native", scope: "global", model };
+  let saved = { text: "original", revision: "a".repeat(64), driver: "native", scope: "global", model, mapped: true };
   const calls = [], preview_revision = "c".repeat(64);
   window.__TAURI_INTERNALS__ = { async invoke(method, args) {
     const data = args.__TAURI_TO_IPC_KEY__?.() ?? args;
     if (data.prepare) return receipt.request_id;
     const params = typeof data.params === "string" ? JSON.parse(data.params) : data.params;
+    if (method === "config_get") return { state: "editable", saved_revision: "r1", runtime_revision: "r1", main: "" };
     if (method === "config_catalog") return { items: [], main: "", basis: "saved", view: "saved" };
     if (method === "profiles_list") return { profiles: [{ ...profile, display_name: "Role", state: "active" }] };
     calls.push({ method, params });
@@ -241,15 +242,20 @@ test("prompt preview and save use the original model, project and profile, and c
     }
     throw Error(method);
   } };
-  const module = await source("model-prompts", 'export { createSettingsSaves } from "./settings-autosave";');
-  const prompt = module.createModelPrompts(module.createSettingsSaves());
+  const module = await source("model-prompts", 'export { createSettingsSaves } from "./settings-autosave";'
+    + 'export { connectCatalog } from "./provider-catalog";');
+  module.connectCatalog(negotiated, () => {});
+  const prompt = module.createModelPrompts(module.createSettingsSaves(() => prompt.badge()));
   const root = prompt.element;
   document.body.append(root);
+  const badge = document.getElementById("settings-save-status");
   const body = root.querySelector(".mp-edit").querySelector("textarea");
   async function load() {
     prompt.open({ status: "connected", negotiated }, project);
     await tick();
-    const input = root.querySelector("details").querySelector("input");
+    const more = root.querySelector(".mp-more");
+    more.open = true;
+    const input = more.querySelector(".mp-model").querySelector("input");
     input.value = model;
     input.oninput();
     input.onkeydown({ key: "Enter", preventDefault() {} });
@@ -257,13 +263,15 @@ test("prompt preview and save use the original model, project and profile, and c
   }
   await load();
   assert.equal(body.value, saved.text);
-  const roles = root.querySelector(".mp-edit").querySelector("select");
+  assert.equal(badge.textContent, "Saved");
+  const roles = root.querySelector(".mp-more").querySelector("select");
   roles.selectedIndex = 1;
   body.value = "part";
   body.oninput({ isComposing: true });
   prompt.close();
   await load();
   assert.equal(body.value, "part");
+  assert.equal(badge.textContent, "Draft");
   assert.deepEqual(calls.map(call => call.method), ["model_rule_get", "model_rule_get"]);
   assert.equal(ui.timers.size, 0);
   body.value = "new text";
@@ -275,17 +283,20 @@ test("prompt preview and save use the original model, project and profile, and c
   assert.deepEqual(calls[2].params.profile_ref, profile);
   assert.equal(calls[2].params.expected_revision, "a".repeat(64));
   assert.deepEqual(calls[3].params, { draft: calls[2].params, preview_revision });
+  assert.equal(badge.textContent, "Saved");
   body.value = "";
   body.oninput({});
   body.onblur({});
   await tick();
   assert.equal(calls.length, 5);
+  assert.equal(badge.dataset.state, "draft");
   const confirm = root.querySelectorAll("button").find(node => node.textContent === "Confirm clear prompt");
   assert.ok(!confirm.hidden && !confirm.disabled);
   confirm.onclick({ isTrusted: true, detail: 1 });
   await tick();
   assert.equal(calls[6].params.draft.text, "");
   assert.equal(calls[6].params.draft.expected_revision, "b".repeat(64));
+  assert.equal(badge.textContent, "Saved");
   assert.equal(ui.data.size, 0);
 });
 

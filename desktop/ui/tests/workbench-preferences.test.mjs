@@ -62,7 +62,7 @@ async function setup({ mode = "persistent", language = "en", data = new Map(), t
   const panels = { dock: () => ({ ...dock }), setDock(value) { dock = value; calls.push(value); },
     setNavigation(open) { nav.hidden = !open; } };
   const composer = { enabled: true, canChooseModel: () => composer.enabled, chooseModel: () => calls.push("model"),
-    modelLinks: { add: {}, manage: {}, navigate: run => run }, update() {} };
+    modelLinks: { add: {}, manage: {}, navigate: run => run }, attachDefaults: () => () => {}, update() {} };
   let center;
   if (throughSettings) {
     const { createControlCenter } = await source("control-center", "", {
@@ -234,9 +234,9 @@ test("toolbar reorders live actions, keeps the model and send group, and recheck
   show();
   const more = actions.querySelector(".composer-more");
   assert.ok(more.hidden);
-  button(page, "Move up · Advanced task options").click();
+  button(page, "Move up · Agent options").click();
   assert.deepEqual(actions.children, [models, attach, steer, more, send]);
-  assert.equal(document.activeElement.title, "Move down · Advanced task options");
+  assert.equal(document.activeElement.title, "Move down · Agent options");
   const controls = page.querySelectorAll("input").slice(5);
   for (const box of controls) check(box, false);
   assert.equal(more.hidden, false);

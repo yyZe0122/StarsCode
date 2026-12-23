@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { source as load, starsDOM, menuItems } from "./test-bundle.mjs";
 
 function source(name, language) {
-  globalThis.window = { __STARSCODE_SYSTEM_LANGUAGE__: language };
+  globalThis.window = Object.assign(new EventTarget(), { __STARSCODE_SYSTEM_LANGUAGE__: language });
   return load(name);
 }
 

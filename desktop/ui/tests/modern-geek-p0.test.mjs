@@ -7,7 +7,13 @@ import { source } from "./test-bundle.mjs";
 class Element extends EventTarget {
   constructor(tag) { super(); this.tag = tag; }
   children = []; attributes = new Map(); dataset = {}; className = ""; open = false;
-  classList = { add: key => { if (!this.matches("." + key)) this.className += " " + key; } };
+  classList = {
+    add: key => { if (!this.matches("." + key)) this.className += " " + key; },
+    toggle: (key, on) => {
+      if (on) this.classList.add(key);
+      else this.className = this.className.split(" ").filter(item => item !== key).join(" ");
+    },
+  };
   get firstChild() { return this.children[0]; }
   get isConnected() { return this.closest("body") === document.body; }
   get textContent() { return this.children.map(node => node.textContent ?? node).join(""); }
@@ -15,6 +21,12 @@ class Element extends EventTarget {
   append(...nodes) {
     for (const node of nodes) if (node instanceof Element) node.parentElement = this;
     this.children.push(...nodes);
+  }
+  prepend(...nodes) { this.replaceChildren(...nodes, ...this.children); }
+  after(node) {
+    node.parentElement = this.parentElement;
+    const siblings = this.parentElement.children;
+    siblings.splice(siblings.indexOf(this) + 1, 0, node);
   }
   replaceChildren(...nodes) { this.children = []; this.append(...nodes); }
   setAttribute(name, value) { this.attributes.set(name, value); }
@@ -52,7 +64,7 @@ async function setup(ctx) {
       assert.notEqual(tag, "dialog");
       return new Element(tag);
     } },
-    window: { __STARSCODE_SYSTEM_LANGUAGE__: "zh", setTimeout() {} },
+    window: Object.assign(new EventTarget(), { __STARSCODE_SYSTEM_LANGUAGE__: "zh", setTimeout() {} }),
     navigator: { clipboard: { writeText: ctx.mock.fn(async () => {}) } },
   };
   for (const [key, value] of Object.entries(globals)) {
@@ -72,6 +84,7 @@ async function setup(ctx) {
 
 const unknown = { category: "unclassified", code: "http_unknown", source: "http", stage: "response",
   retryable: false, http_status: 429, retry_after_seconds: 12 };
+const controls = { title: "Test", toggle: assert.fail, setMain: assert.fail };
 
 test("official and HTTP failures expand inline and an unexplained 429 stays distinct from quota and rate limits", async ctx => {
   const { failureCapsule } = await setup(ctx);
@@ -119,7 +132,7 @@ test("copy uses only receipt fields and remains usable after clipboard denial", 
 
 test("duplicate inspection receipts keep focus, separate tickets stay distinct and unknown fields never reach copy", async ctx => {
   const { createProviderConsole } = await setup(ctx);
-  const ui = createProviderConsole({ id: "work", driver: "codex" }, assert.fail);
+  const ui = createProviderConsole({ id: "work", driver: "codex" }, controls);
   document.body.append(ui.root);
   const error = { code: "deadline_exceeded", failure: unknown, request_id: "first", correlation_id: "a".repeat(32) };
   ui.inspection("discovery", error, "ignored");
@@ -173,7 +186,7 @@ for (const [origin, code, message] of [
   test(origin + "/" + code + " reports the correct cause and locates the executable", async ctx => {
     const { createProviderConsole, verificationFailure } = await setup(ctx);
     const driver = origin === "claude" ? "claude" : "codex";
-    const ui = createProviderConsole({ id: "test", driver, executable: driver }, assert.fail);
+    const ui = createProviderConsole({ id: "test", driver, executable: driver }, controls);
     const field = new Element("input");
     field.className = "provider-executable";
     ui.connection.append(new Element("input"), field);

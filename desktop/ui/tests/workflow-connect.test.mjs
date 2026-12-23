@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { source, StarsElement, starsDOM, menuItems } from "./test-bundle.mjs";
 
-globalThis.window = { __STARSCODE_SYSTEM_LANGUAGE__: "en" };
+globalThis.window = Object.assign(new EventTarget(), { __STARSCODE_SYSTEM_LANGUAGE__: "en" });
 starsDOM();
 const { connectTaskSummary, hasTaskSummary } = await source("workflow-summary");
 const { connectionTarget, commitConnection } = await source("workflow-connect");
