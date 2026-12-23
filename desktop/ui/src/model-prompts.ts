@@ -1,7 +1,8 @@
 import { supportsMethod } from "./protocol-helpers";
 import { iconButton, iconReason } from "./star-icons";
 import { failureOf, failureSlot } from "./failure";
-import { openEdit, type Edit, type EditContext } from "./edit-queue";
+import { openEdit, unresolvedEditTarget, type Edit, type EditContext } from "./edit-queue";
+import { workspaceKey } from "./workspace-key";
 import { sensitiveText } from "./settings-draft";
 import { completedConflict, editReceipt } from "./edit-receipt";
 import type { SettingsBadge, SettingsSaves } from "./settings-autosave";
@@ -50,8 +51,8 @@ const messages = new Map([
   ["permission_unsupported", t("此驱动不接受附加提示词。", "This driver doesn’t accept additional prompts.")],
   ["unsupported_command", t("当前连接不支持此操作。", "This connection doesn’t support that action.")],
   ["write_not_submitted", t("保存未提交，请检查连接。", "Save request not submitted. Check your connection.")],
-  ["run_unresolved", t("保存结果未知，请重新读取核实，勿重复提交。",
-    "Save outcome unknown. Reload to verify. Don’t submit again.")],
+  ["run_unresolved", t("保存结果未知，请点“核实原回执”，勿重复提交。",
+    "Save outcome unknown. Select “Check original receipt”. Don’t submit again.")],
 ]);
 
 function renderSummary(root: HTMLElement, preview: ModelRuleSummary) {
@@ -147,16 +148,6 @@ export function createModelPrompts(saves: SettingsSaves) {
   edit.append(mapping, body, note);
   more.append(element("summary", t("更多", "More")), selector, context, profileLabel, catalogNote, help);
   const pending = element("div", "", "mp-warning");
-  // Verification is tied to the exact scope, workspace and model.
-  const unresolved = new Map<string, ModelRuleTarget>();
-  function updatePending() {
-    pending.replaceChildren();
-    for (const [id, selection] of unresolved) {
-      const scope = selection.scope === "global" ? t("全局", "Global") : t("项目", "Project");
-      pending.append(element("p", t("待核实 · ", "Needs verification · ") + scope + " · " + selection.model
-        + (selection.workspace ? " · " + selection.workspace : "") + " · " + id));
-    }
-  }
   const status = element("p");
   status.setAttribute("role", "status");
   const failure = failureSlot("diagnostics");
@@ -211,6 +202,29 @@ export function createModelPrompts(saves: SettingsSaves) {
     status.classList.toggle("mp-warning", warn);
   }
 
+  // Global prompts share a write lock, but only the original draft can verify it.
+  // While this editor is saving, its reserved ID still allows typing a newer draft.
+  function globalLock() {
+    if (scope !== "global" || !reference || autosaving) return;
+    return unresolvedEditTarget(JSON.stringify(["prompt", reference]));
+  }
+
+  function verificationHint(owner: { workspace: string; draftId: string }) {
+    if (owner.workspace !== workspaceKey(workspace)) return owner.workspace
+      ? t("请回到原项目，在此模型的全局提示词中核实原回执。",
+        "Return to the original project to check the receipt for this global prompt.")
+      : t("请在未打开项目时回到此模型，核实原回执。",
+        "Return to this model with no project open to check the original receipt.");
+    const included = owner.draftId === "project-preview";
+    if (included === includeProject.checked) return t("读取正文后，请点“核实原回执”。",
+      "After loading the prompt, select “Check original receipt”.");
+    return included
+      ? t("请在“更多”中勾选“预览时包含当前项目”，再点“核实原回执”。",
+        "Under More, enable “Include current project in preview”, then select “Check original receipt”.")
+      : t("请在“更多”中取消勾选“预览时包含当前项目”，再点“核实原回执”。",
+        "Under More, disable “Include current project in preview”, then select “Check original receipt”.");
+  }
+
   function readStatus(): SettingsBadge {
     if (readState === "reading") return ["reading", t("读取中…", "Loading…")];
     if (readState === "failed") return ["error", t("读取失败", "Load failed")];
@@ -221,7 +235,7 @@ export function createModelPrompts(saves: SettingsSaves) {
 
   function badge(): SettingsBadge {
     const draft = local?.read();
-    if (ticket || draft?.receipt || verify && (draft || latest)) return ["draft", t("待核实", "Needs verification")];
+    if (ticket || draft?.receipt || globalLock() || verify && (draft || latest)) return ["draft", t("待核实", "Needs verification")];
     return draft || dirty() ? ["draft", t("草稿", "Draft")] : readStatus();
   }
 
@@ -231,6 +245,9 @@ export function createModelPrompts(saves: SettingsSaves) {
 
   function refresh() {
     const projectScope = scope === "project";
+    const owner = globalLock();
+    const checking = verify || !!owner;
+    pending.textContent = owner && !ticket ? verificationHint(owner) : "";
     global.setAttribute("aria-pressed", String(!projectScope));
     project.setAttribute("aria-pressed", String(projectScope));
     project.disabled = !workspace;
@@ -256,29 +273,29 @@ export function createModelPrompts(saves: SettingsSaves) {
     placeholder.textContent = busy ? t("正在读取提示词…", "Loading prompt…")
       : reference ? t("未读取到正文。请核对下方提示。", "Could not load this prompt. See details below.")
       : t("从左侧选择模型，或在“更多”中输入完整引用。", "Choose a model or enter a full reference under More.");
-    body.readOnly = !writable() || busy && !autosaving || verify;
-    state.textContent = verify ? t("待核实", "Verify") : autosaving ? t("保存中…", "Saving…")
+    body.readOnly = !writable() || busy && !autosaving || checking;
+    state.textContent = checking ? t("待核实", "Verify") : autosaving ? t("保存中…", "Saving…")
       : !writable() ? t("只读", "Read only") : dirty() ? t("已修改", "Edited")
       : readStatus()[1];
     profileLabel.hidden = !target?.workspace;
-    profile.disabled = busy || verify || profiles.length === 0;
+    profile.disabled = busy || checking || profiles.length === 0;
     const bytes = new TextEncoder().encode(body.value).length;
     const invalid = bytes > 131072 || /\p{Cs}/u.test(body.value);
     count.textContent = Array.from(body.value).length.toLocaleString(locale) + t(" 字符 · ", " characters · ")
       + bytes.toLocaleString(locale) + " / " + (131072).toLocaleString(locale) + t(" 字节", " bytes");
     count.classList.toggle("mp-warning", invalid);
     body.setAttribute("aria-invalid", String(invalid));
-    const blocked = busy ? t("正在处理…", "Working…") : verify ? t("请先核对保存结果。", "Verify the save first.")
+    const blocked = busy ? t("正在处理…", "Working…") : checking ? t("请先核对保存结果。", "Verify the save first.")
       : !online() ? t("模型提示词不可用。", "Model prompts unavailable.") : !view ? t("请先读取正文。", "Load the prompt first.")
       : invalid ? t("请检查正文内容和长度。", "Check prompt content and size.") : "";
     preview.disabled = !!blocked;
     iconReason(preview, blocked);
     save.hidden = !dirty() || !empty() || composing;
     discard.hidden = !local?.read() || !!latest;
-    discard.disabled = busy || !!local?.read()?.receipt;
+    discard.disabled = busy || !!owner || !!local?.read()?.receipt;
     save.disabled = preview.disabled || !dirty() || !writable();
     actions.hidden = save.hidden && discard.hidden;
-    compare.hidden = !latest;
+    compare.hidden = !latest || !!owner;
     summary.hidden = !result;
     previewTitle.textContent = t("生效预览", "Effective preview") + (!result ? ""
       : result.blocked ? t(" · 已阻止", " · Blocked") : result.truncated ? t(" · 已截断", " · Truncated")
@@ -414,7 +431,6 @@ export function createModelPrompts(saves: SettingsSaves) {
     profile.replaceChildren(new Option(t("不使用模板", "No profile"), "0"));
     picked = undefined;
     catalogNote.textContent = "";
-    updatePending();
     scope = "global";
     includeProject.checked = !!workspace;
     reference = model.value = "";
@@ -446,8 +462,6 @@ export function createModelPrompts(saves: SettingsSaves) {
   function compareCompleted(saved: ModelRuleView, ctx: EditContext) {
     ctx.fail(completedConflict);
     local!.pause(completedConflict);
-    unresolved.delete(ticket);
-    updatePending();
     ticket = "";
     latest = saved;
     disk.value = saved.text;
@@ -472,8 +486,6 @@ export function createModelPrompts(saves: SettingsSaves) {
     if (savedProfile) profile.selectedIndex = profiles.findIndex(ref => JSON.stringify(ref) === JSON.stringify(savedProfile)) + 1;
     if (draft.receipt) {
       ticket = draft.receipt.request_id;
-      unresolved.set(ticket, selection);
-      updatePending();
       verify = true;
     } else if (draft.base !== saved.revision || draft.raw.driver !== saved.driver) {
       latest = saved;
@@ -485,7 +497,7 @@ export function createModelPrompts(saves: SettingsSaves) {
   }
 
   async function run(action: "read" | "preview" | "save", clearConfirmed = false, ctx?: EditContext): Promise<void> {
-    if (!ack || busy || !online()) return;
+    if (!ack || busy || !online() || action !== "read" && globalLock()) return;
     const epoch = generation;
     const currentSelection = selectionEpoch;
     const owner = ack;
@@ -533,8 +545,7 @@ export function createModelPrompts(saves: SettingsSaves) {
           disk.value = saved.text;
           verify = true;
           clearPreview();
-          const reason = unresolved.has(ticket) ? t("保存结果未知。", "Save outcome unknown. ") : "";
-          message(reason + t("请核对已保存的正文，再决定如何处理当前草稿。原请求不会重发。",
+          message(t("请核对已保存的正文，再决定如何处理当前草稿。原请求不会重发。",
             "Compare your draft with the saved content. The original request will not be resent."), true);
         } else {
           useLatest(saved, false);
@@ -596,10 +607,6 @@ export function createModelPrompts(saves: SettingsSaves) {
         }
         if (inFlight) {
           ticket = failureInfo?.request_id ?? local?.read()?.receipt?.request_id ?? t("编号未知", "ID unavailable");
-          if (code === "run_unresolved") {
-            unresolved.set(ticket, selection);
-            updatePending();
-          }
         }
       }
       message(messages.get(code) || t("操作未完成，请检查连接、目录和配置后重新读取。",
@@ -648,7 +655,7 @@ export function createModelPrompts(saves: SettingsSaves) {
     switchTarget(reference, picked, catalogRevision, scope, next);
   };
   function schedule(immediate = false, clear = false, retain = false) {
-    if (verify || !local || !view || !writable()) return;
+    if (verify || !local || !view || !writable() || globalLock()) return;
     if (!dirty() && !inFlight) {
       local.discard();
       saves.cancel();
@@ -715,8 +722,6 @@ export function createModelPrompts(saves: SettingsSaves) {
             && normalize(saved.text) !== normalize(original.raw.text).replace(/^\uFEFF/, "")) return ctx.unknown(messages.get("config_conflict")!);
         ctx.applied(saved.revision);
       }
-      unresolved.delete(key.request_id);
-      updatePending();
       ticket = "";
       verify = !!handle.read();
       await run("read");
@@ -737,7 +742,7 @@ export function createModelPrompts(saves: SettingsSaves) {
     if (event.isTrusted && event.detail < 2 && !save.disabled && !save.hidden && empty()) schedule(true, true);
   };
   function compareWithLatest(retain: boolean) {
-    if (!latest || !local?.discard()) return;
+    if (!latest || globalLock() || !local?.discard()) return;
     useLatest(latest, retain);
     attach(view!);
     if (retain) schedule(false, false, true);

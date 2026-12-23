@@ -202,8 +202,18 @@ function blocked(entry: Entry, except?: Entry) {
   return [...entries.values()].some(other => other !== except && other.resource === entry.resource && other.draft?.receipt);
 }
 
+function unresolvedEntry(resource: string) {
+  return [...entries.values()].find(entry => entry.resource === resource && entry.draft?.receipt);
+}
+
 export function unresolvedEdit(resource: string) {
-  return [...entries.values()].find(entry => entry.resource === resource && entry.draft?.receipt)?.draft?.receipt?.request_id;
+  return unresolvedEntry(resource)?.draft?.receipt?.request_id;
+}
+
+// Locate the editor that owns the lock without opening its draft or exposing its receipt.
+export function unresolvedEditTarget(resource: string) {
+  const entry = unresolvedEntry(resource);
+  return entry && targetOf(entry.key);
 }
 
 async function drain() {

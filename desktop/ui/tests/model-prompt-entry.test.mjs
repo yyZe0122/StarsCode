@@ -442,10 +442,18 @@ test("Back waits for the edited prompt's preview, save and verified readback bef
 });
 
 test("a failed or unknown prompt save stays on its original model and restoring it never resubmits", async () => {
-  for (const error of ["invalid_input", "run_unresolved"]) {
+  async function includeProject(page, checked) {
+    const toggle = page.querySelector(".mp-context").querySelector("input");
+    assert.ok(!toggle.disabled);
+    toggle.checked = checked;
+    toggle.onchange();
+    await tick();
+  }
+  for (const [error, included] of [["invalid_input", true], ["run_unresolved", true], ["run_unresolved", false]]) {
     const ui = await setup();
     ui.state.error = error;
     await ui.open();
+    if (!included) await includeProject(ui.page, false);
     ui.body.value = "changed instructions";
     ui.body.oninput({});
     ui.body.onblur({});
@@ -458,13 +466,24 @@ test("a failed or unknown prompt save stays on its original model and restoring 
     ui.close();
     const writes = ui.calls.filter(call => call.method === "model_rule_save");
     assert.equal(writes.length, 1);
-    assert.deepEqual(writes[0].params.draft.target, { model: b, scope: "global", workspace: ui.session.workspace });
+    assert.deepEqual(writes[0].params.draft.target, { model: b, scope: "global", ...(included && { workspace: ui.session.workspace }) });
     const next = await setup({ data: ui.data });
     await next.open();
+    if (error === "run_unresolved") {
+      if (included) await includeProject(next.page, false);
+      assert.equal(next.badge.textContent, "Needs verification");
+      assert.equal(next.body.readOnly, true);
+      assert.equal(next.body.value, "global " + b);
+      assert.match(next.page.querySelector(".mp-warning").textContent,
+        included ? /enable “Include current project in preview”/ : /disable “Include current project in preview”/);
+      assert.equal(button(next.page, "Check original receipt"), undefined);
+      await includeProject(next.page, included);
+    }
     assert.equal(next.body.value, "changed instructions");
     assert.equal(next.body.readOnly, error === "run_unresolved");
     assert.equal(next.badge.textContent, next.body.readOnly ? "Needs verification" : "Draft");
     if (next.body.readOnly) {
+      assert.deepEqual(next.calls.findLast(call => call.method === "model_rule_get").params, writes[0].params.draft.target);
       button(next.page, "Check original receipt").click();
       await tick();
       assert.equal(next.calls.at(-1).method, "get_command_receipt");
@@ -472,6 +491,28 @@ test("a failed or unknown prompt save stays on its original model and restoring 
       assert.equal(next.badge.textContent, "Needs verification");
     }
     next.close();
+    if (error === "run_unresolved") {
+      next.session.workspace = "C:/another";
+      next.update();
+      await next.open();
+      assert.equal(next.badge.textContent, "Needs verification");
+      assert.equal(next.body.readOnly, true);
+      assert.equal(next.body.value, "global " + b);
+      assert.deepEqual(next.calls.findLast(call => call.method === "model_rule_get").params,
+        { model: b, scope: "global", workspace: "C:/another" });
+      assert.match(next.page.querySelector(".mp-warning").textContent, /original project/);
+      assert.equal(button(next.page, "Check original receipt"), undefined);
+      button(next.page, "Current project").click();
+      await tick();
+      assert.equal(next.badge.textContent, "Saved");
+      assert.equal(next.body.readOnly, false);
+      next.close();
+      await next.open(next.picker, a);
+      assert.equal(next.badge.textContent, "Saved");
+      assert.equal(next.body.readOnly, false);
+      assert.equal(next.calls.filter(call => call.method === "get_command_receipt").length, 1);
+      next.close();
+    }
     assert.ok(!next.calls.some(call => call.method === "model_rule_save" || call.method === "model_rule_preview"));
   }
 });
