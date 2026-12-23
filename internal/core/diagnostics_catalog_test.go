@@ -55,7 +55,7 @@ func TestCatalogDiagnosticsSnapshotAndManagement(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	small := []byte(`{"SENSITIVE-model":{"id":"SENSITIVE-model","limit":{"context":80000}}}`)
+	small := []byte(`{"SENSITIVE-model":{"id":"SENSITIVE-model","limit":{"context":800000}}}`)
 	writeCache(small)
 	_, err = c.loadSnapshot() // Missing credential fails after the cache was checked.
 	requireCode(t, err, "config_error")
@@ -99,7 +99,7 @@ func TestCatalogDiagnosticsSnapshotAndManagement(t *testing.T) {
 	// The candidate needs the larger window. Validation must read the current
 	// cache even though this Core already has a successful runtime snapshot.
 	edit := localipc.ConfigApplyParams{ExpectedRevision: before.SavedRevision, Ops: []providerconfig.Operation{
-		{Op: "put_model", ProviderID: "SENSITIVE-provider", ModelKey: "alias", Fields: providerconfig.Fields{"maxTokens": 40000}},
+		{Op: "put_model", ProviderID: "SENSITIVE-provider", ModelKey: "alias", Fields: providerconfig.Fields{"maxTokens": 400000}},
 	}}
 	writeCache(small)
 	_, err = c.ConfigApply(edit)
@@ -112,7 +112,7 @@ func TestCatalogDiagnosticsSnapshotAndManagement(t *testing.T) {
 	_, err = c.ConfigApply(edit)
 	requireCode(t, err, "config_conflict")
 	model, err := running.Resolve(running.Main)
-	if err != nil || model.ContextWindow != 80000 || model.MaxTokens != modelcatalog.DefaultMaxOutput || model.APIKey != "SENSITIVE-secret" ||
+	if err != nil || model.ContextWindow != 800000 || model.MaxTokens != modelcatalog.DefaultMaxOutput || model.APIKey != "SENSITIVE-secret" ||
 		c.snapshot != nil || c.runtimeRevision != "" {
 		t.Fatal("save changed the loaded model or retained a stale candidate")
 	}

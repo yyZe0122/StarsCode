@@ -25,8 +25,7 @@
           "name": "DeepSeek Chat",
           "imageInput": false,
           "imageOutput": false,
-          "videoInput": false,
-          "maxTokens": 4096
+          "videoInput": false
         }
       }
     },

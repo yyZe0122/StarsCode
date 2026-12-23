@@ -492,7 +492,7 @@ fn config_model_candidates_require_the_selected_detail_and_valid_limits() {
     for bad in [json!([]), json!([row,row]), json!(null), json!([{}])] {
         assert!(frame(bad).is_err());
     }
-    for (key, value) in [("max_tokens", json!("262145")), ("context_window", json!(1024)),
+    for (key, value) in [("max_tokens", json!("524289")), ("context_window", json!(1024)),
         ("model_id", json!("sk-example-credential")), ("url", json!("https://example.invalid"))] {
         let mut bad = row.clone();
         bad[key] = value;

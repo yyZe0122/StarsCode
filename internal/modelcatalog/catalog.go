@@ -11,9 +11,9 @@ import (
 
 const (
 	// DefaultContextWindow is used when the user did not set contextWindow and catalog lookup misses.
-	DefaultContextWindow int64 = 32_768
+	DefaultContextWindow int64 = 262_144
 	// DefaultMaxOutput is the fallback for providers that require an output limit, such as Anthropic.
-	DefaultMaxOutput int64 = 8_192
+	DefaultMaxOutput int64 = 65_536
 	// MinFoldedContains is the minimum folded query length for unique-substring match.
 	MinFoldedContains = 8
 	CacheFilename     = "models.dev.json"

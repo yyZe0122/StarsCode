@@ -454,7 +454,7 @@ impl ModelLimitCandidate {
             && (self.max_tokens == budget.max_tokens
                 || !budget.catalog_matched && budget.output_source == "fallback")
             && (matches!(budget.output_source.as_str(), "explicit" | "limit")
-                || self.max_tokens.get() <= (self.context_window.get() / 4).max(1))
+                || self.max_tokens.get() <= (self.context_window.get() / 2).max(1))
     }
 }
 

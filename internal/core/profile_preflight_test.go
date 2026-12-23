@@ -100,7 +100,7 @@ func TestProfilePreflightIPC(t *testing.T) {
 			selected.BackendRef = ""
 			q.IncludeBudget = true
 			running := requirePreflight(t, client, q, "allowed", "supported")
-			if running.Budget == nil || running.Budget.MaxTokens != 8192 || running.Basis != "running" || running.Selection.Model != "test/model" || *running.Selection != handoffSelection(selected) {
+			if running.Budget == nil || running.Budget.MaxTokens != 65536 || running.Basis != "running" || running.Selection.Model != "test/model" || *running.Selection != handoffSelection(selected) {
 				t.Fatalf("preview diverged from the running binding: %+v", running)
 			}
 			writeSelectionConfig(t, config, initial)

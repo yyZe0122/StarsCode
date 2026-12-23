@@ -282,7 +282,7 @@ func resolveModelBudget(m Model, modelID string, limits modelcatalog.Limits, mat
 	b.ContextWindow, b.ContextSource = choose(m.ContextWindow, alias.Context, limits.Context, modelcatalog.DefaultContextWindow)
 	b.MaxTokens, b.OutputSource = choose(m.MaxTokens, alias.Output, limits.Output, modelcatalog.DefaultMaxOutput)
 	if b.OutputSource == "catalog" || b.OutputSource == "fallback" {
-		if window := max(1, b.ContextWindow/4); b.MaxTokens > window {
+		if window := max(1, b.ContextWindow/2); b.MaxTokens > window {
 			b.MaxTokens, b.ClippedBy = window, "window"
 		}
 	}

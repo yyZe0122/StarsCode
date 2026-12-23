@@ -99,7 +99,7 @@ func TestSnapshotCatalogAndCandidateValidationUseOwnRoot(t *testing.T) {
 		"mapped":{"options":{"baseURL":"https://example.invalid"},"models":{"alias":{"id":"lab/snapshot-model"}}},
 		"pass":{"options":{"baseURL":"https://example.invalid"}}}}`
 	a, b := managedHome(t), managedHome(t)
-	large := modelcatalog.Limits{Context: 80000, Output: 1200}
+	large := modelcatalog.Limits{Context: 800000, Output: 1200}
 	small := modelcatalog.Limits{Context: 20000, Output: 2400}
 	for dir, limits := range map[string]modelcatalog.Limits{a: large, b: small} {
 		managedFile(t, dir, Filename, config)
@@ -115,7 +115,7 @@ func TestSnapshotCatalogAndCandidateValidationUseOwnRoot(t *testing.T) {
 	}
 	// The edit is valid only against a's cached window, larger than both
 	// b's window and the default for an unknown model.
-	ops := []Operation{{Op: "put_model", ProviderID: "mapped", ModelKey: "alias", Fields: Fields{"maxTokens": 40000}}}
+	ops := []Operation{{Op: "put_model", ProviderID: "mapped", ModelKey: "alias", Fields: Fields{"maxTokens": 400000}}}
 	if _, err := managedInputs(t, a).Apply(ops); err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +133,7 @@ func TestSnapshotCatalogAndCandidateValidationUseOwnRoot(t *testing.T) {
 		}
 	}
 	check(first, large)
-	sameAsDefaults := modelcatalog.Limits{Context: 32768, Output: 8192}
+	sameAsDefaults := modelcatalog.Limits{Context: 262144, Output: 65536}
 	writeModelCatalog(t, b, model, sameAsDefaults)
 	fresh, err := LoadSnapshot(b)
 	if err != nil {

@@ -34,7 +34,7 @@ export function validLimitCandidates(view: ConfigView, key: string) {
         || (b.catalog_matched || b.context_source !== "fallback") && c.context_window !== b.context_window
         || (b.catalog_matched || b.output_source !== "fallback") && c.max_tokens !== b.max_tokens
         || (b.output_source === "fallback" || b.output_source === "catalog") && BigInt(c.max_tokens) > 1n
-          && BigInt(c.max_tokens) > BigInt(c.context_window) / 4n) return false;
+          && BigInt(c.max_tokens) > BigInt(c.context_window) / 2n) return false;
     if (c.basis === "endpoint" || c.basis === "alias") {
       if (!c.provider_id || !publicID(c.provider_id, true) || c.model_id !== (model.id?.trim() || key)
           || (c.basis === "alias" || "canonical_id" in c) && (!c.canonical_id || !publicID(c.canonical_id))) return false;

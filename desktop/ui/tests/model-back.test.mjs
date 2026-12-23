@@ -2265,7 +2265,7 @@ test("saved model suggestions require a fresh explicit choice and only fill unse
     await assert.rejects(config_get({ params: { ...fallback, ...change } }), { code: "invalid_argument" });
   }
   await assert.rejects(config_get({ params: { ...params, include_candidates: false } }), { code: "protocol_error" });
-  for (const rows of [[], null, [suggestion, suggestion], ...[{ extra: true }, { context_window: "16384" }, { max_tokens: "2049" },
+  for (const rows of [[], null, [suggestion, suggestion], ...[{ extra: true }, { context_window: "16384" }, { max_tokens: "4097" },
     { max_tokens: 2048 }, { max_tokens: "02048" }, { provider_id: "sk-example-token" }, { model_id: "another" }]
     .map(extra => [{ ...suggestion, ...extra }])]) {
     view.candidates = rows;

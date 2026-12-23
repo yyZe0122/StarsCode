@@ -152,7 +152,7 @@ func TestWorkflowControlModelAndTerminate(t *testing.T) {
 	calls := make(chan driverCall, 1)
 	c.factory = registryTestEngine(calls)
 	preview, err := c.WorkflowPreflight(t.Context(), localipc.WorkflowPreflightParams{Workspace: dir, Ref: ref, MainModel: "test/model", IncludeBudget: true})
-	if err != nil || len(preview.Nodes) != 3 || preview.Nodes[2].Budget == nil || preview.Nodes[2].Budget.MaxTokens != 8192 {
+	if err != nil || len(preview.Nodes) != 3 || preview.Nodes[2].Budget == nil || preview.Nodes[2].Budget.MaxTokens != 65536 {
 		t.Fatalf("unexpected preselection: %+v, %v", preview, err)
 	}
 	run, err := c.WorkflowStart(localipc.WorkflowStartParams{Workspace: dir, Ref: ref, Input: "start", MainModel: "test/model"})
@@ -230,7 +230,7 @@ func TestWorkflowControlModelAndTerminate(t *testing.T) {
 		}
 		return nil
 	})
-	if err != nil || len(outputs) != 2 || outputs[0] != 2048 || outputs[1] != 8192 {
+	if err != nil || len(outputs) != 2 || outputs[0] != 4096 || outputs[1] != 65536 {
 		t.Fatalf("wrong budgets after supervisor model switch: %v, %v", outputs, err)
 	}
 	p.Action = "terminate"

@@ -387,7 +387,7 @@ func TestConfigModelLimitCandidates(t *testing.T) {
 			t.Fatalf("running=%v candidates=%+v, %v", running, result.Config.Candidates, err)
 		}
 		for _, row := range result.Config.Candidates {
-			if row.ProviderID == "dothoosh" || row.ModelID != "deepseek-flash" || row.ContextWindow != 8192 || row.MaxTokens != 2048 {
+			if row.ProviderID == "dothoosh" || row.ModelID != "deepseek-flash" || row.ContextWindow != 8192 || row.MaxTokens != 4096 {
 				t.Fatalf("unsafe or incorrect candidate: %+v", row)
 			}
 		}
@@ -446,8 +446,8 @@ func TestConfigPrefixedModelBudget(t *testing.T) {
 				t.Fatalf("running=%v shadowed=%v: %+v %+v", running, shadowed, v.Budget, v.Candidates)
 			}
 			double := read(key, false)
-			if (double.RuntimeRevision != nil) != running || double.Budget == nil || double.Budget.MaxTokens != 250_000 ||
-				len(double.Candidates) != 1 || double.Candidates[0].ProviderID != "" || double.Candidates[0].MaxTokens != 250_000 {
+			if (double.RuntimeRevision != nil) != running || double.Budget == nil || double.Budget.MaxTokens != 384_000 ||
+				len(double.Candidates) != 1 || double.Candidates[0].ProviderID != "" || double.Candidates[0].MaxTokens != 384_000 {
 				t.Fatalf("explicit lab/%s: %+v %+v", key, double.Budget, double.Candidates)
 			}
 		}
@@ -466,7 +466,7 @@ func TestConfigImageBindingProjection(t *testing.T) {
 		t.Helper()
 		query := localipc.ConfigGetParams{ProviderID: "art", ModelKey: "chat", IncludeBudget: true}
 		view := resultWire[localipc.ConfigGetResult](t, callWire(t, peer, "limits", localipc.ConfigGet, query), "limits").Config
-		if (view.RuntimeRevision != nil) != active || view.Budget == nil || view.Budget.MaxTokens != 8192 || view.Budget.OutputSource != "fallback" || view.Model.MaxTokens != 0 {
+		if (view.RuntimeRevision != nil) != active || view.Budget == nil || view.Budget.MaxTokens != 65536 || view.Budget.OutputSource != "fallback" || view.Model.MaxTokens != 0 {
 			t.Fatalf("unexpected budget or changed declaration: %+v", view.Budget)
 		}
 	}

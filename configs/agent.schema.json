@@ -94,10 +94,12 @@
                 "maximum": 2
               },
               "maxTokens": {
+                "description": "Maximum output per request. Omit or set to zero to use limit.output, then the catalog, then 65536. Automatic output is capped at half the context window.",
                 "type": "integer",
                 "minimum": 0
               },
               "contextWindow": {
+                "description": "Context window in tokens. Omit or set to zero to use limit.context, then the catalog, then 262144. A manually configured output limit must be smaller than this window.",
                 "type": "integer",
                 "minimum": 0
               },

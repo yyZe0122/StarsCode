@@ -188,7 +188,7 @@ export function createModelEditor(id: string, key: string, view: ConfigView, {
     const temperature = name === "temperature";
     const context = name === "context" || name === "contextWindow";
     const common = temperature ? ["0", "0.2", "0.5", "0.7", "1", "1.5", "2"]
-      : context ? ["8192", "32768", "65536", "128000", "200000", "1000000"] : ["1024", "2048", "4096", "8192", "16384", "32768", "65536", "131072"];
+      : context ? ["8192", "32768", "65536", "128000", "200000", "262144", "1000000"] : ["1024", "2048", "4096", "8192", "16384", "32768", "65536", "131072"];
     const options = values([...common, field.defaultValue]);
     if (field.defaultValue) options.shift();
     if (!temperature && field.defaultValue) {

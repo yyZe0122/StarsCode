@@ -101,7 +101,7 @@ func (v ConfigView) validCandidates() bool {
 		if seen[key] || b.CatalogMatched && c.Basis == "keyword" ||
 			(b.CatalogMatched || b.ContextSource != "fallback") && c.ContextWindow != b.ContextWindow ||
 			(b.CatalogMatched || b.OutputSource != "fallback") && c.MaxTokens != b.MaxTokens ||
-			(b.OutputSource == "fallback" || b.OutputSource == "catalog") && c.MaxTokens > max(1, c.ContextWindow/4) {
+			(b.OutputSource == "fallback" || b.OutputSource == "catalog") && c.MaxTokens > max(1, c.ContextWindow/2) {
 			return false
 		}
 		seen[key] = true

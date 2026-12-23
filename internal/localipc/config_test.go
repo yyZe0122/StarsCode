@@ -221,7 +221,7 @@ func TestConfigCandidateValidation(t *testing.T) {
 		t.Fatal("candidate opt-in ignored")
 	}
 	for _, bad := range []string{"null", "[]", "[null]", "[" + row + "," + row + "]",
-		strings.Replace(valid, "262144", "262145", 1), strings.Replace(valid, `"1048576"`, `1048576`, 1),
+		strings.Replace(valid, "262144", "524289", 1), strings.Replace(valid, `"1048576"`, `1048576`, 1),
 		strings.Replace(valid, "deepseek-flash", "sk-example-credential", 1), strings.Replace(valid, `"basis"`, `"url":"extra","basis"`, 1)} {
 		if _, err := decode(bad); err == nil {
 			t.Fatal("accepted malformed candidates", bad)
