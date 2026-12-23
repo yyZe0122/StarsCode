@@ -45,7 +45,12 @@ class Element extends EventTarget {
   hasAttribute(key) { return this.attributes.has(key); }
   removeAttribute(key) { this.attributes.delete(key); }
   append(...items) {
-    for (const item of items) if (item instanceof Element) item.parentElement = this;
+    for (const item of items) if (item instanceof Element) {
+      // The instance selector moves between saved and new connection headings.
+      const siblings = item.parentElement?.children;
+      if (siblings?.includes(item)) siblings.splice(siblings.indexOf(item), 1);
+      item.parentElement = this;
+    }
     this.children.push(...items);
   }
   prepend(...items) { this.replaceChildren(...items, ...this.children); }
@@ -84,11 +89,12 @@ class Element extends EventTarget {
 }
 function resetWindow() {
   globalThis.document = Object.assign(new EventTarget(), { createElement: tag => tag === "select" ? new HTMLSelectElement(tag)
-    : tag === "details" ? new HTMLDetailsElement(tag) : new Element(tag),
+    : tag === "details" ? new HTMLDetailsElement(tag) : tag === "button" ? new HTMLButtonElement(tag) : new Element(tag),
     createElementNS: (_, tag) => new Element(tag) });
   globalThis.window = Object.assign(new EventTarget(), { __STARSCODE_SYSTEM_LANGUAGE__: "zh", setTimeout, clearTimeout });
 }
 globalThis.HTMLElement = globalThis.Element = Element;
+globalThis.HTMLButtonElement = class extends Element {};
 globalThis.MutationObserver = class {
   constructor(callback) { this.callback = callback; }
   observe(target, { attributeFilter }) {
@@ -116,6 +122,15 @@ const negotiated = (capabilities = ["core", "profiles", "inspection"]) =>
 const item = { provider_id: "a", driver: "native", model: "a/vendor/m", efforts: ["low", "high"] };
 const page = () => ({ view: "saved", basis: "saved", main: item.model, items: [structuredClone(item)] });
 const current = () => true;
+// Component bundles have their own catalog session. Main normally connects it
+// when Core negotiates the window. Exercise the full startup refresh separately.
+async function catalogSource(owner, name, extra = "") {
+  const bundle = await source(name, extra + '\nexport { connectCatalog, currentCatalog, observeCatalogRevision } from "./provider-catalog";'
+    + '\nexport { clearInspections } from "./discovery-cache";'
+    + '\nexport { refreshInspection } from "./provider-refresh";');
+  bundle.connectCatalog(owner, () => bundle.clearInspections(owner));
+  return bundle;
+}
 function escape(menu, options = {}) {
   const event = { key: "Escape", stopPropagation() {}, preventDefault() { this.defaultPrevented = true; }, ...options };
   menu.onkeydown(event);
@@ -123,7 +138,7 @@ function escape(menu, options = {}) {
 }
 
 test("settings header exposes a live save status and the model footer offers Back before the creation action", () => {
-  const ids = ["settings-panel", "settings-close", "settings-save-status", "settings-actions", "settings-back", "settings-save"];
+  const ids = ["settings-panel", "settings-save-status", "settings-close", "settings-actions", "settings-back", "settings-save"];
   const positions = ids.map(id => markup.get(id).index);
   assert.deepEqual(positions, positions.toSorted((a, b) => a - b));
   assert.equal(markup.get("settings-panel").tag, "dialog");
@@ -142,7 +157,7 @@ test("Settings shows the draft reason, keeps request IDs out of the row and only
   const { createControlCenter, openEdit } = await source("control-center", 'export { openEdit } from "./edit-queue";');
   const session = { workspace: "work", connection: { status: "connected", negotiated: owner } };
   const modelLinks = { add: new Element("button"), manage: new Element("button"), navigate: fn => fn };
-  createControlCenter(session, { modelLinks, refreshModels() {} }, assert.fail);
+  createControlCenter(session, { modelLinks, refreshModels() {}, attachDefaults: () => () => {} }, assert.fail);
   const target = { workspace: "work", scope: "project", kind: "workflow", persistent: true };
   const pending = openEdit({ ...target, id: "a", location: "First" }, "a1");
   pending.change({}, {}, { immediate: true, run: async ctx => {
@@ -170,7 +185,7 @@ test("Settings releases a superseded config ticket only after verifying its resu
   const { createControlCenter, openEdit, checkpoint } = await source("control-center", 'export { openEdit, checkpoint } from "./edit-queue";');
   const session = { workspace: "work", connection: { status: "connected", negotiated: owner } };
   const modelLinks = { add: new Element("button"), manage: new Element("button"), navigate: fn => fn };
-  createControlCenter(session, { modelLinks, refreshModels() {} }, assert.fail);
+  createControlCenter(session, { modelLinks, refreshModels() {}, attachDefaults: () => () => {} }, assert.fail);
   const target = { workspace: "work", scope: "agent.json", kind: "provider", persistent: true, resource: "config" };
   const handle = openEdit({ ...target, id: "a", location: "First" }, "old");
   const other = openEdit({ ...target, id: "b", location: "Second" }, "old");
@@ -258,10 +273,11 @@ test("Chinese composition and final filter events stay inside choices and provid
 
 test("Back and Escape leave effort details first, including keyboard composition and repeat", async () => {
   resetWindow();
-  const { createModelChoice } = await source("model-choice");
-  window.__TAURI_INTERNALS__ = { async invoke(method) { if (method === "config_get") return {}; assert.equal(method, "config_catalog"); return page(); } };
+  const ack = negotiated();
+  const { createModelChoice } = await catalogSource(ack, "model-choice");
+  window.__TAURI_INTERNALS__ = { async invoke(method) { if (method === "config_get") return { saved_revision: "rev", main: item.model }; assert.equal(method, "config_catalog"); return page(); } };
   const value = { model: item.model, driver: item.driver, effort: "high" };
-  const field = createModelChoice({ ack: negotiated(), view: "saved", value, current, effortMode: "turn", onPick: assert.fail });
+  const field = createModelChoice({ ack, view: "saved", value, current, effortMode: "turn", onPick: assert.fail });
   const { menu } = field;
   menu.showPopover();
   await tick();
@@ -299,13 +315,14 @@ test("manual workflow model entry returns without applying the draft", async () 
 
 test("nested create cancellation preserves the source, ignores late replies and does not fetch again", async () => {
   resetWindow();
-  const { createModelChoice, registerModelCreator } = await source("model-choice");
+  const ack = negotiated();
+  const { createModelChoice, registerModelCreator } = await catalogSource(ack, "model-choice");
   let request;
   let calls = 0;
   registerModelCreator(value => { request = value; });
-  window.__TAURI_INTERNALS__ = { async invoke(method) { if (method === "config_get") return {}; assert.equal(method, "config_catalog"); calls++; return page(); } };
+  window.__TAURI_INTERNALS__ = { async invoke(method) { if (method === "config_get") return { saved_revision: "rev", main: item.model }; assert.equal(method, "config_catalog"); calls++; return page(); } };
   const value = { model: item.model, driver: item.driver };
-  const field = createModelChoice({ ack: negotiated(), view: "saved", value, current, effortMode: "inherit", canCreate: true, onPick: assert.fail });
+  const field = createModelChoice({ ack, view: "saved", value, current, effortMode: "inherit", canCreate: true, onPick: assert.fail });
   for (let n = 1; n <= 2; n++) {
     field.menu.showPopover();
     await tick();
@@ -314,12 +331,12 @@ test("nested create cancellation preserves the source, ignores late replies and 
     request.onCancel();
     await request.onSaved("other/model");
     assert.equal(document.activeElement, field.trigger);
-    assert.equal(calls, n);
+    assert.equal(calls, 1);
     assert.equal(value.model, item.model);
   }
 });
 
-const settingsSource = () => source("settings", 'export { createSettingsSaves } from "./settings-autosave";');
+const settingsSource = owner => catalogSource(owner, "settings", 'export { createSettingsSaves } from "./settings-autosave";');
 function settingsWindow(state = "editable", storage = new Map(), saved_revision = "rev") {
   resetWindow();
   globalThis.localStorage = { get length() { return storage.size; }, key: i => [...storage.keys()][i],
@@ -346,14 +363,15 @@ function settingsWindow(state = "editable", storage = new Map(), saved_revision 
   document.documentElement = { dataset: {}, style: { setProperty() {}, removeProperty() {} } };
   for (const [id, node] of nodes) {
     if (node === panel) continue;
-    const owner = ["setup-search", "setup-network", "setup-sources"].includes(id) ? get("setup-directory")
+    const owner = ["provider-list", "setup-network"].includes(id) ? get("settings-directory")
+      : ["provider-search", "provider-check-all", "provider-update-all"].includes(id) ? get("providers-tools")
+      : id === "provider-checked" ? get("provider-check-all")
       : id === "setup-provider-name" ? get("setup-detail")
       : ["setup-protocol", "setup-password"].includes(id) ? get("setup-http")
       : id === "setup-program" ? get("setup-official")
       : id === "setup-executable" ? get("setup-program")
       : id.startsWith("setup-") && node !== form ? form
       : ["settings-manage", "settings-edit-bindings"].includes(id) ? get("settings-home")
-      : id === "provider-add" ? get("settings-directory")
       : ["about-apache", "about-runtime", "about-tabler"].includes(id) ? get("about-notices")
       : id.startsWith("about-") && id !== "about-page" ? get("about-page") : panel;
     if (id === "setup-main") {
@@ -376,11 +394,11 @@ function settingsWindow(state = "editable", storage = new Map(), saved_revision 
     form.dispatchEvent(event);
   }
   const select = name => {
-    const directory = get("setup-sources");
-    const search = get("setup-search");
+    const directory = get("provider-list");
+    const search = get("provider-search");
     search.value = name;
     search.oninput(new InputEvent("input"));
-    const option = directory.querySelectorAll(".provider-row").find(b => b.textContent.includes(name) && !b.closest("[hidden]"));
+    const option = directory.querySelectorAll(".provider-row").find(b => b.querySelector("bdi").textContent.includes(name) && !b.closest("[hidden]"));
     assert.ok(option, "visible setup option " + name);
     option.click();
   };
@@ -391,11 +409,15 @@ function settingsWindow(state = "editable", storage = new Map(), saved_revision 
   const owner = negotiated();
   const calls = [], discoveries = [];
   const writes = Promise.withResolvers();
+  const existing = { id: "a", enabled: true, protocol: "openai-chat",
+    options: { baseURL: "https://example.invalid", apiKey: { source: "none" } } };
   let provider, model, mainRef = state === "missing" ? "" : item.model;
   window.__TAURI_INTERNALS__ = { async invoke(method, data) {
     calls.push(method);
-    if (method === "config_get") return { state, saved_revision, provider: data.params.provider_id ? provider : undefined, model: model && data.params.model_key === model ? {} : undefined, runtime_revision: null, main: mainRef };
-    if (method === "config_catalog") return data.params.view === "running" ? { view: "running", basis: "running", items: [] } : page();
+    if (method === "config_get") return { state, saved_revision, main: mainRef,
+      provider: data.params.provider_id === existing.id && state === "editable" ? existing : data.params.provider_id === provider?.id ? provider : undefined,
+      model: model && data.params.model_key === model ? {} : undefined, runtime_revision: state === "missing" ? null : saved_revision };
+    if (method === "config_catalog") return data.params.view === "running" ? { view: "running", basis: "running", main: mainRef, items: [] } : page();
     if (method === "official_models_discover") {
       const call = data.__TAURI_TO_IPC_KEY__();
       if (call.prepare) return "c".repeat(32);
@@ -435,7 +457,8 @@ function officialWindow(driver, storage) {
   const report = { provider_id: provider.id, product: driver, expected_revision: revision, installation_id: installation,
     programs: [{ id: installation, source: "configured", state: "verified", version: "1.2.3", executable: driver }],
     models: [{ id: "vendor/m", efforts: [...officialLevels], default_effort: "medium" }, { id: "other", efforts: ["low"] }],
-    state: "ok", checked_at: "2026-12-01T00:00:00Z" };
+    state: "ok", checked_at: new Date(Date.now()).toISOString() };
+  const reports = new Map([[provider.id, report]]);
   const queries = [], started = [];
   window.__TAURI_INTERNALS__.invoke = async (method, data) => {
     env.calls.push(method);
@@ -446,7 +469,19 @@ function officialWindow(driver, storage) {
       if (call.prepare) return "c".repeat(32);
       if (call.cancel) return;
       queries.push(call.params);
-      return structuredClone(report);
+      const result = call.params.provider_id ? reports.get(call.params.provider_id) : report;
+      return { ...structuredClone(result), checked_at: new Date(Date.now()).toISOString() };
+    }
+    if (["official_cli_check", "official_account_read", "official_quota_read"].includes(method)) {
+      if (call.prepare) return "detail" + env.calls.length;
+      if (call.cancel) return;
+      const base = { product: driver, provider_id: call.params.provider_id, saved_revision: config.saved_revision,
+        checked_at: new Date(Date.now()).toISOString() };
+      if (method === "official_quota_read") return { ...base, state: "ok", groups: [] };
+      if (method === "official_account_read") return { ...base, state: "ok", auth_type: "chatgpt", plan: "plus" };
+      const version = report.programs[0].version;
+      return { ...base, local: { state: "detected", version, sha256: "match", verification: "known_sha256" },
+        verified_version: version, compatibility: "verified", upstream: { state: "available", version }, update_available: false };
     }
     if (method === "start_turn") {
       if (call.prepare) return "e".repeat(32);
@@ -455,7 +490,7 @@ function officialWindow(driver, storage) {
     }
     throw new Error(method);
   };
-  return { ...env, model, provider, row, report, config, queries, started, guard: { ack: env.owner, current } };
+  return { ...env, model, provider, row, report, reports, config, queries, started, guard: { ack: env.owner, current } };
 }
 
 for (const driver of ["codex", "claude"]) {
@@ -492,10 +527,12 @@ for (const driver of ["codex", "claude"]) {
     const { owner, provider, config, queries, calls } = officialWindow(driver);
     provider.model_ids.reverse();
     provider.model_efforts = { "vendor/m": "Obsolete.v1", other: "high" };
-    const { createOfficialModels } = await source("official-models");
+    const { createOfficialModels } = await catalogSource(owner, "official-models");
     const editor = createOfficialModels(provider, config, () => owner, () => "workspace");
     assert.deepEqual(queries, []);
     await editor.live.update();
+    editor.live.root.querySelector("button").click();
+    await tick();
     assert.equal(queries.length, 1);
     const controls = editor.fields.querySelectorAll("select");
     const select = controls.find(node => node.getAttribute("aria-label")?.startsWith("vendor/m "));
@@ -517,7 +554,8 @@ for (const driver of ["codex", "claude"]) {
   test(driver + " composer sends the exact reported turn level without a save, and retains it after withdrawal", async () => {
     const { owner, get, model, report, config, queries, started, calls } = officialWindow(driver);
     window.__STARSCODE_SYSTEM_LANGUAGE__ = "en";
-    const { createComposer, discoverSaved } = await source("composer", 'export { discoverSaved } from "./discovery-cache";');
+    const { createComposer, refreshInspection } = await catalogSource(owner, "composer");
+    await refreshInspection({ ack: owner, id: "work", revision: config.saved_revision }, "models");
     const session = { workspace: "workspace", selectedTree: "", generation: 1, caughtUp: true, isRemoved: () => false, allows: () => false,
       connection: { status: "connected", negotiated: owner } };
     const composer = createComposer(session, new Element("button"), new Element("button"));
@@ -553,7 +591,7 @@ for (const driver of ["codex", "claude"]) {
     assert.equal(menu.querySelector(".model-efforts").querySelectorAll("button").at(-1).title, "Future.v2-A_b");
     report.models = [];
     report.state = "empty";
-    await discoverSaved({ ...config, ack: owner, current, signal: new AbortController().signal }, true);
+    await refreshInspection({ ack: owner, id: "work", revision: config.saved_revision }, "models");
     composer.update();
     assert.ok(menu.open);
     assert.equal(menu.querySelector(".model-efforts").querySelectorAll("button").length, 1);
@@ -584,7 +622,7 @@ for (const driver of ["codex", "claude"]) {
 
 test("official foreground checks share one inspection and isolate revisions, installations, models and connections", async ctx => {
   const { owner, guard, model, provider, config, queries, report } = officialWindow("claude");
-  const { verifyOfficialEffort, stillReported, cachedOfficial } = await source("official-effort",
+  const { verifyOfficialEffort, stillReported, cachedOfficial } = await catalogSource(owner, "official-effort",
     'export { cachedOfficial } from "./discovery-cache";');
   const { saved_revision: revision } = config;
   const sourceReceipt = { ack: owner, revision, basis: "running", installation: report.installation_id, model };
@@ -630,26 +668,27 @@ test("official foreground checks share one inspection and isolate revisions, ins
   report.models = [];
   assert.equal(stillReported(sourceReceipt, "claude", model, "persistent"), false);
   assert.equal(await check(), false);
+  assert.equal(queries.length, 2);
   now += 29999;
   assert.equal(await check(), false);
-  assert.equal(queries.length, 2);
+  assert.equal(queries.length, 3);
   now++;
   report.state = "empty";
   assert.equal(await check(), false);
   now += 299999;
   assert.equal(await check(), false);
-  assert.equal(queries.length, 3);
+  assert.equal(queries.length, 4);
   now++;
   report.state = "ok";
   report.models = [{ id: "vendor/m", efforts: ["persistent"] }];
   assert.equal(await check({ source: sourceReceipt }), true);
-  assert.equal(queries.length, 4);
+  assert.equal(queries.length, 5);
 });
 
-test("official cancellation drops old replies and keeps an inspection still needed by a visible consumer", async () => {
+test("a changed revision drops old replies while leaving a view keeps the shared inspection alive", async () => {
   const { guard, owner, config, model, report } = officialWindow("claude");
-  const { verifyOfficialEffort, discoverSaved, cachedOfficial } = await source("official-effort",
-    'export { discoverSaved, cachedOfficial } from "./discovery-cache";');
+  const { verifyOfficialEffort, watchInspection, cachedOfficial, observeCatalogRevision } = await catalogSource(owner, "official-effort",
+    'export { cachedOfficial } from "./discovery-cache"; export { watchInspection } from "./foreground-inspections";');
   const replies = [], cancelled = [];
   const invoke = window.__TAURI_INTERNALS__.invoke;
   window.__TAURI_INTERNALS__.invoke = async (method, data) => {
@@ -668,21 +707,27 @@ test("official cancellation drops old replies and keeps an inspection still need
   assert.equal(replies.length, 1);
   document.hidden = true;
   document.dispatchEvent(new Event("visibilitychange"));
-  assert.deepEqual(cancelled, ["fetch0"]);
+  assert.deepEqual(cancelled, []);
   document.hidden = false;
-  const controller = new AbortController();
-  const second = discoverSaved({ ...config, ack: owner, current, signal: controller.signal });
+  const old = structuredClone(report);
+  config.saved_revision = config.runtime_revision = report.expected_revision = "e".repeat(64);
+  observeCatalogRevision(owner, config.saved_revision, config.runtime_revision);
+  assert.deepEqual(cancelled, ["fetch0"]);
+  const states = [];
+  const peer = watchInspection({ ack: owner, id: "work", driver: "claude", current }, "models", state => states.push(state));
+  const second = peer.refresh(true);
   const third = verify();
   await tick();
-  replies[0].resolve(report);
+  replies[0].resolve(old);
   assert.equal(await first, false);
   await tick();
   assert.equal(replies.length, 2);
   assert.equal(read(), undefined);
-  controller.abort();
+  peer.dispose();
   assert.deepEqual(cancelled, ["fetch0"]);
   replies[1].resolve({ ...report, models: [{ id: "vendor/m", efforts: ["persistent"] }] });
-  await assert.rejects(second, { code: "cancelled" });
+  await second;
+  assert.equal(states.at(-1).status, "pending");
   assert.equal(await third, true);
   assert.deepEqual(read().models[0].efforts, ["persistent"]);
   assert.equal(replies.length, 2);
@@ -696,7 +741,12 @@ function foregroundClock(ctx) {
     tasks.set(fn, now + delay);
     return fn;
   };
-  window.clearTimeout = fn => tasks.delete(fn);
+  window.setInterval = (fn, delay) => {
+    const run = () => { tasks.set(run, now + delay); fn(); };
+    tasks.set(run, now + delay);
+    return run;
+  };
+  window.clearInterval = window.clearTimeout = fn => tasks.delete(fn);
   return {
     tasks,
     async advance(ms) {
@@ -837,7 +887,9 @@ test("an unverified default installation leaves the path untouched even when a v
   report.programs[0].executable = "C:\\verified\\codex.exe";
   report.programs.unshift({ id: "c".repeat(64), state: "unverified", source: "path" });
   const live = officialDiscovery({ connection: () => owner, program: path, product: () => "codex", setup: { versions, status() {} } });
-  await live.update(true);
+  await live.update();
+  live.root.querySelector("button").click();
+  await tick();
   assert.equal(path.value, "codex");
   assert.equal(live.automaticProgram(), undefined);
   const select = versions.querySelector("select");
@@ -853,7 +905,7 @@ test("an unverified default installation leaves the path untouched even when a v
 
 test("unsaved official setup and paused edits never own a periodic model lookup", async ctx => {
   const { owner, provider, config, queries, calls, panel } = officialWindow("codex");
-  const { officialDiscovery } = await source("official-discovery");
+  const { officialDiscovery } = await catalogSource(owner, "official-discovery");
   const clock = foregroundClock(ctx);
   const target = { connection: () => owner, product: () => "codex" };
   const setup = officialDiscovery(target);
@@ -869,13 +921,19 @@ test("unsaved official setup and paused edits never own a periodic model lookup"
   panel.append(saved.root);
   await saved.update();
   await saved.update();
+  assert.deepEqual(queries, []);
+  saved.root.querySelector("button").click();
+  await tick();
   assert.equal(queries.length, 1);
   saved.pause();
   assert.ok(saved.result());
   await clock.advance(300000);
-  assert.equal(saved.result(), undefined);
   assert.equal(queries.length, 1);
   await saved.update();
+  assert.ok(saved.result());
+  assert.equal(queries.length, 1);
+  saved.root.querySelector("button").click();
+  await tick();
   assert.equal(queries.length, 2);
   saved.stop();
   assert.equal(clock.tasks.size, 0);
@@ -886,7 +944,7 @@ test("hiding an existing provider with a new model draft cancels the manual prev
   const { owner, panel, provider, report, get, calls, queries } = officialWindow("codex");
   const clock = foregroundClock(ctx);
   provider.executable = report.programs[0].executable = "C:\\fixture\\codex.exe";
-  const { createSettings, createSettingsSaves } = await settingsSource();
+  const { createSettings, createSettingsSaves } = await settingsSource(owner);
   const invoke = window.__TAURI_INTERNALS__.invoke;
   const previews = [], cancelled = [];
   window.__TAURI_INTERNALS__.invoke = async (method, data) => {
@@ -944,16 +1002,24 @@ test("hiding an existing provider with a new model draft cancels the manual prev
   assert.doesNotMatch(retry.textContent, /取消/);
   await clock.advance(300000);
   assert.equal(previews.length, 2);
-  assert.equal(queries.length, 1);
+  assert.deepEqual(queries, []);
   assert.ok(!calls.includes("config_apply"));
   ui.leave();
 });
 
-test("visible model consumers share successful, empty and failed deadlines and only catch up when due", async ctx => {
+test("startup, scheduled and manual checks share successful, empty and failed results across views", async ctx => {
   const { owner, report, config, provider, queries, calls } = officialWindow("codex");
-  const { watchInspection, cachedOfficial } = await source("foreground-inspections",
-    'export { cachedOfficial } from "./discovery-cache";');
   const clock = foregroundClock(ctx);
+  const { watchInspection, cachedOfficial, connectProviders, refreshProviders, setRefreshMinutes } =
+    await source("foreground-inspections", [
+      'export { cachedOfficial } from "./discovery-cache";',
+      'export { connectProviders, refreshProviders, setRefreshMinutes } from "./provider-refresh";',
+    ].join("\n"));
+  connectProviders(owner);
+  connectProviders(owner);
+  await tick();
+  assert.equal(queries.length, 1);
+  assert.equal(clock.tasks.size, 1);
   const states = [], peers = [];
   const target = { ack: owner, id: "work", driver: "codex", revision: config.saved_revision, current };
   const editor = watchInspection(target, "models", state => states.push(state));
@@ -963,69 +1029,73 @@ test("visible model consumers share successful, empty and failed deadlines and o
   assert.equal(queries.length, 1);
   assert.equal(peers.at(-1).report, states.at(-1).report);
   assert.equal(evidence().models.length, 2);
-  await clock.advance(120000);
-  await clock.hide(true);
-  assert.equal(clock.tasks.size, 0);
-  await clock.hide(false);
-  await clock.advance(179999);
+  await clock.advance(30 * 60_000 - 1);
   assert.equal(queries.length, 1);
+  assert.equal(evidence(), undefined);
   report.state = "empty";
   report.models = [];
   await clock.advance(1);
   assert.equal(queries.length, 2);
   assert.deepEqual(evidence().models, []);
+  assert.ok(setRefreshMinutes(5));
   await clock.advance(299999);
   assert.equal(queries.length, 2);
-  await clock.hide(true);
-  await clock.advance(500000);
-  assert.equal(queries.length, 2);
   report.state = "failed";
+  await clock.hide(true);
+  await clock.advance(1);
   await clock.hide(false);
   assert.equal(queries.length, 3);
   assert.equal(evidence(), undefined);
-  await clock.advance(29999);
+  assert.equal(states.at(-1).report.state, "failed");
+  await clock.advance(299999);
   assert.equal(queries.length, 3);
   report.state = "ok";
   report.models = [{ id: "vendor/m", efforts: ["new"] }];
   await clock.advance(1);
   assert.equal(queries.length, 4);
   assert.deepEqual(evidence().models[0].efforts, ["new"]);
+  assert.ok(setRefreshMinutes(0));
+  assert.equal(clock.tasks.size, 0);
   report.models[0].efforts = ["renewed"];
   await editor.refresh(true);
-  await tick();
   assert.equal(queries.length, 5);
   assert.deepEqual(peers.at(-1).report.models[0].efforts, ["renewed"]);
   provider.auth_mode = "isolated";
   await editor.refresh(true);
   assert.equal(evidence(), undefined);
   assert.equal(peers.at(-1).status, "idle");
-  assert.equal(clock.tasks.size, 0);
   provider.auth_mode = "local";
-  await editor.refresh();
-  await tick();
+  await editor.refresh(true);
   assert.equal(queries.length, 6);
   const grant = owner.capabilities.pop();
-  await editor.refresh();
-  owner.capabilities.push(grant);
+  await editor.refresh(true);
   assert.equal(evidence(), undefined);
-  assert.equal(clock.tasks.size, 0);
+  assert.equal(states.at(-1).status, "idle");
+  assert.equal(queries.length, 6);
+  connectProviders();
+  owner.capabilities.push(grant);
+  connectProviders(owner);
+  assert.equal(evidence(), undefined);
   await picker.refresh();
   await tick();
   assert.equal(queries.length, 7);
   provider.enabled = false;
-  await clock.advance(300000);
+  await refreshProviders(owner, true);
   assert.equal(evidence(), undefined);
   assert.equal(queries.length, 7);
   assert.equal(clock.tasks.size, 0);
   editor.dispose();
   picker.dispose();
-  assert.ok(calls.every(method => ["config_get", "official_models_discover"].includes(method)));
+  connectProviders();
+  assert.ok(calls.every(method => ["config_get", "config_catalog", "official_models_discover",
+    "official_cli_check", "official_account_read", "official_quota_read"].includes(method)));
 });
 
-test("the open picker follows only the chosen instance and rejects late A to B to A replies", async ctx => {
+test("the open picker follows only the chosen instance through shared A to B to A replies", async ctx => {
   const { owner, provider, config, row, report, model } = officialWindow("claude");
   const clock = foregroundClock(ctx);
-  const { createModelChoice } = await source("model-choice");
+  const { createModelChoice, cachedOfficial } = await catalogSource(owner, "model-choice",
+    'export { cachedOfficial } from "./discovery-cache";');
   const other = { ...row, provider_id: "beta", model: "beta/vendor/m" };
   const replies = [], cancelled = [];
   window.__TAURI_INTERNALS__.invoke = async (method, data) => {
@@ -1045,62 +1115,69 @@ test("the open picker follows only the chosen instance and rejects late A to B t
   await tick();
   const pick = id => field.menu.querySelector(".model-sidebar").querySelectorAll("button").find(b => b.textContent === id).click();
   const effort = () => field.menu.querySelector(".model-efforts").querySelectorAll("button").map(b => b.title).filter(Boolean);
-  assert.deepEqual(replies.map(r => r.id), ["work"]);
+  const fetch = async () => {
+    const button = field.menu.querySelector(".model-context").querySelectorAll("button").find(b => b.textContent === "重新获取");
+    assert.equal(button.hidden, false);
+    button.click();
+    await tick();
+  };
   for (const row of field.menu.querySelectorAll(".model-row")) row.onpointerenter({ pointerType: "mouse" });
   field.refresh();
   await tick();
-  assert.equal(replies.length, 1);
+  assert.equal(replies.length, 0);
   pick("work");
   await tick();
-  assert.deepEqual(cancelled, []);
-  assert.equal(replies.length, 1);
+  await fetch();
+  assert.deepEqual(replies.map(r => r.id), ["work"]);
   field.menu.querySelector(".model-context").querySelector("button").click();
   await tick();
   assert.deepEqual(cancelled, []);
   assert.equal(replies.length, 1);
   pick("beta");
   await tick();
-  assert.deepEqual(cancelled, ["lookup0"]);
-  replies[0].resolve(report);
+  assert.equal(replies.length, 1);
+  await fetch();
+  assert.deepEqual(cancelled, []);
+  replies[0].resolve({ ...report, models: [{ id: "vendor/m", efforts: ["active"] }] });
   await tick();
   assert.deepEqual(replies.map(r => r.id), ["work", "beta"]);
+  assert.ok(!effort().includes("active"));
   pick("work");
   await tick();
-  assert.deepEqual(cancelled, ["lookup0", "lookup1"]);
+  assert.deepEqual(effort(), ["active"]);
   replies[1].resolve({ ...report, provider_id: "beta" });
   await tick();
-  assert.deepEqual(replies.map(r => r.id), ["work", "beta", "work"]);
-  assert.ok(!effort().includes("persistent"));
-  replies[2].resolve({ ...report, models: [{ id: "vendor/m", efforts: ["active"] }] });
-  await tick();
+  assert.deepEqual(replies.map(r => r.id), ["work", "beta"]);
   assert.deepEqual(effort(), ["active"]);
   await clock.advance(300000);
-  assert.equal(replies.length, 4);
+  assert.equal(replies.length, 2);
+  await fetch();
   await clock.hide(true);
-  assert.deepEqual(cancelled, ["lookup0", "lookup1", "lookup3"]);
-  replies[3].resolve(report);
-  await tick();
-  assert.ok(!effort().includes("persistent"));
+  assert.deepEqual(cancelled, []);
   await clock.hide(false);
-  assert.equal(replies.length, 5);
   field.close();
-  assert.equal(cancelled.at(-1), "lookup4");
-  replies[4].resolve(report);
+  assert.deepEqual(cancelled, []);
+  assert.deepEqual(replies.map(r => r.id), ["work", "beta", "work"]);
+  replies[2].resolve({ ...report, checked_at: new Date(Date.now()).toISOString() });
   await tick();
+  const cached = cachedOfficial(owner, "work", "claude", config.saved_revision, "running");
+  assert.deepEqual(cached.models[0].efforts, officialLevels);
+  assert.equal(field.menu.open, false);
   assert.equal(clock.tasks.size, 0);
 });
 
 test("queued checks revalidate the exact saved source, runtime basis, connection and method grants", async ctx => {
   const { owner, provider, report, config, queries, calls } = officialWindow("codex");
-  const { watchInspection, inspectionSlot, cachedOfficial } = await source("foreground-inspections",
+  const { watchInspection, inspectionSlot, cachedOfficial, connectCatalog, currentCatalog, clearInspections } = await catalogSource(owner, "foreground-inspections",
     'export { inspectionSlot, cachedOfficial } from "./discovery-cache";');
   const clock = foregroundClock(ctx);
   async function read(ack, driver, basis, afterQueue) {
+    if (!currentCatalog(ack)) connectCatalog(ack, () => clearInspections(ack));
     const states = [];
     const watch = watchInspection({ ack, id: "work", driver, current, basis }, "models", state => states.push(state));
     const stop = Promise.withResolvers();
     void inspectionSlot("work", () => stop.promise);
-    const pending = watch.refresh();
+    const pending = watch.refresh(true);
     await tick();
     afterQueue?.();
     stop.resolve();
@@ -1110,7 +1187,7 @@ test("queued checks revalidate the exact saved source, runtime basis, connection
   }
   for (const ack of [negotiated(["core", "inspection"]), negotiated(["core", "profiles"]),
     negotiated(["core", "profiles", "inspection", "diagnostics"]), { ...owner, mode: "ephemeral" }]) {
-    assert.equal(await read(ack, "codex", "saved"), undefined);
+    assert.deepEqual(await read(ack, "codex", "saved"), { status: "idle" });
   }
   assert.deepEqual(calls, []);
   const saved = config.saved_revision;
@@ -1143,7 +1220,7 @@ test("queued checks revalidate the exact saved source, runtime basis, connection
   await read(reconnected, "codex", "running");
   assert.equal(queries.length, 4);
   assert.deepEqual(cachedOfficial(reconnected, "work", "codex", saved, "running").models[0].efforts, ["reconnected"]);
-  assert.notDeepEqual(cachedOfficial(owner, "work", "codex", saved, "running").models[0].efforts, ["reconnected"]);
+  assert.equal(cachedOfficial(owner, "work", "codex", saved, "running"), undefined);
   assert.equal(clock.tasks.size, 0);
   assert.ok(calls.every(method => ["config_get", "official_models_discover"].includes(method)));
 });
@@ -1167,96 +1244,104 @@ function loginWindow() {
     if (quota.failure) throw { code: "command_failed", failure: quota.failure };
     return structuredClone(quota);
   };
-  const target = { ack: owner, ...config, current, signal: new AbortController().signal };
+  const target = { ack: owner, id: provider.id, revision: config.saved_revision, driver: provider.driver };
   return { ...env, target, reads, account, quota };
 }
 
+async function loginChecks(target) {
+  const { refreshInspection, inspectionSnapshot } = await catalogSource(target.ack, "foreground-inspections",
+    'export { inspectionSnapshot } from "./discovery-cache";');
+  return {
+    refresh: operation => refreshInspection(target, operation),
+    state: operation => inspectionSnapshot(target, operation)?.state,
+  };
+}
+
 test("the first account check after sign-out withdraws cached models and quota, including quota alone", async () => {
-  const { inspectSaved, inspectionState } = await source("discovery-cache");
   for (const models of [true, false]) {
     const { target, account } = loginWindow();
-    if (models) await inspectSaved(target, "models");
-    await inspectSaved(target, "quota");
+    const { refresh, state } = await loginChecks(target);
+    if (models) await refresh("models");
+    await refresh("quota");
     Object.assign(account, { state: "signed_out", masked_email: undefined, auth_type: "unknown", plan: "unknown" });
-    await inspectSaved(target, "account");
-    assert.equal(inspectionState(target, "account").report.state, "signed_out");
-    assert.equal(inspectionState(target, "models").status, "idle");
-    assert.equal(inspectionState(target, "quota").status, "idle");
+    await refresh("account");
+    assert.equal(state("account").report.state, "signed_out");
+    assert.equal(state("models"), undefined);
+    assert.equal(state("quota"), undefined);
   }
 });
 
 test("verified installation changes and program failures evict quota evidence even after a transient failure", async () => {
-  const { inspectSaved, inspectionState } = await source("discovery-cache");
   const { target, report, quota } = loginWindow();
-  const models = () => inspectSaved(target, "models", true);
-  const state = () => inspectionState(target, "quota");
+  const { refresh, state } = await loginChecks(target);
+  const models = () => refresh("models");
   await models();
-  await inspectSaved(target, "quota");
+  await refresh("quota");
   quota.failure = { category: "network", code: "timeout", source: "codex", stage: "initialize", retryable: true };
-  await assert.rejects(inspectSaved(target, "quota", true), { code: "command_failed" });
-  assert.equal(state().previousQuota.checked_at, quota.checked_at);
+  await refresh("quota");
+  assert.equal(state("quota").error.code, "command_failed");
+  assert.equal(state("quota").previous.checked_at, quota.checked_at);
   delete quota.failure;
   report.installation_id = report.programs[0].id = "f".repeat(64);
   await models();
-  assert.equal(state().status, "idle");
-  await inspectSaved(target, "quota");
+  assert.equal(state("quota"), undefined);
+  await refresh("quota");
   report.programs[0].version = "1.2.4";
   await models();
-  assert.equal(state().status, "idle");
-  await inspectSaved(target, "quota");
+  assert.equal(state("quota"), undefined);
+  await refresh("quota");
   report.state = "failed";
   report.models = [];
   report.failure = { category: "version", code: "installation_changed", source: "agentenv", stage: "initialize", retryable: false };
   await models();
-  assert.equal(state().status, "idle");
+  assert.equal(state("quota"), undefined);
 });
 
 test("account plan and authentication changes invalidate peers in both directions without confusing API key spellings", async () => {
   const { target, report, account } = loginWindow();
-  const { inspectSaved, inspectionState } = await source("discovery-cache");
-  const refresh = op => inspectSaved(target, op, true);
-  const state = op => inspectionState(target, op).status;
+  const { refresh, state } = await loginChecks(target);
   await refresh("account");
   await refresh("models");
   await refresh("quota");
   account.plan = "pro";
   await refresh("account");
-  assert.equal(state("models"), "idle");
-  assert.equal(state("quota"), "idle");
+  assert.equal(state("models"), undefined);
+  assert.equal(state("quota"), undefined);
   report.login = "api_key";
   await refresh("models");
-  assert.equal(state("account"), "idle");
+  assert.equal(state("account"), undefined);
   Object.assign(account, { auth_type: "apiKey", plan: "unknown", masked_email: undefined });
   await refresh("account");
-  assert.equal(state("models"), "ready");
+  assert.equal(state("models").status, "ready");
   await refresh("quota");
   await refresh("account");
-  assert.equal(state("quota"), "ready");
-  assert.equal(state("account"), "ready");
+  assert.equal(state("quota").status, "ready");
+  assert.equal(state("account").status, "ready");
 });
 
 test("the first signed-out model or quota result clears older login evidence", async () => {
-  const { inspectSaved, inspectionState } = await source("discovery-cache");
   for (const op of ["models", "quota"]) {
     const { target, report, quota } = loginWindow();
-    await inspectSaved(target, "account");
+    const { refresh, state } = await loginChecks(target);
+    await refresh("account");
     const peer = op === "models" ? "quota" : "models";
-    await inspectSaved(target, peer);
+    await refresh(peer);
     if (op === "models") {
       Object.assign(report, { state: "signed_out", login: "none", models: [] });
-      await inspectSaved(target, op);
+      await refresh(op);
     } else {
       quota.failure = { code: "not_authenticated", category: "authentication", source: "codex", stage: "initialize", retryable: false };
-      await assert.rejects(inspectSaved(target, op), { code: "command_failed" });
+      await refresh(op);
+      assert.equal(state(op).error.code, "command_failed");
     }
-    assert.equal(inspectionState(target, "account").status, "idle");
-    assert.equal(inspectionState(target, peer).status, "idle");
+    assert.equal(state("account"), undefined);
+    assert.equal(state(peer), undefined);
   }
 });
 
 test("a visible signed-out account stops contradictory model and quota refreshes and keeps the selected level", async ctx => {
   const { owner, provider, config, account, reads, queries, calls } = loginWindow();
-  const { createOfficialModels, watchInspection } = await source("official-models",
+  const { createOfficialModels, watchInspection } = await catalogSource(owner, "official-models",
     'export { watchInspection } from "./foreground-inspections";');
   const clock = foregroundClock(ctx);
   provider.model_efforts = { "vendor/m": "persistent" };
@@ -1272,29 +1357,33 @@ test("a visible signed-out account stops contradictory model and quota refreshes
   const usage = watchInspection(target, "quota", state => quotas.push(state));
   const detail = watchInspection(target, "account", state => accounts.push(state));
   await editor.live.update();
-  await usage.refresh();
+  editor.live.root.querySelector("button").click();
+  await tick();
+  await usage.refresh(true);
   assert.ok(editor.live.result());
   assert.equal(quotas.at(-1).status, "ready");
   const signedIn = { ...account };
   Object.assign(account, { state: "signed_out", masked_email: undefined, auth_type: "unknown", plan: "unknown" });
-  await detail.refresh();
+  await detail.refresh(true);
   await tick();
   assert.equal(accounts.at(-1).report.state, "signed_out");
   assert.equal(editor.live.result(), undefined);
   assert.equal(level().value, "persistent");
   assert.equal(level().options.at(-1).disabled, true);
-  assert.equal(quotas.at(-1).status, "failed");
+  assert.equal(quotas.at(-1).status, "idle");
   await clock.advance(29999);
-  assert.deepEqual(reads, ["official_quota_read", "official_account_read", "official_quota_read"]);
-  assert.equal(queries.length, 2);
+  assert.deepEqual(reads, ["official_quota_read", "official_account_read"]);
+  assert.equal(queries.length, 1);
   Object.assign(account, signedIn);
   await detail.refresh(true);
+  editor.live.root.querySelector("button").click();
   await tick();
+  await usage.refresh(true);
   assert.equal(editor.live.result().login, "chatgpt");
   assert.equal(level().value, "persistent");
-  assert.equal(queries.length, 3);
+  assert.equal(queries.length, 2);
   assert.equal(quotas.at(-1).status, "ready");
-  assert.equal(reads.length, 5);
+  assert.equal(reads.length, 4);
   assert.ok(!calls.includes("config_apply"));
   usage.dispose();
   detail.dispose();
@@ -1303,9 +1392,9 @@ test("a visible signed-out account stops contradictory model and quota refreshes
 });
 
 test("provider details refresh only the current version, upstream and masked local account and expire related evidence", async ctx => {
-  const { owner, config, provider, queries, report, calls } = officialWindow("codex");
+  const { owner, config, provider, queries, report, reports, calls, get } = officialWindow("codex");
   const clock = foregroundClock(ctx);
-  const { createProviderManagement, createOfficialModels } = await source("provider-management",
+  const { createProviderManagement, createOfficialModels } = await catalogSource(owner, "provider-management",
     'export { createOfficialModels } from "./official-models";');
   const revision = config.saved_revision;
   const providers = new Map([["work", provider], ["second", { ...provider, id: "second", driver: "claude" }],
@@ -1316,6 +1405,8 @@ test("provider details refresh only the current version, upstream and masked loc
   const invoke = window.__TAURI_INTERNALS__.invoke;
   window.__TAURI_INTERNALS__.invoke = async (method, args) => {
     if (method === "config_get") return { ...config, provider: structuredClone(providers.get(args.params.provider_id)) };
+    if (method === "config_catalog") return { view: args.params.view, basis: args.params.view, main: config.main,
+      items: [...providers.values()].map(({ id, driver }) => ({ provider_id: id, driver, model: id + "/vendor/m" })) };
     if (!["official_account_read", "official_cli_check"].includes(method)) return invoke(method, args);
     const call = args.__TAURI_TO_IPC_KEY__();
     if (call.prepare) return "detail" + inspected.length;
@@ -1330,7 +1421,7 @@ test("provider details refresh only the current version, upstream and masked loc
     return { ...evidence, local: { state: "detected", version, sha256: "match", verification: "known_sha256" }, verified_version: version,
       compatibility: "verified", upstream: { state: "available", version, checked_at: report.checked_at }, update_available: false };
   };
-  const ui = { actions: new Element("div"), advanced: new Element("div"), status() {}, issue() {}, saved() {} };
+  const ui = { heading: new Element("div"), actions: new Element("div"), advanced: new Element("div"), status() {}, issue() {}, saved() {} };
   const panel = createProviderManagement({ official: () => [...providers.keys()], clearVersions() {}, version() {} });
   const editor = createOfficialModels(provider, config, () => owner, () => "workspace");
   const target = { provider, ui, remove: new Element("button"), reset: new Element("button"), version: editor.version };
@@ -1339,66 +1430,90 @@ test("provider details refresh only the current version, upstream and masked loc
   assert.deepEqual(inspected, []);
   panel.dispose();
   await editor.live.update();
+  const fetch = async () => { editor.live.root.querySelector("button").click(); await tick(); };
+  await fetch();
   assert.equal(queries.length, 1);
   version = report.programs[0].version = "1.2.3+1";
   report.installation_id = report.programs[0].id = "e".repeat(64);
   panel.show(owner, revision, current, target);
   await editor.live.update();
   await tick();
+  assert.deepEqual(inspected, []);
+  const single = ui.heading.querySelector("button");
+  assert.equal(single.getAttribute("aria-label"), "重新检查版本和账户");
+  single.click();
+  await tick();
   assert.deepEqual(inspected, [["official_cli_check", "work", revision, true], ["official_account_read", "work", revision, undefined]]);
+  assert.equal(ui.advanced.querySelector(".provider-identity").textContent, account);
+  assert.equal(editor.live.result(), undefined);
+  assert.equal(queries.length, 1);
+  await fetch();
   assert.equal(queries.length, 2);
   panel.inspect();
   await editor.live.update();
-  await clock.advance(299999);
+  await clock.advance(300000);
   assert.equal(inspected.length, 2);
   failed = true;
-  await clock.advance(1);
+  single.click();
+  await tick();
   assert.equal(inspected.length, 4);
-  assert.equal(queries.length, 3);
+  assert.equal(queries.length, 2);
   failed = false;
   account = "b***@example.invalid";
   await clock.advance(30000);
-  assert.equal(inspected.length, 5);
-  assert.equal(inspected.at(-1)[0], "official_account_read");
-  assert.equal(queries.length, 4);
-  assert.ok(editor.live.result());
-  version = "1.2.4";
-  report.programs[0].version = version;
-  report.installation_id = report.programs[0].id = "f".repeat(64);
-  panel.inspect(true, "work");
+  assert.equal(inspected.length, 4);
+  single.click();
   await tick();
-  assert.equal(queries.length, 5);
+  assert.equal(inspected.length, 6);
+  assert.equal(inspected.at(-1)[0], "official_account_read");
+  assert.equal(ui.advanced.querySelector(".provider-identity").textContent, account);
+  assert.equal(editor.live.result(), undefined);
+  await fetch();
+  assert.equal(queries.length, 3);
+  assert.ok(editor.live.result());
+  version = report.programs[0].version = "1.2.4";
+  report.installation_id = report.programs[0].id = "f".repeat(64);
+  single.click();
+  await tick();
+  assert.equal(editor.live.result(), undefined);
+  await fetch();
+  assert.equal(queries.length, 4);
   assert.equal(editor.live.result().installation_id, report.installation_id);
-  panel.inspect(true);
+  reports.set("second", { ...report, provider_id: "second", product: "claude" });
+  get("provider-check-all").click();
   await tick();
   assert.deepEqual(inspected.filter(call => call[1] !== "work"), [
     ["official_cli_check", "second", revision, true], ["official_cli_check", "separate", revision, true],
     ["official_account_read", "second", revision, undefined],
   ]);
+  assert.deepEqual(queries.slice(4).map(query => query.provider_id).toSorted(), ["second", "work"]);
+  const count = inspected.length;
   await clock.hide(true);
   assert.equal(clock.tasks.size, 0);
   await clock.advance(600000);
   await clock.hide(false);
-  assert.ok(inspected.slice(-2).every(call => call[1] === "work"));
-  assert.equal(inspected.filter(call => call[1] !== "work").length, 3);
+  assert.equal(inspected.length, count);
+  assert.equal(queries.length, 6);
   panel.dispose();
   editor.live.stop();
   assert.equal(clock.tasks.size, 0);
-  assert.ok(calls.every(method => method === "official_models_discover"));
+  assert.ok(calls.every(method => ["official_models_discover", "official_quota_read"].includes(method)));
 });
 
 test("provider check-all joins active checks and ignores another click while a slower provider is pending", async ctx => {
   const { owner, config, provider, get } = officialWindow("codex");
   const clock = foregroundClock(ctx);
-  const { createProviderManagement } = await source("provider-management");
+  const { createProviderManagement } = await catalogSource(owner, "provider-management");
   const directory = { official: () => ["work", "next"], clearVersions() {}, version() {} };
   const management = createProviderManagement(directory);
   const queued = Promise.withResolvers(), calls = [], issues = new Map();
-  const ui = { actions: new Element("div"), advanced: new Element("div"), status() {}, saved() {},
+  const ui = { heading: new Element("div"), actions: new Element("div"), advanced: new Element("div"), status() {}, saved() {},
     issue(key, error) { issues.set(key, error); } };
   const failure = { category: "unclassified", code: "command_failed", source: "core", stage: "command", retryable: false };
   window.__TAURI_INTERNALS__.invoke = async (method, args) => {
     if (method === "config_get") return { ...config, provider: { ...provider, id: args.params.provider_id } };
+    if (method === "config_catalog") return { view: args.params.view, basis: args.params.view, main: config.main,
+      items: directory.official().map(id => ({ provider_id: id, driver: "codex", model: id + "/vendor/m" })) };
     const call = args.__TAURI_TO_IPC_KEY__();
     if (call.prepare) return "detail" + calls.length;
     if (call.cancel) return;
@@ -1409,25 +1524,30 @@ test("provider check-all joins active checks and ignores another click while a s
   management.show(owner, config.saved_revision, current,
     { provider, ui, remove: new Element("button"), reset: new Element("button") });
   const check = get("provider-check-all");
+  const single = ui.heading.querySelector("button");
+  assert.equal(single.getAttribute("aria-label"), "重新检查版本和账户");
+  single.click();
   check.click();
   await tick();
   assert.equal(check.ariaDisabled, "true");
-  assert.match(get("provider-checked").textContent, /1\/2/);
+  assert.equal(get("provider-checked").textContent, "正在刷新…");
   assert.match(issues.get("cli"), /并发|同时检查/);
   assert.match(issues.get("account"), /检查超时/);
   assert.match(issues.get("account"), /请求 ID/);
-  const single = get("provider-management").querySelectorAll("button").find(node => node.getAttribute("aria-label") === "重新检查版本和账户");
   assert.equal(single.ariaDisabled, "true");
   single.click();
   check.click();
   await tick();
-  assert.equal(calls.length, 3);
+  assert.equal(calls.length, 5);
   queued.resolve();
   await tick();
   assert.equal(check.ariaDisabled, "false");
   assert.equal(single.ariaDisabled, "false");
-  assert.deepEqual(calls.filter(([, id]) => id === "work").map(([command]) => command), ["official_cli_check", "official_account_read"]);
-  assert.equal(calls.length, 4);
+  for (const provider of directory.official()) {
+    assert.deepEqual(calls.filter(([, id]) => id === provider).map(([command]) => command),
+      ["official_cli_check", "official_account_read", "official_models_discover", "official_quota_read"]);
+  }
+  assert.equal(calls.length, 8);
   management.dispose();
   assert.equal(clock.tasks.size, 0);
 });
@@ -1435,7 +1555,7 @@ test("provider check-all joins active checks and ignores another click while a s
 test("official discovery and manual ACP checks keep the precise reason instead of an unknown failure", async ctx => {
   const { owner, config, provider } = officialWindow("codex");
   const clock = foregroundClock(ctx);
-  const { officialDiscovery, commandModels, createOfficialCLICheck } = await source("official-discovery", [
+  const { officialDiscovery, commandModels, createOfficialCLICheck } = await catalogSource(owner, "official-discovery", [
     'export { commandModels } from "./acp-models";',
     'export { createOfficialCLICheck } from "./inspection-updates";',
   ].join("\n"));
@@ -1453,6 +1573,8 @@ test("official discovery and manual ACP checks keep the precise reason instead o
   };
   const saved = officialDiscovery({ connection: () => owner, product: () => "codex", saved: { provider, revision: config.saved_revision } });
   await saved.update();
+  saved.root.querySelector("button").click();
+  await tick();
   assert.match(saved.root.querySelector("p").textContent, /同时检查.*\n请求 ID.*\n诊断关联号/);
   assert.equal(saved.root.querySelector(".failure-capsule"), undefined);
   saved.stop();
@@ -1523,21 +1645,24 @@ test("provider console copies the matched ticket, diagnostic ID and specific cod
   const clock = foregroundClock(ctx);
   const copied = inspectionCopies(ctx, env, ["official_models_discover", "acp_inspect"]);
   const { officialDiscovery, createProviderConsole, createHttpModels, createProviderInspection, commandModels } =
-    await source("official-discovery", [
+    await catalogSource(owner, "official-discovery", [
       'export { createProviderConsole } from "./provider-console";',
       'export { createHttpModels, createProviderInspection } from "./provider-inspection";',
       'export { commandModels } from "./acp-models";',
     ].join("\n"));
-  const ui = createProviderConsole(provider, assert.fail);
+  const controls = { title: provider.id, toggle: assert.fail, setMain: assert.fail };
+  const ui = createProviderConsole(provider, controls);
   const saved = officialDiscovery({ connection: () => owner, product: () => "codex", ui,
     saved: { provider, revision: config.saved_revision } });
   await saved.update();
+  saved.root.querySelector("button").click();
+  await tick();
   await copied(ui.root, "official_models_discover");
   assert.match(ui.root.querySelector(".failure-summary").textContent, /同时检查/);
   saved.stop();
 
   const acp = { id: "work", driver: "acp", acp_profile: "local-command", executable: "example", acp_args: [] };
-  const program = createProviderConsole(acp, assert.fail);
+  const program = createProviderConsole(acp, controls);
   const editor = commandModels(acp, { ...config, provider: acp }, () => owner, () => "C:\\workspace", "", program);
   editor.live.update();
   program.actions.querySelector("button").click();
@@ -1549,12 +1674,14 @@ test("provider console copies the matched ticket, diagnostic ID and specific cod
   const http = env.http = { id: "http", protocol: "openai-chat",
     options: { baseURL: "https://api.openai.com", apiKey: { source: "literal" } } };
   const options = { ack: owner, provider_id: http.id, expected_revision: config.saved_revision, provider: http, current };
-  const models = createProviderConsole(http, assert.fail);
+  const models = createProviderConsole(http, { ...controls, title: http.id });
   const catalog = createHttpModels({ ...options, ui: models });
+  await tick();
+  models.actions.querySelector("button").click();
   await tick();
   await copied(models.root, "provider_models_discover");
   catalog.dispose();
-  const instance = createProviderConsole(http, assert.fail);
+  const instance = createProviderConsole(http, { ...controls, title: http.id });
   const probe = createProviderInspection({ ...options, ui: instance });
   probe.element.querySelector("button").click();
   await tick();
@@ -1570,7 +1697,7 @@ test("model candidates, setup checks and CLI checks copy the same sanitized insp
   window.__STARSCODE_SYSTEM_LANGUAGE__ = "en";
   const clock = foregroundClock(ctx);
   const copied = inspectionCopies(ctx, env);
-  const { createModelDirectory, officialSetup, setupModels, createOfficialCLICheck } = await source("model-candidates", [
+  const { createModelDirectory, officialSetup, setupModels, createOfficialCLICheck, refreshInspection } = await catalogSource(owner, "model-candidates", [
     'export { officialSetup } from "./official-setup";',
     'export { setupModels } from "./setup-models";',
     'export { createOfficialCLICheck } from "./inspection-updates";',
@@ -1598,6 +1725,7 @@ test("model candidates, setup checks and CLI checks copy the same sanitized insp
     const directory = createModelDirectory({ ack: owner, view: "saved", current, selectedModel,
       row: () => new Element("button"), close: assert.fail });
     await directory.load();
+    await refreshInspection({ ack: owner, id: "work", revision: config.saved_revision }, "models");
     if (!selectedModel) directory.root.querySelector(".model-sidebar").querySelectorAll("button").at(-1).click();
     await tick();
     await copied(directory.root, "official_models_discover");
@@ -1608,9 +1736,10 @@ test("model candidates, setup checks and CLI checks copy the same sanitized insp
 });
 
 test("conversation continuation, a selected handoff target and its open picker share fresh choices without sending", async ctx => {
-  const { owner, get, provider, report, config, row, model, queries, started, calls } = officialWindow("codex");
+  const { owner, get, provider, report, reports, config, row, model, queries, started, calls } = officialWindow("codex");
   const clock = foregroundClock(ctx);
-  const { createComposer } = await source("composer");
+  const { createComposer, connectProviders, setRefreshMinutes } = await source("composer",
+    'export { connectProviders, setRefreshMinutes } from "./provider-refresh";');
   const tree = "1".repeat(32);
   const selection = { driver: "codex", provider: "work", model, role: "general", requested_mode: "agent",
     effective_mode: "agent", permission_tier: "work", permission_rules: { sha256: "a".repeat(64), restricted: false },
@@ -1619,46 +1748,44 @@ test("conversation continuation, a selected handoff target and its open picker s
   const session = { root, selectedTree: tree, workspace: "workspace", generation: 1, caughtUp: false, isRemoved: () => false,
     currentAgent: "codex", connection: { status: "connected", negotiated: owner } };
   const next = { ...row, provider_id: "other", model: "other/vendor/m" };
+  reports.set("other", { ...report, provider_id: "other" });
   const invoke = window.__TAURI_INTERNALS__.invoke;
   window.__TAURI_INTERNALS__.invoke = async (method, data) => {
     if (method === "config_get" && data.params.provider_id === "other") return { ...config, provider: { ...provider, id: "other" } };
-    if (method === "config_catalog") return { view: "running", basis: "running", main: model, items: [row, next] };
-    if (method === "official_models_discover") {
-      const call = data.__TAURI_TO_IPC_KEY__();
-      if (call.prepare) return "fetch" + queries.length;
-      if (call.cancel) return;
-      queries.push(call.params);
-      return structuredClone({ ...report, provider_id: call.params.provider_id });
-    }
+    if (method === "config_catalog") return { view: data.params.view, basis: data.params.view, main: model, items: [row, next] };
     return invoke(method, data);
   };
+  connectProviders(owner);
+  assert.ok(setRefreshMinutes(5));
   const composer = createComposer(session, new Element("button"), new Element("button"));
   composer.update();
   await tick();
-  assert.deepEqual(queries, []);
+  assert.deepEqual(queries.map(q => q.provider_id).toSorted(), ["other", "work"]);
   session.caughtUp = true;
   composer.update();
   composer.update();
   await tick();
-  assert.deepEqual(queries.map(q => q.provider_id), ["work"]);
+  assert.deepEqual(queries.map(q => q.provider_id).toSorted(), ["other", "work"]);
   const menu = get("compose-stage").querySelector(".model-picker");
   menu.showPopover();
   await tick();
   menu.querySelectorAll(".choice-model").find(b => b.dataset.model === next.model).click();
   await tick();
-  assert.deepEqual(queries.map(q => q.provider_id), ["work", "other"]);
+  assert.deepEqual(queries.map(q => q.provider_id).toSorted(), ["other", "work"]);
   menu.showPopover();
   await tick();
   assert.equal(queries.length, 2);
-  report.models = [{ id: "vendor/m", efforts: ["new"] }];
+  reports.get("other").models = [{ id: "vendor/m", efforts: ["new"] }];
   await clock.advance(300000);
-  assert.deepEqual(queries.map(q => q.provider_id), ["work", "other", "other"]);
+  assert.deepEqual(queries.slice(2).map(q => q.provider_id).toSorted(), ["other", "work"]);
   assert.equal(menu.querySelector(".model-efforts").querySelectorAll("button").at(-1).title, "new");
   menu.hidePopover();
   get("settings-panel").open = true;
   composer.update();
   await clock.advance(300000);
-  assert.equal(queries.length, 3);
+  assert.deepEqual(queries.slice(4).map(q => q.provider_id).toSorted(), ["other", "work"]);
+  connectProviders();
+  assert.equal(clock.tasks.size, 0);
   assert.equal(started.length, 0);
   assert.ok(!calls.includes("prepare_handoff") && !calls.includes("config_apply"));
 });
@@ -1687,9 +1814,8 @@ test("official setup preserves a draft when the rechecked program withdraws its 
 
 test("official roles, workflow starts and handoff preparation verify only their own target", async () => {
   const { guard, owner, config, provider, report, queries, calls, model } = officialWindow("claude");
-  const { verifyWorkflowModels, verifyProfile, prepareTransfer, discoverSaved } = await source("workflow-model-choice", [
+  const { verifyWorkflowModels, verifyProfile, prepareTransfer, refreshInspection } = await catalogSource(owner, "workflow-model-choice", [
     'export { verifyProfile } from "./profile-bindings";', 'export { prepareTransfer } from "./handoff";',
-    'export { discoverSaved } from "./discovery-cache";',
   ].join("\n"));
   const pick = { driver: "claude", model, configured: true };
   const selected = [{ kind: "star", pick }];
@@ -1706,7 +1832,7 @@ test("official roles, workflow starts and handoff preparation verify only their 
   assert.equal(await verifyProfile(profile, guard, edited), undefined);
   assert.equal(queries.length, 1);
   report.models = [{ id: "other", efforts: ["Future.v2-A_b"] }];
-  await discoverSaved({ ...config, ack: owner, current, signal: new AbortController().signal }, true);
+  await refreshInspection({ ack: owner, id: "work", revision: config.saved_revision }, "models");
   assert.equal(await verifyWorkflowModels(owner, "running", current, selected), false);
   assert.match(await verifyProfile(profile, guard, edited), /重新选择/);
   await assert.rejects(prepareTransfer({ prepare: profile.binding }, {}, guard, undefined, sourceReceipt), /未能核实/);
@@ -1758,7 +1884,7 @@ async function commandSettings({ storage, revision, provider: values = {}, submi
     config.saved_revision = "c".repeat(64);
     return receipt ?? { saved_revision: config.saved_revision, restart_required: false };
   };
-  const { createSettings, createSettingsSaves } = await settingsSource();
+  const { createSettings, createSettingsSaves } = await settingsSource(owner);
   const saves = createSettingsSaves();
   const ui = createSettings({ add: {}, manage: {}, state: {} }, () => {}, () => {}, () => {}, () => "workspace", saves);
   ui.update({ status: "connected", negotiated: owner });
@@ -1906,8 +2032,8 @@ test("adopting a restarted ACP draft cannot fill or trust an omitted command", a
 
 async function settings(state, storage, revision) {
   const env = settingsWindow(state, storage, revision);
-  const { createSettings, createSettingsSaves } = await settingsSource();
   const { owner, panel } = env;
+  const { createSettings, createSettingsSaves } = await settingsSource(owner);
   let refreshes = 0;
   const ui = createSettings({ add: {}, manage: {}, state: {} }, () => refreshes++, () => {}, () => {}, () => "workspace", createSettingsSaves());
   ui.update({ status: "connected", negotiated: owner });
@@ -1918,7 +2044,7 @@ async function settings(state, storage, revision) {
   return { ui, ...env, refreshes: () => refreshes };
 }
 
-test("both setup routes list all 14 sources directly with local search and Back", async () => {
+test("first setup and saved connections share all 14 products with local search and explicit discovery", async () => {
   const groups = {
     "官方 Agent": ["codex", "claude", "antigravity", "kimi-code"],
     "直连 API": ["openai-responses", "openai-chat", "anthropic", "gemini", "deepseek", "custom"],
@@ -1927,7 +2053,7 @@ test("both setup routes list all 14 sources directly with local search and Back"
   const ids = Object.values(groups).flat();
   for (const state of ["missing", "editable"]) {
     const { get, ui, calls, discoveries } = await settings(state);
-    const directory = get("setup-sources"), filter = get("setup-search");
+    const directory = get("provider-list"), filter = get("provider-search");
     const sections = directory.querySelectorAll("section");
     assert.deepEqual(sections.map(section => section.querySelector("h3").textContent), Object.keys(groups));
     assert.deepEqual(sections.map(section => section.querySelectorAll(".provider-row").length), Object.values(groups).map(group => group.length));
@@ -1939,37 +2065,53 @@ test("both setup routes list all 14 sources directly with local search and Back"
     const inspections = () => calls.filter(method => !["config_get", "config_catalog"].includes(method));
     assert.deepEqual(inspections(), []);
     const expected = [];
-    for (const [i, entry] of entries.entries()) {
+    const caption = button => button.querySelector("bdi").textContent;
+    for (const [i, name] of entries.map(caption).entries()) {
+      search(name.toUpperCase());
+      const entry = visible().find(button => caption(button) === name);
+      assert.ok(entry, name);
       assert.equal(entry.querySelector("svg").getAttribute("aria-hidden"), "true");
-      search(entry.textContent.toUpperCase());
-      assert.ok(visible().includes(entry), entry.textContent);
-      assert.equal(inspections().length, 2 * expected.length);
-      assert.deepEqual(discoveries, expected);
       entry.click();
       await tick();
-      if (["codex", "claude", "antigravity"].includes(ids[i])) expected.push({ product: ids[i], timeout_ms: 10000 });
+      if (state === "editable" && ids[i] === "custom") {
+        const connections = get("settings-editor").querySelector(".connection-instances");
+        assert.deepEqual(connections.options.map(option => option.value), ["a", ""]);
+        assert.equal(connections.value, "a");
+        connections.value = "";
+        connections.onchange({ isTrusted: true, stopPropagation() {} });
+        await tick();
+      }
       assert.deepEqual(discoveries, expected);
-      assert.equal(directory.hidden, false);
-      assert.equal(entry.getAttribute("aria-pressed"), "true");
-      assert.equal(get("setup-provider-name").textContent, entry.textContent);
-      assert.ok(get("setup-detail").contains(document.activeElement));
+      assert.equal(inspections().length, 2 * expected.length);
+      assert.equal(get("settings-directory").hidden, false);
+      assert.equal(visible().find(button => caption(button) === name).getAttribute("aria-pressed"), "true");
+      assert.equal(get("setup-provider-name").textContent, name);
+      assert.ok(get("setup-detail").contains(document.activeElement), name);
       const base = ids[i] === "custom" ? "http" : ids[i];
       assert.ok(state === "missing" ? get("setup-id").value === base : get("setup-id").value.startsWith(base + "-"), base);
       assert.equal(get("setup-main-label").hidden, state === "missing");
       assert.equal(get("setup-main").checked, false);
-      entry.focus();
-      assert.equal(ui.goBack(true), true);
-      assert.equal(document.activeElement, filter);
-      assert.equal(filter.value, "");
-      assert.ok(visible().includes(entry));
+      if (["codex", "claude", "antigravity"].includes(ids[i])) {
+        get("setup-detail").querySelector(".official-discovery").querySelector("button").click();
+        await tick();
+        expected.push({ product: ids[i], timeout_ms: 10000 });
+        assert.deepEqual(discoveries, expected);
+      }
+      assert.equal(filter.value, name.toUpperCase());
     }
     search("Gemini");
-    assert.deepEqual(visible().map(button => button.textContent), ["Antigravity CLI · Gemini", "Google Gemini API", "Gemini CLI"]);
+    assert.deepEqual(visible().map(caption), ["Antigravity CLI · Gemini", "Google Gemini API", "Gemini CLI"]);
     search("no-such-method");
     assert.deepEqual(visible(), []);
-    assert.equal(ui.goBack(true), true);
+    assert.equal(ui.goBack(true), false);
     assert.equal(document.activeElement, filter);
-    await tick();
+    search("");
+    assert.deepEqual(visible().map(caption), entries.map(caption));
+    if (state === "editable") {
+      assert.equal(ui.goBack(), true);
+      await tick();
+      assert.equal(get("settings-editor").querySelector(".connection-instances").value, "a");
+    }
     assert.deepEqual(discoveries, expected);
     assert.deepEqual(inspections(), Array(2 * expected.length).fill("official_models_discover")); // reserve, then submit
   }
@@ -2044,7 +2186,7 @@ test("setup retains the key only for the original source and permits the next ne
     select("DeepSeek");
     assert.equal(get("setup-password").value, "discard");
     assert.equal(get("setup-key").value, key);
-    assert.equal(get("setup-sources").hidden, false);
+    assert.equal(get("settings-directory").hidden, false);
     select("Codex");
     await tick();
     get("setup-model").value = "discard";
@@ -2053,6 +2195,7 @@ test("setup retains the key only for the original source and permits the next ne
       ui.leave();
     } else {
       assert.ok(ui.goBack());
+      await tick();
       assert.equal(get("settings-directory").hidden, false);
     }
     assert.equal(get("setup-model").value, "");
@@ -2066,9 +2209,8 @@ test("setup retains the key only for the original source and permits the next ne
       left();
       assert.equal(canceled, i + 1);
     }
-    assert.deepEqual(discoveries, [{ product: "codex", timeout_ms: 10000 }]);
-    assert.deepEqual(calls.filter(method => !["config_get", "config_catalog"].includes(method)),
-      ["official_models_discover", "official_models_discover"]);
+    assert.deepEqual(discoveries, []);
+    assert.deepEqual(calls.filter(method => !["config_get", "config_catalog"].includes(method)), []);
   }
 });
 
@@ -2194,13 +2336,15 @@ test("a failed duplicate read retains the key in the original window and Back al
   assert.equal(get("setup-password").value, "discard");
   assert.equal(get("settings-back").disabled, false);
   get("settings-back").click();
+  await tick();
   assert.equal(get("settings-directory").hidden, false);
   assert.doesNotMatch(get("settings-status").textContent, /未提交新连接/);
   ui.open(true);
   await tick();
-  assert.equal(get("setup-sources").hidden, false);
+  assert.equal(get("settings-directory").hidden, false);
   select("Codex");
   assert.ok(ui.goBack());
+  await tick();
   assert.ok(ui.create({ ack: owner, current }, assert.fail));
   await tick();
   ui.leave();
@@ -2308,7 +2452,7 @@ test("saved model suggestions require a fresh explicit choice and only fill unse
 
 test("limits follow the selected model across alias lookup, refresh, switching and save readback", async () => {
   const { owner, panel, get } = settingsWindow();
-  const { createSettings, createSettingsSaves } = await settingsSource();
+  const { createSettings, createSettingsSaves } = await settingsSource(owner);
   owner.capabilities = ["core", "profiles"];
   const model = "deepseek-v4-flash", key = "lab/" + model;
   const provider = { id: "lab", protocol: "openai-chat", enabled: true,
@@ -2355,7 +2499,7 @@ test("limits follow the selected model across alias lookup, refresh, switching a
     manual.querySelector("button").click();
     await tick();
   };
-  host.querySelectorAll("button").find(b => b.textContent === "高级编辑").click();
+  host.querySelectorAll("button").find(b => b.title === "高级编辑 · " + key).click();
   await tick();
   const original = button();
   assert.match(original.getAttribute("aria-label"), /sensenova/);
@@ -2569,7 +2713,7 @@ test("a late successful configuration receipt never submits the cleared credenti
 
 test("initial setup offers an explicit project picker only after a confirmed config_init", async () => {
   const { get, owner, panel, select } = settingsWindow("missing");
-  const { createSettings, createSettingsSaves } = await settingsSource();
+  const { createSettings, createSettingsSaves } = await settingsSource(owner);
   let opened = 0, saved;
   const ui = createSettings({ add: {}, manage: {}, state: {} }, () => {}, () => {}, () => {},
     () => "", createSettingsSaves(), event => { assert.ok(event.isTrusted); opened++; }, assert.fail);
@@ -2609,7 +2753,7 @@ test("initial setup offers an explicit project picker only after a confirmed con
 
 async function draftWindow() {
   const env = settingsWindow();
-  const { createComposer, createControlCenter } = await source("control-center", 'export { createComposer } from "./composer";');
+  const { createComposer, createControlCenter } = await catalogSource(env.owner, "control-center", 'export { createComposer } from "./composer";');
   const selection = { driver: "native", provider: "a", model: item.model, role: "general", requested_mode: "agent",
     effective_mode: "agent", permission_tier: "full", permission_rules: { sha256: "a".repeat(64), restricted: false },
     effective_permission: 15, backend_ref: "source" };
@@ -2682,21 +2826,23 @@ test("composer identifies the full recipient and distinguishes Native switches f
   const fields = stage.querySelector(".manual-binding");
   const driver = fields.querySelector("select");
   const model = fields.querySelectorAll("input").find(node => node.placeholder === "provider/model");
-  assert.match(recipient.textContent, /原绑定续聊.*native.*a\/vendor\/m.*继承/);
-  assert.equal(recipient.parentElement, trigger);
-  assert.equal(trigger.title, recipient.textContent);
+  assert.match(trigger.title, /原绑定续聊.*native.*a\/vendor\/m.*继承/);
+  assert.ok(trigger.getAttribute("aria-label").includes(trigger.title));
+  assert.equal(recipient.parentElement, stage.querySelector(".editor"));
   assert.equal(trigger.dataset.visualHint, "");
-  assert.ok(trigger.querySelector(".model-level").hidden && !recipient.hidden);
+  assert.ok(trigger.querySelector(".model-level").hidden && recipient.hidden);
   edit(driver, "native");
   edit(model, "b/vendor/m");
   await tick();
+  assert.equal(trigger.title, recipient.textContent);
   assert.match(recipient.textContent, /当前.*native.*a\/vendor\/m.*\nNative 换模并发送.*native.*b\/vendor\/m/);
   assert.equal(recipient.parentElement, stage.querySelector(".editor"));
-  assert.ok(!trigger.querySelector(".model-level").hidden && !recipient.hidden);
+  assert.ok(trigger.querySelector(".model-level").hidden && !recipient.hidden);
   edit(driver, "codex");
   assert.match(recipient.textContent, /交接文字并发送.*codex.*b\/vendor\/m/);
   session.root.selection.driver = "codex";
   composer.update();
+  assert.equal(trigger.title, recipient.textContent);
   assert.match(recipient.textContent, /当前.*codex.*a\/vendor\/m.*\n交接文字并发送.*codex.*b\/vendor\/m/);
   assert.equal(input.value, "original text");
   assert.ok(!calls.some(method => ["start_turn", "prepare_handoff"].includes(method)));
@@ -3345,7 +3491,7 @@ test("credential repair focuses the chosen instance and ignores a changed driver
     composer.modelLinks.locate({ current: () => session.generation === 1, driver: "native", provider_id: "a", credentials: true });
     if (scenario === "project") session.generation += 2;
     await tick();
-    assert.deepEqual(visits, ["a"]);
+    assert.deepEqual(visits, ["a", "a"]); // repair target and local product grouping
     if (scenario === "match") {
       assert.ok(get("settings-editor").contains(document.activeElement), get("settings-status").textContent);
       assert.equal(document.activeElement.textContent, "管理本地凭据");
@@ -3399,9 +3545,9 @@ test("a live Codex acknowledgement is checked once more at a failed finish witho
 });
 
 test("only model changes invalidate a recoverable handoff, and a nested save rechecks the target", async ctx => {
-  const { owner, get, panel, select, left, writes, calls } = settingsWindow();
+  const { owner, get, panel, select, left, writes } = settingsWindow();
   // Both components must share the model creator registered by the control center.
-  const { createComposer, createControlCenter } = await source("control-center", 'export { createComposer } from "./composer";');
+  const { createComposer, createControlCenter } = await catalogSource(owner, "control-center", 'export { createComposer } from "./composer";');
   const tree_id = "1".repeat(32), run_id = "2".repeat(32);
   const selection = { driver: "native", provider: "a", model: item.model, role: "general", requested_mode: "agent",
     effective_mode: "agent", permission_tier: "work", permission_rules: { sha256: "a".repeat(64), restricted: false },
@@ -3417,7 +3563,9 @@ test("only model changes invalidate a recoverable handoff, and a nested save rec
   const receipt = Promise.withResolvers();
   const invoke = window.__TAURI_INTERNALS__.invoke;
   let revision = "rev";
+  const catalogViews = [];
   window.__TAURI_INTERNALS__.invoke = async (method, data) => {
+    if (method === "config_catalog") catalogViews.push(data.params.view);
     if (method === "config_get") {
       if (!revision) throw { code: "config_io_error" };
       return { ...await invoke(method, data), saved_revision: revision,
@@ -3506,15 +3654,13 @@ test("only model changes invalidate a recoverable handoff, and a nested save rec
     }
     await tick();
     assert.ok(panel.open, route);
-    if (route === "manage" || route === "ordinary") {
-      get("provider-add").click();
-      await tick();
-    }
+    if (route === "manage" || route === "ordinary") assert.equal(get("settings-directory").hidden, false);
     select("DeepSeek");
     get("setup-password").value = "discard";
     exit();
     left();
-    if (route === "manage" || route === "ordinary") {
+    if (route === "manage") {
+      await tick();
       assert.ok(panel.open && !get("settings-directory").hidden);
       cancel();
     }
@@ -3565,16 +3711,15 @@ test("only model changes invalidate a recoverable handoff, and a nested save rec
   get("setup-key").value = "";
   get("setup-models").children.at(-1).selected = true;
   get("setup-model").value = "deepseek-v4-flash";
-  const catalogs = () => calls.filter(method => method === "config_catalog").length;
-  const before = catalogs();
+  const before = catalogViews.length;
   get("settings-save").click();
   await tick();
-  assert.equal(catalogs(), before);
+  assert.equal(catalogViews.length, before);
   revision = "saved";
   writes.resolve({ saved_revision: revision, restart_required: false });
   await tick();
   assert.equal(panel.open, false);
-  assert.equal(catalogs(), before + 1);
+  assert.deepEqual(catalogViews.slice(before).toSorted(), ["running", "saved"]);
   assert.match(stage.querySelector(".feedback").textContent, /准入条件无法核实/);
   assert.equal(model.value, target.model);
   assert.equal(input.value, "original");
@@ -3584,7 +3729,7 @@ test("only model changes invalidate a recoverable handoff, and a nested save rec
 for (const reference of ["apiKey", "header:X-Auth"]) {
   test("failed HTTP autosave retains the draft and Keep omits the literal " + reference + " on retry", async () => {
     const { owner, panel, get } = settingsWindow();
-    const { createSettings, createSettingsSaves } = await settingsSource();
+    const { createSettings, createSettingsSaves } = await settingsSource(owner);
     owner.capabilities = ["core", "profiles"];
     const provider = { id: "a", protocol: "openai-chat", options: { baseURL: "https://example.invalid", url_redacted: false,
       apiKey: { source: "literal" }, headers: { "X-Auth": { source: "literal" } } } };
@@ -3664,7 +3809,7 @@ async function presetWindow(storage = new Map(), { language = "zh", mode = "pers
   window.setTimeout = (...args) => setTimeout(...args).unref();
   env.owner.capabilities = ["core", "profiles", "media"];
   env.owner.mode = mode;
-  const { createComposer, checkPreset } = await source("composer", 'export { checkPreset } from "./turn-preset-check";');
+  const { createComposer, checkPreset } = await catalogSource(env.owner, "composer", 'export { checkPreset } from "./turn-preset-check";');
   const session = {
     workspace, workspaceProject: project, indexedKey: () => undefined, selectedTree: "", generation: 1, caughtUp: true, isArchived: () => false,
     isRemoved: () => false, allows: () => false, connection: { status: "connected", negotiated: env.owner },
@@ -3690,10 +3835,13 @@ async function presetWindow(storage = new Map(), { language = "zh", mode = "pers
   window.__TAURI_INTERNALS__.invoke = async (method, args) => {
     env.calls.push(method);
     if (method === "config_catalog") {
-      await data.delay;
       return { view: "running", basis: "running", main: item.model, items: structuredClone(data.rows) };
     }
-    if (method === "config_get") return { state: "editable", roles: data.roles, saved_revision: "rev", runtime_revision: "rev" };
+    if (method === "config_get") {
+      await data.delay;
+      const revision = createHash("sha256").update(JSON.stringify(data.rows)).digest("hex");
+      return { state: "editable", main: item.model, roles: data.roles, saved_revision: revision, runtime_revision: revision };
+    }
     if (method === "profiles_list") return { profiles: [{ ...ref, kind: "star", state: "active", display_name: profile.display_name }] };
     if (method === "profile_get") return { scope: ref.scope, profile, revision: ref.revision };
     if (method === "profile_preflight") return { ref: { ...ref }, basis: "running", state: "allowed", reason: "supported",
@@ -3713,8 +3861,8 @@ async function presetWindow(storage = new Map(), { language = "zh", mode = "pers
   const presets = settings.querySelector(".turn-presets"), list = presets.querySelector("select");
   const field = settings.querySelector(".manual-binding");
   const main = field.querySelectorAll("input").find(node => node.placeholder === "provider/model");
-  const prompt = settings.querySelector(".task-options").querySelector("textarea");
-  const child = settings.querySelector(".task-options").querySelector("input");
+  const prompt = settings.querySelector("#turn-prompt").querySelector("textarea");
+  const child = settings.querySelector("#turn-subtasks").querySelector("input");
   const input = stage.querySelector("#draft");
   const button = label => settings.querySelectorAll("button").find(b => b.textContent === label);
   const edit = (field, value) => { field.value = value; field.oninput(); };
@@ -3863,7 +4011,8 @@ test("turn presets reject missing, disabled, changed or locked choices as a unit
     assert.match(status(), pattern);
     assert.equal(main.value, item.model);
     assert.equal(child.value, original.model);
-    assert.equal(stage.querySelector(".model-level").textContent, "继承");
+    assert.ok(stage.querySelector(".model-level").hidden);
+    assert.match(stage.querySelector(".model-trigger").title, /继承$/);
     assert.equal(prompt.value, "keep the prompt");
     assert.equal(input.value, "keep the message");
     assert.deepEqual(data.sends, []);
@@ -3963,7 +4112,7 @@ test("turn presets enforce workspace star scope, project identity, and frozen co
   select("shared");
   await choose();
   assert.equal(main.value, presetModel.model);
-  assert.match(stage.querySelector(".turn-recipient").textContent, /b\/vendor\/m/);
+  assert.match(stage.querySelector(".model-trigger").title, /b\/vendor\/m/);
   await visit("C:/two/demo", { project_id: "two" });
   select("shared");
   await choose();
@@ -4058,7 +4207,8 @@ test("turn presets keep the exact reported level, without saving evidence or lau
   const storage = presetStore([choice]);
   const { owner, get, report, config, queries, calls, started } = officialWindow("codex", storage);
   window.__STARSCODE_SYSTEM_LANGUAGE__ = "en";
-  const { createComposer, discoverSaved } = await source("composer", 'export { discoverSaved } from "./discovery-cache";');
+  const { createComposer, refreshInspection } = await catalogSource(owner, "composer");
+  await refreshInspection({ ack: owner, id: "work", revision: config.saved_revision }, "models");
   const session = { workspace: "workspace", selectedTree: "", generation: 1, caughtUp: true, isRemoved: () => false, allows: () => false,
     connection: { status: "connected", negotiated: owner } };
   const ui = createComposer(session, new Element("button"), new Element("button"));
@@ -4081,7 +4231,7 @@ test("turn presets keep the exact reported level, without saving evidence or lau
   button("Clear this turn’s choices").click();
   report.models = [];
   report.state = "empty";
-  await discoverSaved({ ...config, ack: owner, current, signal: new AbortController().signal }, true);
+  await refreshInspection({ ack: owner, id: "work", revision: config.saved_revision }, "models");
   button("Apply preset").click();
   await tick();
   assert.match(menu.querySelector(".preset-status").textContent, /Effort.*Future\.v2-A_b.*unavailable/);
@@ -4159,7 +4309,7 @@ test("turn presets apply inherited choices to the original binding and preserve 
   await choose();
   assert.equal(main.value, "");
   assert.equal(child.value, "");
-  assert.match(stage.querySelector(".turn-recipient").textContent, /原绑定续聊.*b\/vendor\/m/);
+  assert.match(stage.querySelector(".model-trigger").title, /原绑定续聊.*b\/vendor\/m/);
   assert.ok(!calls.includes("prepare_handoff") && !calls.includes("start_turn"));
   const target = { ...inherited, main: { driver: "native", model: item.model } };
   const checked = await checkPreset(session, target, { edits: {}, takeover: true }, owner, false, current);
