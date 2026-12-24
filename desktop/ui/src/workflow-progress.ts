@@ -17,6 +17,8 @@ export interface WorkflowControls {
   update(snapshot: WorkflowSnapshot | undefined, refresh: () => void): void;
 }
 
+const seedAvailable = t("恒星可发布种子", "The star can publish the seed");
+
 function outcome({ state, pending }: WorkflowSnapshot) {
   if (state.completed) {
     const a = state.acceptance;
@@ -31,7 +33,7 @@ function outcome({ state, pending }: WorkflowSnapshot) {
   if (state.in_flight) return t("正在处理 · ", "Processing · ") + state.in_flight;
   if (state.complete_requested) return t("正在汇总", "Finalizing");
   if (state.can_complete) return t("已满足完成条件", "Ready to complete");
-  if (state.can_seed) return t("可发布首轮种子", "First turn can publish the seed");
+  if (state.can_seed) return seedAvailable;
   return state.run_id ? t("恒星监督中", "Star supervising") : t("本轮已结束，群星系统尚未结束", "Turn ended. Workflow still active");
 }
 
@@ -273,13 +275,15 @@ export function createWorkflowProgress(session: ThreadSession,
         element("p", t("模板版本", "Template revision")), element("code", ref.revision));
       if (state.run_id) ids.append(element("p", t("监督轮 ID", "Supervision turn ID")), element("code", state.run_id));
       if (state.in_flight) ids.append(element("p", t("在途节点 · ", "Active node · ") + state.in_flight));
-      if (state.can_seed) ids.append(element("p", t("可发布首轮种子", "First turn can publish the seed")));
+      if (state.can_seed) ids.append(element("p", seedAvailable));
       if (state.can_complete) ids.append(element("p", t("可请求完成", "Can request completion")));
       if (state.complete_requested) ids.append(element("p", t("已请求完成", "Completion requested")));
       const pending = view.pending;
       blocker.hidden = !pending;
-      const failed = pending?.kind === "needs_decision" && pending.reason === "node_retries_exhausted" && pending.node_id
+      const failed = pending?.kind === "needs_decision" && pending.node_id
+        && ["node_retries_exhausted", "write_unconfirmed", "no_progress"].includes(pending.reason)
         ? view.nodes.get(pending.node_id) : undefined;
+      setText(failureDetails, failed?.status === "failed" ? t("查看失败详情", "View failure details") : t("查看本次执行记录", "View execution history"));
       failureDetails.onclick = failed ? () => visit(failed, failureDetails) : null;
       blocker.replaceChildren(...(pending ? [pendingSummary(pending, controls.shortcuts, failed?.admission_seq ? failureDetails : undefined)] : []));
       if (!rows) {

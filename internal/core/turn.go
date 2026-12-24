@@ -622,7 +622,12 @@ func (c *Core) startTurnWithOverrides(command context.Context, params localipc.S
 		if err := wf.bindStart(r, &started, snapshot); err != nil {
 			return noRun, err
 		}
-		if wf.controlInput != "" {
+		if wf.control != nil && t.state.workflow.SeedRecoveryPending() {
+			executionInput, err = c.seedRecoveryInput(t.state, started, snapshot.PermissionRules, handle)
+			if err != nil {
+				return noRun, err
+			}
+		} else if wf.controlInput != "" {
 			a := wf.control
 			ref := workflowControlInput(treeID, a.NodeID, t.state.workflow.Nodes[a.NodeID].AttemptNo+1, a.InputSHA256, a.InputBytes)
 			if err := c.log.WriteTreeArtifact(c.life, ref, wf.controlInput); err != nil {

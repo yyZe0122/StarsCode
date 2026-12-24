@@ -61,6 +61,7 @@ type Runtime struct {
 	Terminated        bool
 	NeedsDecision     *Decision
 	Supervised        bool // frozen at first admission, independent of the strict acceptance preference
+	RecoveringSeed    bool // derived from this run's committed control, never inherited
 
 	star                string
 	pause               *Decision // blocks changes immediately, becomes actionable only at settlement
@@ -396,6 +397,7 @@ func (r Runtime) Finish(seq int64, runID, state string) (*Runtime, error) {
 	r.LastSettlementSeq = seq
 	r.CompleteRequested = false
 	r.Root = driver.ParentRef{}
+	r.RecoveringSeed = false
 	if r.pause != nil {
 		r.NeedsDecision, r.pause = r.pause, nil
 	} else if !r.Completed {

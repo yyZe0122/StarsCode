@@ -114,11 +114,111 @@ test("graph assembly preserves receipt-independent counts and rejects invalid st
   }
 });
 
+test("graph assembly pins a recovered seed across turns and checks every consumer", async () => {
+  const { assemble } = await source("workflow-stream", "export { assemble };");
+  const at = n => ({ workspace: params.workspace, tree_id: tree, instance_id: ack.instance_id, head_seq: String(n), state_seq: String(n) });
+  const port = { port_id: "seed", type_id: "doc", modality: "text" };
+  const output = { ...port, bytes: 5, sha256: "a".repeat(64) };
+  const input = { node_id: "star", output_port: "seed", input_port: "in", type_id: "doc", modality: "text",
+    bytes: output.bytes, sha256: output.sha256, attempt_no: 2 };
+  const graph = { nodes: [
+    { node_id: "planet", kind: "planet", inputs: [{ ...port, port_id: "in" }], outputs: [port] },
+    { node_id: "star", kind: "star", outputs: [port] },
+  ], edges: [
+    { edge_id: "d", kind: "delegate", from: "star", to: "planet" },
+    { edge_id: "e", kind: "artifact", from: "star", to: "planet", output_port: "seed", input_port: "in" },
+  ], profiles: [] };
+  const star = { node_id: "star", task_id: tree, run_id: "d".repeat(32), admission_seq: "4", attempt_no: 2, status: "running", valid: true };
+  const seeded = { ...star, outputs: [output], output_attempt_no: 2 };
+  const resumed = { ...seeded, run_id: "e".repeat(32), admission_seq: "9", attempt_no: 3 };
+  const planet = { node_id: "planet", task_id: other, run_id: star.run_id, admission_seq: "6", attempt_no: 2,
+    status: "completed", valid: true, inputs: [input], outputs: [output], output_attempt_no: 2 };
+  const state = (s, p) => ({ key: "state", state: { run_id: s.status === "running" ? s.run_id : undefined,
+    total_attempts: s.attempt_no + p.attempt_no, can_seed: s.status === "running" && !s.outputs } });
+  const idle = { node_id: "planet", attempt_no: 0, status: "pending", valid: false };
+  const full = (s, p = idle) => assemble(at(10), [
+    ...graph.edges.map(({ edge_id }) => ({ key: `edge/${edge_id}`, edge: { edge_id, traversed: !!p.admission_seq } })),
+    { key: "graph", graph }, { key: "node/planet", node: p }, { key: "node/star", node: s }, state(s, p),
+  ]);
+  const update = (base, s) => assemble(at(Number(base.state_seq) + 1), [{ key: "node/star", node: s }, state(s, idle)], base);
+  const published = update(full(star), seeded);
+  assert.equal(published.nodes.get("star").output_attempt_no, 2);
+  assert.equal(update(published, resumed).nodes.get("star").output_attempt_no, 2);
+  assert.equal(full(resumed, planet).nodes.get("planet").inputs[0].attempt_no, 2);
+  full({ ...seeded, attempt_no: 1, output_attempt_no: 1 }, { ...planet, inputs: [{ ...input, attempt_no: 1 }] });
+  const error = { code: "protocol_error" };
+  const first = { ...star, run_id: ticket, admission_seq: "1", attempt_no: 1 };
+  const failed = full({ ...star, status: "failed" });
+  assert.throws(() => update(full(star), { ...seeded, output_attempt_no: 1 }), error);
+  assert.throws(() => update(failed, resumed), error);
+  assert.throws(() => update(full(star), first), error);
+  assert.throws(() => update(failed, star), error);
+  assert.equal(update(full(star), resumed).nodes.get("star").output_attempt_no, 2);
+  assert.equal(update(full({ ...first, status: "failed" }), seeded).nodes.get("star").output_attempt_no, 2);
+  assert.throws(() => assemble(at(12), [{ key: "state", state: { ...published.state, can_seed: true } }], published), error);
+  for (const producer of [undefined, 0, 1.5, 3]) assert.throws(() => full({ ...seeded, output_attempt_no: producer }), error);
+  assert.throws(() => full({ ...star, output_attempt_no: 2 }), error);
+  assert.throws(() => full({ ...star, inputs: [input] }), error);
+  assert.throws(() => full(star, planet), error);
+  assert.throws(() => full(resumed, { ...planet, output_attempt_no: 1 }), error);
+  const invalidated = { ...planet, status: "invalidated", valid: false };
+  full(resumed, invalidated);
+  for (const patch of [{ attempt_no: 1 }, { attempt_no: 3 }, { output_port: "other" },
+    { type_id: "other" }, { modality: "image" }, { bytes: 6 }, { sha256: "b".repeat(64) }]) {
+    const stale = { ...invalidated, inputs: [{ ...input, ...patch }] };
+    assert.throws(() => full(resumed, stale), error);
+    assert.throws(() => assemble(at(11), [{ key: "node/planet", node: stale }], full(resumed, planet)), error);
+  }
+  for (const replaced of [star, { ...resumed, output_attempt_no: 3 }, { ...resumed, outputs: [{ ...output, bytes: 6 }] }]) {
+    assert.throws(() => update(published, replaced), error);
+  }
+});
+
+test("graph assembly retains the last unseeded attempt across refreshes within one instance", async () => {
+  const { WorkflowStream } = await source("workflow-stream");
+  const port = { port_id: "seed", type_id: "doc", modality: "text" };
+  const graph = { nodes: [{ node_id: "star", kind: "star", outputs: [port] }], edges: [], profiles: [] };
+  const star = { node_id: "star", task_id: tree, run_id: ticket, admission_seq: "4", attempt_no: 2, status: "running", valid: true };
+  const seeded = { ...star, run_id: other, admission_seq: "9", attempt_no: 3,
+    outputs: [{ ...port, bytes: 5, sha256: "a".repeat(64) }], output_attempt_no: 2 };
+  let node = star, cursor = 10, shown;
+  mock(async (name, args, options) => {
+    if (options?.headers?.["x-starscode-workflow-open"] === "prepare") return "page";
+    if (name === "workflow_subscribe") return ticket;
+    if (name === "unsubscribe") return;
+    assert.equal(name, "workflow_view");
+    const state = { total_attempts: node.attempt_no, run_id: node.status === "running" ? node.run_id : undefined };
+    return { tree_id: tree, head_seq: String(cursor), state_seq: String(cursor++),
+      items: [{ key: "graph", graph }, { key: "node/star", node }, { key: "state", state }] };
+  });
+  window.__TAURI_INTERNALS__.transformCallback = () => 1;
+  const stream = new WorkflowStream(params.workspace, tree, (view, phase, error) => { shown = { view, phase, error }; });
+  stream.connectionChanged({ status: "connected", negotiated: ack });
+  await flush();
+  const active = shown.view;
+  assert.equal(active.nodes.get("star"), star);
+  const refresh = async next => { node = next; stream.refresh(); await flush(); };
+  await refresh({ ...seeded, output_attempt_no: 1 });
+  assert.deepEqual(shown, { view: active, phase: "failed", error: { code: "protocol_error" } });
+  await refresh({ ...star, status: "completed" });
+  const settled = shown.view;
+  assert.equal(settled.nodes.get("star").status, "completed");
+  for (const stale of [{ ...star, attempt_no: 1 }, star, seeded]) {
+    await refresh(stale);
+    assert.deepEqual(shown, { view: settled, phase: "failed", error: { code: "protocol_error" } });
+  }
+  stream.connectionChanged({ status: "connected", negotiated: { ...ack, instance_id: other } });
+  await flush();
+  assert.equal(shown.view.nodes.get("star"), seeded);
+  stream.close();
+});
+
 test("workflow progress separates finalization, accepted gaps, failures and completed reports", async () => {
   for (const lang of ["zh", "en"]) {
     starsDOM();
     globalThis.window = { __STARSCODE_SYSTEM_LANGUAGE__: lang };
     const { outcome, acceptanceSummary } = await source("workflow-progress", "export { outcome, acceptanceSummary };");
+    assert.equal(outcome({ state: { can_seed: true } }), lang === "zh" ? "恒星可发布种子" : "The star can publish the seed");
     const acceptance = { verified: 1, unverified: 1, failed: 0, accepted_gaps: true };
     const state = { strict_acceptance: true, acceptance };
     assert.equal(outcome({ state: { ...state, complete_requested: true } }), lang === "zh" ? "正在汇总" : "Finalizing");

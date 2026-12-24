@@ -61,6 +61,12 @@ func (s *treeState) acceptsSupplement() bool {
 	if w.NeedsDecision == nil {
 		return true
 	}
+	// A supplement cannot replace a missing or unauthorized original goal.
+	if w.SeedRecoveryPending() {
+		if _, ok := s.seedRecoveryGoal(s.selection, s.rootEvidence()); !ok {
+			return false
+		}
+	}
 	// A frozen, irrecoverably blocked graph only allows termination.
 	_, _, pending := (workflowSnapshot{Runtime: w}).status()
 	return len(pending.Actions) > 1
@@ -96,14 +102,24 @@ func (c *Core) canSupplement(t *turnTree, s *treeState) bool {
 		return false
 	}
 	a, ok := c.drivers.lookup(s.selection.Driver)
-	if !ok || !a.caps.HostTasks || !a.caps.TaskNotebook {
+	if !ok || !a.caps.CanSupervise() || !a.caps.TaskNotebook {
 		return false
 	}
 	c.configMu.Lock()
 	snapshot := c.snapshot
 	c.configMu.Unlock()
-	return snapshot == nil || snapshot.PermissionRules.Summary() == s.selection.PermissionRules &&
-		snapshot.PermissionRules.AllowsWorkflowSupplement()
+	if snapshot == nil {
+		return true
+	}
+	rules := snapshot.PermissionRules
+	if rules.Summary() != s.selection.PermissionRules || !rules.AllowsWorkflowSupplement() {
+		return false
+	}
+	if w.SeedRecoveryPending() && !allowsSeedContext(rules) {
+		goal, _ := s.seedRecoveryGoal(s.selection, s.rootEvidence())
+		return c.notebookReader(c.life, s).known(goal, 1)
+	}
+	return true
 }
 
 func (c *Core) WorkflowSupplement(p localipc.WorkflowSupplementParams) error {

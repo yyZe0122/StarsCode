@@ -131,7 +131,7 @@ func (r *Runtime) actions(open bool, remaining int) Actions {
 	for _, n := range r.Graph.Nodes {
 		s := r.Nodes[n.NodeID]
 		if n.Kind == Star {
-			a.CanSeed = open && r.Root.Seq != 0 && s.AttemptNo == 1 && len(n.Outputs) != 0 && len(s.Outputs) == 0
+			a.CanSeed = open && r.Root.Seq != 0 && (s.AttemptNo == 1 || r.RecoveringSeed) && len(n.Outputs) != 0 && len(s.Outputs) == 0
 			continue
 		}
 		if n.Kind == Planet {

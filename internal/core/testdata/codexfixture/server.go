@@ -680,6 +680,13 @@ func (f *fakeCodexServer) startTurn(msg fakeCodexRPC, input string) error {
 		strings.HasPrefix(prefix, `{"task_notebook":`) && json.Valid([]byte(prefix)) {
 		question = rest
 	}
+	if f.setup.Behavior == "workflow" && len(f.setup.HostTurns) != 0 {
+		var page struct{ Input string }
+		if err := json.Unmarshal([]byte(input), &page); err != nil {
+			return err
+		}
+		question = page.Input
+	}
 	if turn, ok := f.setup.HostTurns[question]; ok {
 		f.hostTurn = true
 		return f.runHostTurn(turn)

@@ -117,7 +117,14 @@ profile_object!(WorkflowItem {
 });
 
 fn valid_items(items: &[WorkflowItem], tree: &CoreId, seq: Sequence, delta: bool) -> bool {
+    // Gates share the root task but have no attempt. A page or delta may omit the star.
+    let mut stars = items
+        .iter()
+        .filter_map(|item| item.node.as_ref())
+        .filter(|n| n.task_id.as_ref() == Some(tree) && n.attempt_no > 0);
+    let star = stars.next();
     (1..=64 + 256 + 3).contains(&items.len())
+        && stars.next().is_none()
         && items.is_sorted_by(|a, b| a.key < b.key)
         && items.iter().all(|item| {
             let key = item.key.as_str();
@@ -132,7 +139,7 @@ fn valid_items(items: &[WorkflowItem], tree: &CoreId, seq: Sequence, delta: bool
                 (Some(g), None, None, None, None, None) => key == "graph" && g.valid(),
                 (None, Some(s), None, None, None, None) => key == "state" && s.valid(seq, items),
                 (None, None, Some(n), None, None, None) => {
-                    key.strip_prefix("node/") == Some(n.node_id.as_str()) && n.valid(tree, seq)
+                    key.strip_prefix("node/") == Some(n.node_id.as_str()) && n.valid(seq, star)
                 }
                 (None, None, None, Some(e), None, None) => {
                     key.strip_prefix("edge/") == Some(e.edge_id.as_str())
@@ -498,16 +505,29 @@ fn valid_ports(ports: impl Iterator<Item = (ProfileModality, u32)>, gate: bool, 
 }
 
 impl WorkflowNodeState {
-    fn valid(&self, tree: &CoreId, seq: Sequence) -> bool {
+    fn supplies(&self, input: &WorkflowInput) -> bool {
+        self.output_attempt_no == Some(input.attempt_no)
+            && self.outputs.iter().any(|out| {
+                out.port_id == input.output_port
+                    && out.type_id == input.type_id
+                    && out.modality == input.modality
+                    && out.bytes == input.bytes
+                    && out.sha256 == input.sha256
+            })
+    }
+
+    fn valid(&self, seq: Sequence, star: Option<&Self>) -> bool {
+        let is_star = star.is_some_and(|s| s.node_id == self.node_id);
         if self.attempt_no > 1024
             || u16::from(self.retries) + u16::from(self.remaining_retries) > 8
             || self.admission_seq.is_some_and(|s| s > seq)
             || self.review_seq.is_some_and(|s| s > seq)
             || self.interaction_id == Some(Sequence::ZERO)
-            || self
-                .inputs
-                .iter()
-                .any(|i| !(1..=1024).contains(&i.attempt_no))
+            || is_star && !self.inputs.is_empty()
+            || self.inputs.iter().any(|i| {
+                !(1..=1024).contains(&i.attempt_no)
+                    || star.is_some_and(|s| i.node_id == s.node_id && !s.supplies(i))
+            })
             || !valid_ports(
                 self.inputs.iter().map(|i| (i.modality, i.bytes)),
                 self.attempt_no == 0,
@@ -530,9 +550,9 @@ impl WorkflowNodeState {
         if attempt == 0 || attempt > self.attempt_no {
             return false;
         }
-        if self.task_id.as_ref() == Some(tree) {
-            // A resumed star still publishes its original seed.
-            return attempt == 1 && self.inputs.is_empty();
+        if is_star {
+            // The seed keeps its producing attempt across supervision turns.
+            return true;
         }
         attempt == self.attempt_no
             && self.outputs.iter().all(|out| {

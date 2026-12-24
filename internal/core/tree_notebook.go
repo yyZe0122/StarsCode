@@ -91,14 +91,34 @@ func (s *treeState) startNotebookRun(in *inputRecord) {
 	s.notebookInput(start, "input", in)
 }
 
-// Only the first supervision turn carries the original request. A start,
-// model dispatch or user supplement alone does not prove it reached the
-// supervisor. Retain evidence of a response even if the run later fails.
+// A recovery can use only the original archived input, for the same
+// supervisor and within the same permissions. A supplement cannot stand
+// in for a missing or withheld goal.
+func (s *treeState) seedRecoveryGoal(next driver.Selection, binding sessionBinding) (sharedSource, bool) {
+	if !s.supplementRecipient() || len(s.notebook.order) == 0 || next.Model != s.firstRoot.Model || next.Provider != s.firstRoot.Provider ||
+		identityOf(next) != identityOf(s.firstRoot) || !s.firstBinding.same(binding) ||
+		s.firstRoot.CheckPermissionCeiling(next) != nil || s.firstBinding.PermissionMode != "approval" && binding.PermissionMode == "approval" {
+		return sharedSource{}, false
+	}
+	first := s.notebook.runs[s.notebook.order[0]]
+	if first.start != 1 || first.owner != s.notebookTarget() || len(first.local) == 0 {
+		return sharedSource{}, false
+	}
+	goal := first.local[0]
+	return goal, goal.seq == 1 && goal.kind == "input" && s.conversation.hidden[goal.run] == 0
+}
+
+// The first turn and an explicitly authorized recovery can carry the goal.
+// A start, dispatch or supplement alone never establishes delivery.
 func (s *treeState) noteWorkflowDelivery(record any) {
-	if s.workflow == nil || s.workflow.Root.Seq != 1 {
+	if s.workflow == nil || s.workflow.Root.Seq != 1 && !s.workflow.RecoveringSeed {
 		return
 	}
-	run := s.notebook.runs[s.active]
+	id := s.active
+	if s.workflow.RecoveringSeed {
+		id = s.notebook.order[0]
+	}
+	run := s.notebook.runs[id]
 	if run.start != 1 || run.dependencies.received || s.calls[s.view.TreeID].mainCall == 0 {
 		return
 	}
@@ -117,7 +137,7 @@ func (s *treeState) noteWorkflowDelivery(record any) {
 		return
 	}
 	run.dependencies.received = true
-	s.notebook.runs[s.active] = run
+	s.notebook.runs[id] = run
 }
 
 func (s *treeState) notebookInput(seq int64, kind string, in *inputRecord) {

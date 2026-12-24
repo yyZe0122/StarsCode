@@ -83,6 +83,59 @@ func graphTestDelta() WorkflowDelta {
 	}}
 }
 
+func TestWorkflowViewSeedAttempts(t *testing.T) {
+	check := func(valid bool, nodes ...*WorkflowNode) {
+		t.Helper()
+		var items []WorkflowItem
+		for _, n := range nodes {
+			items = append(items, WorkflowItem{Key: "node/" + n.NodeID, Node: n})
+		}
+		page := WorkflowPage{TreeID: testTree, HeadSeq: 9, StateSeq: 9, Items: items}
+		delta := WorkflowDelta{TreeID: testTree, PrevStateSeq: 8, StateSeq: 9, Changes: items}
+		for _, frame := range []Frame{Result{"read", WorkflowViewResult{page}}, WorkflowDeltaFrame{"watch", delta}} {
+			if valid {
+				requireFrameRoundTrip(t, frame, frame)
+			} else if _, err := EncodeFrame(frame); err == nil {
+				t.Fatalf("accepted invalid %T", frame)
+			}
+		}
+	}
+	star := &WorkflowNode{NodeID: "star", TaskID: testTree, Status: workflow.NodeRunning, Valid: true, AttemptNo: 2}
+	out := workflow.Output{PortID: "seed", TypeID: "clip", Modality: "video", SHA256: strings.Repeat("a", 64), Bytes: 5}
+	in := workflow.Input{NodeID: "star", AttemptNo: 2, OutputPort: "seed", InputPort: "in", TypeID: "clip", Modality: "video", SHA256: out.SHA256, Bytes: 5}
+	gate := &WorkflowNode{NodeID: "gate", TaskID: testTree, Status: workflow.Approved, Valid: true, Inputs: []workflow.Input{in}}
+	check(true, star)
+	check(true, gate)
+	check(false, gate, star)
+	star.Inputs = []workflow.Input{in}
+	check(false, star)
+	star.Inputs = nil
+	star.OutputAttemptNo = 2
+	check(false, star)
+	star.Outputs = []workflow.Output{out}
+	star.OutputAttemptNo = 0
+	check(false, star)
+	star.OutputAttemptNo = 3
+	check(false, star)
+	for _, pair := range [][2]int{{1, 1}, {2, 2}, {3, 2}} {
+		star.AttemptNo, star.OutputAttemptNo = pair[0], pair[1]
+		check(true, star)
+	}
+	check(true, gate, star)
+	gate.Inputs[0].SHA256 = strings.Repeat("b", 64)
+	check(false, gate, star)
+	gate.Inputs[0] = in
+	gate.Inputs[0].AttemptNo = 1
+	check(false, gate, star)
+	star.Inputs = []workflow.Input{in}
+	check(false, star)
+	planet := *star
+	planet.NodeID, planet.TaskID, planet.Status = "planet", otherTree, workflow.NodeCompleted
+	check(false, &planet)
+	planet.OutputAttemptNo = planet.AttemptNo
+	check(true, &planet)
+}
+
 func TestWorkflowViewDeltaCodec(t *testing.T) {
 	d := graphTestDelta()
 	d.StateSeq = 9007199254740993
@@ -90,7 +143,10 @@ func TestWorkflowViewDeltaCodec(t *testing.T) {
 	if n, err := WorkflowDeltaSize(d); err != nil || n != len(raw) || !bytes.Contains(raw, []byte(`"state_seq":"9007199254740993"`)) {
 		t.Fatal(n, err)
 	}
-	for _, pair := range [][2]string{{`"4"`, `"04"`}, {`"6"`, `6`}, {`"node/n"`, `"node/x"`}, {`"deleted":true`, `"deleted":true,"detail":"private"`}, {`"invalidated"`, `"invalidated","input":"private"`}} {
+	for _, pair := range [][2]string{
+		{`"4"`, `"04"`}, {`"6"`, `6`}, {`"node/n"`, `"node/x"`}, {`"deleted":true`, `"deleted":true,"detail":"private"`},
+		{`"invalidated"`, `"invalidated","input":"private"`}, {`"attempt_no":2`, `"attempt_no":2,"output_attempt_no":0`},
+	} {
 		if _, err := decodeFrame(bytes.Replace(raw[frameHeaderSize:], []byte(pair[0]), []byte(pair[1]), 1)); err == nil {
 			t.Fatal(pair)
 		}

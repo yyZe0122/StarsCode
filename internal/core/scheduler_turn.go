@@ -47,7 +47,12 @@ func (c *Core) runScheduledRoot(root *scheduledCall, ready <-chan struct{}, hand
 		runErr = c.markRunning(root)
 		if runErr == nil && r.workflowProfiles != nil {
 			t.mu.Lock()
-			input, runErr = t.state.workflowRootInput(input, r.snapshot.PermissionRules, handle)
+			// Credentials can change while the supervisor waits for a slot.
+			if t.state.workflow.RecoveringSeed && input != "" && !c.safeSharedText(input) {
+				runErr = driver.PermissionUnsupported
+			} else {
+				input, runErr = t.state.workflowRootInput(input, r.snapshot.PermissionRules, handle)
+			}
 			t.mu.Unlock()
 		}
 		if runErr == nil && r.rootCandidates != nil && root.adapter.kind == nativeDriver {

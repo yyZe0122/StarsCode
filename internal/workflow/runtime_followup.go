@@ -22,21 +22,25 @@ func (r *Runtime) FollowupRequirements() []string {
 	return required
 }
 
-// ReserveFollowup spends one graph attempt without admitting a node.
 // Gates require a supervisor action but do not cost a graph attempt.
+func (r *Runtime) requiredPlanetAttempts() int {
+	count := 0
+	for _, id := range r.FollowupRequirements() {
+		if n, _ := r.Graph.Node(id); n.Kind == Planet {
+			count++
+		}
+	}
+	return count
+}
+
+// ReserveFollowup spends one graph attempt without admitting a node.
 func (r Runtime) ReserveFollowup(seq int64, root driver.ParentRef) (*Runtime, error) {
 	if !r.Supervised || root != r.Root || root.Seq == 0 || r.InFlight != "" || r.CompleteRequested ||
 		r.Nodes[r.star].CancelRequested || r.NeedsDecision != nil || r.redirect != (redirect{}) ||
 		r.Actions().Blocked != nil || r.Completed || r.Terminated {
 		return nil, ErrConflict
 	}
-	remaining := r.maxTotalAttempts - r.TotalAttempts
-	for _, id := range r.FollowupRequirements() {
-		if n, _ := r.Graph.Node(id); n.Kind == Planet {
-			remaining--
-		}
-	}
-	if remaining <= 0 {
+	if r.maxTotalAttempts-r.TotalAttempts <= r.requiredPlanetAttempts() {
 		return nil, driver.TaskBudgetExceeded
 	}
 	r.TotalAttempts++

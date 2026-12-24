@@ -274,6 +274,11 @@ func (s *treeState) projectWorkflowStart(seq int64, row startRecord) (*workflow.
 		return nil, driver.BindingMismatch
 	}
 	if row.WorkflowControl != nil {
+		if r.SeedRecoveryPending() {
+			if _, ok := s.seedRecoveryGoal(driver.Selection(row.Selection), row.Binding); !ok {
+				return nil, driver.BindingMismatch
+			}
+		}
 		return r.StartControlled(seq, row.RunID, a.Attempt, *row.WorkflowControl)
 	}
 	if s.workflow != nil && row.PromptLanguage != s.promptLanguage {

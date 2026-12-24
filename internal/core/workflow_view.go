@@ -136,6 +136,7 @@ func (c *Core) replayWorkflowPage(ctx context.Context, t *turnTree, head int64) 
 type workflowSnapshot struct {
 	*workflow.Runtime
 	lostID           string
+	goalUnavailable  bool
 	canSupplement    bool
 	strictAcceptance bool
 	acceptance       *localipc.WorkflowAcceptance
@@ -143,6 +144,9 @@ type workflowSnapshot struct {
 
 func (c *Core) workflowSnapshot(t *turnTree, s *treeState) workflowSnapshot {
 	v := workflowSnapshot{Runtime: s.workflow, canSupplement: c.canSupplement(t, s)}
+	// Recovery needs the same recipient and tool access as supplements.
+	// Only admission opens and filters the private text.
+	v.goalUnavailable = !v.canSupplement && s.workflow.SeedRecoveryPending()
 	v.strictAcceptance = s.strictAcceptance != nil && *s.strictAcceptance
 	if s.acceptance != nil {
 		v.acceptance = new(s.acceptance.counts)
@@ -251,12 +255,29 @@ func (v workflowSnapshot) pending(a workflow.Actions, remaining int) *localipc.W
 		Kind: "needs_decision", PendingID: v.PendingID(), RunID: v.Nodes[v.Graph.StarID()].RunID,
 		Reason: d.Reason, NodeID: d.NodeID, EdgeID: d.EdgeID, AttemptNo: d.AttemptNo, ReviewSeq: d.ReviewSeq,
 	}
+	if v.goalUnavailable {
+		p.Actions = []string{"terminate"}
+		return p
+	}
 	if workflow.IsResumeRejection(d.Reason) {
 		p.Actions = []string{"continue", "terminate"}
 		return p
 	}
 	control := workflow.Control{PendingID: p.PendingID, ExpectedStateSeq: v.StateSeq, Action: "continue"}
 	_, err := v.ControlAttempt(control)
+	if v.SeedRecoveryPending() {
+		// Recovery has a single way forward. Only a shortage of total
+		// attempts allows amendment, and only that limit may change.
+		if err != nil {
+			control.Action, control.MaxTotalAttempts = "amend", new(1024)
+			_, err = v.ControlAttempt(control)
+		}
+		if err == nil {
+			p.Actions = append(p.Actions, control.Action)
+		}
+		p.Actions = append(p.Actions, "terminate")
+		return p
+	}
 	if err == nil {
 		p.Actions = append(p.Actions, "continue")
 	}

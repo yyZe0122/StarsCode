@@ -1,6 +1,7 @@
 package localipc
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 
@@ -46,7 +47,34 @@ func decodeWorkflowDelta(o object) (Frame, error) {
 	return f, nil
 }
 
+// MatchesSeed checks all references to the star's immutable publication,
+// both within one frame and after the client has assembled separate pages.
+func (n *WorkflowNode) MatchesSeed(star *WorkflowNode) bool {
+	for _, in := range n.Inputs {
+		if in.NodeID != star.NodeID {
+			continue
+		}
+		if in.AttemptNo != star.OutputAttemptNo || !slices.Contains(star.Outputs, workflow.Output{
+			PortID: in.OutputPort, TypeID: in.TypeID, Modality: in.Modality, Bytes: in.Bytes, SHA256: in.SHA256,
+		}) {
+			return false
+		}
+	}
+	return true
+}
+
 func validWorkflowItems(items []WorkflowItem, treeID string, seq int64, delta bool) bool {
+	// Gates share the root task but have no attempt. The star may be on
+	// another page or absent from a delta.
+	var star *WorkflowNode
+	for _, item := range items {
+		if n := item.Node; n != nil && n.TaskID == treeID && n.AttemptNo > 0 {
+			if star != nil || len(n.Inputs) != 0 {
+				return false
+			}
+			star = n
+		}
+	}
 	var last string
 	var lost bool
 	for _, item := range items {
@@ -61,18 +89,14 @@ func validWorkflowItems(items []WorkflowItem, treeID string, seq int64, delta bo
 		}
 		last = item.Key
 		n := item.Node
-		if n == nil || len(n.Outputs) == 0 {
+		if n == nil || n == star {
 			continue
 		}
-		// A resumed star keeps the first seed. A planet publishes only
-		// from its current attempt and can only relay its input video.
-		if n.TaskID == treeID {
-			if n.OutputAttemptNo != 1 || len(n.Inputs) != 0 {
-				return false
-			}
-			continue
+		if star != nil && !n.MatchesSeed(star) {
+			return false
 		}
-		if n.OutputAttemptNo != n.AttemptNo {
+		// Only the star retains a publication across attempts.
+		if len(n.Outputs) != 0 && n.OutputAttemptNo != n.AttemptNo {
 			return false
 		}
 		for _, out := range n.Outputs {
@@ -174,6 +198,7 @@ func (a WorkflowAcceptance) validFor(s WorkflowState) bool {
 }
 
 func (n *WorkflowNode) UnmarshalJSON(raw []byte) error {
+	*n = WorkflowNode{}
 	o, err := parseObject(raw)
 	if err != nil || o.decode(map[string]any{
 		"node_id": (*unicodeText)(&n.NodeID), "status": &n.Status, "valid": &n.Valid, "attempt_no": &n.AttemptNo,
@@ -186,7 +211,8 @@ func (n *WorkflowNode) UnmarshalJSON(raw []byte) error {
 	}) != nil || o["run_id"] != nil && !hexIDPattern.MatchString(n.RunID) || o["task_id"] != nil && !hexIDPattern.MatchString(n.TaskID) ||
 		n.AttemptNo < 0 || n.AttemptNo > 1024 || n.Retries < 0 || n.Retries > 8 || n.RemainingRetries < 0 || n.RemainingRetries > 8-n.Retries ||
 		o["review"] != nil && n.Review != workflow.Approved && n.Review != workflow.ChangesRequested ||
-		n.OutputAttemptNo < 0 || n.OutputAttemptNo > n.AttemptNo || (len(n.Outputs) > 0) != (n.OutputAttemptNo > 0) {
+		(len(n.Outputs) > 0) != (o["output_attempt_no"] != nil) ||
+		len(n.Outputs) > 0 && (n.OutputAttemptNo < 1 || n.OutputAttemptNo > n.AttemptNo) {
 		return errWorkflowResult
 	}
 	switch n.Status {

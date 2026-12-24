@@ -103,7 +103,7 @@ func (q notebookReader) workflowSummary(limit int) (*notebookWorkflow, bool) {
 			item.PlanetFailure = s.planetFailureFor(id)
 		}
 		if n.Valid {
-			// A resumed star still owns the seed from the first attempt.
+			// A resumed star keeps the version of the attempt that published the seed.
 			item.OutputAttemptNo = n.OutputAttemptNo
 		}
 		nodes = append(nodes, item)

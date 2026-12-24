@@ -11,6 +11,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/internal/tools"
 	"github.com/yyZe0122/starscode/v2/internal/workflow"
 )
 
@@ -253,6 +254,38 @@ func (c *Core) resumeWorkflowRoot(snapshot *providerconfig.Snapshot, s *treeStat
 	}
 	wf.profiles = profiles
 	return root, nil
+}
+
+func allowsSeedContext(rules *tools.ParsedPermissionRules) bool {
+	_, askTask := rules.WorkflowToolAccess("task")
+	return !askTask && rules.AllowsNotebookContext()
+}
+
+// Reuse the notebook when the same supervisor has already received the
+// request. Otherwise the new supervision page alone carries the verified
+// input. Never add it to the successor's admission or bypass a tool approval.
+func (c *Core) seedRecoveryInput(s *treeState, row startRecord, rules *tools.ParsedPermissionRules, handle driver.Handle) (string, error) {
+	goal, ok := s.seedRecoveryGoal(driver.Selection(row.Selection), row.Binding)
+	if !ok || !rules.AllowsWorkflowSupplement() {
+		return "", selectionFailure(driver.PermissionUnsupported)
+	}
+	q := c.notebookReader(c.life, s)
+	known := q.known(goal, 1)
+	if !known && (!allowsSeedContext(rules) || workflowHandleApprovals(handle) != (workflowApprovals{})) {
+		return "", selectionFailure(driver.PermissionUnsupported)
+	}
+	policy := c.sharedReadPolicy()
+	text, _, err := q.readView(s.sharedView(goal))
+	if err != nil {
+		return "", err
+	}
+	if text == "" || !policy.matches(c.sharedReadPolicy()) {
+		return "", localipc.CommandError("invalid_input")
+	}
+	if known {
+		return "", nil
+	}
+	return text, nil
 }
 
 func (wf *workflowTurn) bindStart(r *turn, row *startRecord, snapshot *providerconfig.Snapshot) error {

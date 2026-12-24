@@ -49,6 +49,7 @@ function verify(view: WorkflowSnapshot) {
   check(nodes.size === graph.nodes.length && edges.size === graph.edges.length);
   const star = nodes.get(graph.nodes.find(n => n.kind === "star")!.node_id);
   check(star && star.task_id === tree_id && star.run_id && star.admission_seq);
+  check(!star.inputs?.length && !(state.can_seed && star.outputs?.length));
   check(state.run_id === (star.status === "running" ? star.run_id : undefined));
   check(!state.in_flight || (state.run_id && nodes.has(state.in_flight)));
   check(!(state.completed || state.terminated) || (!state.run_id && !pending));
@@ -119,22 +120,27 @@ function verify(view: WorkflowSnapshot) {
       check(graph.edges.some(e => e.kind === "artifact" && e.from === input.node_id && e.to === n.node_id
         && e.output_port === input.output_port && e.input_port === input.input_port));
       check(node.inputs?.some(p => p.port_id === input.input_port && p.type_id === input.type_id && p.modality === input.modality));
-      // Rework can leave an invalidated consumer pointing at an older version.
-      if (source === star) check(input.attempt_no === 1);
-      if (n.valid || state.in_flight === n.node_id) check(source.valid && source.output_attempt_no === input.attempt_no);
-      if (input.attempt_no === source.attempt_no) check(source.output_attempt_no === input.attempt_no);
+      // Only planet rework can leave an invalidated consumer on an older version.
+      const needsValidSource = n.valid || state.in_flight === n.node_id;
+      if (needsValidSource) check(source.valid);
+      if (needsValidSource || source === star || input.attempt_no === source.attempt_no) check(source.output_attempt_no === input.attempt_no);
       if (source.output_attempt_no === input.attempt_no) {
-        check(source.outputs?.some(o => o.port_id === input.output_port && o.bytes === input.bytes && o.sha256 === input.sha256));
+        check(source.outputs?.some(o => o.port_id === input.output_port && o.type_id === input.type_id
+          && o.modality === input.modality && o.bytes === input.bytes && o.sha256 === input.sha256));
       }
     }
     check(inputs.size === (admitted ? node.inputs?.length ?? 0 : 0));
     const outputs = n.outputs ?? [];
+    const producer = n.output_attempt_no;
+    if (outputs.length) {
+      check(producer !== undefined && Number.isSafeInteger(producer) && producer > 0 && producer <= n.attempt_no);
+      if (node.kind !== "star") check(producer === n.attempt_no);
+    } else check(producer === undefined);
     if (outputs.length || (node.kind === "planet" && (n.valid || n.status === "changes_requested"))) {
       check(outputs.length === (node.outputs?.length ?? 0));
       for (const [i, output] of outputs.entries()) {
         const port = node.outputs![i];
         check(port.port_id === output.port_id && port.type_id === output.type_id && port.modality === output.modality);
-        check(n.output_attempt_no === (node.kind === "star" ? 1 : n.attempt_no));
       }
     }
   }
@@ -167,6 +173,25 @@ function verify(view: WorkflowSnapshot) {
   if (pending.node_id) check(owner);
   if (pending.attempt_no !== undefined) check(owner?.attempt_no === pending.attempt_no);
   if (pending.review_seq) check(owner?.review_seq === pending.review_seq);
+}
+
+// A running star may publish between views. A settled, unseeded attempt
+// cannot become a producer again, even through a stale intermediate view.
+function earliestSeedAttempt(star: WorkflowNodeState) {
+  return star.output_attempt_no ?? (star.status === "running" ? star.attempt_no : star.attempt_no + 1);
+}
+
+function checkPublishedSeed(previous: WorkflowSnapshot, next: WorkflowSnapshot) {
+  const id = previous.graph.nodes.find(n => n.kind === "star")!.node_id;
+  const before = previous.nodes.get(id)!;
+  const after = next.nodes.get(id)!;
+  if (before === after) return;
+  check(after.attempt_no >= before.attempt_no);
+  if (before.output_attempt_no === undefined) {
+    check(earliestSeedAttempt(after) >= earliestSeedAttempt(before));
+  } else {
+    check(after.output_attempt_no === before.output_attempt_no && JSON.stringify(after.outputs) === JSON.stringify(before.outputs));
+  }
 }
 
 function assemble(at: Boundary, changes: WorkflowChange[], base?: WorkflowSnapshot): WorkflowSnapshot {
@@ -203,6 +228,7 @@ function assemble(at: Boundary, changes: WorkflowChange[], base?: WorkflowSnapsh
   if (base) check(!!state.strict_acceptance === !!base.state.strict_acceptance);
   const view = { ...at, graph, state, nodes, edges, pending };
   verify(view);
+  if (base) checkPublishedSeed(base, view);
   if (base?.state.requirements_seq) check(BigInt(state.requirements_seq ?? 0) >= BigInt(base.state.requirements_seq));
   if (base?.state.followup_attempts) check((state.followup_attempts ?? 0) >= base.state.followup_attempts);
   return view;
@@ -363,6 +389,7 @@ export class WorkflowStream {
       check(BigInt(next.state_seq) >= BigInt(this.view.state_seq) && BigInt(next.head_seq) >= BigInt(this.view.head_seq));
       check(BigInt(next.state.requirements_seq ?? 0) >= BigInt(this.view.state.requirements_seq ?? 0));
       check(JSON.stringify(next.graph) === JSON.stringify(this.view.graph));
+      checkPublishedSeed(this.view, next);
     }
     this.render(next, "opening");
     if (this.route !== route) return;

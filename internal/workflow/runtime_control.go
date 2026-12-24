@@ -132,11 +132,62 @@ func (r *Runtime) accepts(c Control) bool {
 		(!IsResumeRejection(r.NeedsDecision.Reason) || c.Action == "continue" || c.Action == "terminate")
 }
 
+// SeedRecoveryPending describes the missing prerequisite, without granting
+// publication on an idle tree or changing the original settlement decision.
+func (r *Runtime) SeedRecoveryPending() bool {
+	d, star := r.NeedsDecision, r.Nodes[r.star]
+	if !r.Supervised || d == nil || r.Root.Seq != 0 || r.Completed || r.Terminated || r.redirect != (redirect{}) ||
+		star.Status != NodeFailed || star.OutputAttemptNo != 0 || len(star.Outputs) != 0 {
+		return false
+	}
+	switch d.Reason {
+	case NoProgress, WriteUnconfirmed:
+		if d.NodeID != r.star || d.AttemptNo != star.AttemptNo {
+			return false
+		}
+	case NoLegalNext:
+	default:
+		return false
+	}
+	// Check the ordinary frontier even when no successor is funded yet.
+	// Other legal actions, exhausted retries and oversized inputs keep their
+	// existing decision paths.
+	a := r.actions(true, max(1, r.maxTotalAttempts-r.TotalAttempts-1))
+	if a.Blocked == nil || a.Blocked.Reason != NoLegalNext {
+		return false
+	}
+	for _, id := range a.InputTooLarge {
+		if r.required[id] {
+			return false
+		}
+	}
+	// Simulate just this action on the private frontier. It must unblock
+	// the required graph, including any mandatory review or gate.
+	a.CanSeed = true
+	return r.blocker(a) == nil
+}
+
 // Keep this candidate private. Clearing the pending decision is part of the
 // same transition as the new supervisor admission.
 func (r Runtime) prepareControl(c Control) (*Runtime, error) {
 	if !r.accepts(c) || c.Action == "terminate" {
 		return nil, ErrConflict
+	}
+	if r.SeedRecoveryPending() {
+		minimum := r.TotalAttempts + 1 + r.requiredPlanetAttempts()
+		if minimum > r.maxTotalAttempts {
+			if c.Action != "amend" || c.MaxTotalAttempts == nil || *c.MaxTotalAttempts < minimum ||
+				c.NodeID != "" || c.MaxRetries != nil || c.MaxReworks != nil {
+				return nil, ErrConflict
+			}
+			if err := r.amend(c); err != nil {
+				return nil, err
+			}
+		} else if c.Action != "continue" {
+			return nil, ErrConflict
+		}
+		r.NeedsDecision, r.RecoveringSeed = nil, true
+		return &r, nil
 	}
 	switch c.Action {
 	case "amend":

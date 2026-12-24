@@ -45,6 +45,83 @@ fn request_is_exact_and_private() {
 }
 
 #[test]
+fn page_and_delta_validate_seed_attempts() {
+    let check = |nodes: &[&Value], valid: bool| {
+        let items: Vec<_> = nodes
+            .iter()
+            .map(|n| json!({"key":format!("node/{}", n["node_id"].as_str().unwrap()),"node":n}))
+            .collect();
+        for frame in [
+            json!({"kind":"result","request_id":"read","value":{"workflow_view":{"tree_id":TREE,
+                "head_seq":"9","state_seq":"9","items":items}}}),
+            json!({"kind":"workflow_delta","subscription_id":"sub","tree_id":TREE,
+                "prev_state_seq":"8","state_seq":"9","changes":items}),
+        ] {
+            assert_eq!(parse(&frame).is_ok(), valid, "{frame}");
+        }
+    };
+    let mut star = json!({"node_id":"star","task_id":TREE,"status":"running","valid":true,
+        "attempt_no":2,"retries":0,"remaining_retries":0,"ready":false,"unmet":false,"cancel_requested":false});
+    let input = json!({"node_id":"star","output_port":"seed","input_port":"in","attempt_no":2,
+        "modality":"video","type_id":"clip","bytes":5,"sha256":"a".repeat(64)});
+    let output = json!({"port_id":"seed","modality":"video","type_id":"clip","bytes":5,"sha256":"a".repeat(64)});
+    check(&[&star], true);
+    for version in [0, 2] {
+        let mut bad = star.clone();
+        bad["output_attempt_no"] = json!(version);
+        check(&[&bad], false);
+    }
+    let mut consumer = star.clone();
+    consumer["node_id"] = json!("gate");
+    consumer["attempt_no"] = json!(0);
+    consumer["status"] = json!("approved");
+    consumer["inputs"] = json!([input]);
+    check(&[&consumer], true);
+    check(&[&consumer, &star], false);
+    let mut bad = star.clone();
+    bad["inputs"] = json!([input]);
+    check(&[&bad], false);
+    star["outputs"] = json!([output]);
+    check(&[&star], false);
+    for (current, producer, valid) in [
+        (1, 1, true),
+        (2, 0, false),
+        (2, 3, false),
+        (2, 2, true),
+        (3, 2, true),
+    ] {
+        star["attempt_no"] = json!(current);
+        star["output_attempt_no"] = json!(producer);
+        check(&[&star], valid);
+    }
+    check(&[&consumer, &star], true);
+    for (key, value) in [
+        ("output_port", json!("other")),
+        ("type_id", json!("other")),
+        ("modality", json!("text")),
+        ("bytes", json!(6)),
+        ("sha256", json!("b".repeat(64))),
+    ] {
+        let mut bad = consumer.clone();
+        bad["inputs"][0][key] = value;
+        check(&[&bad, &star], false);
+    }
+    consumer["inputs"][0]["attempt_no"] = json!(1);
+    check(&[&consumer, &star], false);
+    star["inputs"] = json!([input]);
+    check(&[&star], false);
+    let mut planet = star;
+    planet["node_id"] = json!("planet");
+    planet["task_id"] = json!(INSTANCE);
+    planet["status"] = json!("completed");
+    check(&[&planet], false);
+    planet["output_attempt_no"] = json!(3);
+    check(&[&planet], true);
+    planet["outputs"][0]["bytes"] = json!(4);
+    check(&[&planet], false);
+}
+
+#[test]
 fn page_and_delta_validate_requirement_metadata() {
     let state = json!({"total_attempts":2,"remaining_attempts":3,"can_seed":false,"can_complete":false,
         "complete_requested":false,"completed":false,"terminated":false,"can_supplement":true,

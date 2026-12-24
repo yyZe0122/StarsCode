@@ -3,9 +3,11 @@ package coreclient
 import (
 	"context"
 	"maps"
+	"slices"
 	"time"
 
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
+	"github.com/yyZe0122/starscode/v2/internal/workflow"
 )
 
 // WorkflowSnapshot is a complete, read-only view. It may be retained across
@@ -39,7 +41,7 @@ func (c *Client) workflowSnapshot(ctx context.Context, workspace, treeID string)
 			view.Items[item.Key] = item
 		}
 		if page.NextAfterKey == "" {
-			if view.Items["graph"].Graph == nil || view.Items["state"].State == nil || view.lostCanSupplement() {
+			if view.Items["graph"].Graph == nil || view.Items["state"].State == nil {
 				return WorkflowSnapshot{}, localipc.Error{Code: "protocol_error"}
 			}
 			return view, nil
@@ -52,6 +54,50 @@ func (c *Client) workflowSnapshot(ctx context.Context, workspace, treeID string)
 func (v WorkflowSnapshot) lostCanSupplement() bool {
 	pending := v.Items["pending"].Pending
 	return pending != nil && pending.Kind == "lost_run" && v.Items["state"].State.CanSupplement
+}
+
+func (v WorkflowSnapshot) star() *localipc.WorkflowNode {
+	return v.Items["node/"+v.Items["graph"].Graph.StarID()].Node
+}
+
+// A running star may publish before the next view. Once it settles empty,
+// only a later attempt can publish, even if a stale view reopens this one.
+func earliestSeedAttempt(star *localipc.WorkflowNode) int {
+	if star.OutputAttemptNo != 0 {
+		return star.OutputAttemptNo
+	}
+	if star.Status == workflow.NodeRunning {
+		return star.AttemptNo
+	}
+	return star.AttemptNo + 1
+}
+
+// The first publication can come on a later attempt. Even invalidated
+// consumers keep that version when the star advances to another attempt.
+func (v WorkflowSnapshot) validSeed(previous WorkflowSnapshot) bool {
+	star := v.star()
+	if star == nil {
+		return false
+	}
+	if previous.InstanceID == v.InstanceID {
+		before := previous.star()
+		if star.NodeID != before.NodeID || star.AttemptNo < before.AttemptNo {
+			return false
+		}
+		if before.OutputAttemptNo == 0 {
+			if earliestSeedAttempt(star) < earliestSeedAttempt(before) {
+				return false
+			}
+		} else if star.OutputAttemptNo != before.OutputAttemptNo || !slices.Equal(star.Outputs, before.Outputs) {
+			return false
+		}
+	}
+	for _, item := range v.Items {
+		if item.Node != nil && !item.Node.MatchesSeed(star) {
+			return false
+		}
+	}
+	return true
 }
 
 func (v WorkflowSnapshot) updated(d localipc.WorkflowDelta) WorkflowSnapshot {
@@ -85,17 +131,28 @@ func (c *Client) WatchWorkflow(ctx context.Context, workspace, treeID string, ap
 		}
 	}()
 	var view WorkflowSnapshot
+	install := func(next WorkflowSnapshot) error {
+		if next.lostCanSupplement() || !next.validSeed(view) {
+			return localipc.Error{Code: "protocol_error"}
+		}
+		if err := apply(next); err != nil {
+			return err
+		}
+		view = next
+		return nil
+	}
+	needSnapshot := true
 	var reconnected, refreshed bool
 	for {
 		var err error
-		if view.Items == nil {
+		if needSnapshot {
 			var full WorkflowSnapshot
 			full, err = active.workflowSnapshot(ctx, workspace, treeID)
 			if err == nil {
-				if err := apply(full); err != nil {
+				if err := install(full); err != nil {
 					return err
 				}
-				view = full
+				needSnapshot = false
 			}
 		}
 		if err == nil {
@@ -104,12 +161,11 @@ func (c *Client) WatchWorkflow(ctx context.Context, workspace, treeID string, ap
 			err = active.followWorkflow(ctx, p, func(d localipc.WorkflowDelta) error {
 				// Next has matched the predecessor against the applied cursor.
 				next := view.updated(d)
-				if next.lostCanSupplement() || next.Items["state"].State.RequirementsSeq < view.Items["state"].State.RequirementsSeq {
+				if next.Items["state"].State.RequirementsSeq < view.Items["state"].State.RequirementsSeq {
 					return localipc.Error{Code: "protocol_error"}
 				}
-				rejected = apply(next)
+				rejected = install(next)
 				if rejected == nil {
-					view = next
 					reconnected, refreshed = false, false
 				}
 				return rejected
@@ -131,7 +187,8 @@ func (c *Client) WatchWorkflow(ctx context.Context, workspace, treeID string, ap
 				return err
 			}
 			refreshed = true
-			view = WorkflowSnapshot{}
+			// Keep the last applied publication for a same-instance refresh.
+			needSnapshot = true
 			// An in-band gap leaves the connection usable. A rejected
 			// oversized wire frame can also have closed the transport.
 			select {
@@ -140,7 +197,7 @@ func (c *Client) WatchWorkflow(ctx context.Context, workspace, treeID string, ap
 				continue
 			}
 		case "instance_changed":
-			view = WorkflowSnapshot{}
+			needSnapshot = true
 		default:
 			if !active.workflowDisconnected(err) {
 				return err
@@ -154,7 +211,7 @@ func (c *Client) WatchWorkflow(ctx context.Context, workspace, treeID string, ap
 			return workflowViewError(dialErr)
 		}
 		if next.Negotiated().InstanceID != active.Negotiated().InstanceID {
-			view = WorkflowSnapshot{}
+			needSnapshot = true
 		}
 		if active != c {
 			_ = active.Close()
