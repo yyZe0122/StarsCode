@@ -103,10 +103,8 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - name: Check generated bindings and offline Wiki
-        run: |
-          go run ./cmd/ipcgen -check
-          python scripts/build_wiki_offline.py --check
+      - name: Check generated bindings, offline Wiki and Codex protocol contract
+        run: make check-generated
       - name: Format, vet and tests
         run: make check GO_TEST_FLAGS=-count=1
       - name: Validate packaging shell scripts

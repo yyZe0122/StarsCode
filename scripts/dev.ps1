@@ -93,6 +93,7 @@ function Invoke-Check {
 function Invoke-GeneratedCheck {
     Invoke-DevTool $Go run ./cmd/ipcgen -check
     Invoke-DevTool python scripts/build_wiki_offline.py --check
+    Invoke-DevTool python -B scripts/test_check_codex_protocol.py
 }
 
 function Invoke-UITests {

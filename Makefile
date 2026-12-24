@@ -50,6 +50,7 @@ test-rust-integration:
 check-generated:
 	$(GO) run ./cmd/ipcgen -check
 	python scripts/build_wiki_offline.py --check
+	python -B scripts/test_check_codex_protocol.py
 
 lint: format-check vet
 

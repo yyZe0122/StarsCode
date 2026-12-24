@@ -47,10 +47,8 @@ jobs:
             echo 'stable=true' >> "$GITHUB_OUTPUT"
             printf 'update-key=%s\n' "$STARSCODE_UPDATE_PUBLIC_KEY" >> "$GITHUB_OUTPUT"
           fi
-      - name: Check generated bindings and offline Wiki
-        run: |
-          go run ./cmd/ipcgen -check
-          python scripts/build_wiki_offline.py --check
+      - name: Check generated bindings, offline Wiki and Codex protocol contract
+        run: make check-generated
 
   desktop:
     name: Build Windows x64 desktop installer

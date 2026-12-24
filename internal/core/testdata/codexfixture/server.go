@@ -41,6 +41,7 @@ type Scenario struct {
 	Child             string
 	UsageReplay       string
 	HostTurns         map[string]HostTurn
+	ReplayWorkflow    bool
 	RecordTurnHistory bool
 	ReuseThread       string
 	UniqueThreads     bool
@@ -700,6 +701,9 @@ func (f *fakeCodexServer) startTurn(msg fakeCodexRPC, input string) error {
 		}
 	case "workflow":
 		f.hostTurn = true
+		if f.setup.ReplayWorkflow {
+			return f.replayWorkflow()
+		}
 		return f.runWorkflow(input)
 	case "hold":
 		return f.announce("item/agentMessage/delta", map[string]any{"itemId": "ready", "delta": "ready"})
