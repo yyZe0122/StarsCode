@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -71,9 +72,13 @@ func startResultWorkflow(t *testing.T, share bool, reviewer workflow.Kind) *resu
 
 func launchResultWorkflow(t *testing.T, config, dir string, share bool, save localipc.WorkflowSaveParams) *resultWorkflow {
 	t.Helper()
+	return launchResultWorkflowWithStores(t, config, dir, share, save, memorySQLite(t), session.NewMemory())
+}
+
+func launchResultWorkflowWithStores(t *testing.T, config, dir string, share bool, save localipc.WorkflowSaveParams, log treeLog, store *session.Store) *resultWorkflow {
+	t.Helper()
 	writeTaskTreeConfig(t, config, "https://example.invalid", schedulerChat(1, 3, 16, 32))
-	log := memorySQLite(t)
-	c, l, calls := startTaskTreeCore(t, config, log, session.NewMemory())
+	c, l, calls := startTaskTreeCore(t, config, log, store)
 	ref := savePermissionGraph(t, c, save)
 	start := localipc.WorkflowStartParams{Workspace: dir, Ref: ref, Input: "go", PromptLanguage: "zh", ShareTaskReports: share}
 	if share {
@@ -82,7 +87,7 @@ func launchResultWorkflow(t *testing.T, config, dir string, share bool, save loc
 	if _, err := c.WorkflowStart(start); err != nil {
 		t.Fatal(err)
 	}
-	f := &resultWorkflow{workspace: dir, c: c, l: l, log: log, calls: calls}
+	f := &resultWorkflow{workspace: dir, c: c, l: l, log: log.Database(), calls: calls}
 	f.next(t)
 	return f
 }
@@ -158,6 +163,37 @@ func (f *resultWorkflow) deny(t *testing.T, a driver.NotebookArgs) {
 	}
 }
 
+func (f *resultWorkflow) rebuilt(t *testing.T) string {
+	t.Helper()
+	raw, err := f.root.render(driver.WithNotebookInputs(f.root.ctx, nil, false), driver.MaxNotebookContextBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func (f *resultWorkflow) requireDelivery(t *testing.T, rebuilt string, ref driver.NotebookArgs, delivery string, offset int) {
+	t.Helper()
+	if !slices.ContainsFunc(f.page.Artifacts, func(a workflowPageArtifact) bool {
+		return a.Valid && a.NodeID == ref.NodeID && a.AttemptNo == ref.AttemptNo && a.PortID == ref.PortID &&
+			a.SHA256 == ref.SHA256 && a.Delivery == delivery && a.Offset == offset
+	}) {
+		t.Fatalf("expected %s #%d %s %s at %d, got %+v", ref.NodeID, ref.AttemptNo, ref.PortID, delivery, offset, f.page.Artifacts)
+	}
+	var summary notebookSummary
+	if json.Unmarshal([]byte(rebuilt), &summary) != nil || summary.Workflow == nil {
+		t.Fatal("missing rebuilt workflow")
+	}
+	w := summary.Workflow
+	want := notebookPort{PortID: ref.PortID, SHA256: ref.SHA256, Delivery: delivery, Offset: offset}
+	if w.StateSeq != f.page.StateSeq || w.NextAction != f.page.NextAction || w.CompleteRequested != f.page.CompleteRequested ||
+		!slices.ContainsFunc(w.Nodes, func(n notebookNode) bool {
+			return n.NodeID == ref.NodeID && n.OutputAttemptNo == ref.AttemptNo && slices.Contains(n.Outputs, want)
+		}) {
+		t.Fatalf("rebuilt workflow disagrees with %s #%d %+v: %+v", ref.NodeID, ref.AttemptNo, want, w)
+	}
+}
+
 func (f *resultWorkflow) checkPublicAndReplay(t *testing.T) *treeState {
 	t.Helper()
 	id := f.root.tasks.Parent.TreeID
@@ -170,6 +206,7 @@ func (f *resultWorkflow) checkPublicAndReplay(t *testing.T) *treeState {
 	for _, row := range rows {
 		event := readWire(t, peer).(localipc.Event).Event
 		if event.Seq != row.Seq || bytes.Contains(row.Payload, []byte("PRIVATE")) || bytes.Contains(event.Payload, []byte("PRIVATE")) ||
+			row.Type == workflowSeeded && string(event.Payload) != "{}" ||
 			bytes.Contains(event.Payload, []byte("workflow_result")) || bytes.Contains(event.Payload, []byte("review_feedback")) ||
 			bytes.Contains(event.Payload, []byte("planet_failure")) || bytes.Contains(event.Payload, []byte("finding_failed")) {
 			t.Fatalf("private data or sequence gap at %d", row.Seq)
@@ -425,7 +462,11 @@ func TestWorkflowResultReportAndPrivateArtifact(t *testing.T) {
 				t.Fatal("standalone review blocked")
 			}
 			doc := f.artifact(t, "planet", "doc")
-			f.deny(t, f.artifact(t, "planet", "file"))
+			file := f.artifact(t, "planet", "file")
+			f.deny(t, file)
+			rebuilt := f.rebuilt(t)
+			f.requireDelivery(t, rebuilt, file, "reference_only", 0)
+			f.requireDelivery(t, rebuilt, doc, map[bool]string{true: "readable", false: "reference_only"}[share], 0)
 			got := f.page.Report
 			if len(f.page.Inline) != 0 || f.result.Recall != nil || (len(f.page.ReadArtifact) == 1) != share {
 				t.Fatal("long or file output included, or wrong read fallback")
@@ -492,6 +533,8 @@ func TestWorkflowResultReportAndPrivateArtifact(t *testing.T) {
 			if cold := f.checkPublicAndReplay(t); len(cold.notebook.artifacts) != 0 || !cold.workflowFindingFailed("planet") {
 				t.Fatal("summary or skipped page established receipt, or standalone finding lost")
 			}
+			f.act(t, driver.WorkflowAction{Action: "state"}, "", false)
+			f.requireDelivery(t, f.rebuilt(t), doc, "readable", 0)
 			var all strings.Builder
 			for a := doc; ; {
 				part, err := f.root.book.Call(f.root.ctx, a)
@@ -516,11 +559,15 @@ func TestWorkflowResultReportAndPrivateArtifact(t *testing.T) {
 				if page.NextOffset != all.Len() {
 					t.Fatal("bad byte cursor")
 				}
+				f.act(t, driver.WorkflowAction{Action: "state"}, "", false)
+				f.requireDelivery(t, f.rebuilt(t), doc, "partial", all.Len())
 				a.Offset = page.NextOffset
 			}
 			if all.String() != text {
 				t.Fatal("paged artifact mismatch")
 			}
+			f.act(t, driver.WorkflowAction{Action: "state"}, "", false)
+			f.requireDelivery(t, f.rebuilt(t), doc, "delivered", 0)
 			cold := f.checkPublicAndReplay(t)
 			delivered := func() bool { return cold.workflowArtifactDelivered(doc.NodeID, doc.AttemptNo, doc.PortID, doc.SHA256) }
 			if !delivered() || !cold.workflowFindingFailed("planet") || cold.workflow.StateSeq != f.page.StateSeq {
@@ -561,6 +608,8 @@ func TestWorkflowResultReportAndPrivateArtifact(t *testing.T) {
 			f.c.invalidateQuotasLocked()
 			f.c.configMu.Unlock()
 			f.deny(t, doc)
+			f.act(t, driver.WorkflowAction{Action: "state"}, "", false)
+			f.requireDelivery(t, f.rebuilt(t), doc, "reference_only", 0)
 			if _, page := notebookReadPage(t, f.root, "progress", 0); strings.Contains(page.JSON, "独立审查未通过") {
 				t.Fatal("report survived reclassification of its full publication")
 			}

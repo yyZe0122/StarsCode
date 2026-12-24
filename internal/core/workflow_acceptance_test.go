@@ -28,6 +28,7 @@ func TestWorkflowAcceptanceVersions(t *testing.T) {
 	f.act(t, driver.WorkflowAction{Action: "rework", EdgeID: "redo", ReviewSeq: f.page.Reworks[0].ReviewSeq}, "", false)
 	f.act(t, step, text, false)
 	now, receipt := f.artifact(t, "planet", "doc"), f.result.Recall
+	f.requireDelivery(t, f.rebuilt(t), now, "readable", 0)
 	f.act(t, review, `{"outputs":[],"review":"approved"}`, false)
 	if !f.page.CanComplete || f.page.Acceptance != nil || now.AttemptNo != 2 || now.SHA256 != old.SHA256 {
 		t.Fatal("bad rework or premature acceptance")
@@ -87,6 +88,9 @@ func TestWorkflowAcceptanceVersions(t *testing.T) {
 		f.page.Requirements[2].Verdict != "unverified" || strings.Contains(f.result.Text, "PRIVATE compared") {
 		t.Fatal("wrong completion receipt")
 	}
+	if f.page.Access.Task || f.page.Access.Notebook || len(f.page.AvailableActions) != 0 || f.page.Example != nil || f.page.Usage != nil {
+		t.Fatal("completion receipt still offers tools")
+	}
 	view, state, _ := supplementView(t, f.c, p)
 	if state.Completed || !state.CompleteRequested || state.Acceptance == nil || *state.Acceptance != want {
 		t.Fatal("incorrect completion request")
@@ -98,6 +102,7 @@ func TestWorkflowAcceptanceVersions(t *testing.T) {
 	if err != nil || replayErr != nil || rendered != recovered || !strings.Contains(rendered, "PRIVATE compared") || !strings.Contains(rendered, "final_answer") {
 		t.Fatal("missing acceptance on recovery", err, replayErr)
 	}
+	f.requireDelivery(t, recovered, now, "delivered", 0)
 	f.root.finish <- nil
 	waitTaskLease(t, f.c, localipc.StartTurnResult{TreeID: p.TreeID, RunID: f.root.tasks.Parent.RunID})
 	after, settled, _ := supplementView(t, f.c, p)
