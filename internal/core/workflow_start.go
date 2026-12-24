@@ -227,8 +227,10 @@ func (c *Core) resumeWorkflowRoot(snapshot *providerconfig.Snapshot, s *treeStat
 	if err != nil {
 		return rootChoice{}, err
 	}
-	if !root.adapter.caps.HostTasks || root.spec.Selection.Permission&driver.Task == 0 {
-		return rootChoice{}, selectionFailure(driver.PermissionUnsupported)
+	root.spec.WorkflowStar = true
+	root.spec.RetainedWorkflowTools = s.strictAcceptance == nil
+	if err := root.spec.CheckHostTools(root.adapter.caps); err != nil {
+		return rootChoice{}, selectionFailure(err)
 	}
 	if p := s.workflowGrants; p != nil {
 		if p.Domain != c.workflowPermissionDomain() {
@@ -250,8 +252,6 @@ func (c *Core) resumeWorkflowRoot(snapshot *providerconfig.Snapshot, s *treeStat
 		}
 	}
 	wf.profiles = profiles
-	root.spec.WorkflowStar = true
-	root.spec.RetainedWorkflowTools = s.strictAcceptance == nil
 	return root, nil
 }
 

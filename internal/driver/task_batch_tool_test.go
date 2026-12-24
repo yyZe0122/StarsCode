@@ -63,11 +63,12 @@ func TestTaskBatchRegistrationScope(t *testing.T) {
 	if !slices.Equal(tools.Names(""), []string{"task", "list_models", "task_batch"}) {
 		t.Fatal(tools)
 	}
-	for _, id := range []string{"codex", "claude", "acp", NativeID, "antigravity", "unknown"} {
-		spec := TurnSpec{Selection: Selection{Driver: id, Permission: AllEffects}, HostTools: tools}
-		allowed := id == "codex" || id == "claude" || id == "acp"
-		if (spec.CheckHostTools() == nil) != allowed {
-			t.Fatalf("bad registration on %s", id)
+	for _, registration := range []ToolRegistration{RegisterTaskTools, RegisterTask | RegisterListModels, RegisterTask | RegisterTaskBatch, RegisterTaskBatch, 0} {
+		spec := TurnSpec{Selection: Selection{Driver: "codex", Permission: AllEffects}, HostTools: tools}
+		caps := Capabilities{Effects: AllEffects, CanBeChild: true, HostTasks: true, Workflow: WorkflowRequiresMutating, Registration: registration}
+		allowed := registration == RegisterTaskTools
+		if (spec.CheckHostTools(caps) == nil) != allowed {
+			t.Fatalf("bad registration on %d", registration)
 		}
 		if !allowed {
 			continue
@@ -76,20 +77,20 @@ func TestTaskBatchRegistrationScope(t *testing.T) {
 			t.Fatal("missing host batch guidance")
 		}
 		spec.Child = true
-		if err := spec.CheckHostTools(); err != nil {
+		if err := spec.CheckHostTools(caps); err != nil {
 			t.Fatal(err)
 		}
 		spec.WorkflowPlanet = true
-		if spec.CheckHostTools() == nil {
+		if spec.CheckHostTools(caps) == nil {
 			t.Fatal("workflow planet")
 		}
 		spec.Child, spec.WorkflowPlanet, spec.WorkflowStar = false, false, true
-		if spec.CheckHostTools() == nil {
+		if spec.CheckHostTools(caps) == nil {
 			t.Fatal("workflow star")
 		}
 		spec.WorkflowStar = false
 		spec.Selection.Permission = MutatingEffects
-		if spec.CheckHostTools() == nil {
+		if spec.CheckHostTools(caps) == nil {
 			t.Fatal("lost task permission")
 		}
 	}

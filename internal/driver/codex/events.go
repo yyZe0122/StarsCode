@@ -71,7 +71,8 @@ type projectedItem struct {
 	terminal   commandTarget
 	changes    []fileChange
 	mcp        mcpTarget
-	inputProof [sha256.Size]byte
+	inputProof *[sha256.Size]byte // nil only when no tracked arguments were announced
+	inputBound bool
 	parts      map[int]*strings.Builder
 	recall     func(string) error
 }
@@ -81,6 +82,9 @@ type commandTarget struct{ cwd, processID string }
 func (p *turnProjection) project(message rpcMessage) (bool, error) {
 	if p.ended || !projectedMethod(message.Method) {
 		return false, nil
+	}
+	if message.Method == "item/started" || message.Method == "item/completed" {
+		return false, p.projectItem(message)
 	}
 	// Route before decoding item contents so another thread's output
 	// cannot influence the active turn.
@@ -124,23 +128,6 @@ func (p *turnProjection) project(message rpcMessage) (bool, error) {
 		default:
 			return false, providerapi.WithFailure(errors.New("invalid Codex turn completion status"), providerapi.OfficialFailure(ID, "protocol_invalid"))
 		}
-	case "item/started", "item/completed":
-		done := message.Method == "item/completed"
-		if !done && n.Item.Type == dynamicToolItem && (n.Item.Tool == "task_notebook" || p.workflowStar && n.Item.Tool == "task") &&
-			p.privateItem(message.Params, n.Item.ID, n.Item.Tool) == nil {
-			return false, errors.New("invalid Codex private tool item owner")
-		}
-		if err := p.lifecycle(n.Item, done); err != nil {
-			return false, err
-		}
-		if done && n.Item.Type == dynamicToolItem {
-			item := p.items[n.Item.ID]
-			if receive := item.recall; receive != nil {
-				item.recall = nil
-				return false, receive(p.privateEcho(message.Params, n.Item.ID, item.mcp.Tool))
-			}
-		}
-		return false, nil
 	case "item/agentMessage/delta":
 		return false, p.delta(n.ItemID, "agentMessage", 0, n.Delta)
 	case "item/reasoning/summaryTextDelta":
@@ -155,28 +142,105 @@ func (p *turnProjection) project(message rpcMessage) (bool, error) {
 	return false, nil
 }
 
-func (p *turnProjection) privateItem(raw json.RawMessage, id, tool string) providerconfig.Fields {
-	var fields providerconfig.Fields
-	if fields.UnmarshalJSON(raw) != nil || fields["threadId"] != p.threadID || fields["turnId"] != p.turnID {
+func (p *turnProjection) projectItem(message rpcMessage) error {
+	notice := readRPCObject(message.Params, "threadId", "turnId", "item", "agentId")
+	threadID, turnID := notice.text("threadId"), notice.text("turnId")
+	if threadID == "" || turnID == "" || message.ID != nil {
+		return protocolFailure(errors.New("invalid Codex item notification"))
+	}
+	if threadID != p.threadID || turnID != p.turnID || notice["item"] == nil {
+		// A compacted handoff echo retains only the turn identifiers.
 		return nil
 	}
-	item, _ := fields["item"].(providerconfig.Fields)
-	if item["type"] != dynamicToolItem || item["id"] != id || item["tool"] != tool || item["namespace"] != nil ||
-		(tool == "task_notebook" || tool == "task") && (fields["agentId"] != nil || item["agentId"] != nil) {
-		return nil
+	done := message.Method == "item/completed"
+	fields := readRPCObject(notice["item"], "type", "id", "tool", "namespace", "agentId", "arguments", "status", "success", "contentItems")
+	if fields == nil {
+		return protocolFailure(errors.New("invalid Codex item payload"))
 	}
-	return item
+	id := fields.text("id")
+	item := p.items[id]
+	if kind := fields.text("type"); kind != dynamicToolItem {
+		if item != nil && item.kind == dynamicToolItem {
+			return runtimeProtocolFailure(errors.New("Codex dynamic tool item changed type"), "tool_identity")
+		}
+		n := itemNotice{ID: id, Type: kind}
+		switch kind {
+		case "commandExecution", "fileChange", "mcpToolCall":
+			if !validItemID(id) || !notice.absentOrNull("agentId") || !fields.absentOrNull("agentId") || !n.readApprovalItem(fields) {
+				return protocolFailure(errors.New("invalid Codex approval item"))
+			}
+		default:
+			if json.Unmarshal(notice["item"], &n) != nil {
+				return protocolFailure(errors.New("invalid Codex item type or payload"))
+			}
+		}
+		return p.lifecycle(n, done)
+	}
+	if !notice.absentOrNull("agentId") || !fields.absentOrNull("agentId") ||
+		done && (item == nil || !item.started) || !done && item != nil {
+		return runtimeProtocolFailure(errors.New("invalid Codex dynamic tool owner"), "tool_identity")
+	}
+	n := itemNotice{ID: id, Type: dynamicToolItem, mcpTarget: mcpTarget{Tool: fields.text("tool")},
+		Namespace: fields["namespace"], Arguments: fields["arguments"]}
+	if err := p.lifecycle(n, done); err != nil {
+		if done {
+			return runtimeProtocolFailure(err, "tool_completion")
+		}
+		return runtimeProtocolFailure(err, "tool_interface")
+	}
+	if done && item.recall != nil {
+		receive := item.recall
+		item.recall = nil
+		if err := receive(privateEcho(fields)); err != nil {
+			return driver.RuntimeIssue{Reason: "receipt", Cause: err}
+		}
+	}
+	return nil
+}
+
+// Read only the fields that bind this operation or describe its completion.
+// A field used by another item type can be unrelated metadata here.
+func (n *itemNotice) readApprovalItem(fields rpcObject) bool {
+	if !fields.optional("status", &n.Status) {
+		return false
+	}
+	switch n.Type {
+	case "commandExecution":
+		return !fields.hasAlias("cwd", "source", "processId", "exitCode") &&
+			fields.optional("cwd", &n.Cwd) && fields.optional("source", &n.Source) &&
+			fields.optional("processId", &n.Process) && fields.optional("exitCode", &n.ExitCode)
+	case "mcpToolCall":
+		return !fields.hasAlias("server", "environmentId") && fields.optional("server", &n.Server) &&
+			fields.optional("tool", &n.Tool) && fields.optional("environmentId", &n.Environment)
+	case "fileChange":
+		var changes []json.RawMessage
+		if fields.hasAlias("changes") || !fields.optional("changes", &changes) {
+			return false
+		}
+		for _, raw := range changes {
+			entry := readRPCObject(raw, "path", "kind")
+			kind := readRPCObject(entry["kind"], "type", "move_path")
+			var change fileChange
+			if kind == nil || !entry.optional("path", &change.Path) || !kind.optional("type", &change.Kind.Type) ||
+				!kind.optional("move_path", &change.Kind.Move) {
+				return false
+			}
+			n.Changes = append(n.Changes, change)
+		}
+		return true
+	}
+	return false
 }
 
 // A completion without an unambiguous, successful full echo is not a receipt.
-func (p *turnProjection) privateEcho(raw json.RawMessage, id, tool string) string {
-	item := p.privateItem(raw, id, tool)
-	content, _ := item["contentItems"].([]any)
-	if item["status"] != "completed" || item["success"] != true || len(content) != 1 {
+func privateEcho(item rpcObject) string {
+	var content []json.RawMessage
+	if item.text("status") != "completed" || string(item["success"]) != "true" ||
+		json.Unmarshal(item["contentItems"], &content) != nil || len(content) != 1 {
 		return ""
 	}
-	block, _ := content[0].(providerconfig.Fields)
-	if len(block) != 2 || block["type"] != "inputText" {
+	var block providerconfig.Fields
+	if block.UnmarshalJSON(content[0]) != nil || len(block) != 2 || block["type"] != "inputText" {
 		return ""
 	}
 	text, _ := block["text"].(string)
@@ -247,7 +311,8 @@ func (p *turnProjection) lifecycle(n itemNotice, done bool) error {
 	}
 	switch n.Type {
 	case dynamicToolItem:
-		if n.Tool != item.mcp.Tool || len(n.Namespace) != 0 && string(n.Namespace) != "null" {
+		if n.Tool != item.mcp.Tool || len(n.Namespace) != 0 && string(n.Namespace) != "null" ||
+			item.inputBound && n.Arguments != nil && !item.matchesInput(n.Arguments) {
 			return errors.New("Codex dynamic tool item changed its target")
 		}
 		// Dynamic arguments and response contents belong only to the RPC.
@@ -295,8 +360,8 @@ func (item *projectedItem) bindTargets(n itemNotice) error {
 			return errors.New("invalid Codex dynamic tool item")
 		}
 		item.mcp = n.mcpTarget
-		if n.Tool == "task_batch" || n.Tool == "task_notebook" || n.Tool == "task" {
-			item.inputProof = dynamicInputFingerprint(n.Arguments)
+		if n.Arguments != nil && (n.Tool == "task_batch" || n.Tool == "task_notebook" || n.Tool == "task") {
+			item.inputProof = new(dynamicInputFingerprint(n.Arguments))
 		}
 	case "commandExecution":
 		target := commandTarget{cwd: n.Cwd}
@@ -305,17 +370,17 @@ func (item *projectedItem) bindTargets(n itemNotice) error {
 		}
 		if item.started && item.terminal != target &&
 			(item.terminal.cwd != target.cwd || item.terminal.processID != "" || target.processID == "") {
-			return errors.New("Codex command item changed its terminal target")
+			return driver.RuntimeIssue{Reason: "approval", Cause: errors.New("Codex command item changed its terminal target")}
 		}
 		item.terminal = target
 	case "fileChange":
 		if item.started && !reflect.DeepEqual(item.changes, n.Changes) {
-			return errors.New("Codex file item changed its approval targets")
+			return driver.RuntimeIssue{Reason: "approval", Cause: errors.New("Codex file item changed its approval targets")}
 		}
 		item.changes = n.Changes
 	case "mcpToolCall":
 		if item.started && item.mcp != n.mcpTarget {
-			return errors.New("Codex MCP item changed its approval target")
+			return driver.RuntimeIssue{Reason: "approval", Cause: errors.New("Codex MCP item changed its approval target")}
 		}
 		item.mcp = n.mcpTarget
 	}

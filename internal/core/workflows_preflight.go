@@ -156,6 +156,7 @@ func (c *Core) workflowRoots(ctx context.Context, snapshot *providerconfig.Snaps
 	var report []localipc.WorkflowNodePreflight
 	var failure error
 	for _, root := range roots {
+		root.spec.WorkflowStar = true
 		if w.intents != nil {
 			root.grants = &workflowPermissions{Version: workflowPermissionVersion, Domain: c.workflowPermissionDomain(), MainModel: w.mainModel, Share: w.share}
 		}
@@ -168,11 +169,12 @@ func (c *Core) workflowRoots(ctx context.Context, snapshot *providerconfig.Snaps
 		}
 		if err == nil {
 			root.planets = models
-			root.spec.WorkflowStar = true
 			if root.grants != nil && !w.reviewOnly {
-				if root.spec.Selection.Driver == driver.NativeID &&
+				if root.adapter.caps.Workflow == driver.WorkflowScoped &&
 					workflowDelta(recordProfile(starRef, *w.profiles[starRef]), root.spec.Selection.Permission) != 0 &&
-					!slices.ContainsFunc(models, func(m workflowPlanetModel) bool { return workflowOfficial(m.Driver) }) {
+					!slices.ContainsFunc(models, func(m workflowPlanetModel) bool {
+						return c.drivers[m.Driver].caps.Workflow == driver.WorkflowRequiresMutating
+					}) {
 					continue
 				}
 				// Bind the one displayed combination. The router and its
@@ -232,8 +234,8 @@ func (c *Core) workflowNodes(ctx context.Context, snapshot *providerconfig.Snaps
 				root.grants.add(n, *p, w.intents[n.NodeID], root.spec.Selection, root.evidence)
 				row.State, row.Reason, check = "allowed", "supported", rootErr
 				pick = starPick
-				if check == nil && (!root.adapter.caps.HostTasks || root.spec.Selection.Permission&driver.Task == 0) {
-					check = driver.PermissionUnsupported
+				if check == nil {
+					check = root.spec.CheckHostTools(root.adapter.caps)
 				}
 			case root.spec.Selection.Driver == "":
 				row.State, row.Reason = "conditional", "parent_call_required"
@@ -265,7 +267,7 @@ func (c *Core) workflowNodes(ctx context.Context, snapshot *providerconfig.Snaps
 				if n.Kind == workflow.Planet && delegation != "" && pick != nil {
 					switch driver.SelectionError(code) {
 					case driver.PermissionEscalation, driver.TreeDepthLimit, driver.TreeNodeLimit:
-						row.Reason = c.blockedPlanetReason(snapshot, root, n, workflowExecutionProfile(*p, w.intents[n.NodeID], pick.selected().Driver), pick)
+						row.Reason = c.blockedPlanetReason(snapshot, root, n, workflowExecutionProfile(*p, w.intents[n.NodeID], c.drivers[pick.selected().Driver].caps.Workflow), pick)
 					}
 				}
 				if failure == nil {
@@ -292,7 +294,7 @@ func workflowDelegationReason(snapshot *providerconfig.Snapshot, root rootChoice
 	switch {
 	case root.spec.Selection.Driver == "":
 		return ""
-	case !root.adapter.caps.HostTasks:
+	case !root.adapter.caps.CanSupervise():
 		return "host_tasks_unsupported"
 	case !snapshot.Chat.TaskEnabled():
 		return "task_disabled"
@@ -311,10 +313,13 @@ func workflowDelegationReason(snapshot *providerconfig.Snapshot, root rootChoice
 // model. This result never enters admission or the frozen bindings.
 func (c *Core) blockedPlanetReason(snapshot *providerconfig.Snapshot, root rootChoice, n workflow.Node, p agentprofile.ProfileV1, pick *profileCandidate) string {
 	selected := pick.selection(p)
-	adapter := c.drivers[selected.Driver]
+	_, adapter, err := c.selectChild(snapshot, NodeSpec{Selection: selected}, root.spec.Selection, taskNode{})
+	if err != nil || !adapter.caps.CanRunPlanet() || root.spec.RequireApproval && !adapter.caps.InheritedApproval {
+		return string(driver.PermissionUnsupported)
+	}
 	ancestor := root.spec.Selection
 	ancestor.Permission &= p.Permissions() &^ driver.Task
-	selected, err := c.chooseChild(snapshot, adapter, NodeSpec{Selection: selected}, selected, ancestor, taskNode{}, "",
+	selected, err = c.chooseChild(snapshot, adapter, NodeSpec{Selection: selected}, selected, ancestor, taskNode{}, "",
 		root.limits.MaxDepth == 1, p.Worktree == agentprofile.Isolated)
 	if err == nil && root.spec.RequireApproval && adapter.kind == nativeDriver {
 		err = c.requireNativeApproval(&selected)
@@ -367,7 +372,7 @@ func (c *Core) workflowPlanetCandidate(ctx context.Context, snapshot *providerco
 }
 
 func (c *Core) preflightPlanet(snapshot *providerconfig.Snapshot, root rootChoice, workspace string, n workflow.Node, original agentprofile.ProfileV1, candidate *profileCandidate, intent string) (childChoice, string, error) {
-	p := workflowExecutionProfile(original, intent, candidate.selected().Driver)
+	p := workflowExecutionProfile(original, intent, c.drivers[candidate.selected().Driver].caps.Workflow)
 	// Check one new edge against the admitted root ceiling. Actual rule
 	// delivery and a live parent lease are still required at dispatch.
 	parent := childParent{

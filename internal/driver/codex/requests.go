@@ -37,17 +37,13 @@ var (
 	errUnsupportedRequest = errors.New("Codex sent an unsupported server request")
 )
 
-type requestItem struct {
-	turnRef
-	ItemID string `json:"itemId"`
-}
-
 type requestIdentity struct {
 	method, item, approval string
 }
 
 type serverInteraction struct {
 	message      rpcMessage
+	requestBytes int // Original wire size, even when the raw tool params have been discarded.
 	key          rpcID
 	identity     requestIdentity
 	approval     driver.ApprovalRequest
@@ -73,24 +69,55 @@ func (h *Handle) interaction(turn *turnProjection, message rpcMessage, key rpcID
 	default: // includes every other locked ServerRequest method
 		return req, errUnsupportedRequest
 	}
-	var owner requestItem
-	if json.Unmarshal(message.Params, &owner) != nil || owner.ThreadID != h.ref || owner.TurnID == "" || owner.TurnID != turn.turnID ||
-		(message.Method != mcpApproval && !validItemID(owner.ItemID)) {
+	// Only native interactions have a recursively checked payload. Dynamic
+	// tool arguments are decoded by the selected tool above.
+	var fields providerconfig.Fields
+	if fields.UnmarshalJSON(message.Params) != nil || hasConfigAlias(fields, "threadId", "turnId", "itemId", "agentId") {
+		if message.Method == userInput {
+			return req, protocolFailure(errUserInput)
+		}
+		return req, protocolFailure(errors.New("invalid Codex interaction fields"))
+	}
+	itemID, _ := fields["itemId"].(string)
+	if h.ref == "" || h.ref != turn.threadID || fields["threadId"] != h.ref || turn.turnID == "" || fields["turnId"] != turn.turnID ||
+		fields["agentId"] != nil || (message.Method != mcpApproval || fields["itemId"] != nil) && !validItemID(itemID) {
 		return req, errors.New("Codex server request does not belong to the bound turn or item")
 	}
-	req.identity = requestIdentity{method: message.Method, item: owner.ItemID}
-	item := turn.items[owner.ItemID]
+	req.identity = requestIdentity{method: message.Method, item: itemID}
+	item := turn.items[itemID]
 	switch message.Method {
 	case commandApproval:
+		permissions, _ := fields["additionalPermissions"].(providerconfig.Fields)
+		if hasConfigAlias(fields, "kind", "approvalId", "environmentId", "command", "cwd", "networkApprovalContext",
+			"proposedNetworkPolicyAmendments", "additionalPermissions", "availableDecisions") ||
+			hasConfigAlias(permissions, "network", "fileSystem") {
+			return req, protocolFailure(errCommandApproval)
+		}
 		return h.commandInteraction(req, item)
 	case fileApproval:
+		if hasConfigAlias(fields, "grantRoot") {
+			return req, protocolFailure(errFileApproval)
+		}
+		if fields["grantRoot"] != nil && fields["grantRoot"] != "" {
+			return req, errFileApproval
+		}
 		return h.fileInteraction(req, item)
 	case mcpApproval:
+		meta, _ := fields["_meta"].(providerconfig.Fields)
+		schema, _ := fields["requestedSchema"].(providerconfig.Fields)
+		if hasConfigAlias(fields, "serverName", "environmentId", "mode", "url", "elicitationId", "requestedSchema", "_meta") ||
+			hasConfigAlias(meta, "codex_approval_kind", "tool_name", "codex_requires_user_input") ||
+			hasConfigAlias(schema, "type", "properties", "required") {
+			return req, protocolFailure(errMCPApproval)
+		}
 		return h.mcpInteraction(req, turn)
 	case userInput:
-		questions, err := parseQuestions(message.Params, owner.ItemID)
+		questions, err := parseQuestions(fields, itemID)
 		req.questions = questions
-		if err != nil || !driver.ValidJSONUnicode(message.ID) {
+		if err != nil {
+			return req, err
+		}
+		if !driver.ValidJSONUnicode(message.ID) {
 			return req, errUserInput
 		}
 		// The RPC ID is echoed verbatim and may itself need escaping. Reserve
@@ -101,6 +128,10 @@ func (h *Handle) interaction(turn *turnProjection, message rpcMessage, key rpcID
 		}
 		return req, nil
 	default: // an empty permission grant has no host interaction
+		permissions, _ := fields["permissions"].(providerconfig.Fields)
+		if hasConfigAlias(fields, "permissions") || hasConfigAlias(permissions, "network", "fileSystem") {
+			return req, protocolFailure(errors.New("invalid Codex permission request"))
+		}
 		req.identity = requestIdentity{}
 		return req, nil
 	}
@@ -204,10 +235,7 @@ type fileChange struct {
 }
 
 func (h *Handle) fileInteraction(req serverInteraction, item *projectedItem) (serverInteraction, error) {
-	var p struct {
-		GrantRoot string `json:"grantRoot"`
-	}
-	if h.permission&driver.FileWrite == 0 || json.Unmarshal(req.message.Params, &p) != nil || p.GrantRoot != "" ||
+	if h.permission&driver.FileWrite == 0 ||
 		item == nil || item.kind != "fileChange" || !item.started || item.finished {
 		return req, errFileApproval
 	}
@@ -320,7 +348,7 @@ func (h *Handle) mcpInteraction(req serverInteraction, turn *turnProjection) (se
 	}
 	target := mcpTarget{Server: p.Server, Tool: p.Meta.Tool, Environment: p.Environment}
 	id := turn.activeMCPItemID(target)
-	if id == "" {
+	if id == "" || req.identity.item != "" && req.identity.item != id {
 		return req, errMCPApproval
 	}
 	req.identity = requestIdentity{method: mcpApproval, item: id}
@@ -352,9 +380,11 @@ type nativeQuestion struct {
 	question driver.Question
 }
 
-func parseQuestions(raw json.RawMessage, itemID string) ([]nativeQuestion, error) {
-	var fields providerconfig.Fields
-	if fields.UnmarshalJSON(raw) != nil || reservedQuestionID(itemID) {
+func parseQuestions(fields providerconfig.Fields, itemID string) ([]nativeQuestion, error) {
+	if hasConfigAlias(fields, "questions") {
+		return nil, protocolFailure(errUserInput)
+	}
+	if reservedQuestionID(itemID) {
 		return nil, errUserInput
 	}
 	questions, _ := fields["questions"].([]any)
@@ -365,11 +395,8 @@ func parseQuestions(raw json.RawMessage, itemID string) ([]nativeQuestion, error
 	out := make([]nativeQuestion, 0, len(questions))
 	for _, value := range questions {
 		question, _ := value.(providerconfig.Fields)
-		// Do not interpret a differently cased privacy flag as an absent one.
-		for key := range question {
-			if key != "isSecret" && strings.EqualFold(key, "isSecret") {
-				return nil, errUserInput
-			}
+		if hasConfigAlias(question, "id", "question", "isSecret", "isOther", "options") {
+			return nil, protocolFailure(errUserInput)
 		}
 		id, _ := question["id"].(string)
 		prompt, _ := question["question"].(string)
@@ -387,6 +414,9 @@ func parseQuestions(raw json.RawMessage, itemID string) ([]nativeQuestion, error
 		q := nativeQuestion{id: id, question: driver.Question{Question: prompt, ChoiceOnly: len(options) != 0 && !other}}
 		for _, value := range options {
 			option, _ := value.(providerconfig.Fields)
+			if hasConfigAlias(option, "label", "description") {
+				return nil, protocolFailure(errUserInput)
+			}
 			label, _ := option["label"].(string)
 			description, text := option["description"].(string)
 			if strings.TrimSpace(label) == "" || len(label) > 512 || len(description) > 512 || option["description"] != nil && !text {
@@ -464,7 +494,7 @@ func (r serverInteraction) answer(ctx context.Context, opts driver.TurnOptions) 
 			action = "accept"
 		case driver.Deny:
 		default:
-			return nil, errors.New("Codex received an invalid decision from the approval bridge")
+			return nil, driver.RuntimeIssue{Reason: "approval", Cause: errors.New("Codex received an invalid decision from the approval bridge")}
 		}
 		if r.message.Method == mcpApproval {
 			if action == "accept" {

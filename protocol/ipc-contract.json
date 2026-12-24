@@ -1659,6 +1659,18 @@
       "model_list",
       "result_validation"
     ],
+    "runtimeReasons": [
+      "tool_interface",
+      "tool_identity",
+      "tool_permission",
+      "tool_input",
+      "tool_completion",
+      "approval",
+      "request_duplicate",
+      "request_withdrawn",
+      "receipt",
+      "workflow_supervision"
+    ],
     "inspectionReasons": [
       "config_invalid",
       "credential_unavailable",
@@ -6524,6 +6536,7 @@
         "fields": {
           "category": "FailureCategory",
           "check?": "typeof codexModelChecks[number]",
+          "runtime_reason?": "typeof runtimeReasons[number]",
           "code": "string",
           "source": "string",
           "stage": "string",

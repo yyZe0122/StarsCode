@@ -24,8 +24,8 @@ const (
 var (
 	errPermission       = errors.New("invalid or unowned ACP permission request")
 	errPendingApprovals = errors.New("ACP pending permission request limit exceeded")
-	errUnresolved       = errors.New("ACP prompt ended with a pending permission request")
-	errApprovalBridge   = errors.New("ACP approval bridge failed")
+	errUnresolved       = driver.RuntimeIssue{Reason: "approval", Cause: errors.New("ACP prompt ended with a pending permission request")}
+	errApprovalBridge   = driver.RuntimeIssue{Reason: "approval", Cause: errors.New("ACP approval bridge failed")}
 )
 
 type permissionRequest struct {

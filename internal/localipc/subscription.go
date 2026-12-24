@@ -223,9 +223,9 @@ func (e TreeEvent) takeFailure(payload object) error {
 	if _, present := payload["failure"]; !present {
 		return nil
 	}
-	var f providerapi.Failure
+	var f *providerapi.Failure
 	var state string
-	if payload.take("failure", &f) != nil || f.Check != "" {
+	if payload.takeTurnFailure(&f, e.Type == "run.finished") != nil || e.Type == "task.state" && f.RuntimeReason != "" {
 		return errors.New("localipc: invalid event failure")
 	}
 	switch e.Type {

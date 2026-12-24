@@ -89,7 +89,7 @@ func TestImportOnlyOnNewNativeRoot(t *testing.T) {
 		t.Fatal("resumed import", err)
 	}
 	frozen := driver.NewRuleBundle("", driver.RuleSummary{Sources: []driver.RuleSource{{Level: driver.ProfileRules, ProfileRef: &driver.ProfileRef{}}}})
-	for _, spec := range []driver.TurnSpec{{Child: true}, {WorkflowPlanet: true}, {WorkflowStar: true}, {Rules: frozen}} {
+	for _, spec := range []driver.TurnSpec{{Child: true}, {Child: true, WorkflowPlanet: true}, {WorkflowStar: true, Selection: driver.Selection{Permission: driver.Task}}, {Rules: frozen}} {
 		spec.Selection.Driver = driver.NativeID
 		h, err := d.Open(ctx, spec)
 		if err != nil {

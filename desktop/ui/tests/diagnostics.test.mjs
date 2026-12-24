@@ -9,6 +9,7 @@ const busy = { ...old, seq: "2", level: "warn", operation: "official_quota_read"
   result: "inspection_busy", correlation_id: "a".repeat(32), duration_ms: 0 };
 const failed = { ...busy, seq: "3", result: "failed", correlation_id: "b".repeat(32),
   failure: { category: "driver", code: "process_exit", stage: "process", source: "codex", exit_code: 17, retryable: false } };
+const protocol = { category: "driver", code: "protocol_invalid", stage: "protocol", source: "codex", retryable: false };
 
 for (const [language, label] of [["zh", "诊断关联号"], ["en", "Diagnostic ID"]]) {
   test("agent diagnostics keep the specific reason in both languages · " + language, async () => {
@@ -28,6 +29,47 @@ for (const [language, label] of [["zh", "诊断关联号"], ["en", "Diagnostic I
       for (const value of [component, code, stage]) assert.ok(fields.includes(value));
       assert.ok(!fields.includes("PRIVATE"));
     }
+  });
+
+  test("runtime diagnostics and workflow guidance require evidence · " + language, async () => {
+    starsDOM();
+    globalThis.window = Object.assign(new EventTarget(), { __STARSCODE_SYSTEM_LANGUAGE__: language });
+    const { failureInfo, receipt } = await source("failure");
+    const unknown = { category: "unclassified", stage: "turn", code: "driver_unknown", source: "codex", retryable: false };
+    for (const [base, runtime_reason, zh, en] of [
+      [protocol, "tool_interface", "请求格式", "dynamic tool request"],
+      [protocol, "tool_identity", "当前轮次", "this turn"],
+      [protocol, "tool_permission", "未授权", "not authorized"],
+      [protocol, "tool_input", "声明的输入", "announced input"],
+      [protocol, "tool_completion", "完成回显", "tool completion"],
+      [protocol, "request_duplicate", "重复", "duplicate"],
+      [{ ...unknown, source: "acp" }, "approval", "审批", "approval"],
+      [{ ...unknown, source: "claude" }, "request_withdrawn", "撤回", "withdrew"],
+      [unknown, "receipt", "回执", "receipt"],
+      [{ ...unknown, code: "turn_unknown", source: "core" }, "workflow_supervision", "恒星监督", "workflow state"],
+    ]) {
+      const f = { ...base, runtime_reason, detail: "PRIVATE" };
+      const info = failureInfo(f);
+      assert.ok(info.summary.includes(language === "zh" ? zh : en), runtime_reason);
+      assert.equal(info.action, "diagnostics");
+      assert.ok(receipt(f).some(([, value]) => value === runtime_reason));
+      assert.doesNotMatch(JSON.stringify([info, receipt(f)]), /PRIVATE/);
+    }
+    for (const invalid of [{ source: "claude" }, { stage: "rpc" }, { check: "model_list" }, { runtime_reason: "PRIVATE" }]) {
+      const f = { ...protocol, runtime_reason: "tool_input", ...invalid };
+      assert.equal(failureInfo(f).summary, failureInfo(protocol).summary);
+      assert.doesNotMatch(JSON.stringify(receipt(f)), /tool_input|PRIVATE|model_list/);
+    }
+    const { pendingSummary } = await source("workflow-progress-rows");
+    const pending = { kind: "needs_decision", node_id: "doc", attempt_no: 2, run_id: "run", pending_id: "pending",
+      actions: ["continue", "terminate"], reason: "write_unconfirmed" };
+    const summary = pendingSummary(pending, new StarsElement("div"));
+    const visible = summary.children.filter(child => child !== summary.querySelector("details")).map(n => n.textContent).join(" ");
+    for (const text of language === "zh" ? ["节点 doc", "尝试 #2", "不要重复提交", "继续、终止实例"]
+      : ["Node doc", "attempt #2", "Do not resubmit", "Continue, Terminate instance"]) assert.ok(visible.includes(text), text);
+    const stalled = pendingSummary({ ...pending, reason: "no_progress" }, new StarsElement("div"));
+    assert.ok(stalled.textContent.includes(language === "zh" ? "剩余次数" : "remaining attempts"));
+    assert.doesNotMatch(stalled.textContent, /Codex|tool_input|protocol_invalid/);
   });
 
   test("diagnostic IDs in history, live details and copied receipts · " + language, async ctx => {
@@ -89,5 +131,17 @@ for (const [language, label] of [["zh", "诊断关联号"], ["en", "Diagnostic I
     }
     assert.match(writes.at(-1), /process_exit/);
     assert.match(writes.at(-1), / = 17/);
+    frames.onmessage({ kind: "log_entry", subscription_id: "logs", entry: {
+      ...old, seq: "4", component: "core", operation: "turn_finish", result: "failed",
+      failure: { ...protocol, runtime_reason: "tool_input", detail: "PRIVATE" },
+    } });
+    await new Promise(resolve => setImmediate(resolve));
+    const runtime = tail.children.find(n => n.textContent.includes("tool_input"));
+    assert.ok(runtime.querySelector("summary").textContent.includes(language === "zh" ? "声明的输入" : "announced input"));
+    runtime.dispatchEvent(new MouseEvent());
+    document.body.querySelector(".context-menu").querySelectorAll("button")[1].click();
+    assert.ok(writes.at(-1).includes((language === "zh" ? "运行原因" : "Runtime reason") + " = tool_input"));
+    assert.match(writes.at(-1), /protocol_invalid/);
+    assert.doesNotMatch(writes.at(-1), /PRIVATE/);
   });
 }

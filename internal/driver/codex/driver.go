@@ -77,6 +77,7 @@ func (Driver) Describe() driver.Capabilities {
 	return driver.Capabilities{
 		Modes: []driver.Mode{driver.Agent}, Effects: driver.AllEffects, CanBeChild: true, HostTasks: true,
 		NativeResume: true, NeedsApprovalBridge: true,
+		Workflow: driver.WorkflowRequiresMutating, InheritedApproval: true, Registration: driver.RegisterTaskTools | driver.RegisterDrawing,
 		TextContext: true, DeliveryReceipt: true, SupportsHandoff: true, ProgressProof: true, ContextRecall: true, ContextUsage: true, TaskNotebook: true,
 		ImageInput: true, MaxImagesPerTurn: maxImagesPerTurn, MaxImageBytes: providerapi.MaxInputImageBytes,
 	}
@@ -116,7 +117,7 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (_ d
 	if err := CheckSelection(spec.Selection); err != nil {
 		return nil, err
 	}
-	if err := spec.CheckHostTools(); err != nil {
+	if err := spec.CheckHostTools(d.Describe()); err != nil {
 		return nil, err
 	}
 	registration := spec.PromptLanguage

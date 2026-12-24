@@ -60,11 +60,12 @@ func TestRecallRegistration(t *testing.T) {
 		t.Fatal("registration and hook drift")
 	}
 	spec := TurnSpec{HostTools: tools}
-	if spec.CheckHostTools() != nil || !strings.Contains(spec.InvocationPrompt("mcp__starscode__"), "mcp__starscode__recall_context") || !strings.Contains(spec.InvocationPrompt(""), "cannot delegate") {
+	caps := Capabilities{Effects: AllEffects, ContextRecall: true, CanBeChild: true, HostTasks: true, Workflow: WorkflowScoped}
+	if spec.CheckHostTools(caps) != nil || !strings.Contains(spec.InvocationPrompt("mcp__starscode__"), "mcp__starscode__recall_context") || !strings.Contains(spec.InvocationPrompt(""), "cannot delegate") {
 		t.Fatal("invalid recall-only prompt")
 	}
-	for _, spec := range []TurnSpec{{HostTools: tools, Child: true}, {HostTools: tools, WorkflowPlanet: true}, {HostTools: tools, WorkflowStar: true}, {HostTools: legacy, Selection: Selection{Driver: NativeID, Permission: Task}}} {
-		if spec.CheckHostTools() != PermissionUnsupported {
+	for _, spec := range []TurnSpec{{HostTools: tools, Child: true}, {HostTools: tools, Child: true, WorkflowPlanet: true}, {HostTools: tools, WorkflowStar: true, Selection: Selection{Permission: Task}}, {HostTools: legacy, Selection: Selection{Driver: NativeID, Permission: Task}}} {
+		if spec.CheckHostTools(caps) != PermissionUnsupported {
 			t.Error("invalid registration", spec)
 		}
 	}

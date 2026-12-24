@@ -338,6 +338,48 @@ func TestDescribe(t *testing.T) {
 	}
 }
 
+func TestACPProfileOnlyNarrowsCapabilities(t *testing.T) {
+	local := localFixture(t, scenario{}, "")
+	kimi := namedKimi(t, newFixture(t, scenario{}), false)
+	for _, f := range []fixture{local, kimi} {
+		d := f.backend()
+		caps := d.Describe()
+		ordinary := f.instance.ACPProfile() == providerconfig.LocalCommandACPProfile
+		if caps.CanBeChild != ordinary || caps.HostTasks != ordinary || (caps.Effects&driver.Task != 0) != ordinary ||
+			(caps.Registration == driver.RegisterTaskTools) != ordinary || caps.CanSupervise() || caps.CanRunPlanet() || caps.InheritedApproval {
+			t.Fatalf("%s: %+v", f.instance.ACPProfile(), caps)
+		}
+		spec := f.spec("")
+		spec.Child = true
+		if err := d.checkBinding(spec); (err == nil) != ordinary {
+			t.Fatalf("ordinary child on %s: %v", f.instance.ACPProfile(), err)
+		}
+		spec.WorkflowPlanet = true
+		if !errors.Is(d.checkBinding(spec), driver.PermissionUnsupported) {
+			t.Fatal("admitted ACP planet")
+		}
+		spec.WorkflowPlanet, spec.Child, spec.WorkflowStar = false, false, true
+		spec.Selection.Permission |= driver.Task
+		spec.TaskRegistered = true
+		if !errors.Is(d.checkBinding(spec), driver.PermissionUnsupported) {
+			t.Fatal("admitted ACP star")
+		}
+	}
+	caps := (Driver{}).Describe()
+	caps.HostTasks, caps.CanBeChild, caps.NativeResume, caps.SupportsHandoff = false, false, false, false
+	if err := Restrict(&caps, "work", local.instance.ACPProfile()); err != nil || caps.HostTasks || caps.CanBeChild ||
+		caps.Registration != 0 || caps.NativeResume || caps.SupportsHandoff {
+		t.Fatalf("instance raised driver ceiling %+v, %v", caps, err)
+	}
+	profile, _ := agentenv.DescribeACPProfile(kimi.instance.ACPProfile())
+	profile.Capabilities.HostTasks = true
+	caps = (Driver{}).Describe()
+	RestrictProfile(&caps, profile)
+	if caps.HostTasks || caps.CanBeChild || caps.Registration != 0 || caps.Effects&driver.Task != 0 {
+		t.Fatal("profile metadata granted Kimi delegation")
+	}
+}
+
 func TestAdmissionMakesNoLaunchPreparation(t *testing.T) {
 	f := newFixture(t, scenario{})
 	for _, tc := range []struct {

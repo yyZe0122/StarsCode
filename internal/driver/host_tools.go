@@ -9,6 +9,30 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 )
 
+// ToolRegistration describes the external tools a driver can register.
+// Native provides these through its own registry. Recall and the notebook
+// have separate capabilities and require a registration even on Native.
+type ToolRegistration uint8
+
+const (
+	RegisterTask ToolRegistration = 1 << iota
+	RegisterListModels
+	RegisterTaskBatch
+	RegisterDrawing
+
+	RegisterTaskTools = RegisterTask | RegisterListModels | RegisterTaskBatch
+)
+
+// NewTaskTools is only for fresh bindings. A resume must use the original
+// registration, which may predate list_models or task_batch.
+func (c Capabilities) NewTaskTools(permission Permission, workflow bool) HostTools {
+	if !c.HostTasks || permission&c.Effects&Task == 0 || c.Registration&RegisterTask == 0 || workflow && !c.CanSupervise() {
+		return HostTools{}
+	}
+	list := !workflow && c.Registration&RegisterListModels != 0
+	return HostTools{TaskRegistered: true, ListModelsRegistered: list, TaskBatchRegistered: list && c.Registration&RegisterTaskBatch != 0}
+}
+
 // HostTools records registration for one backend reference.
 // A permission alone cannot grant new tools to a resumed thread.
 type HostTools struct {
@@ -66,32 +90,24 @@ func (t HostTools) Ready(opts TurnOptions) bool {
 			!opts.Tasks.WorkflowStar && !opts.WorkflowPlanet && opts.WriteImage == nil && !opts.Candidate)
 }
 
-func (s TurnSpec) CheckHostTools() error {
-	if s.RetainedWorkflowTools && !s.WorkflowStar {
+func (s TurnSpec) CheckHostTools(c Capabilities) error {
+	delegates := s.Selection.Permission&Task != 0
+	if s.Selection.Permission&^c.Effects != 0 || s.Child && !c.CanBeChild || delegates && !c.HostTasks ||
+		s.WorkflowStar && (s.Child || !delegates || !c.CanSupervise()) ||
+		s.WorkflowPlanet && (!s.Child || delegates || !c.CanRunPlanet()) ||
+		s.RetainedWorkflowTools && !s.WorkflowStar {
 		return PermissionUnsupported
 	}
-	if s.TaskBatchRegistered && (!s.Allows("task_batch") || s.Selection.Driver != "codex" &&
-		s.Selection.Driver != "claude" && s.Selection.Driver != "acp") {
+	if s.Child && s.RequireApproval && !c.InheritedApproval {
 		return PermissionUnsupported
 	}
-	if s.RecallRegistered && (s.Child || s.WorkflowStar || s.WorkflowPlanet) {
-		return PermissionUnsupported
-	}
-	if s.NotebookRegistered && (s.Child || s.WorkflowPlanet ||
-		s.Selection.Driver != NativeID && s.Selection.Driver != "codex" && s.Selection.Driver != "claude") {
-		return PermissionUnsupported
-	}
-	if s.Selection.Driver == NativeID {
-		if s.TaskRegistered || s.ListModelsRegistered || s.GenerateImageRegistered {
-			return PermissionUnsupported
-		}
-		return nil
-	}
-	if s.TaskRegistered != (s.Selection.Permission&Task != 0) ||
-		s.WorkflowStar && (!s.TaskRegistered || s.Child) ||
-		s.WorkflowPlanet && s.TaskRegistered ||
-		s.ListModelsRegistered && (!s.TaskRegistered || s.WorkflowStar) ||
-		s.GenerateImageRegistered && (s.Child || s.WorkflowStar || s.WorkflowPlanet) {
+	allowed := c.NewTaskTools(s.Selection.Permission, s.WorkflowStar)
+	if s.TaskRegistered != allowed.TaskRegistered ||
+		s.ListModelsRegistered && !allowed.ListModelsRegistered ||
+		s.TaskBatchRegistered && (!allowed.TaskBatchRegistered || !s.ListModelsRegistered) ||
+		s.GenerateImageRegistered && (s.Child || s.WorkflowStar || c.Registration&RegisterDrawing == 0) ||
+		s.RecallRegistered && (s.Child || s.WorkflowStar || !c.ContextRecall) ||
+		s.NotebookRegistered && (s.Child || !c.TaskNotebook) {
 		return PermissionUnsupported
 	}
 	return nil

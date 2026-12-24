@@ -9,7 +9,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/promptlang"
@@ -177,22 +176,6 @@ func (b *taskBridge) response(result driver.TaskResult, id json.RawMessage) any 
 	if result.Batch != nil {
 		return map[string]any{"content": []map[string]string{{"type": "text", "text": result.Batch.Text(b.lang, id)}}, "isError": false}
 	}
-	out := result.ForToolIn(b.lang)
-	text := out.Models
-	if text == "" || out.Err != nil {
-		s := out.Text
-		if len(s) > driver.MaxTaskResultBytes {
-			end := driver.MaxTaskResultBytes
-			for !utf8.RuneStart(s[end]) {
-				end--
-			}
-			s = s[:end]
-		}
-		data := map[string]string{"result": s}
-		out.Node.AddReceipt(data)
-		out.AddToolError(data, "task_failed")
-		raw, _ := json.Marshal(data)
-		text = string(raw)
-	}
-	return map[string]any{"content": []map[string]string{{"type": "text", "text": text}}, "isError": out.Err != nil}
+	task := result.ProjectTask(b.lang, "task_failed")
+	return map[string]any{"content": []map[string]string{{"type": "text", "text": task.HostedJSON(result.Models)}}, "isError": task.Err != nil}
 }

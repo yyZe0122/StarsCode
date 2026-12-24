@@ -54,7 +54,7 @@ func (c *Core) dispatchWorkflow(ctx context.Context, root *scheduledCall, batch 
 	if !active {
 		return []driver.TaskResult{{Err: driver.TaskParentMismatch}}, nil
 	}
-	if !root.adapter.caps.HostTasks || s.calls[root.ref.TaskID].selection.Permission&driver.Task == 0 {
+	if !root.adapter.caps.CanSupervise() || s.calls[root.ref.TaskID].selection.Permission&driver.Task == 0 {
 		return []driver.TaskResult{{Err: driver.PermissionUnsupported}}, nil
 	}
 

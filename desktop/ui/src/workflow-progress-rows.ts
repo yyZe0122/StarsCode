@@ -35,26 +35,28 @@ export function pendingSummary(pending: WorkflowPending, shortcuts: HTMLElement,
   const block = element("section", "", "progress-pending");
   const reason = pendingReason(pending);
   const location = [pending.node_id && t("节点 ", "Node ") + pending.node_id, pending.edge_id && t("边 ", "Edge ") + pending.edge_id,
-    pending.attempt_no && t("节点尝试 #", "Node attempt #") + pending.attempt_no, pending.review_seq && t("审阅 #", "Review #") + pending.review_seq];
+    pending.attempt_no && t("节点尝试 #", "Node attempt #") + pending.attempt_no, pending.review_seq && t("审阅 #", "Review #") + pending.review_seq].filter(Boolean).join(" · ");
   block.append(element("strong", reason));
+  if (location) block.append(line(location));
   if (pending.reason === "supervisor_request") {
     block.append(line(t("请查看任务记录中的问题、依据和拟改范围。继续运行不会批准新的写入路线，额外调用可能计费。",
       "Review the issue, evidence and proposed scope in the task notebook. Continuing grants no new write path. Additional calls may incur charges.")));
   } else if (pending.reason === "write_unconfirmed") {
-    block.append(line([...location, t("请核对原请求回执、文件差异和外部操作。不要重复提交或改投其他模型。",
-      "Check the original receipt, file changes and external actions. Do not resubmit or switch models.")].filter(Boolean).join(" · ")));
+    block.append(line(t("请核对原请求回执、文件差异和外部操作。不要重复提交或改投其他模型。",
+      "Check the original receipt, file changes and external actions. Do not resubmit or switch models.")));
+  } else if (pending.reason === "no_progress" || pending.reason === "node_retries_exhausted") {
+    block.append(line(t("请先查看本次执行记录，核对已完成的工作和剩余次数，再决定下一步。",
+      "Review this execution, completed work and remaining attempts before deciding what to do next.")));
   }
   if (pending.kind === "needs_decision" && Object.hasOwn(workflowResumeRejections, pending.reason)) {
     block.append(line(t("自动续轮未启动，未扣次数。请恢复原配置后手动继续或终止实例。系统不会自动重发。",
       "The next turn did not start automatically. No attempt was used. Restore the original settings, then continue manually or terminate the instance. There is no automatic retry.")));
   }
-  block.append(shortcuts);
+  block.append(line(t("允许操作 · ", "Available actions · ") + pending.actions.map(a => actions[a]).join(t("、", ", "))), shortcuts);
   if (failure) block.append(failure);
   const details = element("details");
   details.append(element("summary", t("待处理项详情", "Pending item details")));
-  if (location.some(Boolean)) details.append(element("p", location.filter(Boolean).join(" · ")));
-  details.append(element("p", t("原轮次 ID ", "Original turn ID ")), element("code", pending.run_id), element("p", t("待处理项 ID ", "Pending item ID ")), element("code", pending.pending_id),
-    element("p", t("允许操作 · ", "Available actions · ") + pending.actions.map(a => actions[a]).join(t("、", ", "))));
+  details.append(element("p", t("原轮次 ID ", "Original turn ID ")), element("code", pending.run_id), element("p", t("待处理项 ID ", "Pending item ID ")), element("code", pending.pending_id));
   block.append(details);
   return block;
 }

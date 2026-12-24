@@ -5,7 +5,7 @@ export { inspectionErrorCodes, officialSetupPolicies } from "./types";
 
 export function codexModelCheck(f: Failure) {
   if (f.source === "codex" && f.category === "driver" && f.code === "protocol_invalid"
-      && f.stage === "protocol" && f.retryable === false) {
+      && f.stage === "protocol" && f.retryable === false && f.runtime_reason === undefined) {
     return codexModelChecks.find(check => check === f.check);
   }
 }

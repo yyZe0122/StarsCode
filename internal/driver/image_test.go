@@ -30,11 +30,12 @@ func TestDrawingArgumentsAndRegistration(t *testing.T) {
 		t.Fatal("invalid drawing-only registration")
 	}
 	spec := TurnSpec{HostTools: tools}
-	if spec.CheckHostTools() != nil || !strings.Contains(spec.InvocationPrompt(""), "generate_image") {
+	caps := Capabilities{Registration: RegisterDrawing, CanBeChild: true}
+	if spec.CheckHostTools(caps) != nil || !strings.Contains(spec.InvocationPrompt(""), "generate_image") {
 		t.Fatal("missing drawing tool without task permission")
 	}
 	spec.Child = true
-	if spec.CheckHostTools() == nil {
+	if spec.CheckHostTools(caps) == nil {
 		t.Fatal("drawing tool authorized on a child")
 	}
 	if json.Unmarshal([]byte(`{"task":true,"list_models":true}`), &tools) != nil || tools.GenerateImageRegistered {

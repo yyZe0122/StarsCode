@@ -23,13 +23,32 @@ func terminalFailure(state string, adapter driverAdapter, err error) *providerap
 	if errors.Is(err, workflow.ErrInvalid) || errors.Is(err, driver.OutputTruncated) {
 		return providerapi.NewFailure("response_invalid")
 	}
+	issue, _ := errors.AsType[driver.RuntimeIssue](err)
+	if issue.Reason == "workflow_supervision" {
+		f := providerapi.NewFailure("turn_unknown")
+		f.RuntimeReason = issue.Reason
+		return f
+	}
 	if adapter.kind == officialDriver {
 		f := providerapi.OfficialFailure(adapter.id, "driver_unknown")
+		f.RuntimeReason = issue.Reason
 		if f.Valid() {
 			return f
 		}
 	}
 	return providerapi.NewFailure("turn_unknown")
+}
+
+// Both publication and replay have the committed driver of this invocation.
+// A workflow page is produced by Core for the supervisor only.
+func (s *treeState) validTurnFailure(task string, f *providerapi.Failure) bool {
+	if !f.Valid() || f.Check != "" {
+		return false
+	}
+	if f.RuntimeReason == "workflow_supervision" {
+		return s.workflow != nil && task == s.view.TreeID
+	}
+	return f.RuntimeReason == "" || f.Source == s.calls[task].selection.Driver
 }
 
 func knownFailure(err error) *providerapi.Failure {

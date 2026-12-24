@@ -1253,6 +1253,18 @@ func (o object) take(key string, target any) error {
 	return decodeField(key, raw, target)
 }
 
+// Only terminal history and events accept a runtime reason. Task startup
+// failures are decoded like other ordinary diagnostics.
+func (o object) takeTurnFailure(dst **providerapi.Failure, root bool) error {
+	if o["failure"] == nil {
+		return nil
+	}
+	if o.take("failure", dst) != nil || (*dst).Check != "" || !root && (*dst).RuntimeReason == "workflow_supervision" {
+		return errors.New("localipc: invalid turn failure")
+	}
+	return nil
+}
+
 func (o object) decode(required, optional map[string]any) error {
 	for key, target := range required {
 		if err := o.take(key, target); err != nil {
@@ -1267,10 +1279,9 @@ func (o object) decode(required, optional map[string]any) error {
 		if err := decodeField(key, raw, target); err != nil {
 			return err
 		}
-		// Model discovery reports and command errors consume their own
-		// failure before decoding ordinary optional fields.
-		if f, ok := target.(**providerapi.Failure); ok && (*f).Check != "" {
-			return errors.New("localipc: unexpected model discovery check")
+		// Specialized envelopes consume their own failure first.
+		if f, ok := target.(**providerapi.Failure); ok && ((*f).Check != "" || (*f).RuntimeReason != "") {
+			return errors.New("localipc: unexpected failure detail")
 		}
 	}
 	return nil

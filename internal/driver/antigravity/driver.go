@@ -119,8 +119,8 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (_ d
 	if err := CheckSelection(spec.Selection); err != nil {
 		return nil, err
 	}
-	if spec.Child || spec.WorkflowPlanet || spec.WorkflowStar || spec.HostTools != (driver.HostTools{}) {
-		return nil, driver.PermissionUnsupported
+	if err := spec.CheckHostTools(d.Describe()); err != nil {
+		return nil, err
 	}
 	provider, model, ok := driver.SplitModelRef(spec.Selection.Model)
 	if !ok || d.instance.Driver() != ID || d.instance.AuthMode() != "local" || provider != d.instance.ID() ||

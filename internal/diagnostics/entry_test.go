@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 const (
@@ -27,6 +29,38 @@ func stamped(t *testing.T, op Operation, result Result, f Fields) Entry {
 		t.Fatal(err)
 	}
 	return e
+}
+
+func TestRuntimeReasonLogScope(t *testing.T) {
+	f := providerapi.OfficialFailure("codex", "protocol_invalid")
+	f.RuntimeReason = "tool_input"
+	fields := Fields{Failure: f, RunID: hostID, Attrs: Attrs{Driver: "codex"}}
+	e := stamped(t, TurnFinish, Failed, fields)
+	line, err := e.Line()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := DecodeLine(line)
+	if err != nil || got.Failure == nil || *got.Failure != *f {
+		t.Fatal("lost runtime reason in log", err)
+	}
+	for _, tc := range []struct {
+		op     Operation
+		result Result
+	}{{TurnStart, Failed}, {TurnFinish, Cancelled}, {TurnFinish, DeadlineExceeded}, {OfficialModelsDiscover, Failed}, {ModelRoute, Failed}} {
+		if _, err := NewRecord(Error, tc.op, tc.result, fields); err == nil {
+			t.Fatal("accepted runtime reason outside failed turn", tc)
+		}
+	}
+	fields.Attrs.Driver = "claude"
+	if _, err := NewRecord(Error, TurnFinish, Failed, fields); err == nil {
+		t.Fatal("accepted a different driver for this interaction")
+	}
+	f.RuntimeReason, f.Check = "", "model_list"
+	if _, err := NewRecord(Error, TurnFinish, Failed, Fields{Failure: f}); err == nil {
+		t.Fatal("model discovery check on a turn")
+	}
+	stamped(t, OfficialModelsDiscover, Failed, Fields{Failure: f})
 }
 
 func TestOperationResults(t *testing.T) {

@@ -2,6 +2,7 @@ package codex
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -77,7 +78,7 @@ func parseRPCID(raw json.RawMessage) (rpcID, bool) {
 	if raw[0] == '"' {
 		key.quoted = true
 		err := json.Unmarshal(raw, &key.text)
-		return key, err == nil
+		return key, err == nil && driver.ValidJSONUnicode(raw)
 	}
 	err := json.Unmarshal(raw, &key.integer)
 	return key, err == nil
@@ -234,15 +235,78 @@ func (t *transport) readStdout() {
 	}
 }
 
+// Decode only this object. In particular, arguments belong to the tool's
+// parser, where a duplicate field is a correctable tool error.
+type rpcObject map[string]json.RawMessage
+
+func readRPCObject(raw []byte, known ...string) rpcObject {
+	d := json.NewDecoder(bytes.NewReader(raw))
+	if tok, err := d.Token(); err != nil || tok != json.Delim('{') {
+		return nil
+	}
+	fields := make(rpcObject)
+	for d.More() {
+		tok, err := d.Token()
+		key, ok := tok.(string)
+		if err != nil || !ok || fields[key] != nil {
+			return nil
+		}
+		var value json.RawMessage
+		if d.Decode(&value) != nil {
+			return nil
+		}
+		fields[key] = value
+	}
+	if tok, err := d.Token(); err != nil || tok != json.Delim('}') {
+		return nil
+	}
+	if _, err := d.Token(); err != io.EOF || fields.hasAlias(known...) {
+		return nil
+	}
+	return fields
+}
+
+func (o rpcObject) hasAlias(known ...string) bool {
+	for key := range o {
+		for _, name := range known {
+			if key != name && strings.EqualFold(key, name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (o rpcObject) text(key string) string {
+	var value string
+	if json.Unmarshal(o[key], &value) != nil || !driver.ValidJSONUnicode(o[key]) {
+		return ""
+	}
+	return value
+}
+
+func (o rpcObject) absentOrNull(key string) bool {
+	return o[key] == nil || string(o[key]) == "null"
+}
+
+func (o rpcObject) optional(key string, dst any) bool {
+	return o.absentOrNull(key) || driver.ValidJSONUnicode(o[key]) && json.Unmarshal(o[key], dst) == nil
+}
+
 func (m *rpcMessage) decode(line []byte, checkAll bool) bool {
-	if !utf8.Valid(line) || json.Unmarshal(line, m) != nil || !m.valid() {
+	if !utf8.Valid(line) {
+		return false
+	}
+	fields := readRPCObject(line, "id", "method", "params", "result", "error")
+	*m = rpcMessage{ID: fields["id"], Method: fields.text("method"), Params: fields["params"], Result: fields["result"], Error: fields["error"]}
+	if fields["method"] != nil && m.Method == "" || !m.valid() {
 		return false
 	}
 	if checkAll || len(line) <= maxRPCLine && (m.Method == "configWarning" || m.Method == "") {
-		// Reject duplicate envelope fields on configuration and binding
-		// responses. Large handoff echoes follow their own size checks.
+		// Configuration and binding responses also require unique nested keys.
+		// Large handoff echoes follow their own size checks.
 		var fields providerconfig.Fields
-		if fields.UnmarshalJSON(line) != nil || hasConfigAlias(fields, "id", "method", "params", "result", "error") {
+		if fields.UnmarshalJSON(line) != nil {
 			return false
 		}
 	}
@@ -256,7 +320,7 @@ func (m rpcMessage) valid() bool {
 		}
 	}
 	if m.Method != "" {
-		return m.Result == nil && m.Error == nil
+		return m.Result == nil && m.Error == nil && (m.Method != taskCall || m.ID != nil)
 	}
 	return m.ID != nil && (m.Result == nil) != (m.Error == nil)
 }
@@ -553,13 +617,24 @@ func (t *transport) sealTurn(ctx context.Context, reason error) error {
 
 var invalidServerRequest = json.RawMessage(`{"code":-32602,"message":"Invalid server request"}`)
 
+func protocolFailure(reason error) error {
+	return runtimeProtocolFailure(reason, "")
+}
+
+func runtimeProtocolFailure(cause error, reason string) error {
+	f := providerapi.OfficialFailure(ID, "protocol_invalid")
+	f.RuntimeReason = reason
+	return providerapi.WithFailure(cause, f)
+}
+
 func (t *transport) rejectRequest(ctx context.Context, message rpcMessage, reason error) error {
 	reply := rpcMessage{ID: message.ID, Error: invalidServerRequest}
 	var defaultReason error
 	switch message.Method {
 	case commandApproval:
+		fields := readRPCObject(message.Params, "availableDecisions")
 		var params commandRequest
-		if json.Unmarshal(message.Params, &params) == nil && params.allows("decline") {
+		if json.Unmarshal(fields["availableDecisions"], &params.Decisions) == nil && params.allows("decline") {
 			reply.Result = json.RawMessage(`{"decision":"decline"}`)
 		}
 		defaultReason = errors.New("Codex sent an invalid command approval request")
@@ -588,6 +663,14 @@ func (t *transport) rejectRequest(ctx context.Context, message rpcMessage, reaso
 	}
 	if reason == nil {
 		reason = defaultReason
+	} else if _, annotated := errors.AsType[driver.RuntimeIssue](reason); !annotated {
+		switch message.Method {
+		case commandApproval, fileApproval, mcpApproval, permissionApproval:
+			reason = driver.RuntimeIssue{Reason: "approval", Cause: reason}
+		}
+	}
+	if message.Method == taskCall && providerapi.FailureOf(reason) == nil {
+		reason = protocolFailure(reason)
 	}
 	return t.rejectReply(ctx, reply, reason)
 }

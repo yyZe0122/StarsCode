@@ -56,7 +56,7 @@ func TestDrawingDynamicCall(t *testing.T) {
 	}
 	h := Handle{ref: "thread", generateImageRegistered: true}
 	turn := turnProjection{threadID: h.ref, turnID: "turn", items: map[string]*projectedItem{}}
-	msg := rpcMessage{Method: taskCall, Params: json.RawMessage(`{"threadId":"thread","turnId":"turn","callId":"call","tool":"generate_image","arguments":{"prompt":"sky"}}`)}
+	msg := rpcMessage{Method: taskCall, ID: json.RawMessage("1"), Params: json.RawMessage(`{"threadId":"thread","turnId":"turn","callId":"call","tool":"generate_image","arguments":{"prompt":"sky"}}`)}
 	if _, err := h.interaction(&turn, msg, rpcID{}, driver.TaskHooks{}); err == nil {
 		t.Fatal("missing item accepted")
 	}

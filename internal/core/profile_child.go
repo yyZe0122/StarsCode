@@ -267,7 +267,7 @@ func (c *Core) planSelectedChild(ctx context.Context, snapshot *providerconfig.S
 	if resume {
 		evidence.Effort, evidence.HostTools = first.binding.Effort, first.binding.HostTools
 	} else if published {
-		evidence.HostTools = newHostTools(adapter, selected, parent.workflow)
+		evidence.HostTools = adapter.caps.NewTaskTools(selected.Permission, parent.workflow)
 		if profile == nil {
 			effort := binding.effort
 			if req.Effort != nil {
@@ -275,6 +275,11 @@ func (c *Core) planSelectedChild(ctx context.Context, snapshot *providerconfig.S
 			}
 			evidence.Effort = &effort
 		}
+	}
+	spec := driver.TurnSpec{Selection: selected, Child: true, WorkflowPlanet: parent.workflow,
+		RequireApproval: evidence.PermissionMode == "approval", HostTools: evidence.registeredTools(selected)}
+	if err := spec.CheckHostTools(adapter.caps); err != nil {
+		return none, err
 	}
 	if published && !parent.workflow {
 		step := candidateStep{Driver: selected.Driver, Model: selected.Model, Effort: binding.effort}
@@ -310,8 +315,8 @@ func (c *Core) childPolicy(snapshot *providerconfig.Snapshot, parent childParent
 		return none, driver.WorktreeBindingMismatch
 	}
 	depth := parent.depth + 1
-	if adapter.ordinaryTasksOnly && (parent.requireApproval || parent.workflow) {
-		// Local commands manage their own approvals.
+	if (parent.workflow || profile != nil) && !adapter.caps.CanRunPlanet() ||
+		parent.requireApproval && !adapter.caps.InheritedApproval {
 		return none, driver.PermissionUnsupported
 	}
 	if depth > parent.limits.MaxDepth {
@@ -322,7 +327,8 @@ func (c *Core) childPolicy(snapshot *providerconfig.Snapshot, parent childParent
 			return none, err
 		}
 	}
-	if !snapshot.Chat.TaskEnabled() || !parent.adapter.caps.HostTasks || parent.selection.Permission&driver.Task == 0 {
+	if !snapshot.Chat.TaskEnabled() || !parent.adapter.caps.HostTasks || parent.selection.Permission&driver.Task == 0 ||
+		parent.workflow && !parent.adapter.caps.CanSupervise() {
 		return none, driver.PermissionEscalation
 	}
 	if !resume && parent.nodes >= parent.limits.MaxTreeNodes {
@@ -346,7 +352,7 @@ func (c *Core) childPolicy(snapshot *providerconfig.Snapshot, parent childParent
 		// permits ordinary children to host tasks.
 		ancestor.Permission &^= driver.Task
 	}
-	atLimit := depth == parent.limits.MaxDepth || adapter.ordinaryTasksOnly && !resume && parent.nodes+1 >= parent.limits.MaxTreeNodes
+	atLimit := depth == parent.limits.MaxDepth || adapter.taskNeedsNode && !resume && parent.nodes+1 >= parent.limits.MaxTreeNodes
 	selected, err = c.chooseChild(snapshot, adapter, req, selected, ancestor, first, id, atLimit, isolate || parent.isolated)
 	if err != nil {
 		return none, err
@@ -357,14 +363,21 @@ func (c *Core) childPolicy(snapshot *providerconfig.Snapshot, parent childParent
 		}
 	}
 	if isolate && !resume {
-		if !c.log.Persistent() {
-			return none, driver.WorktreeRequiresHost
-		}
-		if selected.Permission&driver.FileWrite == 0 {
-			return none, driver.PermissionUnsupported
+		if err := c.checkNewWorktree(selected); err != nil {
+			return none, err
 		}
 	}
 	return childPlan{selection: selected, adapter: adapter, mode: mode}, nil
+}
+
+func (c *Core) checkNewWorktree(selected driver.Selection) error {
+	if !c.log.Persistent() {
+		return driver.WorktreeRequiresHost
+	}
+	if selected.Permission&driver.FileWrite == 0 {
+		return driver.PermissionUnsupported
+	}
+	return nil
 }
 
 func childProfileSelection(p agentprofile.ProfileV1, requested, first driver.Selection, pick *profileCandidate) (driver.Selection, error) {

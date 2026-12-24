@@ -113,6 +113,9 @@ func TestTurnRuleReceiptFailureSendsNoUser(t *testing.T) {
 			h := f.bindTurn(t, t.Context(), "", ruleBundle("rules"))
 			_, err := runWithBridge(h, t.Context(), turnInput, driver.TurnOptions{RulesApplied: tc.receipt})
 			checkTurnError(t, err, tc.want)
+			if issue, ok := errors.AsType[driver.RuntimeIssue](err); tc.want != nil && (!ok || issue.Reason != "receipt") {
+				t.Fatal("lost rule receipt evidence", err)
+			}
 			f.checkTurnReclaimed(t, h, 0, 0)
 			if len(f.eventsOf(t, "input:user")) != 0 {
 				t.Fatal("sent user input after an unavailable rule receipt")

@@ -3,6 +3,61 @@ use super::*;
 const ID: &str = "5d09eff3b7755385d1093ca5c83561d7";
 
 #[test]
+fn runtime_reasons_stay_on_failed_turns() {
+    let protocol = json!({"source":"codex","category":"driver","code":"protocol_invalid",
+        "stage":"protocol","retryable":false,"runtime_reason":"tool_input"});
+    let decode = |f: &Value| serde_json::from_str::<Failure<false, true>>(&f.to_string());
+    let row = json!({"seq":"1","at":"2026-01-02T03:04:05Z","level":"warn",
+        "component":"core","operation":"turn_finish","result":"failed","failure":protocol});
+    let log = |r: &Value| serde_json::from_str::<LogEntry>(&r.to_string());
+    let live = |kind: &str, payload: Value| {
+        let mut frame = event(payload);
+        frame["event"]["type"] = json!(kind);
+        parse(&frame)
+    };
+    let root = |f: &Value| json!({"run_id":INSTANCE,"state":"failed","failure":f});
+    let child = |f: &Value| json!({"run_id":INSTANCE,"event":{"type":"task_end","state":"failed","task_id":INSTANCE},"failure":f});
+    assert_eq!(json!(decode(&protocol).unwrap()), protocol);
+    assert_eq!(json!(log(&row).unwrap()), row);
+    assert!(live("run.finished", root(&protocol)).is_ok());
+    assert!(live("driver.event", child(&protocol)).is_ok());
+    assert!(live("task.state", root(&protocol)).is_err());
+    assert!(serde_json::from_str::<Failure>(&protocol.to_string()).is_err());
+    assert!(serde_json::from_str::<Failure<true>>(&protocol.to_string()).is_err());
+    for (key, wrong) in [
+        ("source", json!("claude")),
+        ("stage", json!("rpc")),
+        ("check", json!("model_list")),
+        ("runtime_reason", json!("workflow_supervision")),
+        ("runtime_reason", json!("PRIVATE")),
+        ("runtime_reason", Value::Null),
+    ] {
+        let mut bad = row.clone();
+        bad["failure"][key] = wrong;
+        assert!(decode(&bad["failure"]).is_err());
+        assert!(log(&bad).is_err());
+        assert!(live("run.finished", root(&bad["failure"])).is_err());
+    }
+    for (key, wrong) in [
+        ("operation", json!("model_route")),
+        ("result", json!("cancelled")),
+        ("attrs", json!({"driver":"claude"})),
+    ] {
+        let mut bad = row.clone();
+        bad[key] = wrong;
+        assert!(log(&bad).is_err());
+    }
+    let mut supervisor = row;
+    supervisor["failure"] = json!({"source":"core","category":"unclassified",
+        "code":"turn_unknown","stage":"turn","retryable":false,"runtime_reason":"workflow_supervision"});
+    assert!(log(&supervisor).is_ok());
+    assert!(live("run.finished", root(&supervisor["failure"])).is_ok());
+    assert!(live("driver.event", child(&supervisor["failure"])).is_err());
+    supervisor["task_id"] = json!(TREE);
+    assert!(log(&supervisor).is_err());
+}
+
+#[test]
 fn agent_failures_preserve_their_source_and_stage() {
     for (source, category, code, stage) in [
         ("codex", "config", "config_fallback", "initialize"),

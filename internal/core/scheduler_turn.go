@@ -406,7 +406,7 @@ func (c *Core) optionsWithDirectory(call *scheduledCall, directory *driver.TaskD
 		}
 	}
 	t.mu.Unlock()
-	if c.bindInteractions != nil && !call.adapter.noInteractions {
+	if c.bindInteractions != nil && call.adapter.usesInteractions() {
 		c.bindInteractions(call, &opts)
 	}
 	if narrow := call.adapter.taskHooks; narrow != nil {

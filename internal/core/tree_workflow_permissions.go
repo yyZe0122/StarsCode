@@ -17,10 +17,10 @@ func (p *workflowPermissions) profile(g workflow.ExecutionGraph, id string) prof
 		return original
 	}
 	n := p.grant(id)
-	officialChild := original.Kind == workflow.Star && slices.ContainsFunc(p.Nodes, func(child workflowNodeGrant) bool {
-		return child.NodeID != id && workflowOfficial(child.Selection.Driver)
+	coverChild := original.Kind == workflow.Star && slices.ContainsFunc(p.Nodes, func(child workflowNodeGrant) bool {
+		return child.NodeID != id && publishedV2DriverRules[child.Selection.Driver].workflow == driver.WorkflowRequiresMutating
 	})
-	return workflowPolicy(original, n.Intent, n.Selection.Driver, officialChild)
+	return workflowPolicy(original, n.Intent, publishedV2DriverRules[n.Selection.Driver].workflow, coverChild)
 }
 
 func (p *workflowPermissions) check(id string, actual driver.Selection, b sessionBinding) error {
@@ -91,7 +91,7 @@ func (p *workflowPermissions) validate(row startRecord) error {
 			}
 		}
 		rule, known := publishedV2DriverRules[s.Driver]
-		if !known || s.Driver != driver.NativeID && !workflowOfficial(s.Driver) || rule.checkSelection != nil && rule.checkSelection(s) != nil ||
+		if !known || !rule.workflow.Supported() || rule.checkSelection != nil && rule.checkSelection(s) != nil ||
 			rule.official && n.PermissionMode != "full" && n.PermissionMode != "approval" || !rule.official && n.PermissionMode != "" {
 			return driver.PermissionUnsupported
 		}

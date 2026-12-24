@@ -82,6 +82,10 @@ func TestCodexHostAbortCascadesWithOneCutoff(t *testing.T) {
 				f.write(t, ".allow-task-trigger", "go")
 			}
 			finish := f.finish(t, run, want)
+			if reason := map[string]string{"withdraw": "request_withdrawn", "item-completed": "tool_completion", "turn-completed": "receipt"}[trigger]; reason != "" &&
+				(finish.Failure == nil || finish.Failure.RuntimeReason != reason) {
+				t.Fatalf("lost %s evidence: %+v", trigger, finish.Failure)
+			}
 			rootDeadline, rootBounded := root.cleanup.Deadline()
 			childDeadline, childBounded := child.cleanup.Deadline()
 			var signal driver.Cancellation
@@ -271,9 +275,9 @@ func awaitProviderGate(t *testing.T, gate <-chan struct{}) {
 }
 
 func TestCodexHostWriteWithdrawalDoesNotRetry(t *testing.T) {
-	for _, test := range []struct{ behavior, reason string }{
-		{"write-withdraw", "withdrew"},
-		{"duplicate-rpc-writing", "repeated a server request ID"},
+	for _, test := range []struct{ behavior, code, reason, runtime string }{
+		{"write-withdraw", "turn_failed", "withdrew", "request_withdrawn"},
+		{"duplicate-rpc-writing", "protocol_invalid", "protocol_invalid", "request_duplicate"},
 	} {
 		t.Run(test.behavior, func(t *testing.T) {
 			f := newCodexTaskFixture(t, map[string]codexfixture.HostTurn{"run": {
@@ -289,7 +293,7 @@ func TestCodexHostWriteWithdrawalDoesNotRetry(t *testing.T) {
 			f.awaitMethod(t, "task-response-prefix")
 			f.write(t, ".allow-task-trigger", "go")
 			finish := f.finish(t, run, failed)
-			if !matchesOfficialFinish(finish, "codex", "turn_failed") || !strings.Contains(context.Cause(root.ctx).Error(), test.reason) ||
+			if !matchesOfficialFinish(finish, "codex", test.code) || finish.Failure.RuntimeReason != test.runtime || !strings.Contains(context.Cause(root.ctx).Error(), test.reason) ||
 				countMethod(f.methods(t), "task-response-prefix") != 1 || len(codexReplies(t, f.codexCase)) != 0 {
 				t.Fatalf("uncertain task reply was not kept terminal: %+v / %v", finish, f.methods(t))
 			}

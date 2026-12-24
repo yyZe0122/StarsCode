@@ -452,7 +452,7 @@ func (s *treeState) encodeWorkflowPage(afterID string, hints workflowPage, rules
 		}
 		return string(raw), err
 	}
-	return "", errStorage
+	return "", driver.RuntimeIssue{Reason: "workflow_supervision", Cause: errStorage}
 }
 
 // Never synthesize a target from another page or invent user content.

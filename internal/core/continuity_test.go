@@ -107,7 +107,7 @@ func TestLocalACPResumeRejectionIsBoundToAttempt(t *testing.T) {
 	adapter.prepare = func(_ *Core, _ *providerconfig.Snapshot, s driver.Selection) (driverBinding, error) {
 		s.Provider = "work"
 		return driverBinding{selection: s, modelID: "chat", protocol: v2LocalCommand, address: "local",
-			profile: &v2LocalACP, ordinaryRootOnly: true, freezeEffort: true, scope: scope, modeDigest: mode,
+			profile: &v2LocalACP, freezeEffort: true, scope: scope, modeDigest: mode,
 			bind: func(driverOpen) (driver.Driver, error) { return d, nil }}, nil
 	}
 	c.drivers[acp.ID] = adapter

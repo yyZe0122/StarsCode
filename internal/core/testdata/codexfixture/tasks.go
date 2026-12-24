@@ -153,16 +153,23 @@ func (f *fakeCodexServer) sendHostCall(call HostCall) (fixtureRequest, error) {
 		return fixtureRequest{}, errors.New("attempted a fixture call without a stored registration")
 	}
 	if call.Fault != "missing-item" && call.Fault != "duplicate" {
-		if err := f.startItem("dynamicToolCall", call.CallID, map[string]any{"tool": call.tool(), "arguments": call.Arguments}); err != nil {
+		if err := f.startItem("dynamicToolCall", call.CallID, map[string]any{"tool": call.tool(), "arguments": call.Arguments, "namespace": nil}); err != nil {
 			return fixtureRequest{}, err
 		}
 	}
 	params := map[string]any{"callId": call.CallID, "tool": call.tool(), "arguments": call.Arguments}
+	if f.setup.Behavior == "workflow" || call.tool() == "task_notebook" {
+		params["namespace"], params["supportedResultFormat"] = nil, "structuredContent"
+	}
 	switch call.Fault {
 	case "null-namespace":
 		params["namespace"] = nil
 	case "namespace":
 		params["namespace"] = "unexpected"
+	case "alias":
+		params["CallId"] = call.CallID
+	case "agent":
+		params["agentId"] = "child"
 	case "switch-tool":
 		params["tool"] = "task"
 	case "tool":
@@ -203,7 +210,15 @@ func (f *fakeCodexServer) receiveHostResponse(req fixtureRequest, call HostCall,
 		len(text) > 64<<10 && call.tool() != "task_batch" {
 		return errors.New("invalid task response shape")
 	}
-	if supervisor != nil {
+	if supervisor != nil && call.tool() == "task" {
+		if call.ID == `"state"` {
+			var body map[string]string
+			if json.Unmarshal([]byte(text), &body) != nil || body["error"] != "" {
+				return errors.New("invalid workflow state response")
+			}
+			*supervisor = testdata.Supervisor{}
+			text = body["result"]
+		}
 		if err := supervisor.Advance(text); err != nil {
 			return err
 		}
@@ -252,10 +267,10 @@ func (f *fakeCodexServer) receiveHostResponse(req fixtureRequest, call HostCall,
 	if err := f.recordInteractionReply(req, reply); err != nil {
 		return err
 	}
-	if (call.tool() == "recall_context" || call.tool() == "task_notebook") && call.Expect != "failure" && call.Fault != "no-echo" {
+	if (supervisor != nil || call.tool() == "recall_context" || call.tool() == "task_notebook") && call.Expect != "failure" && call.Fault != "no-echo" {
 		return f.announce("item/completed", map[string]any{"item": map[string]any{
 			"type": "dynamicToolCall", "id": call.CallID, "tool": call.tool(), "status": "completed",
-			"success": true, "contentItems": content,
+			"namespace": nil, "arguments": call.Arguments, "success": true, "contentItems": content,
 		}})
 	}
 	return f.finishHostItem(call)
@@ -299,13 +314,23 @@ func (f *fakeCodexServer) runWorkflow(input string) error {
 	if err := supervisor.Advance(input); err != nil {
 		return err
 	}
-	for supervisor.Action != "" {
-		call := HostCall{ID: fmt.Sprintf("%q", supervisor.Action), CallID: "item-" + supervisor.Action, Arguments: supervisor.Arguments}
+	invoke := func(call HostCall) error {
 		req, err := f.sendHostCall(call)
 		if err != nil {
 			return err
 		}
-		if err := f.receiveHostResponse(req, call, &supervisor); err != nil {
+		return f.receiveHostResponse(req, call, &supervisor)
+	}
+	if f.registered["task_notebook"] {
+		if err := invoke(HostCall{ID: `"state"`, CallID: "item-state", Arguments: json.RawMessage(`{"action":"state"}`)}); err != nil {
+			return err
+		}
+		if err := invoke(HostCall{ID: `"requirements"`, CallID: "item-requirements", Tool: "task_notebook", Arguments: json.RawMessage(`{"action":"read","section":"requirements"}`)}); err != nil {
+			return err
+		}
+	}
+	for supervisor.Action != "" {
+		if err := invoke(HostCall{ID: fmt.Sprintf("%q", supervisor.Action), CallID: "item-" + supervisor.Action, Arguments: supervisor.Arguments}); err != nil {
 			return err
 		}
 	}

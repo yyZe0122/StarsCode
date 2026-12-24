@@ -50,6 +50,7 @@ func TestNativeNotebookBoundRoot(t *testing.T) {
 		t.Fatal("granted unregistered tool on resume", err)
 	}
 	spec.NotebookRegistered = true
+	spec.Selection.Permission = driver.Task
 	for _, star := range []bool{false, true} {
 		spec.WorkflowStar = star
 		opened, err := d.Open(t.Context(), spec)

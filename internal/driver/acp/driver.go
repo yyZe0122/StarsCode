@@ -43,44 +43,43 @@ type Profile struct {
 	Name, Version string
 }
 
-func describeProfile(instance providerconfig.OfficialInstance) (agentenv.ACPProfile, error) {
-	p, ok := agentenv.DescribeACPProfile(instance.ACPProfile())
+func describeProfile(provider, name string) (agentenv.ACPProfile, error) {
+	p, ok := agentenv.DescribeACPProfile(name)
 	if !ok {
-		return agentenv.ACPProfile{}, fmt.Errorf("%w: provider[%q].acp_profile: ACP has no verified authentication directory mapping", providerconfig.ConfigError, instance.ID())
+		return agentenv.ACPProfile{}, fmt.Errorf("%w: provider[%q].acp_profile: ACP has no verified authentication directory mapping", providerconfig.ConfigError, provider)
 	}
 	return p, nil
 }
 
 func ProfileFor(instance providerconfig.OfficialInstance) (Profile, error) {
-	p, err := describeProfile(instance)
+	p, err := describeProfile(instance.ID(), instance.ACPProfile())
 	return Profile{Name: p.Name, Version: p.Version}, err
 }
 
-func Restrict(caps *driver.Capabilities, snapshot *providerconfig.Snapshot, model string) error {
-	provider, _, _ := driver.SplitModelRef(model)
-	instance, err := snapshot.OfficialInstance(ID, provider)
-	if err != nil {
-		return err
-	}
-	p, err := describeProfile(instance)
-	if err != nil {
-		return err
-	}
+func Restrict(caps *driver.Capabilities, provider, name string) error {
+	p, err := describeProfile(provider, name)
 	RestrictProfile(caps, p)
-	return nil
+	return err
 }
 
 // RestrictProfile applies the same static ceiling at catalog and admission.
 func RestrictProfile(caps *driver.Capabilities, p agentenv.ACPProfile) {
 	limits := p.Capabilities
+	local := p.Name == providerconfig.LocalCommandACPProfile
 	caps.StrictPlan = caps.StrictPlan && limits.StrictPlan
-	caps.HostTasks = caps.HostTasks && limits.HostTasks
-	caps.CanBeChild = caps.CanBeChild && p.Name == providerconfig.LocalCommandACPProfile
+	caps.HostTasks = caps.HostTasks && local && limits.HostTasks
+	caps.CanBeChild = caps.CanBeChild && local
+	caps.Workflow, caps.InheritedApproval = driver.NoWorkflow, false
+	caps.Registration &= driver.RegisterTaskTools
+	if !caps.HostTasks {
+		caps.Effects &^= driver.Task
+		caps.Registration = 0
+	}
 	caps.NeedsApprovalBridge = caps.NeedsApprovalBridge || limits.NeedsApprovalBridge
 	caps.NativeResume = caps.NativeResume && limits.NativeResume
 	caps.TextContext = caps.TextContext && limits.TextContext
 	caps.DeliveryReceipt = caps.DeliveryReceipt && limits.DeliveryReceipt
-	caps.SupportsHandoff = caps.AcceptsHandoff()
+	caps.SupportsHandoff = caps.SupportsHandoff && limits.SupportsHandoff && caps.AcceptsHandoff()
 	caps.StructuredHistory, caps.ContextRecall, caps.ProgressProof, caps.TaskNotebook = false, false, false, false
 }
 
@@ -147,14 +146,20 @@ func (d Driver) WithVerifiedRuleFreeRef(ref string) Driver {
 	return d
 }
 
-func (Driver) Describe() driver.Capabilities {
-	return driver.Capabilities{
+func (d Driver) Describe() driver.Capabilities {
+	caps := driver.Capabilities{
 		Modes: []driver.Mode{driver.Agent}, Effects: driver.AllEffects, HostTasks: true, CanBeChild: true,
-		ImageInput: true, MaxImagesPerTurn: providerapi.MaxImagesPerTurn, MaxImageBytes: providerapi.MaxInputImageBytes,
+		Registration: driver.RegisterTaskTools,
+		ImageInput:   true, MaxImagesPerTurn: providerapi.MaxImagesPerTurn, MaxImageBytes: providerapi.MaxInputImageBytes,
 		MaxImageRequestBytes: maxImageRequestBytes,
 		ContextUsage:         true, PlanUpdates: true, CommandUpdates: true, Notifications: true,
 		NeedsApprovalBridge: true, NativeResume: true, TextContext: true, DeliveryReceipt: true, SupportsHandoff: true,
 	}
+	if d.instance.Driver() == ID {
+		p, _ := agentenv.DescribeACPProfile(d.instance.ACPProfile())
+		RestrictProfile(&caps, p)
+	}
+	return caps
 }
 
 // CheckSelection validates the ACP mode and effective permission profile.
@@ -200,8 +205,6 @@ func (d Driver) checkBinding(spec driver.TurnSpec) error {
 		if effort != "" && !providerconfig.ValidACPThoughtLevel(effort) {
 			return driver.InvalidSelection
 		}
-	} else if spec.Child || spec.TaskRegistered {
-		return driver.PermissionUnsupported
 	} else if spec.EffectiveEffort("") != "" {
 		return driver.InvalidSelection
 	}
@@ -218,8 +221,8 @@ func (d Driver) checkBinding(spec driver.TurnSpec) error {
 	if err := CheckSelection(s); err != nil {
 		return err
 	}
-	if spec.CheckHostTools() != nil || spec.GenerateImageRegistered || spec.RecallRegistered || spec.NotebookRegistered || spec.WorkflowPlanet || spec.WorkflowStar {
-		return driver.PermissionUnsupported
+	if err := spec.CheckHostTools(d.Describe()); err != nil {
+		return err
 	}
 	if !filepath.IsAbs(spec.Workspace) || !utf8.ValidString(spec.Workspace) {
 		return errWorkspace

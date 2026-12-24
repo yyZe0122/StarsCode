@@ -146,11 +146,11 @@ func (h *Handle) injectRules(ctx context.Context, opts driver.TurnOptions) error
 	}
 	var confirmed map[string]json.RawMessage
 	if !bytes.HasPrefix(bytes.TrimSpace(receipt), []byte("{")) || json.Unmarshal(receipt, &confirmed) != nil || len(confirmed) != 0 {
-		return errors.New("Codex thread/inject_items did not acknowledge the rules")
+		return driver.RuntimeIssue{Reason: "receipt", Cause: errors.New("Codex thread/inject_items did not acknowledge the rules")}
 	}
 	if h.rules.Text != "" {
 		if err := opts.RulesApplied(h.rules.SHA256()); err != nil {
-			return fmt.Errorf("Codex rules receipt commit: %w", err)
+			return driver.RuntimeIssue{Reason: "receipt", Cause: fmt.Errorf("Codex rules receipt commit: %w", err)}
 		}
 	}
 	return nil
@@ -344,7 +344,7 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 			return "", turnStartFailure(opts.Handoff, "early Codex messages disagree with the started turn")
 		}
 		if err := opts.HandoffApplied(opts.Handoff.SHA256()); err != nil {
-			return "", fmt.Errorf("Codex handoff receipt commit: %w", err)
+			return "", driver.RuntimeIssue{Reason: "receipt", Cause: fmt.Errorf("Codex handoff receipt commit: %w", err)}
 		}
 	}
 	emit := opts.Emit

@@ -106,11 +106,11 @@ func (s *turnInteractions) pollWrite() error {
 }
 
 func (s *turnInteractions) finishWrite(err error) error {
-	s.bytes -= s.active.message.size()
+	s.bytes -= s.active.requestBytes
 	s.seen[s.active.key] = nil
 	s.active, s.write = nil, nil
 	if err != nil {
-		return fmt.Errorf("Codex server response write failed: %w", err)
+		return driver.RuntimeIssue{Reason: "receipt", Cause: fmt.Errorf("Codex server response write failed: %w", err)}
 	}
 	if len(s.remaining) != 0 {
 		s.activateHead()
@@ -321,7 +321,7 @@ func (h *Handle) receiveTurn(ctx context.Context, turn *turnProjection, early []
 				if page := result.Recall; page != nil && page.Received != nil && reply.Success && len(reply.Content) == 1 && reply.Content[0].Text == page.JSON {
 					turn.items[job.identity.item].recall = result.Recall.Receipt(ctx, job.task.Deadline, func() error {
 						if state.active == job {
-							return h.requireWrittenReply(ctx, &state, result.Recall.ReceiptError())
+							return h.requireWrittenReply(ctx, &state, runtimeProtocolFailure(result.Recall.ReceiptError(), "receipt"))
 						}
 						return nil
 					})
@@ -385,6 +385,15 @@ func (h *Handle) handleTurnRead(ctx context.Context, turn *turnProjection, state
 	return h.handleTurnMessage(ctx, turn, state, message)
 }
 
+// Dynamic tool framing violations already fail as protocol errors. Other
+// interactions keep their original turn failure and attach the same evidence.
+func interactionIssue(dynamic bool, reason string, cause error) error {
+	if dynamic {
+		return runtimeProtocolFailure(cause, reason)
+	}
+	return driver.RuntimeIssue{Reason: reason, Cause: cause}
+}
+
 func (h *Handle) handleTurnMessage(ctx context.Context, turn *turnProjection, state *turnInteractions, message rpcMessage) error {
 	if err := workError(ctx); err != nil {
 		return err
@@ -395,7 +404,7 @@ func (h *Handle) handleTurnMessage(ctx context.Context, turn *turnProjection, st
 	if message.serverRequest() {
 		key, _ := parseRPCID(message.ID) // validated by the transport
 		if id, seen := state.seen[key]; seen {
-			reason := errors.New("Codex repeated a server request ID")
+			reason := interactionIssue(message.Method == taskCall, "request_duplicate", errors.New("Codex repeated a server request ID"))
 			// A ready write can still be withdrawn. Once sending starts, its
 			// outcome may be unknown and the ID must never get a second reply.
 			if id == nil || (state.active != nil && state.active.key == key && state.write != nil &&
@@ -420,12 +429,14 @@ func (h *Handle) handleTurnMessage(ctx context.Context, turn *turnProjection, st
 		}
 		if job.identity != (requestIdentity{}) {
 			if state.callbacks[job.identity] {
-				return h.rpc.rejectRequest(ctx, message, errors.New("Codex repeated an interaction callback"))
+				reason := interactionIssue(message.Method == taskCall, "request_duplicate", errors.New("Codex repeated an interaction callback"))
+				return h.rpc.rejectRequest(ctx, message, reason)
 			}
 			state.callbacks[job.identity] = true
 		}
 		state.seen[key] = message.ID
-		state.bytes += message.size()
+		job.requestBytes = message.size()
+		state.bytes += job.requestBytes
 		state.pending = append(state.pending, job)
 		return nil
 	}
@@ -465,12 +476,17 @@ func (h *Handle) handleTurnMessage(ctx context.Context, turn *turnProjection, st
 		return err
 	}
 	if state.write != nil {
-		if err := h.requireWrittenReply(ctx, state, errors.New("Codex completed the turn before its server response was written")); err != nil {
+		reason := interactionIssue(state.active.message.Method == taskCall, "receipt",
+			errors.New("Codex completed the turn before its server response was written"))
+		if err := h.requireWrittenReply(ctx, state, reason); err != nil {
 			return err
 		}
 	}
 	if state.active != nil || len(state.pending) != 0 {
-		return h.rpc.sealTurn(ctx, errors.New("Codex completed the turn with an unresolved server request"))
+		dynamic := state.active != nil && state.active.message.Method == taskCall ||
+			slices.ContainsFunc(state.pending, func(job serverInteraction) bool { return job.message.Method == taskCall })
+		return h.rpc.sealTurn(ctx, interactionIssue(dynamic, "receipt",
+			errors.New("Codex completed the turn with an unresolved server request")))
 	}
 	state.completed, state.terminalErr = true, err
 	return nil
@@ -478,7 +494,7 @@ func (h *Handle) handleTurnMessage(ctx context.Context, turn *turnProjection, st
 
 func (h *Handle) checkTaskCompletion(ctx context.Context, state *turnInteractions) error {
 	completed := func(job serverInteraction) bool { return job.message.Method == taskCall && !job.verify() }
-	err := errors.New("Codex completed a dynamic tool item before its task response was written")
+	err := runtimeProtocolFailure(errors.New("Codex completed a dynamic tool item before its task response was written"), "tool_completion")
 	if state.active != nil && completed(*state.active) {
 		if state.write == nil {
 			return h.rpc.sealTurn(ctx, err)
@@ -494,24 +510,22 @@ func (h *Handle) checkTaskCompletion(ctx context.Context, state *turnInteraction
 }
 
 func (h *Handle) observeResolution(ctx context.Context, state *turnInteractions, message rpcMessage) error {
-	var resolved struct {
-		Thread string          `json:"threadId"`
-		ID     json.RawMessage `json:"requestId"`
+	resolved := readRPCObject(message.Params, "threadId", "requestId")
+	thread := resolved.text("threadId")
+	if !ValidThreadID(thread) {
+		return runtimeProtocolFailure(errors.New("invalid Codex server request resolution"), "receipt")
 	}
-	if json.Unmarshal(message.Params, &resolved) != nil || !ValidThreadID(resolved.Thread) {
-		return errors.New("invalid Codex server request resolution")
-	}
-	if resolved.Thread != h.ref {
+	if thread != h.ref {
 		return nil
 	}
-	key, ok := parseRPCID(resolved.ID)
+	key, ok := parseRPCID(resolved["requestId"])
 	if !ok {
-		return errors.New("invalid Codex server request resolution ID")
+		return runtimeProtocolFailure(errors.New("invalid Codex server request resolution ID"), "receipt")
 	}
 	if err := state.pollWrite(); err != nil {
 		return err
 	}
-	withdrawn := errors.New("Codex withdrew a pending server request")
+	withdrawn := driver.RuntimeIssue{Reason: "request_withdrawn", Cause: errors.New("Codex withdrew a pending server request")}
 	if state.active != nil && state.active.key == key {
 		if state.write == nil {
 			return h.rpc.sealTurn(ctx, withdrawn)
@@ -521,7 +535,7 @@ func (h *Handle) observeResolution(ctx context.Context, state *turnInteractions,
 	for i, job := range state.pending {
 		if job.key == key {
 			if state.deniedCancel && job.message.Method != taskCall {
-				state.bytes -= job.message.size()
+				state.bytes -= job.requestBytes
 				state.pending = append(state.pending[:i], state.pending[i+1:]...)
 				state.seen[key] = nil
 				return nil

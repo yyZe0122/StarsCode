@@ -13,9 +13,7 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/diagnostics"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
-	"github.com/yyZe0122/starscode/v2/internal/driver/acp"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
-	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 )
 
@@ -122,26 +120,15 @@ func (c *Core) catalogCapabilities(data providerconfig.CatalogData, inst provide
 		return out
 	}
 	a, known := c.drivers.lookup(inst.Driver)
+	profileMissing := a.narrow != nil && a.narrow(&a.caps, inst.ID, inst.Profile) != nil
 	caps := a.caps
-	var profileMissing bool
-	if inst.Driver == providerconfig.ACPDriver {
-		profile, ok := agentenv.DescribeACPProfile(inst.Profile)
-		profileMissing = !ok
-		acp.RestrictProfile(&caps, profile)
-	}
-	requested := data.Permissions
-	if !caps.HostTasks || data.Depth == 0 {
-		requested &^= driver.Task
-	}
+	requested := a.rootPermissions(data.Permissions, data.Depth, data.Nodes)
 	admit := func(mode driver.Mode, role string) localipc.Capability {
 		if !known {
 			return blocked("unknown_driver")
 		}
 		s := driver.Selection{Driver: inst.Driver, Provider: inst.ID, RequestedMode: mode, Role: role, PermissionRules: data.PermissionRules}
-		selected, err := s.Admit(caps, driver.Admission{Ancestor: driver.AllEffects, Requested: requested, ApprovalBridge: c.bindInteractions != nil})
-		if err == nil && a.checkSelection != nil {
-			err = a.checkSelection(selected)
-		}
+		_, err := a.admit(s, driver.Admission{Ancestor: driver.AllEffects, Requested: requested, ApprovalBridge: c.bindInteractions != nil})
 		if err != nil {
 			var reason driver.SelectionError
 			if errors.As(err, &reason) {

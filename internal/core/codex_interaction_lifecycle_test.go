@@ -192,6 +192,12 @@ func TestCodexWaitingApprovalCancellationAndBackendFailure(t *testing.T) {
 				f.write(t, ".trigger-backend", "go")
 			}
 			finish := f.finish(t, run, tc.state)
+			if tc.state == failed {
+				reason := map[string]string{"revoke": "request_withdrawn", "completed": "receipt", "file target drift": "approval"}[tc.name]
+				if finish.Failure == nil || finish.Failure.RuntimeReason != reason {
+					t.Fatalf("wrong interaction evidence for %s: %+v", tc.name, finish.Failure)
+				}
+			}
 			var cause driver.Cancellation
 			cutoff, _ := call.cleanup.Deadline()
 			if !errors.As(context.Cause(call.ctx), &cause) || !cutoff.Equal(cause.At.Add(closeGrace)) ||
@@ -387,7 +393,10 @@ func TestCodexUnsupportedRequestWaitsForActiveReplyWrite(t *testing.T) {
 		t.Fatal("the unsupported request did not seal the call")
 	}
 	f.write(t, ".drain-question-response", "go")
-	if finish := f.finish(t, run, failed); !matchesOfficialFinish(finish, "codex", "turn_failed") || !strings.Contains(context.Cause(call.ctx).Error(), "unsupported server request") {
+	// The peer sent item/tool/call without a callId during the question write.
+	cause := providerapi.FailureOf(context.Cause(call.ctx))
+	if finish := f.finish(t, run, failed); !matchesOfficialFinish(finish, "codex", "protocol_invalid") ||
+		cause == nil || cause.Source != "codex" || cause.Code != "protocol_invalid" {
 		t.Fatalf("wrong terminal reason for unsupported request: %+v", finish)
 	}
 	replies := codexReplies(t, f)

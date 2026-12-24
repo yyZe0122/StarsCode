@@ -380,6 +380,7 @@ pub use candidate::{CandidateNotice, CandidateStep};
 pub(super) use candidate::turn_effort as valid_turn_effort;
 mod failure;
 pub use failure::Failure;
+type TurnFailure = Failure<false, true>;
 mod config;
 pub use config::*;
 mod execution_index;
@@ -1614,7 +1615,7 @@ wire_enum!(
 profiles::profile_object!(
     RootHistoryRecord {
         #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
-        failure: Option<Failure>,
+        failure: Option<TurnFailure>,
         seq: Sequence,
         at: String,
         run_id: CoreId,

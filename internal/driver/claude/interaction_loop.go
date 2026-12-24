@@ -19,9 +19,9 @@ const (
 )
 
 var (
-	errWithdrawn           = errors.New("Claude Code withdrew an active control request")
+	errWithdrawn           = driver.RuntimeIssue{Reason: "request_withdrawn", Cause: errors.New("Claude Code withdrew an active control request")}
 	errUnresolved          = fmt.Errorf("Claude Code ended a turn with an unresolved control request: %w", errUnexpectedFrame)
-	errWriteUnknown        = errors.New("Claude Code control response write outcome is unknown")
+	errWriteUnknown        = driver.RuntimeIssue{Reason: "receipt", Cause: errors.New("Claude Code control response write outcome is unknown")}
 	errPendingRequestLimit = errors.New("Claude Code exceeded the pending control request limit")
 )
 

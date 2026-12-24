@@ -3,7 +3,7 @@ import { iconButton } from "./star-icons";
 import { bindContextMenu, controlItem, disclosureItem } from "./context-menu";
 import { codexModelCheck, codexModelFailureReport, inspectionErrorCodes } from "./inspection-types";
 import { element } from "./turn";
-import type { BridgeError, Failure, FailureCategory } from "./types";
+import { runtimeReasons, type BridgeError, type Failure, type FailureCategory } from "./types";
 import "./failure.css";
 
 const local = t("本地配置与环境", "Local setup");
@@ -28,6 +28,37 @@ const modelCheckMessages: Record<NonNullable<Failure["check"]>, string> = {
   model_list: t("Codex 的模型列表分页或候选项未通过校验", "Codex model list pagination or model entries failed validation"),
   result_validation: t("Codex 模型查询结果未通过 Core 校验", "Core rejected the Codex model discovery result"),
 };
+
+const runtimeMessages: Record<NonNullable<Failure["runtime_reason"]>, string> = {
+  tool_interface: t("Codex 动态工具请求格式无效。请核对程序版本和工具接口。", "Invalid Codex dynamic tool request. Check the agent version and tool interface."),
+  tool_identity: t("Codex 工具调用与当前轮次或活动工具项不匹配。请核对本轮记录。", "The Codex call did not match this turn or an active tool item. Review the turn history."),
+  tool_permission: t("本轮未授权或未注册该工具。请核对工具权限和角色设置。", "The tool was not authorized or registered for this turn. Check tool permissions and role settings."),
+  tool_input: t("无法核实工具调用与已声明的输入一致。请核对本轮记录。", "Could not match the tool call to the announced input. Review the turn history."),
+  tool_completion: t("工具完成回显未通过校验。请核对执行结果，避免重复操作。", "The tool completion failed validation. Check the outcome before repeating any action."),
+  approval: t("审批阶段未能完成核验。请核对本轮请求、目标和应答。", "Could not complete approval checks. Review this turn’s request, target and response."),
+  request_duplicate: t("收到重复的交互请求。请核对原请求的处理结果。", "Received a duplicate interaction request. Check the original outcome."),
+  request_withdrawn: t("程序撤回了待处理请求。请核对已有操作的实际结果。", "The agent withdrew a pending request. Check the effects of earlier actions."),
+  receipt: t("未能确认交互回执。请核对原请求和实际结果，不要重复提交。", "Could not confirm the interaction receipt. Check the original request and its effects. Do not resubmit."),
+  workflow_supervision: t("未能生成恒星监督所需的状态页。请在群星进度中核对待处理项。", "Could not prepare the workflow state for the star. Check pending items in workflow progress."),
+};
+
+// Keep the clipboard and the summary on the same allowlist, including
+// when the failure comes from a live event rather than a history page.
+function runtimeReason(f: Failure) {
+  if (f.runtime_reason === undefined || f.check !== undefined || f.retryable !== false) return;
+  const reason = runtimeReasons.find(r => r === f.runtime_reason);
+  if (!reason) return;
+  if (f.category === "driver" && f.code === "protocol_invalid" && f.source === "codex" && f.stage === "protocol") {
+    if (["tool_interface", "tool_identity", "tool_permission", "tool_input", "tool_completion", "request_duplicate", "receipt"].includes(reason)) return reason;
+  } else if (f.category === "unclassified" && f.stage === "turn") {
+    if (f.code === "turn_unknown" && f.source === "core" && reason === "workflow_supervision") return reason;
+    if (f.code === "driver_unknown") {
+      if ((reason === "approval" || reason === "receipt") && ["codex", "claude", "acp"].includes(f.source)) return reason;
+      if (reason === "request_withdrawn" && ["codex", "claude"].includes(f.source)) return reason;
+      if (reason === "request_duplicate" && f.source === "codex") return reason;
+    }
+  }
+}
 
 const groups: Record<FailureCategory, { label: string; action: Action; messages: Record<string, string> }> = {
   config: { label: local, action: "providers", messages: {
@@ -167,6 +198,7 @@ export function inspectionFields(error: unknown): Receipt {
 }
 
 export function failureOrigin(f: Failure) {
+  if (runtimeReason(f)) return f.source === "core" ? t("工作流监督", "Workflow supervision") : t("轮次交互", "Turn interaction");
   if (f.source === "agentenv" || f.code === "process_start" || f.code === "process_exit") return local;
   if (f.code === "transport_unknown") return network;
   return groups[f.category].label;
@@ -179,7 +211,9 @@ export function failureInfo(f: Failure) {
   const label = failureOrigin(f);
   const unknown429 = f.category === "unclassified" && f.code === "http_unknown" && f.http_status === 429;
   const check = codexModelCheck(f);
-  const message = check ? modelCheckMessages[check]
+  const runtime = runtimeReason(f);
+  const message = runtime ? runtimeMessages[runtime]
+    : check ? modelCheckMessages[check]
     : unknown429 ? t("服务未说明拒绝原因", "The service did not specify the cause")
     : f.source === "agentenv" && f.code === "version_mismatch" ? t("程序版本信息未通过检查", "Program version information failed validation")
     : messages[f.code] ?? t("失败原因未确定", "Cause unknown");
@@ -188,7 +222,7 @@ export function failureInfo(f: Failure) {
     f.offset !== undefined && t(`第 ${f.offset} 字节`, `Byte ${f.offset}`),
     wait !== undefined && t(`建议等待 ${wait} 秒`, `Suggested wait ${wait} s`)].filter(Boolean).join(" · ");
   const checkProvider = f.category === "network" && ["dns", "connection_refused", "tls"].includes(f.code)
-    || f.category === "driver" && ["protocol_invalid", "process_start"].includes(f.code)
+    || !runtime && f.category === "driver" && ["protocol_invalid", "process_start"].includes(f.code)
     || f.category === "unclassified" && f.code === "verification_unknown";
   return { label, summary, action: checkProvider ? "providers" as const : action };
 }
@@ -206,6 +240,7 @@ export function receipt(f: Failure): Receipt {
   field(t("细码", "Code"), f.code);
   field(t("阶段", "Stage"), f.stage);
   field(t("检查项", "Check"), codexModelCheck(f));
+  field(t("运行原因", "Runtime reason"), runtimeReason(f));
   field(t("来源组件", "Component"), f.source);
   field(t("可重试", "Retryable"), f.retryable ? t("稍后可重试", "Can retry later") : t("否", "No"));
   field(t("HTTP 状态", "HTTP status"), f.http_status);

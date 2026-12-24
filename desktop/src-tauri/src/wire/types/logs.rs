@@ -145,8 +145,12 @@ impl Attrs {
 
 wire_object!(
     struct Entry {
-        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
-        failure: Option<super::Failure<true>>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        failure: Option<super::Failure<true, true>>,
         seq: Sequence,
         at: String,
         level: LogLevel,
@@ -211,9 +215,16 @@ impl Entry {
             && self.duration_ms.is_none_or(|n| n >= 0)
             && (self.failure.is_none() || !matches!(self.result.as_str(), "ok" | "cancelled"))
             && self.failure.as_ref().is_none_or(|f| {
-                !f.has_model_check()
+                (!f.has_model_check()
                     || self.operation == "official_models_discover"
-                        && !matches!(self.result.as_str(), "deadline_exceeded" | "core_closing")
+                        && !matches!(self.result.as_str(), "deadline_exceeded" | "core_closing"))
+                    && (f.runtime_reason().is_none()
+                        || self.operation == "turn_finish"
+                            && self.result == "failed"
+                            && f.runtime_for(
+                                self.task_id.is_none(),
+                                self.attrs.as_ref().and_then(|a| a.driver.as_deref()),
+                            ))
             })
             && self.attrs.as_ref().is_none_or(Attrs::valid)
             && (self.result != "unknown_provider" || self.provider_id.is_none())

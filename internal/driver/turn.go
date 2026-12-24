@@ -238,6 +238,16 @@ func (s TurnSpec) EffectiveEffort(preference string) string {
 	return preference
 }
 
+// RuntimeIssue identifies a failed interaction without changing the local
+// cause. Core uses the reason only when no more specific failure survived.
+type RuntimeIssue struct {
+	Reason string
+	Cause  error
+}
+
+func (e RuntimeIssue) Error() string { return e.Cause.Error() }
+func (e RuntimeIssue) Unwrap() error { return e.Cause }
+
 type candidateRejection string
 
 func (r candidateRejection) Error() string { return string(r) }

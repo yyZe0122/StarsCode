@@ -18,6 +18,25 @@ import (
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
+func driverSeedGraph(t *testing.T, config string, star, planet agentprofile.ProfileV1, attempts int) localipc.WorkflowSaveParams {
+	t.Helper()
+	save := workflowForCore(t, config, star, planet)
+	graph := &save.Workflow
+	graph.Nodes, graph.TerminalIDs = graph.Nodes[1:], []string{"planet"}
+	graph.Limits.MaxTotalAttempts = attempts
+	port := []workflow.Port{{PortID: "doc", TypeID: "draft", Modality: "text"}}
+	graph.Nodes[0].Outputs, graph.Nodes[1].Inputs = port, port
+	graph.Edges[1] = workflow.Edge{EdgeID: "source", Kind: workflow.Artifact, From: "star", To: "planet", OutputPort: "doc", InputPort: "doc"}
+	return save
+}
+
+func driverSeedInput(attempt int) workflow.Input {
+	return workflow.Input{
+		NodeID: "star", AttemptNo: attempt, OutputPort: "doc", InputPort: "doc", TypeID: "draft", Modality: "text",
+		SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(testdata.WorkflowText))), Bytes: len(testdata.WorkflowText),
+	}
+}
+
 func TestWorkflowDriversSingleSlot(t *testing.T) {
 	native := agentprofile.Binding{Driver: driver.NativeID, Model: "test/vendor/native"}
 	for _, binding := range []agentprofile.Binding{
@@ -25,10 +44,7 @@ func TestWorkflowDriversSingleSlot(t *testing.T) {
 	} {
 		t.Run(binding.Driver, func(t *testing.T) {
 			var children, nativeReplies atomic.Int32
-			want := workflow.Input{
-				NodeID: "star", AttemptNo: 1, OutputPort: "doc", InputPort: "doc", TypeID: "draft", Modality: "text",
-				SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(testdata.WorkflowText))), Bytes: len(testdata.WorkflowText),
-			}
+			want := driverSeedInput(1)
 			f := newClaudeCase(t, func(w http.ResponseWriter, input string, last providerapi.Message) {
 				if strings.HasPrefix(input, "Execute this workflow step") {
 					children.Add(1)
@@ -56,13 +72,7 @@ func TestWorkflowDriversSingleSlot(t *testing.T) {
 			}
 			star, planet := treeProfileTemplate(workflow.Star, "supervise"), treeProfileTemplate(workflow.Planet, "read the draft")
 			star.Binding, planet.Binding = binding, native
-			save := workflowForCore(t, f.config, star, planet)
-			graph := &save.Workflow
-			graph.Nodes, graph.TerminalIDs = graph.Nodes[1:], []string{"planet"}
-			graph.Limits.MaxTotalAttempts = 2
-			port := []workflow.Port{{PortID: "doc", TypeID: "draft", Modality: "text"}}
-			graph.Nodes[0].Outputs, graph.Nodes[1].Inputs = port, port
-			graph.Edges[1] = workflow.Edge{EdgeID: "source", Kind: workflow.Artifact, From: "star", To: "planet", OutputPort: "doc", InputPort: "doc"}
+			save := driverSeedGraph(t, f.config, star, planet, 2)
 			c := f.open(t, f.log)
 			saved, err := c.WorkflowSave(t.Context(), save)
 			if err != nil {
@@ -78,7 +88,22 @@ func TestWorkflowDriversSingleSlot(t *testing.T) {
 			replies := int(nativeReplies.Load())
 			switch binding.Driver {
 			case "codex":
-				replies = countMethod(f.methods(t), "server-reply")
+				log := codexReplies(t, f.codexCase)
+				wantIDs := []string{`"state"`, `"requirements"`, `"seed"`, `"step"`, `"complete"`}
+				if len(log) != len(wantIDs) {
+					t.Fatalf("received %d Codex tool replies, want %v", len(log), wantIDs)
+				}
+				for i, id := range wantIDs {
+					if log[i].ID != id {
+						t.Fatalf("Codex reply %d had ID %s, want %s", i, log[i].ID, id)
+					}
+				}
+				var requirements notebookPage
+				if json.Unmarshal([]byte(codexHostReply(t, log[1])), &requirements) != nil || requirements.Section != "requirements" ||
+					len(requirements.Items) != 1 || requirements.Items[0].Text != "start" || requirements.Items[0].Author != "user" {
+					t.Fatal("the Codex supervisor did not receive the original user requirement")
+				}
+				replies = len(log) - 2
 			case "claude":
 				replies = len(f.decisions(t))
 			}

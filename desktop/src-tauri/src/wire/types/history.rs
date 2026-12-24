@@ -224,7 +224,7 @@ impl PlanetFailure {
 wire_object!(
     pub struct TaskHistoryRecord {
         #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
-        failure: Option<super::Failure>,
+        failure: Option<super::TurnFailure>,
         #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
         planet_failure: Option<PlanetFailure>,
         seq: Sequence,
@@ -495,7 +495,14 @@ impl TreeEvent {
         if matches!(self.event_type.as_str(), "model.called" | "model.measured") {
             return payload.finish();
         }
-        let failure = payload.optional::<super::Failure>("failure")?.is_some();
+        let diagnostic = payload.optional::<super::TurnFailure>("failure")?;
+        if diagnostic.as_ref().is_some_and(|f| {
+            !f.runtime_for(self.event_type == "run.finished", None)
+                || self.event_type == "task.state" && f.runtime_reason().is_some()
+        }) {
+            return Err(BridgeError::protocol("invalid runtime failure"));
+        }
+        let failure = diagnostic.is_some();
         if self.event_type == "driver.event" {
             let mut event: Fields = payload.take("event")?;
             let kind = event.take::<String>("type")?;
@@ -592,9 +599,15 @@ impl TaskHistoryRecord {
         let root = page.task_id == page.tree_id;
         let admission = matches!(self.record_type, RunStarted | TaskAdmitted);
         let tool = matches!(self.record_type, ToolStart | ToolProgress | ToolEnd);
-        if self.failure.is_some() && (!matches!(self.record_type, RunFinished | TaskEnd | TaskState)
-            || self.state.as_deref() != Some("failed"))
-            || self.planet_failure.as_ref().is_some_and(|f| !f.valid_for(self))
+        if self.failure.as_ref().is_some_and(|f| {
+            !matches!(self.record_type, RunFinished | TaskEnd | TaskState)
+                || self.state.as_deref() != Some("failed")
+                || !f.runtime_for(matches!(self.record_type, RunFinished), None)
+                || matches!(self.record_type, TaskState) && f.runtime_reason().is_some()
+        }) || self
+            .planet_failure
+            .as_ref()
+            .is_some_and(|f| !f.valid_for(self))
             || (self.admission_seq == self.seq) != admission
             || !admission && self.record_type != SteerApplied && self.input.is_some()
             || self.steer_id.is_some() != (self.record_type == SteerApplied)

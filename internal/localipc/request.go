@@ -795,7 +795,7 @@ func decodeError(o object, frameBytes int) (Frame, error) {
 	if !takeWorkflowDiagnostic(o, &frame.Diagnostic) {
 		return nil, errWorkflowResult
 	}
-	if o["failure"] != nil && o.take("failure", &frame.Failure) != nil {
+	if o["failure"] != nil && (o.take("failure", &frame.Failure) != nil || frame.Failure.RuntimeReason != "") {
 		return nil, errors.New("invalid command failure")
 	}
 	err := o.decode(map[string]any{"code": &frame.Code}, map[string]any{

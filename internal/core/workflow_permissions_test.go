@@ -243,6 +243,8 @@ func TestWorkflowPermissionStartOfficialAndReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	cold := f.open(t, f.log)
+	// Historical permission grants must be readable without any live driver.
+	clear(cold.drivers)
 	requireStatus(t, cold, localipc.RunParams(run), completed)
 }
 

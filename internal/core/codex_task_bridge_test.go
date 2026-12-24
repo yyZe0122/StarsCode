@@ -141,7 +141,7 @@ func TestCodexHostSerialQueueAndBufferedNotifications(t *testing.T) {
 }
 
 func TestCodexHostRejectsMalformedAndUnownedCalls(t *testing.T) {
-	for _, mode := range []string{"arguments", "tool", "switch-tool", "namespace", "turn", "thread", "missing-item", "duplicate", "duplicate-rpc-queued", "unregistered", "frame-limit"} {
+	for _, mode := range []string{"arguments", "tool", "switch-tool", "namespace", "turn", "thread", "alias", "agent", "missing-item", "duplicate", "duplicate-rpc-queued", "unregistered", "frame-limit"} {
 		t.Run(mode, func(t *testing.T) {
 			call := fixtureTask(`"reject"`, fmt.Sprintf(`{"prompt":%q}`, codexfixture.RPCSentinel))
 			call.Fault, call.Expect = mode, "rpc error"
@@ -160,6 +160,11 @@ func TestCodexHostRejectsMalformedAndUnownedCalls(t *testing.T) {
 				for i, args := range []string{`{"offset":-1}`, `{"kind":null}`, `{"offset":1,"offset":2}`, `{"path":"secret"}`} {
 					call := fixtureTask(fmt.Sprint(i+20), args)
 					call.Tool, call.Expect = "list_models", "failure"
+					turn.Calls = append(turn.Calls, call)
+				}
+				for i, args := range []string{`{"action":"read","section":"requirements","section":"notes"}`, `{"action":"read","section":"PRIVATE"}`, `null`} {
+					call := fixtureTask(fmt.Sprint(i+30), args)
+					call.Tool, call.Expect = "task_notebook", "failure"
 					turn.Calls = append(turn.Calls, call)
 				}
 			case "switch-tool":
@@ -196,6 +201,23 @@ func TestCodexHostRejectsMalformedAndUnownedCalls(t *testing.T) {
 			finish := f.finish(t, run, want)
 			replies := codexReplies(t, f.codexCase)
 			rows, _ := codexTaskRecords(t, f, run)
+			if mode != "arguments" && (!matchesOfficialFinish(finish, "codex", "protocol_invalid") ||
+				finish.Failure.Stage != "protocol" || finish.Failure.RPCCode != nil || countMethod(f.methods(t), "unexpected-task-reply") != 0) {
+				t.Fatalf("incorrect dynamic protocol failure: %+v", finish)
+			}
+			reason := map[string]string{
+				"tool": "tool_permission", "unregistered": "tool_permission", "switch-tool": "tool_identity",
+				"namespace": "tool_interface", "alias": "tool_interface", "turn": "tool_identity", "thread": "tool_identity",
+				"agent": "tool_identity", "missing-item": "tool_identity", "duplicate": "request_duplicate", "duplicate-rpc-queued": "request_duplicate",
+			}[mode]
+			if mode == "arguments" && finish.Failure != nil || mode != "arguments" && finish.Failure.RuntimeReason != reason {
+				t.Fatalf("wrong runtime evidence for %s: %+v", mode, finish.Failure)
+			}
+			for _, reply := range replies {
+				if strings.Contains(reply.Text, "PRIVATE") || strings.Contains(reply.Text, codexfixture.RPCSentinel) {
+					t.Fatal("response exposed rejected input or metadata")
+				}
+			}
 			switch mode {
 			case "arguments":
 				if len(replies) != len(turn.Calls) {
@@ -211,9 +233,7 @@ func TestCodexHostRejectsMalformedAndUnownedCalls(t *testing.T) {
 					t.Fatalf("oversized request was not rejected by the transport: %+v / %+v", finish, replies)
 				}
 			case "duplicate-rpc-queued":
-				if len(replies) != 1 || replies[0].ID != call.ID || !strings.Contains(replies[0].Text, `"code":-32602`) ||
-					!matchesOfficialFinish(finish, "codex", "turn_failed") ||
-					countMethod(f.methods(t), "unexpected-task-reply") != 0 {
+				if len(replies) != 1 || replies[0].ID != call.ID || !strings.Contains(replies[0].Text, `"code":-32602`) {
 					t.Fatalf("duplicate RPC had no single associated error: %+v / %+v", finish, f.trace(t))
 				}
 			default:
@@ -253,7 +273,8 @@ func TestCodexHostDuplicateRPCDoesNotResendWrittenReply(t *testing.T) {
 	replies := codexReplies(t, f.codexCase)
 	admissions, _ := codexTaskRecords(t, f, run)
 	if len(admissions) != 1 || len(replies) != 1 || replies[0].ID != call.ID || taskReply(t, replies[0])["result"] != "child done" ||
-		!matchesOfficialFinish(finish, "codex", "turn_failed") || countMethod(f.methods(t), "unexpected-task-reply") != 0 {
+		!matchesOfficialFinish(finish, "codex", "protocol_invalid") || finish.Failure.RuntimeReason != "request_duplicate" ||
+		countMethod(f.methods(t), "unexpected-task-reply") != 0 {
 		t.Fatalf("duplicate RPC resent a complete response: %+v / %+v", finish, f.trace(t))
 	}
 }

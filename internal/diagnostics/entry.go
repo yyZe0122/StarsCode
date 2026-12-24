@@ -286,6 +286,11 @@ func (b body) valid() bool {
 	if b.Failure != nil && b.Failure.Check != "" && (b.Operation != OfficialModelsDiscover || b.Result == DeadlineExceeded || b.Result == "core_closing") {
 		return false
 	}
+	if f := b.Failure; f != nil && f.RuntimeReason != "" && (b.Operation != TurnFinish || b.Result != Failed ||
+		f.RuntimeReason == "workflow_supervision" && b.TaskID != "" ||
+		b.Attrs.Driver != "" && f.Source != "core" && f.Source != b.Attrs.Driver) {
+		return false
+	}
 	return (b.Failure == nil || b.Failure.Valid() && b.Result != OK && b.Result != Cancelled) && b.Level.Valid() && b.Component != "" && b.Component == b.Operation.Component() &&
 		(b.CorrelationID == "" || b.Component == "inspection") &&
 		b.Operation.allows(b.Result) && (b.Result != UnknownProvider || b.ProviderID.digest == "") && b.Fields.valid()

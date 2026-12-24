@@ -51,7 +51,7 @@ func TestCodexNotebookOwnershipAndReceipt(t *testing.T) {
 	const args = `{"action":"write","section":"plan","expected_version":0,"text":"private argument"}`
 	const page = `{"text":"private result"}`
 	start := rpcMessage{Method: "item/started", Params: json.RawMessage(`{"threadId":"thread","turnId":"turn","item":{"type":"dynamicToolCall","id":"one","tool":"task_notebook","arguments":` + args + `}}`)}
-	call := rpcMessage{Method: taskCall, ID: json.RawMessage("1"), Params: json.RawMessage(`{"threadId":"thread","turnId":"turn","callId":"one","tool":"task_notebook","arguments":` + args + `}`)}
+	call := rpcMessage{Method: taskCall, ID: json.RawMessage("1"), Params: json.RawMessage(`{"threadId":"thread","turnId":"turn","callId":"one","tool":"task_notebook","arguments":` + args + `,"futureMetadata":{"agentId":"ignored","tool":"ignored"}}`)}
 	h := Handle{ref: "thread", notebookRegistered: true}
 	turn := turnProjection{threadID: h.ref, turnID: "turn", items: map[string]*projectedItem{}, emit: func(e driver.Event) { t.Error("dynamic tool emitted", e.Type) }}
 	opts := driver.TurnOptions{Tasks: driver.TaskHooks{Parent: driver.ParentRef{TreeID: "root", TaskID: "root", RunID: "run", Seq: 1}}}
@@ -91,13 +91,63 @@ func TestCodexNotebookOwnershipAndReceipt(t *testing.T) {
 	}
 }
 
+func TestCodexWorkflowNotebookRequirements(t *testing.T) {
+	const args = `{"action":"read","section":"requirements"}`
+	const page = `{"section":"requirements","version":1,"items":[{"seq":1,"kind":"input","author":"user","text":"private goal","version":1}]}`
+	const params = `{"threadId":"thread","turnId":"turn","callId":"one","namespace":null,"tool":"task_notebook","arguments":` + args + `,"supportedResultFormat":"structuredContent"}`
+	h := Handle{ref: "thread", notebookRegistered: true, taskRegistered: true, workflowStar: true, permission: driver.Task}
+	turn := turnProjection{threadID: h.ref, turnID: "turn", workflowStar: true, items: map[string]*projectedItem{}, emit: func(e driver.Event) { t.Error("private tool emitted", e.Type) }}
+	start := rpcMessage{Method: "item/started", Params: json.RawMessage(`{"threadId":"thread","turnId":"turn","item":{"type":"dynamicToolCall","id":"one","namespace":null,"tool":"task_notebook","arguments":` + args + `}}`)}
+	if _, err := turn.project(start); err != nil {
+		t.Fatal(err)
+	}
+	call := rpcMessage{Method: taskCall, ID: json.RawMessage("1"), Params: json.RawMessage(params)}
+	opts := driver.TurnOptions{Tasks: driver.TaskHooks{Parent: driver.ParentRef{TreeID: "root", TaskID: "root", RunID: "run", Seq: 1}, WorkflowStar: true}}
+	for _, change := range [][2]string{
+		{`"structuredContent"`, `null`}, {`"structuredContent"`, `true`}, {`"structuredContent"`, `"StructuredContent"`},
+		{"supportedResultFormat", "SupportedResultFormat"},
+		{`"namespace":null`, `"supportedResultFormat":"structuredContent"`},
+		{`"namespace":null`, `"agentId":"child"`}, {"requirements", "notes"},
+	} {
+		bad := call
+		bad.Params = json.RawMessage(strings.Replace(params, change[0], change[1], 1))
+		if _, err := h.interaction(&turn, bad, rpcID{}, opts.Tasks); err == nil {
+			t.Fatal("accepted invalid private call", change)
+		}
+	}
+	child := opts.Tasks
+	child.Parent.TaskID = "child"
+	if _, err := h.interaction(&turn, call, rpcID{}, child); err == nil {
+		t.Fatal("accepted a child notebook call")
+	}
+	for _, fields := range []string{`"unknown":true`, `"futureMetadata":null,"namespace":null`, `"agentId":null,"futureMetadata":{"private":"ignored"}`} {
+		extended := call
+		extended.Params = json.RawMessage(strings.Replace(params, `"namespace":null`, fields, 1))
+		if req, err := h.interaction(&turn, extended, rpcID{}, opts.Tasks); err != nil || req.task == nil {
+			t.Fatal("rejected an unconsumed extension", fields, err)
+		}
+	}
+	var called, received int
+	opts.Notebook = func(_ context.Context, a driver.NotebookArgs) (driver.NotebookResult, error) {
+		called++
+		if a.Action != "read" || a.Section != "requirements" {
+			t.Error("wrong arguments")
+		}
+		return driver.NotebookResult{JSON: page, Received: func() error { received++; return nil }}, nil
+	}
+	runPrivateCodexTool(t, &h, &turn, call, opts, "task_notebook", page, page)
+	if called != 1 || received != 1 {
+		t.Fatal("unexpected receipt", called, received)
+	}
+}
+
 func TestCodexWorkflowDeliveryReceipt(t *testing.T) {
 	const args = `{"action":"step","node_id":"doc","state_seq":"1"}`
-	for _, exact := range []bool{false, true} {
+	for _, mode := range []string{"missing", "mismatch", "full"} {
 		h := Handle{ref: "thread", notebookRegistered: true, taskRegistered: true, workflowStar: true, permission: driver.Task}
 		turn := turnProjection{threadID: h.ref, turnID: "turn", workflowStar: true, items: map[string]*projectedItem{}, emit: func(e driver.Event) { t.Error("private tool emitted", e.Type) }}
 		start := rpcMessage{Method: "item/started", Params: json.RawMessage(`{"threadId":"thread","turnId":"turn","item":{"type":"dynamicToolCall","id":"one","tool":"task","arguments":` + args + `}}`)}
-		call := rpcMessage{Method: taskCall, ID: json.RawMessage("1"), Params: json.RawMessage(`{"threadId":"thread","turnId":"turn","callId":"one","tool":"task","arguments":` + args + `}`)}
+		call := rpcMessage{Method: taskCall, ID: json.RawMessage("1"), Params: json.RawMessage(`{"threadId":"thread","turnId":"turn","callId":"one","namespace":null,"tool":"task","arguments":` + args + `,"supportedResultFormat":"structuredContent","futureMetadata":"ignored"}`)}
 		if _, err := turn.project(start); err != nil {
 			t.Fatal(err)
 		}
@@ -109,12 +159,15 @@ func TestCodexWorkflowDeliveryReceipt(t *testing.T) {
 				return []driver.TaskResult{result}, nil
 			}}}
 		echo := result.Recall.JSON
-		if !exact {
+		switch mode {
+		case "missing":
+			echo = ""
+		case "mismatch":
 			echo = echo[:len(echo)-1]
 		}
 		runPrivateCodexTool(t, &h, &turn, call, opts, "task", result.Recall.JSON, echo)
-		if received != 0 && !exact || received != 1 && exact {
-			t.Fatal("wrong workflow receipt", exact, received)
+		if received != 0 && mode != "full" || received != 1 && mode == "full" {
+			t.Fatal("wrong workflow receipt", mode, received)
 		}
 	}
 }
@@ -132,12 +185,19 @@ func runPrivateCodexTool(t *testing.T, h *Handle, turn *turnProjection, call rpc
 		defer writer.Close()
 		done <- h.receiveTurn(ctx, turn, []rpcMessage{call}, jobs, answers, opts.Tasks)
 	}()
-	var reply struct{ Result taskResponse }
-	line, err := bufio.NewReader(reader).ReadBytes('\n')
-	if err != nil || json.Unmarshal(line, &reply) != nil || !reply.Result.Success || len(reply.Result.Content) != 1 || reply.Result.Content[0].Text != page {
-		t.Fatal("wrong private page", err)
+	var reply struct {
+		Result taskResponse
+		Error  json.RawMessage
 	}
-	h.rpc.incoming <- rpcRead{message: rpcMessage{Method: "item/completed", Params: json.RawMessage(fmt.Sprintf(`{"threadId":"thread","turnId":"turn","item":{"type":"dynamicToolCall","id":"one","tool":%q,"success":true,"status":"completed","contentItems":[{"type":"inputText","text":%q}]}}`, tool, echo))}}
+	line, err := bufio.NewReader(reader).ReadBytes('\n')
+	if err != nil || json.Unmarshal(line, &reply) != nil || !reply.Result.Success || len(reply.Result.Content) != 1 || reply.Result.Content[0] != (inputText{Type: "inputText", Text: page}) {
+		t.Fatal("wrong private page", err, string(reply.Error))
+	}
+	content := ""
+	if echo != "" {
+		content = fmt.Sprintf(`,"contentItems":[{"type":"inputText","text":%q}]`, echo)
+	}
+	h.rpc.incoming <- rpcRead{message: rpcMessage{Method: "item/completed", Params: json.RawMessage(fmt.Sprintf(`{"threadId":"thread","turnId":"turn","item":{"type":"dynamicToolCall","id":"one","tool":%q,"success":true,"status":"completed","futureMetadata":"ignored"%s}}`, tool, content))}}
 	h.rpc.incoming <- rpcRead{message: rpcMessage{Method: "turn/completed", Params: json.RawMessage(`{"threadId":"thread","turn":{"id":"turn","status":"completed"}}`)}}
 	if err := <-done; err != nil {
 		t.Fatal(err)

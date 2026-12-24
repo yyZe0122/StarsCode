@@ -347,7 +347,7 @@ func (h *Handle) commitRules(ctx context.Context, req turnRequest) error {
 		select {
 		case err := <-done:
 			if err != nil {
-				return fmt.Errorf("%w: ACP rule receipt commit failed", driver.RulesError)
+				return driver.RuntimeIssue{Reason: "receipt", Cause: fmt.Errorf("%w: ACP rule receipt commit failed", driver.RulesError)}
 			}
 			return nil
 		case m := <-t.incoming:

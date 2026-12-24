@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"strings"
-	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
@@ -156,34 +154,16 @@ func (h *Handle) taskReply(requestID string, id json.RawMessage, out driver.Task
 			"content": []map[string]string{{"type": "text", "text": text}}, "isError": false,
 		}})
 	}
-	out = out.ForToolIn(h.promptLanguage)
-	data := map[string]string{"result": boundTaskText(out.Text)}
-	out.Node.AddReceipt(data)
 	fallback := "task_failed"
 	if errors.Is(out.Err, providerconfig.ConfigError) {
 		fallback = "config_error"
 	}
-	out.AddToolError(data, fallback)
-	text, _ := json.Marshal(data)
-	if out.Err == nil && out.Models != "" {
-		text = []byte(out.Models)
+	page := out.Models
+	if out.Recall != nil {
+		page = out.Recall.JSON
 	}
-	if out.Err == nil && out.Recall != nil {
-		text = []byte(out.Recall.JSON)
-	}
+	task := out.ProjectTask(h.promptLanguage, fallback)
 	return mcpResponse(requestID, mcpReply{JSONRPC: "2.0", ID: id, Result: map[string]any{
-		"content": []map[string]string{{"type": "text", "text": string(text)}}, "isError": out.Err != nil,
+		"content": []map[string]string{{"type": "text", "text": task.HostedJSON(page)}}, "isError": task.Err != nil,
 	}})
-}
-
-func boundTaskText(s string) string {
-	const maxBytes = driver.MaxTaskResultBytes
-	if len(s) > maxBytes {
-		end := maxBytes
-		for end > 0 && !utf8.RuneStart(s[end]) {
-			end--
-		}
-		s = s[:end]
-	}
-	return strings.ToValidUTF8(s, "")
 }

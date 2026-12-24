@@ -3,11 +3,11 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 use super::{deserialize_object, present};
 
 /// Closed diagnostic fields. Never deserialize into an arbitrary details map.
-/// Only discovery reports, command errors and log entries opt in to a model
-/// check. Each of those envelopes also verifies the operation or target.
+/// Discovery and runtime evidence are opt-in. Their envelopes also verify
+/// the operation, target or terminal event.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
-pub struct Failure<const ALLOW_MODEL_CHECK: bool = false>(Data);
+pub struct Failure<const MODEL: bool = false, const RUNTIME: bool = false>(Data);
 
 wire_enum!(
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -48,6 +48,12 @@ struct Data {
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
+    runtime_reason: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     file: Option<String>,
     #[serde(
         default,
@@ -81,28 +87,47 @@ struct Data {
     retry_after_seconds: Option<u32>,
 }
 
-impl<'de, const ALLOW_MODEL_CHECK: bool> Deserialize<'de> for Failure<ALLOW_MODEL_CHECK> {
+impl<'de, const MODEL: bool, const RUNTIME: bool> Deserialize<'de> for Failure<MODEL, RUNTIME> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let data: Data =
             deserialize_object(d).map_err(|_| de::Error::custom("invalid failure fields"))?;
-        if !data.valid() || !ALLOW_MODEL_CHECK && data.check.is_some() {
+        if !data.valid()
+            || !MODEL && data.check.is_some()
+            || !RUNTIME && data.runtime_reason.is_some()
+        {
             return Err(de::Error::custom("invalid failure"));
         }
         Ok(Self(data))
     }
 }
 
-impl Failure<true> {
+impl<const RUNTIME: bool> Failure<true, RUNTIME> {
     pub(crate) fn has_model_check(&self) -> bool {
         self.0.check.is_some()
     }
 }
 
-impl Failure {
+impl<const MODEL: bool> Failure<MODEL, true> {
+    pub(super) fn runtime_reason(&self) -> Option<&str> {
+        self.0.runtime_reason.as_deref()
+    }
+
+    pub(super) fn runtime_for(&self, root: bool, driver: Option<&str>) -> bool {
+        match self.runtime_reason() {
+            None => true,
+            Some("workflow_supervision") => root,
+            Some(_) => driver.is_none_or(|id| self.0.source == id),
+        }
+    }
+}
+
+impl<const RUNTIME: bool> Failure<false, RUNTIME> {
     pub(super) fn code(&self) -> &str {
         &self.0.code
     }
+}
 
+impl Failure {
     pub(super) fn unsupported_models(&self) -> bool {
         matches!(self.0.http_status, Some(404 | 405 | 501))
     }
@@ -118,6 +143,32 @@ impl Failure {
 }
 
 impl Data {
+    fn valid_runtime_reason(&self, reason: &str) -> bool {
+        if self.check.is_some() {
+            return false;
+        }
+        matches!(
+            (self.code.as_str(), self.source.as_str(), reason),
+            (
+                "protocol_invalid",
+                "codex",
+                "tool_interface"
+                    | "tool_identity"
+                    | "tool_permission"
+                    | "tool_input"
+                    | "tool_completion"
+                    | "request_duplicate"
+                    | "receipt"
+            ) | (
+                "driver_unknown",
+                "codex" | "claude" | "acp",
+                "approval" | "receipt"
+            ) | ("driver_unknown", "codex" | "claude", "request_withdrawn")
+                | ("driver_unknown", "codex", "request_duplicate")
+                | ("turn_unknown", "core", "workflow_supervision")
+        )
+    }
+
     fn valid(&self) -> bool {
         let (category, source, stage, retryable) = match self.code.as_str() {
             "invalid_json" => ("config", "config", "parse", false),
@@ -199,6 +250,10 @@ impl Data {
             return false;
         }
         if self.check.is_some() && (self.source != "codex" || self.code != "protocol_invalid")
+            || self
+                .runtime_reason
+                .as_deref()
+                .is_some_and(|r| !self.valid_runtime_reason(r))
             || self.rpc_code.is_some() && self.stage != "rpc"
             || self.code == "rpc_authentication" && self.rpc_code != Some(-32000)
             || self.code == "rpc_rejected" && self.source == "acp" && self.rpc_code == Some(-32000)

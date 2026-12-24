@@ -70,13 +70,6 @@ func (b sessionBinding) childEffort() *string {
 	return b.Candidate.effort()
 }
 
-func newHostTools(adapter driverAdapter, selected driver.Selection, workflow bool) driver.HostTools {
-	if adapter.kind != officialDriver || !adapter.caps.HostTasks || selected.Permission&driver.Task == 0 {
-		return driver.HostTools{}
-	}
-	return driver.HostTools{TaskRegistered: true, ListModelsRegistered: !workflow, TaskBatchRegistered: !workflow}
-}
-
 func (b *sessionBinding) UnmarshalJSON(raw []byte) error {
 	var fields, mode *string
 	if err := decodeRecordFields(raw, map[string]any{"identity_sha256": &b.Identity}, map[string]any{

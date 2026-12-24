@@ -219,15 +219,14 @@ func (e *Engine) registerDirectTask(r *tools.Registry, s session.Session, option
 }
 
 func taskResult(lang promptlang.Language, out driver.TaskResult) tools.Result {
-	out = out.ForToolIn(lang)
-	node, text, err := out.Node, out.Text, out.Err
-	result := map[string]string{"result": text}
-	out.AddToolError(result, "turn_unknown")
-	digestInput, _ := json.Marshal(result)
-	node.AddReceipt(result)
-	result["result"] = tools.BoundTextFor(lang, text, driver.MaxTaskResultBytes)
-	encoded, _ := json.Marshal(result)
-	return tools.Result{Text: string(encoded), Failed: err != nil, Digest: sha256.Sum256(digestInput), Recall: out.Recall}
+	task := out.ProjectTask(lang, "turn_unknown")
+	digestInput, _ := json.Marshal(task.Body)
+	text := task.Body["result"]
+	if out.Recall == nil || task.Err != nil {
+		text = tools.BoundTextFor(lang, text, driver.MaxTaskResultBytes)
+	}
+	encoded, _ := json.Marshal(task.WithReceipt(text))
+	return tools.Result{Text: string(encoded), Failed: task.Err != nil, Digest: sha256.Sum256(digestInput), Recall: out.Recall}
 }
 
 func (e *Engine) runHostedTask(ctx, parentCtx context.Context, workspace string, node driver.AdmittedNode, req taskRequest, rules *driver.RuleBundle, parentOptions RunOptions, turn driver.TurnOptions, budget *runBudget) (text string, err error) {

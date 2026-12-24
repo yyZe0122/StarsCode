@@ -16,6 +16,7 @@ type Failure struct {
 	Stage             string `json:"stage"`
 	Retryable         bool   `json:"retryable"`
 	Check             string `json:"check,omitempty"`
+	RuntimeReason     string `json:"runtime_reason,omitempty"`
 	File              string `json:"file,omitempty"`
 	Offset            int64  `json:"offset,omitempty"`
 	HTTPStatus        int    `json:"http_status,omitempty"`
@@ -107,6 +108,33 @@ func OfficialFailure(source, code string) *Failure {
 	return f
 }
 
+// A runtime reason describes the observed failure point. It never replaces a
+// more specific failure or supplies the model-discovery-only check field.
+func (f Failure) validRuntimeReason() bool {
+	if f.Check != "" {
+		return false
+	}
+	switch f.Code {
+	case "protocol_invalid":
+		switch f.RuntimeReason {
+		case "tool_interface", "tool_identity", "tool_permission", "tool_input", "tool_completion", "request_duplicate", "receipt":
+			return f.Source == "codex"
+		}
+	case "driver_unknown":
+		switch f.RuntimeReason {
+		case "approval", "receipt":
+			return f.Source == "codex" || f.Source == "claude" || f.Source == "acp"
+		case "request_withdrawn":
+			return f.Source == "codex" || f.Source == "claude"
+		case "request_duplicate":
+			return f.Source == "codex"
+		}
+	case "turn_unknown":
+		return f.RuntimeReason == "workflow_supervision"
+	}
+	return false
+}
+
 func (f Failure) Valid() bool {
 	s, ok := failureSpecs[f.Code]
 	if !ok || f.Category != s.category || f.Stage != s.stage || f.Retryable != s.retryable {
@@ -123,6 +151,9 @@ func (f Failure) Valid() bool {
 			return false
 		}
 	} else if f.Source != s.source {
+		return false
+	}
+	if f.RuntimeReason != "" && !f.validRuntimeReason() {
 		return false
 	}
 	if f.Check != "" {
@@ -195,7 +226,7 @@ func (f Failure) MarshalJSON() ([]byte, error) {
 func (f *Failure) UnmarshalJSON(data []byte) error {
 	var v Failure
 	fields := map[string]any{"category": &v.Category, "code": &v.Code, "source": &v.Source, "stage": &v.Stage, "retryable": &v.Retryable,
-		"check": &v.Check, "file": &v.File, "offset": &v.Offset, "http_status": &v.HTTPStatus,
+		"check": &v.Check, "runtime_reason": &v.RuntimeReason, "file": &v.File, "offset": &v.Offset, "http_status": &v.HTTPStatus,
 		"rpc_code": &v.RPCCode, "exit_code": &v.ExitCode, "retry_after_seconds": &v.RetryAfterSeconds}
 	d := json.NewDecoder(bytes.NewReader(data))
 	if t, err := d.Token(); err != nil || t != json.Delim('{') {
@@ -214,7 +245,8 @@ func (f *Failure) UnmarshalJSON(data []byte) error {
 		return errFailure
 	}
 	if _, err := d.Token(); err != io.EOF || fields["retryable"] != nil || !v.Valid() ||
-		fields["check"] == nil && v.Check == "" || fields["file"] == nil && v.File == "" || fields["offset"] == nil && v.Offset == 0 ||
+		fields["check"] == nil && v.Check == "" || fields["runtime_reason"] == nil && v.RuntimeReason == "" ||
+		fields["file"] == nil && v.File == "" || fields["offset"] == nil && v.Offset == 0 ||
 		fields["http_status"] == nil && v.HTTPStatus == 0 || fields["retry_after_seconds"] == nil && v.RetryAfterSeconds == 0 {
 		return errFailure
 	}

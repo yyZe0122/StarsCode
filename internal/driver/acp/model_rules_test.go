@@ -674,6 +674,9 @@ func TestRuleReceiptGatesPromptAfterModelConfirmation(t *testing.T) {
 				assertTurnError(t, text, err, context.Canceled)
 			default:
 				assertTurnError(t, text, err, driver.RulesError)
+				if issue, ok := errors.AsType[driver.RuntimeIssue](err); mode != "missing" && (!ok || issue.Reason != "receipt") {
+					t.Fatal("lost rule receipt evidence", err)
+				}
 			}
 			var wantCalls int32 = 1
 			if mode == "missing" {

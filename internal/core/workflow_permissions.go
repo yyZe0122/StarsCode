@@ -13,18 +13,18 @@ import (
 
 // Only an explicit launch intent can change a template. The original profile
 // stays in the frozen store and supplies the rule source, even for explore.
-func workflowPolicy(p profileRecord, intent, backend string, officialChild bool) profileRecord {
+func workflowPolicy(p profileRecord, intent string, policy driver.WorkflowPolicy, coverChild bool) profileRecord {
 	switch {
-	case intent == localipc.WorkflowStrictReadOnly || intent == localipc.WorkflowPreferReadOnly && !workflowOfficial(backend):
+	case intent == localipc.WorkflowStrictReadOnly || intent == localipc.WorkflowPreferReadOnly && policy != driver.WorkflowRequiresMutating:
 		p.Mode = driver.Plan
 	case intent == localipc.WorkflowPreferReadOnly || intent == localipc.WorkflowExecute && p.Role != driver.RoleExplore:
-		if workflowOfficial(backend) {
+		if policy == driver.WorkflowRequiresMutating {
 			if p.Role == driver.RoleExplore {
 				p.Role = driver.RoleGeneral
 			}
 			p.Mode = driver.Agent
 			p.PermissionCeiling |= driver.MutatingEffects
-		} else if officialChild && p.Kind == workflow.Star && p.Mode == driver.Agent && p.PermissionCeiling&driver.MutatingEffects != 0 {
+		} else if policy == driver.WorkflowScoped && coverChild && p.Kind == workflow.Star && p.Mode == driver.Agent && p.PermissionCeiling&driver.MutatingEffects != 0 {
 			// A writable Native supervisor must cover the actual official
 			// child. Never add Task, or promote a read-only supervisor.
 			p.PermissionCeiling |= driver.MutatingEffects
@@ -32,8 +32,6 @@ func workflowPolicy(p profileRecord, intent, backend string, officialChild bool)
 	}
 	return p
 }
-
-func workflowOfficial(id string) bool { return id == "codex" || id == "claude" }
 
 func workflowEffects(mask driver.Permission) []string {
 	out := []string{}
@@ -55,9 +53,9 @@ func workflowDelta(p profileRecord, actual driver.Permission) driver.Permission 
 	return actual &^ p.PermissionCeiling
 }
 
-func workflowExecutionProfile(p agentprofile.ProfileV1, intent, backend string) agentprofile.ProfileV1 {
+func workflowExecutionProfile(p agentprofile.ProfileV1, intent string, policy driver.WorkflowPolicy) agentprofile.ProfileV1 {
 	if intent != "" {
-		r := workflowPolicy(recordProfile(driver.ProfileRef{}, p), intent, backend, false)
+		r := workflowPolicy(recordProfile(driver.ProfileRef{}, p), intent, policy, false)
 		p.Role, p.Mode, p.PermissionCeiling = r.Role, r.Mode, workflowEffects(r.PermissionCeiling)
 	}
 	return p

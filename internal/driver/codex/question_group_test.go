@@ -12,7 +12,7 @@ import (
 
 func TestCodexQuestionGroupBridgeAndEscapedLine(t *testing.T) {
 	h := Handle{ref: "thread"}
-	turn := turnProjection{turnID: "turn"}
+	turn := turnProjection{threadID: h.ref, turnID: "turn"}
 	prompt, description := strings.Repeat("<", 4096), strings.Repeat("&", 512)
 	key := strings.Repeat(">", 4096)
 	params := json.RawMessage(`{"threadId":"thread","turnId":"turn","itemId":"call","questions":[{"id":"` + key + `","question":"` + prompt + `","isOther":false,"options":[{"label":" A; ","description":"` + description + `"}]},{"id":"two","question":"next"},{"id":"three","question":"last"}]}`)
@@ -59,6 +59,8 @@ func TestCodexQuestionGroupBridgeAndEscapedLine(t *testing.T) {
 }
 
 func TestCodexQuestionGroupRejectsInvalidLastItem(t *testing.T) {
+	h := Handle{ref: "thread"}
+	turn := turnProjection{threadID: h.ref, turnID: "turn"}
 	for _, tail := range []string{
 		`"id":"a"`, `"id":"mcp_tool_call_approval_2"`, `"id":"skill_mcp_dependency_install"`,
 		`"id":"b","isSecret":true`, `"id":"b","IsSecret":true`, `"id":"b","isSecret":true,"isSecret":false`, `"id":"b","isOther":null`,
@@ -66,8 +68,9 @@ func TestCodexQuestionGroupRejectsInvalidLastItem(t *testing.T) {
 		`"id":"b","options":[{"label":"A","description":"` + strings.Repeat("x", 513) + `"}],"isOther":false`,
 		`"id":"` + strings.Repeat("x", 4097) + `"`,
 	} {
-		raw := json.RawMessage(`{"questions":[{"id":"a","question":"first"},{"question":"last",` + tail + `}]}`)
-		if q, err := parseQuestions(raw, "item"); !errors.Is(err, errUserInput) || q != nil {
+		raw := json.RawMessage(`{"threadId":"thread","turnId":"turn","itemId":"item","questions":[{"id":"a","question":"first"},{"question":"last",` + tail + `}]}`)
+		message := rpcMessage{ID: json.RawMessage("1"), Method: userInput, Params: raw}
+		if req, err := h.interaction(&turn, message, rpcID{}, driver.TaskHooks{}); !errors.Is(err, errUserInput) || req.questions != nil {
 			t.Fatalf("invalid tail reached the bridge: %.80s", tail)
 		}
 	}

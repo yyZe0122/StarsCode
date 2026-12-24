@@ -41,12 +41,11 @@ type driverAdapter struct {
 	interrupted       error
 	interruptedUsage  bool
 	validRef          func(string) bool
-	narrow            func(*driver.Capabilities, *providerconfig.Snapshot, string) error
+	narrow            func(caps *driver.Capabilities, provider, profile string) error
 	checkRoot         func(localipc.StartTurnParams, rootCandidate) error
 	checkRegistration func(driver.HostTools, promptlang.Language, string) error
 	taskHooks         func(driver.TaskHooks, driver.HostTools) driver.TaskHooks
-	ordinaryTasksOnly bool
-	noInteractions    bool
+	taskNeedsNode     bool // Do not register delegation on a new binding that consumes the last node.
 	checkSelection    func(driver.Selection) error
 	checkRootRef      func(previous driver.Selection, model string, provider *string) error
 	checkChild        func(req driver.NodeSpec, parent driver.Selection, first taskNode, next driver.Selection) error
@@ -60,7 +59,6 @@ type driverBinding struct {
 	effortPermit                  *agentenv.EffortPermit
 	permissionMode                string
 	modeDigest                    string
-	ordinaryRootOnly              bool
 	freezeEffort                  bool
 	protocol, address, authFields string
 	scope                         officialScope
@@ -113,14 +111,48 @@ func newDriverRegistry(entries ...driverAdapter) (driverRegistry, error) {
 func (r driverRegistry) lookup(id string) (driverAdapter, bool) {
 	entry, ok := r[id]
 	entry.caps.Modes = slices.Clone(entry.caps.Modes)
+	if entry.kind == officialDriver && entry.caps.Registration&driver.RegisterTask == 0 {
+		entry.caps.HostTasks = false
+	}
 	return entry, ok
 }
 
 func (a *driverAdapter) restrict(snapshot *providerconfig.Snapshot, model string) error {
 	if a.narrow != nil {
-		return a.narrow(&a.caps, snapshot, model)
+		provider, _, _ := driver.SplitModelRef(model)
+		instance, err := snapshot.OfficialInstance(a.id, provider)
+		if err != nil {
+			return err
+		}
+		return a.narrow(&a.caps, provider, instance.ACPProfile())
 	}
 	return nil
+}
+
+// In-process tools may ask when a bridge is available. External drivers
+// with a host interaction protocol require the bridge before admission.
+func (a driverAdapter) usesInteractions() bool {
+	return a.kind != officialDriver || a.caps.NeedsApprovalBridge
+}
+
+func (a driverAdapter) rootPermissions(requested driver.Permission, depth, nodes int) driver.Permission {
+	if !a.caps.HostTasks || depth == 0 || a.taskNeedsNode && nodes <= 1 {
+		requested &^= driver.Task
+	}
+	return requested
+}
+
+// Run the driver's exact mask and rule checks after the common intersection,
+// including for catalog hints and preflight without a live parent.
+func (a driverAdapter) admit(s driver.Selection, limits driver.Admission) (driver.Selection, error) {
+	selected, err := s.Admit(a.caps, limits)
+	if err == nil && a.checkSelection != nil {
+		err = a.checkSelection(selected)
+	}
+	if err != nil {
+		return driver.Selection{}, err
+	}
+	return selected, nil
 }
 
 func checkAntigravityRoot(params localipc.StartTurnParams, base rootCandidate) error {
@@ -129,9 +161,6 @@ func checkAntigravityRoot(params localipc.StartTurnParams, base rootCandidate) e
 	}
 	if base.star != nil {
 		return selectionFailure(driver.PermissionUnsupported)
-	}
-	if params.HasAttachments() {
-		return selectionFailure(driver.ModalityUnsupported)
 	}
 	return nil
 }
@@ -158,13 +187,13 @@ func builtinDriverAdapters() []driverAdapter {
 		{
 			id: acp.ID, name: "ACP", kind: officialDriver, caps: (acp.Driver{}).Describe(),
 			interrupted: acp.ErrInterrupted, validRef: acp.ValidSessionID,
-			narrow: acp.Restrict, ordinaryTasksOnly: true, taskHooks: acp.HostHooks,
+			narrow: acp.Restrict, taskNeedsNode: true, taskHooks: acp.HostHooks,
 			checkSelection: acp.CheckSelection, checkRootRef: checkBoundRootRef, prepare: prepareACP,
 		},
 		{
 			id: antigravity.ID, name: "Antigravity CLI", kind: officialDriver, caps: (antigravity.Driver{}).Describe(),
-			validRef:  idPattern.MatchString,
-			checkRoot: checkAntigravityRoot, noInteractions: true,
+			validRef:       idPattern.MatchString,
+			checkRoot:      checkAntigravityRoot,
 			checkSelection: antigravity.CheckSelection, checkRootRef: checkBoundRootRef, prepare: prepareAntigravity,
 		},
 	}
@@ -376,8 +405,7 @@ func prepareACP(c *Core, snapshot *providerconfig.Snapshot, selected driver.Sele
 		return driverBinding{}, err
 	}
 	binding.profile = new(acpProfileRecord(profile))
-	binding.ordinaryRootOnly = profile.Name == providerconfig.LocalCommandACPProfile
-	binding.freezeEffort = binding.ordinaryRootOnly
+	binding.freezeEffort = profile.Name == providerconfig.LocalCommandACPProfile
 	if mode := instance.ACPMode(); mode != "" {
 		binding.modeDigest = bindingHash(mode)
 	}

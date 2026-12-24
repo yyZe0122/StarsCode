@@ -93,14 +93,15 @@ func TestNotebookRegistrationAndScope(t *testing.T) {
 			t.Fatal("wrong notebook owner")
 		}
 	}
-	for _, name := range []string{NativeID, "codex", "claude", "antigravity", "acp"} {
-		spec := TurnSpec{HostTools: host, Selection: Selection{Driver: name}}
-		if (spec.CheckHostTools() == nil) != (name == NativeID || name == "codex" || name == "claude") {
-			t.Fatal(name)
+	for _, enabled := range []bool{true, false} {
+		spec := TurnSpec{HostTools: host, Selection: Selection{Driver: "claude"}}
+		caps := Capabilities{TaskNotebook: enabled, CanBeChild: true}
+		if (spec.CheckHostTools(caps) == nil) != enabled {
+			t.Fatal("ignored notebook capability", enabled)
 		}
 		spec.Child = true
-		if spec.CheckHostTools() == nil {
-			t.Fatal("child admitted", name)
+		if spec.CheckHostTools(caps) == nil {
+			t.Fatal("child admitted", enabled)
 		}
 	}
 	for _, lang := range []promptlang.Language{promptlang.ZH, promptlang.EN} {

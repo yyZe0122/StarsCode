@@ -35,6 +35,7 @@ type v2DriverRule struct {
 	reclaim            bool // Non-official handles with a published reclamation record.
 	canBeChild         bool
 	hostTasks          bool
+	workflow           driver.WorkflowPolicy
 	drawing            bool
 	contextRecall      bool
 	taskNotebook       bool
@@ -65,11 +66,13 @@ var v2OfficialRef = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3
 // runtime registry, the supported launch profiles and the current capabilities.
 var publishedV2DriverRules = v2DriverRules{
 	driver.NativeID: {
+		workflow:      driver.WorkflowScoped,
 		nativeResume:  true,
 		extensions:    driver.Capabilities{ImageInput: true, MaxImagesPerTurn: providerapi.MaxImagesPerTurn, MaxImageBytes: providerapi.MaxInputImageBytes, VideoInput: true, ContextUsage: true},
 		validProgress: driver.ResumePoint.NativeEvidence, name: "Native", canBeChild: true, hostTasks: true, drawing: true, contextRecall: true, taskNotebook: true, handoff: true, validRef: idPattern.MatchString,
 	},
 	"codex": {
+		workflow:      driver.WorkflowRequiresMutating,
 		nativeResume:  true,
 		extensions:    driver.Capabilities{ImageInput: true, MaxImagesPerTurn: 16, MaxImageBytes: 10 << 20, ContextUsage: true},
 		validProgress: driver.ResumePoint.CodexEvidence, registration: v2CodexRegistration,
@@ -77,6 +80,7 @@ var publishedV2DriverRules = v2DriverRules{
 		validRef: v2OfficialRef.MatchString, checkSelection: checkV2OfficialSelection, usage: v2AdditiveUsage,
 	},
 	"claude": {
+		workflow:     driver.WorkflowRequiresMutating,
 		nativeResume: true,
 		extensions: driver.Capabilities{ImageInput: true, MaxImagesPerTurn: 16, MaxImageBytes: 5 << 20, MaxImageRequestBytes: 20 << 20,
 			ContextUsage: true, Notifications: true},

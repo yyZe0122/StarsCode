@@ -60,14 +60,15 @@ func (t *ConversationTurn) UnmarshalJSON(raw []byte) error {
 		turn.Media = &ref
 		delete(o, "media")
 	}
-	if o.decode(map[string]any{
+	if o.takeTurnFailure(&turn.Failure, true) != nil || o.decode(map[string]any{
 		"run_id": &turn.RunID, "start_seq": (*wireSequence)(&turn.StartSeq), "started_at": &turn.StartedAt,
 		"source": &turn.Source, "state": &turn.State, "reply": &turn.Reply, "notices": &turn.Notices,
 		"body_count": &turn.BodyCount, "body_pending": &turn.BodyPending, "process": &turn.Process,
 	}, map[string]any{
 		"end_seq": (*wireSequence)(&turn.EndSeq), "ended_at": &turn.EndedAt, "input": &turn.Input,
-		"steered": &turn.Steered, "failure": &turn.Failure, "reason": &turn.Reason,
+		"steered": &turn.Steered, "reason": &turn.Reason,
 	}) != nil || o["end_seq"] != nil && turn.EndSeq == 0 || o["ended_at"] != nil && turn.EndedAt == "" ||
+		turn.Failure != nil && turn.State != "failed" ||
 		o["steered"] != nil && !turn.Steered || o["reason"] != nil && turn.Reason == "" {
 		return errRootTurns
 	}

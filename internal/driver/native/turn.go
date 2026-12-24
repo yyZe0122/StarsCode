@@ -85,6 +85,8 @@ func (Driver) Describe() driver.Capabilities {
 	caps := agent.NativeCapabilities()
 	caps.CanBeChild = true
 	caps.HostTasks = true
+	caps.Workflow = driver.WorkflowScoped
+	caps.InheritedApproval = true
 	caps.TextContext, caps.DeliveryReceipt = true, true
 	caps.SupportsHandoff = caps.AcceptsHandoff()
 	caps.ProgressProof = true
@@ -92,7 +94,7 @@ func (Driver) Describe() driver.Capabilities {
 }
 
 func (d Driver) Open(ctx context.Context, spec driver.TurnSpec) (driver.Handle, error) {
-	if err := spec.CheckHostTools(); err != nil {
+	if err := spec.CheckHostTools(d.Describe()); err != nil {
 		return nil, err
 	}
 	if d.binding.ResumeHandoff != nil {
@@ -112,7 +114,7 @@ func (d Driver) Open(ctx context.Context, spec driver.TurnSpec) (driver.Handle, 
 }
 
 func (d Driver) Resume(ctx context.Context, ref string, spec driver.TurnSpec) (driver.Handle, error) {
-	if err := spec.CheckHostTools(); err != nil {
+	if err := spec.CheckHostTools(d.Describe()); err != nil {
 		return nil, err
 	}
 	if point := d.binding.ResumeHandoff; point != nil {

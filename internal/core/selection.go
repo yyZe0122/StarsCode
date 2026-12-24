@@ -153,8 +153,7 @@ func (base rootCandidate) requested(snapshot *providerconfig.Snapshot, params lo
 	if params.Role != nil {
 		selected.Role = *params.Role
 	}
-	// A manual turn or workflow runs at Full by default; automatic
-	// replacements keep the current invocation's tier.
+	// A frozen ceiling supplies the default tier before admission checks it.
 	selected.RequestedMode, selected.PermissionTier = driver.Agent, driver.TierFull
 	if base.profile != (profileRecord{}) {
 		selected.RequestedMode = base.profile.Mode
@@ -257,6 +256,10 @@ func (a driverAdapter) checkLocalModel(snapshot *providerconfig.Snapshot, select
 func (c *Core) admitRoot(snapshot *providerconfig.Snapshot, params localipc.StartTurnParams, workspace string, base rootCandidate, handoff bool) (rootChoice, error) {
 	previous := base.selection
 	resuming := previous.BackendRef != "" && !handoff
+	resumingStar := resuming && base.star != nil
+	if resumingStar && (previous.EffectiveTier() == driver.TierPlan || base.prior.PermissionMode == "approval") {
+		base.ceiling = &previous
+	}
 	selected, err := base.requested(snapshot, params, handoff)
 	if err != nil {
 		return rootChoice{}, err
@@ -279,6 +282,14 @@ func (c *Core) admitRoot(snapshot *providerconfig.Snapshot, params localipc.Star
 	if err := adapter.restrict(snapshot, selected.Model); err != nil {
 		return rootChoice{}, selectionFailure(err)
 	}
+	if params.HasAttachments() && !adapter.caps.ImageInput && !adapter.caps.VideoInput {
+		return rootChoice{}, selectionFailure(driver.ModalityUnsupported)
+	}
+	// A task bridge limited to ordinary delegation cannot take the star
+	// schema. Hosts without Task are diagnosed with the other graph limits.
+	if base.star != nil && adapter.caps.HostTasks && !adapter.caps.CanSupervise() {
+		return rootChoice{}, selectionFailure(driver.PermissionUnsupported)
+	}
 	if params.Effort != nil {
 		if base.star != nil {
 			return rootChoice{}, selectionFailure(driver.BindingMismatch)
@@ -291,10 +302,7 @@ func (c *Core) admitRoot(snapshot *providerconfig.Snapshot, params localipc.Star
 	if limits == (treeLimits{}) {
 		limits.MaxDepth, limits.MaxTreeNodes = snapshot.Chat.TaskLimits()
 	}
-	requested := providerconfig.EffectPermissions(snapshot.Chat, snapshot.MCP)
-	if limits.MaxDepth == 0 || !adapter.caps.HostTasks || adapter.ordinaryTasksOnly && limits.MaxTreeNodes <= 1 {
-		requested &^= driver.Task
-	}
+	requested := adapter.rootPermissions(providerconfig.EffectPermissions(snapshot.Chat, snapshot.MCP), limits.MaxDepth, limits.MaxTreeNodes)
 	if resuming && adapter.kind == officialDriver && previous.Permission&driver.Task == 0 {
 		requested &^= driver.Task
 	}
@@ -302,13 +310,9 @@ func (c *Core) admitRoot(snapshot *providerconfig.Snapshot, params localipc.Star
 	if base.profile != (profileRecord{}) {
 		ancestor = base.profile.PermissionCeiling
 	}
-	ceiling := base.ceiling
-	if resuming && base.star != nil && (previous.EffectiveTier() == driver.TierPlan || base.prior.PermissionMode == "approval") {
-		ceiling = &previous
-	}
 	selected.PermissionRules = snapshot.PermissionRules.Summary()
-	selected, err = selected.Admit(adapter.caps, driver.Admission{
-		Ancestor: ancestor, Requested: requested, Ceiling: ceiling,
+	selected, err = adapter.admit(selected, driver.Admission{
+		Ancestor: ancestor, Requested: requested, Ceiling: base.ceiling,
 		NodeLimit: base.limit, Resume: resuming && !base.checkBindingOnly, ApprovalBridge: c.bindInteractions != nil,
 	})
 	if err != nil {
@@ -317,11 +321,6 @@ func (c *Core) admitRoot(snapshot *providerconfig.Snapshot, params localipc.Star
 	choice := rootChoice{snapshot: snapshot, adapter: adapter, limits: limits, profile: base.profile, template: base.template, budget: budgetRecord{
 		Steps: snapshot.Chat.MaxIterations, LimitedSteps: snapshot.Chat.MaxIterations > 0, Duration: snapshot.Chat.MaxDuration,
 	}}
-	if adapter.checkSelection != nil {
-		if err := adapter.checkSelection(selected); err != nil {
-			return rootChoice{}, selectionFailure(err)
-		}
-	}
 	if resuming && adapter.kind == officialDriver && selected.Permission != previous.Permission {
 		return rootChoice{}, selectionFailure(driver.PermissionUnsupported)
 	}
@@ -335,15 +334,11 @@ func (c *Core) admitRoot(snapshot *providerconfig.Snapshot, params localipc.Star
 	if err != nil {
 		return rootChoice{}, selectionFailure(err)
 	}
-	selected = choice.binding.selection
-	if choice.binding.ordinaryRootOnly {
-		if base.star != nil {
-			return rootChoice{}, selectionFailure(driver.PermissionUnsupported)
-		}
-		if params.HasAttachments() && !adapter.caps.ImageInput {
-			return rootChoice{}, selectionFailure(driver.ModalityUnsupported)
-		}
+	if resumingStar && base.prior.PermissionMode == "approval" {
+		// The frozen approval policy also governs future child admissions.
+		choice.binding.permissionMode = "approval"
 	}
+	selected = choice.binding.selection
 	if resuming && adapter.kind == inProcessDriver && selected.Model != previous.Model {
 		return rootChoice{}, selectionFailure(driver.BindingMismatch)
 	}
@@ -409,7 +404,6 @@ func (c *Core) admitRoot(snapshot *providerconfig.Snapshot, params localipc.Star
 	if err != nil {
 		return rootChoice{}, selectionFailure(err)
 	}
-	choice.evidence.HostTools = newHostTools(adapter, selected, base.star != nil)
 	allowRecall := params.AllowRecall && adapter.caps.ContextRecall && choice.evidence.Identity != "" &&
 		base.star == nil && base.template == nil && base.profile == (profileRecord{})
 	allowNotebook := adapter.caps.TaskNotebook && choice.evidence.Identity != ""
@@ -419,6 +413,7 @@ func (c *Core) admitRoot(snapshot *providerconfig.Snapshot, params localipc.Star
 			return rootChoice{}, selectionFailure(driver.PermissionUnsupported)
 		}
 	} else {
+		choice.evidence.HostTools = adapter.caps.NewTaskTools(selected.Permission, base.star != nil)
 		choice.evidence.HostTools.RecallRegistered = allowRecall
 		choice.evidence.HostTools.NotebookRegistered = allowNotebook
 	}
@@ -430,6 +425,11 @@ func (c *Core) admitRoot(snapshot *providerconfig.Snapshot, params localipc.Star
 		RequireApproval: choice.evidence.PermissionMode == "approval",
 		Effort:          choice.evidence.Candidate.effort(),
 		HostTools:       choice.evidence.registeredTools(selected)}
+	if base.star == nil {
+		if err := choice.spec.CheckHostTools(adapter.caps); err != nil {
+			return rootChoice{}, selectionFailure(err)
+		}
+	}
 	if choice.evidence.ExplicitEffort || choice.binding.freezeEffort && choice.evidence.TurnEffort != "" {
 		choice.spec.Effort = new(choice.evidence.TurnEffort)
 	}

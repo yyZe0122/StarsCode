@@ -33,7 +33,7 @@ func (c *Core) profileRootCandidate(snapshot *providerconfig.Snapshot, workspace
 	if err != nil {
 		return rootCandidate{}, selectionFailure(err)
 	}
-	policy := workflowPolicy(recordProfile(ref, p), intent, pick.selected().Driver, false)
+	policy := workflowPolicy(recordProfile(ref, p), intent, c.drivers[pick.selected().Driver].caps.Workflow, false)
 	selected := pick.selection(p)
 	selected.Role, selected.RequestedMode = policy.Role, policy.Mode
 	return rootCandidate{
@@ -127,8 +127,8 @@ func (c *Core) profileRoots(ctx context.Context, snapshot *providerconfig.Snapsh
 		roots = append(roots, choice)
 		// Only retain this wider ceiling if the first one cannot cover
 		// an actual official child. workflowRoots checks the whole graph.
-		if w != nil && w.intents[w.star.NodeID] == localipc.WorkflowExecute && base.selection.Driver == driver.NativeID {
-			wider := workflowPolicy(base.profile, localipc.WorkflowExecute, driver.NativeID, true)
+		if w != nil && w.intents[w.star.NodeID] == localipc.WorkflowExecute && choice.adapter.caps.Workflow == driver.WorkflowScoped {
+			wider := workflowPolicy(base.profile, localipc.WorkflowExecute, choice.adapter.caps.Workflow, true)
 			if wider != base.profile {
 				base.profile = wider
 				if expanded, err := c.admitRoot(snapshot, params, workspace, base, false); err == nil && expanded.spec.Selection.Permission != choice.spec.Selection.Permission {

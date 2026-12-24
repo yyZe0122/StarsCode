@@ -119,7 +119,10 @@ func (r *RootHistoryRecord) UnmarshalJSON(raw []byte) error {
 		required["candidate"] = &r.Candidate
 	case "run.finished":
 		required["state"] = &r.State
-		optional = map[string]any{"candidate": &r.Candidate, "reason": &r.Reason, "failure": &r.Failure}
+		optional = map[string]any{"candidate": &r.Candidate, "reason": &r.Reason}
+		if err := o.takeTurnFailure(&r.Failure, true); err != nil {
+			return err
+		}
 		if o["media"] != nil {
 			ref, err := decodeMediaRef(o["media"])
 			if err != nil {

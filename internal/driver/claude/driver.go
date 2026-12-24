@@ -58,6 +58,7 @@ func (Driver) Describe() driver.Capabilities {
 	return driver.Capabilities{
 		Modes: []driver.Mode{driver.Agent}, Effects: driver.MutatingEffects | driver.Task, PermissionRules: true,
 		CanBeChild: true, HostTasks: true, NativeResume: true, NeedsApprovalBridge: true, ContextRecall: true, TaskNotebook: true,
+		Workflow: driver.WorkflowRequiresMutating, InheritedApproval: true, Registration: driver.RegisterTaskTools | driver.RegisterDrawing,
 		TextContext: true, DeliveryReceipt: true, SupportsHandoff: true,
 		ImageInput: true, MaxImagesPerTurn: maxImagesPerTurn, MaxImageBytes: maxImageBytes,
 		MaxImageRequestBytes: maxImageRequestBytes, ContextUsage: true, Notifications: true,
@@ -108,7 +109,7 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (_ d
 	if err != nil {
 		return nil, err
 	}
-	if err := spec.CheckHostTools(); err != nil {
+	if err := spec.CheckHostTools(d.Describe()); err != nil {
 		return nil, err
 	}
 	provider, model, ok := driver.SplitModelRef(spec.Selection.Model)

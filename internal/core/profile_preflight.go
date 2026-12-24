@@ -246,27 +246,31 @@ func (c *Core) checkUnparentedProfile(ctx context.Context, snapshot *providercon
 		return nil, driver.UnknownRole
 	}
 	return c.preflightPlanetCandidate(ctx, snapshot, workspace, p, parentModel, override, intent, func(pick *profileCandidate) error {
-		p := workflowExecutionProfile(p, intent, pick.selected().Driver)
+		p := workflowExecutionProfile(p, intent, c.drivers[pick.selected().Driver].caps.Workflow)
 		selected := pick.selection(p)
 		_, adapter, err := c.selectChild(snapshot, NodeSpec{Selection: selected}, driver.Selection{}, taskNode{})
 		if err != nil {
 			return err
 		}
-		if !adapter.caps.StrictPlan && (p.Mode == driver.Plan || p.Role == driver.RoleExplore || p.Permissions()&driver.MutatingEffects == 0) {
-			return driver.StrictPlanUnsupported
+		if !adapter.caps.CanRunPlanet() || p.Worktree == agentprofile.Isolated && adapter.kind != nativeDriver {
+			return driver.PermissionUnsupported
 		}
+		if adapter.kind == officialDriver && !c.log.Persistent() {
+			return persistentDriverError(adapter.name)
+		}
+		// Check only the template and global ceilings here. There is no
+		// parent yet to authorize further delegation or determine depth.
 		selected.PermissionRules = snapshot.PermissionRules.Summary()
-		if selected.PermissionRules.Restricted {
-			if !adapter.caps.PermissionRules {
-				return driver.OfficialPermissionUnavailable
-			}
-			if adapter.checkSelection != nil {
-				// Check the driver's rule mapping independently of the future parent mask.
-				probe := selected
-				probe.Mode, probe.Permission = driver.Agent, driver.MutatingEffects
-				if err := adapter.checkSelection(probe); err != nil {
-					return err
-				}
+		selected, err = adapter.admit(selected, driver.Admission{
+			Ancestor: p.Permissions(), Requested: providerconfig.EffectPermissions(snapshot.Chat, snapshot.MCP) & driver.MutatingEffects,
+			ApprovalBridge: c.bindInteractions != nil,
+		})
+		if err != nil {
+			return err
+		}
+		if p.Worktree == agentprofile.Isolated {
+			if err := c.checkNewWorktree(selected); err != nil {
+				return err
 			}
 		}
 		binding, err := adapter.prepare(c, snapshot, selected)

@@ -142,7 +142,7 @@ func (m OfficialModel) valid(product string) bool {
 
 // Valid checks both host output before encoding and untrusted peer receipts.
 func (r OfficialModelsDiscoverReport) Valid() bool {
-	if r.Failure != nil && (!r.Failure.Valid() || r.State == "ok" || r.State == "empty" ||
+	if r.Failure != nil && (!r.Failure.Valid() || r.Failure.RuntimeReason != "" || r.State == "ok" || r.State == "empty" ||
 		r.Failure.Check != "" && (r.Product != providerconfig.CodexDriver || r.State != "failed")) {
 		return false
 	}

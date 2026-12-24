@@ -125,6 +125,20 @@ const (
 	AllEffects      = MutatingEffects | Task
 )
 
+// WorkflowPolicy describes the permission masks a workflow node can enforce.
+// An ordinary task bridge alone does not implement the workflow protocol.
+type WorkflowPolicy uint8
+
+const (
+	NoWorkflow WorkflowPolicy = iota
+	WorkflowScoped
+	WorkflowRequiresMutating // Agent requires all three mutating effects.
+)
+
+func (p WorkflowPolicy) Supported() bool {
+	return p == WorkflowScoped || p == WorkflowRequiresMutating
+}
+
 type Capabilities struct {
 	Modes      []Mode
 	Effects    Permission
@@ -132,8 +146,11 @@ type Capabilities struct {
 	// PermissionRules requires a driver-specific check of supported rules.
 	PermissionRules     bool
 	NeedsApprovalBridge bool
+	InheritedApproval   bool // Can enforce a parent's approval policy, beyond forwarding requests.
 	CanBeChild          bool
 	HostTasks           bool
+	Workflow            WorkflowPolicy
+	Registration        ToolRegistration
 	ContextRecall       bool
 	TaskNotebook        bool
 	NativeResume        bool
@@ -158,6 +175,14 @@ type Capabilities struct {
 
 func (c Capabilities) AcceptsHandoff() bool {
 	return c.TextContext && c.DeliveryReceipt
+}
+
+func (c Capabilities) CanSupervise() bool {
+	return c.Workflow.Supported() && c.HostTasks && c.Effects&Task != 0
+}
+
+func (c Capabilities) CanRunPlanet() bool {
+	return c.Workflow.Supported() && c.CanBeChild
 }
 
 // Selection is the non-sensitive binding recorded for a committed turn.

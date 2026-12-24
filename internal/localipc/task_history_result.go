@@ -116,7 +116,10 @@ func (r *TaskHistoryRecord) UnmarshalJSON(raw []byte) error {
 	case "child.admitted":
 		required["child"] = &r.Child
 	case "run.finished", "task_end":
-		optional = map[string]any{"candidate": &r.Candidate, "failure": &r.Failure}
+		optional = map[string]any{"candidate": &r.Candidate}
+		if o.takeTurnFailure(&r.Failure, r.Type == "run.finished") != nil {
+			return errTaskHistoryPage
+		}
 		if r.Type == "task_end" {
 			optional["planet_failure"] = &r.PlanetFailure
 		}

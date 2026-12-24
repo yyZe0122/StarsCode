@@ -9,6 +9,7 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/promptlang"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 func TestRetainedWorkflowTools(t *testing.T) {
@@ -38,13 +39,13 @@ func TestWorkflowTaskCodex(t *testing.T) {
 	if json.Unmarshal(taskDefinitions(true), &defs) != nil || len(defs) != 1 || defs[0].Name != "task" || string(defs[0].InputSchema) != driver.WorkflowTaskSchema {
 		t.Fatal("unexpected workflow tool definition")
 	}
-	turn := turnProjection{threadID: "thread", turnID: "turn", items: map[string]*projectedItem{}}
+	turn := turnProjection{threadID: "thread", turnID: "turn", workflowStar: true, items: map[string]*projectedItem{}}
 	if err := turn.lifecycle(itemNotice{ID: "call", Type: dynamicToolItem, mcpTarget: mcpTarget{Tool: "task"}}, false); err != nil {
 		t.Fatal(err)
 	}
 	h := Handle{ref: turn.threadID, taskRegistered: true, workflowStar: true, permission: driver.Task}
 	message := func(raw string) rpcMessage {
-		return rpcMessage{Method: taskCall, Params: json.RawMessage(`{"threadId":"thread","turnId":"turn","tool":"task","callId":"call","arguments":` + raw + `}`)}
+		return rpcMessage{Method: taskCall, ID: json.RawMessage("1"), Params: json.RawMessage(`{"threadId":"thread","turnId":"turn","tool":"task","callId":"call","arguments":` + raw + `}`)}
 	}
 	const prefix = `{"state_seq":"5","page":"`
 	page := prefix + strings.Repeat("x", (24<<10)-len(prefix)-2) + `"}`
@@ -62,6 +63,7 @@ func TestWorkflowTaskCodex(t *testing.T) {
 		t.Fatal("accepted mismatched workflow binding")
 	}
 	hooks.WorkflowStar = true
+	hooks.Parent = driver.ParentRef{TreeID: "root", TaskID: "root", RunID: "run", Seq: 1}
 	bad, err := h.interaction(&turn, message(`{"prompt":"delegate"}`), rpcID{}, hooks)
 	if err != nil || bad.task != nil {
 		t.Fatalf("raw task reached dispatch: %v", err)
@@ -94,12 +96,35 @@ func TestWorkflowTaskCodex(t *testing.T) {
 		t.Fatalf("workflow page was lost or truncated: %v", err)
 	}
 	const ask = `{"action":"ask","state_seq":"5","node_id":"doc","attempt_no":1,"port_id":"p","question":"which version?"}`
-	hooks.Parent = driver.ParentRef{TreeID: "root", TaskID: "root", RunID: "run", Seq: 1}
-	turn.items["call"].inputProof = dynamicInputFingerprint([]byte(ask))
+	announce := func(args string) {
+		t.Helper()
+		turn.items = map[string]*projectedItem{}
+		if err := turn.lifecycle(itemNotice{ID: "call", Type: dynamicToolItem, mcpTarget: mcpTarget{Tool: "task"}, Arguments: json.RawMessage(args)}, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Removing the private part of an announced action must not turn it
+	// into an unchecked public action on the same call ID.
+	for _, tc := range []struct{ announced, called string }{
+		{`{"action":"complete","state_seq":"5","checks":[{"requirement_seq":"1","verdict":"failed"}]}`, `{"action":"complete","state_seq":"5"}`},
+		{`{"action":"step","state_seq":"5","node_id":"doc","brief":"review"}`, `{"action":"step","state_seq":"5","node_id":"doc"}`},
+		{ask, `{"action":"state"}`},
+	} {
+		announce(tc.announced)
+		if req, err := h.interaction(&turn, message(tc.called), rpcID{}, hooks); err == nil || req.task != nil {
+			t.Errorf("accepted a changed workflow request: %s", tc.called)
+		} else if f := providerapi.FailureOf(err); f == nil || f.Code != "protocol_invalid" || f.RuntimeReason != "tool_input" || f.Check != "" {
+			t.Errorf("missing input proof diagnostic: %+v", f)
+		}
+		announce(tc.announced)
+		if req, err := h.interaction(&turn, message(tc.announced), rpcID{}, hooks); err != nil || req.task == nil {
+			t.Errorf("rejected the original workflow request: %v", err)
+		}
+	}
+	announce(ask)
 	turn.contextRoom = new(int64(64))
 	for _, raw := range []string{ask, strings.Replace(ask, `"attempt_no":1`, `"attempt_no":2`, 1)} {
 		call := message(raw)
-		call.ID = json.RawMessage("1")
 		req, err := h.interaction(&turn, call, rpcID{}, hooks)
 		if (err == nil && req.task != nil && req.task.Workflow.Question == "which version?") != (raw == ask) {
 			t.Fatal("supplemental question did not match its announced version", err)

@@ -684,7 +684,7 @@ func (c *Core) chooseChild(snapshot *providerconfig.Snapshot, adapter driverAdap
 	}
 	ancestor := parent.Permission
 	official := adapter.kind == officialDriver
-	if official && (selected.RequestedMode == driver.Plan || selected.Role == driver.RoleExplore || parent.Mode == driver.Plan) {
+	if !adapter.caps.StrictPlan && (selected.RequestedMode == driver.Plan || selected.Role == driver.RoleExplore || parent.Mode == driver.Plan) {
 		return driver.Selection{}, driver.StrictPlanUnsupported
 	}
 	if isolated {
@@ -736,7 +736,7 @@ func (c *Core) chooseChild(snapshot *providerconfig.Snapshot, adapter driverAdap
 		selected.PermissionTier = driver.TierWork
 	}
 	selected.PermissionRules = snapshot.PermissionRules.Summary()
-	selected, err := selected.Admit(adapter.caps, driver.Admission{
+	selected, err := adapter.admit(selected, driver.Admission{
 		Ancestor: ancestor, Requested: requested, Ceiling: &parent, Resume: req.TaskID != "", ApprovalBridge: c.bindInteractions != nil,
 	})
 	if err != nil {
@@ -744,11 +744,6 @@ func (c *Core) chooseChild(snapshot *providerconfig.Snapshot, adapter driverAdap
 	}
 	if first.selection.Driver != "" {
 		if err := selected.CheckPermissionCeiling(first.selection); err != nil {
-			return driver.Selection{}, err
-		}
-	}
-	if adapter.checkSelection != nil {
-		if err := adapter.checkSelection(selected); err != nil {
 			return driver.Selection{}, err
 		}
 	}

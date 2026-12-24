@@ -149,7 +149,7 @@ func (c *Core) checkWorkflowPlanet(s *treeState, root rootChoice, n workflow.Nod
 			return childChoice{}, selectionFailure(driver.BindingMismatch)
 		}
 		model = "" // Reaffirm the preselection without replacing its binding or effort.
-		p = workflowExecutionProfile(p, grant.Intent, grant.Selection.Driver)
+		p = workflowExecutionProfile(p, grant.Intent, publishedV2DriverRules[grant.Selection.Driver].workflow)
 	}
 	snapshot := root.snapshot
 	parent := childParent{
@@ -313,7 +313,7 @@ func (c *Core) preparePlanetStep(ctx context.Context, r *turn, parent childParen
 		if model != "" && model != grant.Selection.Model {
 			return childChoice{}, driver.BindingMismatch
 		}
-		copy := workflowExecutionProfile(*p, grant.Intent, grant.Selection.Driver)
+		copy := workflowExecutionProfile(*p, grant.Intent, publishedV2DriverRules[grant.Selection.Driver].workflow)
 		p = &copy
 	}
 	assignable := canAssignPlanet(s.workflow, n) && parent.candidate.Source == "default" && p.Binding.Slot == agentprofile.DefaultSlot

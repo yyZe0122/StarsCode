@@ -128,7 +128,7 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 		if opts.RulesApplied == nil {
 			err = errors.New("Claude Code requires a rule receipt callback")
 		} else if cause := opts.RulesApplied(h.rules.SHA256()); cause != nil {
-			err = receiptError{kind: "rules", cause: cause}
+			err = driver.RuntimeIssue{Reason: "receipt", Cause: receiptError{kind: "rules", cause: cause}}
 		}
 		if err != nil {
 			if user.ClientComposed {
@@ -208,7 +208,7 @@ func (h *Handle) deliverUser(ctx context.Context, user *userFrame, opts driver.T
 		return driver.HandoffUnconfirmed
 	}
 	if err := opts.HandoffApplied(opts.Handoff.SHA256()); err != nil {
-		return receiptError{kind: "handoff", cause: err}
+		return driver.RuntimeIssue{Reason: "receipt", Cause: receiptError{kind: "handoff", cause: err}}
 	}
 	h.handoffReady.Store(true)
 	return nil

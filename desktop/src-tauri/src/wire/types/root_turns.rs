@@ -101,7 +101,7 @@ profile_object!(ConversationTurn {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     steered: Option<bool>,
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
-    failure: Option<Failure>,
+    failure: Option<TurnFailure>,
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -219,6 +219,7 @@ impl RootTurnsPage {
                 || turn.end_seq.is_some_and(|seq| seq > self.head_seq)
                 || valid_timestamp(&turn.started_at).is_none()
                 || turn.ended_at.as_deref().is_some_and(|at| valid_timestamp(at).is_none())
+                || turn.failure.is_some() && turn.state != RunState::Failed
                 || turn.reason.as_deref().is_some_and(|r| r != "official_permission_unavailable")
                 || turn.input.as_ref().is_some_and(|v| !v.valid_for(HistoryInputKind::User))
                 || turn.media.as_ref().is_some_and(|m| {

@@ -26,7 +26,7 @@ func TestCodexTaskProfileRef(t *testing.T) {
 
 	ref := driver.ProfileRef{Scope: driver.GlobalScope, ProfileID: "review", Revision: strings.Repeat("b", 64)}
 	raw, _ := json.Marshal(ref)
-	msg := rpcMessage{Method: taskCall, Params: json.RawMessage(`{"threadId":"thread","turnId":"turn","tool":"task","callId":"call",
+	msg := rpcMessage{Method: taskCall, ID: json.RawMessage("1"), Params: json.RawMessage(`{"threadId":"thread","turnId":"turn","tool":"task","callId":"call",
 		"arguments":{"prompt":"inspect","profile_ref":` + string(raw) + `}}`)}
 	turn := turnProjection{threadID: "thread", turnID: "turn", items: map[string]*projectedItem{}}
 	if err := turn.lifecycle(itemNotice{ID: "call", Type: dynamicToolItem, mcpTarget: mcpTarget{Tool: "task"}}, false); err != nil {

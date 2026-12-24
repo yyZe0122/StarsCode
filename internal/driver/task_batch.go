@@ -6,9 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 )
@@ -65,7 +63,7 @@ func (b *TaskBatch) Approve(ctx context.Context, opts TurnOptions, request strin
 		}
 		raw, _ := json.Marshal([]any{opts.Tasks.Parent, request, i, w.Spec, w.Prompt})
 		fingerprint := sha256.Sum256(raw)
-		preview := fmt.Sprintf("%q", batchPrefix(w.Prompt, 512))
+		preview := fmt.Sprintf("%q", taskTextPrefix(w.Prompt, 512))
 		summary := fmt.Sprintf(opts.PromptLanguage.Text("分派子任务 %d/%d [%x] %s", "Delegate task %d/%d [%x] %s"),
 			i+1, len(b.work), fingerprint[:8], preview)
 		decision, err := opts.Approve(ctx, ApprovalRequest{Effects: Task, Summary: summary, TaskDeadline: w.Deadline})
@@ -124,16 +122,6 @@ func (b *TaskBatch) Dispatch(ctx context.Context, host MCPTaskHost) (TaskResult,
 	return TaskResult{Batch: b}, nil
 }
 
-func batchPrefix(text string, limit int) string {
-	if len(text) <= limit {
-		return text
-	}
-	for limit > 0 && !utf8.RuneStart(text[limit]) {
-		limit--
-	}
-	return text[:limit]
-}
-
 // All three transports send one JSON string inside a 1 MiB JSONL frame.
 // Charge the escaped ID and text, reserving space for the fixed envelope,
 // Claude's bounded control ID and the delimiter. Only reduce child text.
@@ -147,10 +135,7 @@ func (b *TaskBatch) Text(lang promptlang.Language, id json.RawMessage) string {
 			// Preserve the receipt, never a stale body or startup diagnostic.
 			result = TaskResult{Node: result.Node, Err: context.DeadlineExceeded}
 		}
-		out := result.ForToolIn(lang)
-		data := make(map[string]string)
-		out.Node.AddReceipt(data)
-		out.AddToolError(data, "task_failed")
+		out := result.ProjectTask(lang, "task_failed")
 		status := "completed"
 		switch {
 		case out.Err == taskDenied:
@@ -161,12 +146,10 @@ func (b *TaskBatch) Text(lang promptlang.Language, id json.RawMessage) string {
 			status = "failed"
 		}
 		row := map[string]any{"index": i, "status": status}
-		for k, v := range data {
+		for k, v := range out.boundedFields() {
 			row[k] = v
 		}
-		text := strings.ToValidUTF8(out.Text, "")
-		row["result"] = batchPrefix(text, MaxTaskResultBytes)
-		if row["result"] != out.Text {
+		if row["result"] != out.Body["result"] {
 			row["truncated"] = true
 		}
 		rows[i] = row
@@ -180,7 +163,7 @@ func (b *TaskBatch) Text(lang promptlang.Language, id json.RawMessage) string {
 		limit /= 2
 		for _, row := range rows {
 			if s := row["result"].(string); len(s) > limit {
-				row["result"], row["truncated"] = batchPrefix(s, limit), true
+				row["result"], row["truncated"] = taskTextPrefix(s, limit), true
 			}
 		}
 	}

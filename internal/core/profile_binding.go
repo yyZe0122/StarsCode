@@ -180,16 +180,17 @@ func (q *profileCandidates) next(c *Core, workspace string, rejected error) (*pr
 		if step.Reason != "" {
 			// Even a missing instance cannot turn an ineligible driver
 			// into a way around the template's own restrictions.
-			p, adapter := workflowExecutionProfile(q.template, q.intent, step.Driver), c.drivers[step.Driver]
-			if p.Kind == agentprofile.Planet && (step.Driver == v2ACPDriver || !adapter.caps.CanBeChild) ||
+			adapter, _ := c.drivers.lookup(step.Driver)
+			p := workflowExecutionProfile(q.template, q.intent, adapter.caps.Workflow)
+			if p.Kind == agentprofile.Planet && !adapter.caps.CanRunPlanet() ||
 				p.Worktree == agentprofile.Isolated && adapter.kind != nativeDriver {
 				return nil, driver.PermissionUnsupported
 			}
-			if !adapter.caps.StrictPlan && (p.Mode == driver.Plan || p.Role == driver.RoleExplore || p.Permissions()&driver.MutatingEffects == 0) {
-				return nil, driver.StrictPlanUnsupported
-			}
-			if adapter.caps.NeedsApprovalBridge && c.bindInteractions == nil {
-				return nil, driver.ApprovalUnavailable
+			// Check mode and bridge support without manufacturing an
+			// instance or an effective tool set for the missing model.
+			probe := driver.Selection{RequestedMode: p.Mode, Role: p.Role}
+			if _, err := probe.Admit(adapter.caps, driver.Admission{Ancestor: p.Permissions(), ApprovalBridge: c.bindInteractions != nil}); err != nil {
+				return nil, err
 			}
 		}
 		if prior := q.seen[key]; prior != 0 {

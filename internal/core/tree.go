@@ -829,7 +829,8 @@ func decodeVersionedTreeRecord(row session.TreeEvent, interactions int) (any, er
 				"finding_failed": &record.FindingFailed,
 				"outputs":        &record.Outputs, "review": &review, "media": &record.Media, "workflow_result": &record.WorkflowResult,
 				"reclaim_scope": &record.ReclaimScope, "reclaim_error": &record.ReclaimError, "backend_interrupted": &record.BackendInterrupted})
-		if record.Failure != nil && (record.Event.Type != "task_end" || record.Event.State != driver.TaskFailed) {
+		if f := record.Failure; f != nil && (record.Event.Type != "task_end" || record.Event.State != driver.TaskFailed ||
+			f.Check != "" || f.RuntimeReason == "workflow_supervision") {
 			return nil, errors.New("failure requires failed child")
 		}
 		if record.PlanetFailure != nil && !record.validPlanetEnd(row.Seq) {
@@ -848,7 +849,7 @@ func decodeVersionedTreeRecord(row session.TreeEvent, interactions int) (any, er
 		err := decodeRecordFields(row.Payload, map[string]any{
 			"run_id": &record.RunID, "task_id": &record.TaskID, "admission_seq": &record.Seq, "state": &record.State,
 		}, map[string]any{"children": &record.Children, "reason": &reason, "failure": &record.Failure})
-		if record.Failure != nil && record.State != failed {
+		if f := record.Failure; f != nil && (record.State != failed || f.Check != "" || f.RuntimeReason != "") {
 			return nil, errors.New("failure requires failed task")
 		}
 		if err == nil && reason != nil {
@@ -927,7 +928,7 @@ func decodeVersionedTreeRecord(row session.TreeEvent, interactions int) (any, er
 			}
 			record.AgyConversationID = *conversation
 		}
-		if record.Failure != nil && record.State != failed {
+		if record.Failure != nil && (record.State != failed || record.Failure.Check != "") {
 			return nil, errors.New("failure requires failed run")
 		}
 		record.Usage = (*providerapi.Usage)(usage)
@@ -1358,7 +1359,7 @@ func (s *treeState) projectView(seq int64, record any, history v2DriverRules) (l
 			TaskID: row.TaskID, ParentTaskID: row.ParentID, State: admitted,
 		})
 	case taskStateRecord:
-		if row.Failure != nil && (row.State != failed || !row.Failure.Valid()) {
+		if f := row.Failure; f != nil && (row.State != failed || !f.Valid() || f.Check != "" || f.RuntimeReason != "") {
 			return bad, errors.New("invalid task failure")
 		}
 		return s.projectTaskState(view, row, history)
@@ -1383,7 +1384,7 @@ func (s *treeState) projectView(seq int64, record any, history v2DriverRules) (l
 		}
 	case outputRecord:
 		e := row.Event
-		if row.Failure != nil && (e.Type != "task_end" || e.State != driver.TaskFailed || !row.Failure.Valid()) {
+		if row.Failure != nil && (e.Type != "task_end" || e.State != driver.TaskFailed || !s.validTurnFailure(e.TaskID, row.Failure)) {
 			return bad, errors.New("invalid driver event failure")
 		}
 		if s.active == "" || s.active != row.RunID || e.Type == "" || !utf8.ValidString(e.Type) ||
@@ -1470,7 +1471,7 @@ func (s *treeState) projectView(seq int64, record any, history v2DriverRules) (l
 			return bad, err
 		}
 	case finishRecord:
-		if row.Failure != nil && (row.State != failed || !row.Failure.Valid()) {
+		if row.Failure != nil && (row.State != failed || !s.validTurnFailure(view.TreeID, row.Failure)) {
 			return bad, errors.New("invalid run failure")
 		}
 		if s.active == "" || s.active != row.RunID {
