@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/agentprofile"
@@ -188,7 +189,7 @@ func (q notebookReader) planetResult(caller ParentRef, nodeID, portID string) (w
 	}
 	// Recheck complete pinned inputs on each read, including a credential
 	// that became protected after the private result was originally sealed.
-	inputs, err := q.c.readWorkflowInputs(q.ctx, w.TreeID, w.Nodes[nodeID].Inputs)
+	inputs, err := readPinnedInputs(q.ctx, w.TreeID, w.Nodes[nodeID].Inputs, q.readArtifactCopy)
 	if err != nil {
 		return workflowResultBody{}, err
 	}
@@ -274,10 +275,53 @@ func (q notebookReader) planetDelivery(nodeID string) (*workflowPageReport, []wo
 		Source: "planet", Text: body.Report, Evidence: body.Evidence, Gaps: body.Gaps}, pages, nil
 }
 
+type workflowArtifactCopy struct {
+	text string
+	err  error
+}
+
+// A publication can also be a pinned input for several other nodes. Share
+// only the immutable read within this walk. Each consumer applies its own
+// access, dependency and sensitive-content checks.
+func (q notebookReader) readArtifactCopy(ctx context.Context, ref session.TreeArtifactRef) (string, error) {
+	if cached, ok := q.copies[ref]; ok {
+		if err := context.Cause(ctx); err != nil {
+			return "", err
+		}
+		if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+			return "", context.DeadlineExceeded
+		}
+		return cached.text, cached.err
+	}
+	text, err := q.c.log.ReadTreeArtifact(ctx, ref)
+	q.copies[ref] = workflowArtifactCopy{text, err}
+	return text, err
+}
+
 func (q notebookReader) artifactText(nodeID string, attempt int, output workflow.Output) (string, error) {
-	return q.c.log.ReadTreeArtifact(q.ctx, session.TreeArtifactRef{
+	return q.readArtifactCopy(q.ctx, session.TreeArtifactRef{
 		TreeID: q.s.workflow.TreeID, NodeID: nodeID, AttemptNo: attempt, PortID: output.PortID, SHA256: output.SHA256, Bytes: output.Bytes,
 	})
+}
+
+func (q notebookReader) checkedArtifactText(nodeID string, attempt int, output workflow.Output) (string, error) {
+	text, err := q.artifactText(nodeID, attempt, output)
+	if err != nil || q.c.shouldWithholdInput(text) || strings.ContainsRune(text, 0) {
+		return "", driver.NotebookFailed
+	}
+	return text, nil
+}
+
+func (q notebookReader) planetPortReadable(nodeID string, out workflow.Output, body workflowResultBody) bool {
+	w := q.s.workflow
+	state := w.Nodes[nodeID]
+	if !state.Valid || state.AttemptNo != state.OutputAttemptNo || out.Modality != agentprofile.Text ||
+		!slices.Contains(body.TextPorts, out.PortID) || !q.s.canShareTaskReport(w.Root, nodeID, out.PortID) ||
+		q.c.shouldWithholdInput(out.PortID) || q.c.shouldWithholdInput(out.SHA256) {
+		return false
+	}
+	_, err := q.checkedArtifactText(nodeID, state.OutputAttemptNo, out)
+	return err == nil
 }
 
 func (r workflowPageReport) item() notebookItem {
@@ -294,7 +338,7 @@ func (r workflowPageReport) item() notebookItem {
 type workflowArtifactPage struct {
 	NodeID     string `json:"node_id"`
 	AttemptNo  int    `json:"attempt_no"`
-	ResultSeq  int64  `json:"result_seq,string"`
+	ResultSeq  int64  `json:"result_seq,omitempty,string"`
 	PortID     string `json:"port_id"`
 	SHA256     string `json:"sha256"`
 	Offset     int    `json:"offset"`
@@ -304,11 +348,21 @@ type workflowArtifactPage struct {
 
 func (q notebookReader) readArtifact(caller ParentRef, a driver.NotebookArgs) (workflowArtifactPage, error) {
 	w := q.s.workflow
-	if w == nil || !caller.IsRoot() || w.Root != caller || w.TreeID != caller.TreeID || a.PortID == "" || a.Offset < 0 {
+	if w == nil || !caller.IsRoot() || w.Root != caller || w.TreeID != caller.TreeID || a.PortID == "" || a.AttemptNo <= 0 || a.Offset < 0 {
 		return workflowArtifactPage{}, driver.NotebookFailed
 	}
+	if a.NodeID == w.Graph.StarID() {
+		if a.PortID != taskSummaryPort.PortID || !driver.ValidProfileRevision(a.SHA256) || q.c.shouldWithholdInput(a.SHA256) {
+			return workflowArtifactPage{}, driver.NotebookFailed
+		}
+		page, err := q.taskSummaryText(a.AttemptNo, a.SHA256, false)
+		if err != nil {
+			return workflowArtifactPage{}, err
+		}
+		return page.chunk(a.Offset)
+	}
 	state := w.Nodes[a.NodeID]
-	if !state.Valid || state.AttemptNo != state.OutputAttemptNo || a.AttemptNo <= 0 || a.AttemptNo > state.AttemptNo ||
+	if !state.Valid || state.AttemptNo != state.OutputAttemptNo || a.AttemptNo > state.AttemptNo ||
 		!q.s.supplementRecipient() || q.c.shouldWithholdInput(a.PortID) {
 		return workflowArtifactPage{}, driver.NotebookFailed
 	}
@@ -324,9 +378,9 @@ func (q notebookReader) readArtifact(caller ParentRef, a driver.NotebookArgs) (w
 		}
 		// Recheck the current immutable copy only. Never open a submitted
 		// path or an older attempt, even when two attempts have equal hashes.
-		text, err := q.artifactText(a.NodeID, state.OutputAttemptNo, output)
-		if err != nil || q.c.shouldWithholdInput(text) || strings.ContainsRune(text, 0) {
-			return workflowArtifactPage{}, driver.NotebookFailed
+		text, err := q.checkedArtifactText(a.NodeID, state.OutputAttemptNo, output)
+		if err != nil {
+			return workflowArtifactPage{}, err
 		}
 		if a.AttemptNo != state.OutputAttemptNo {
 			for _, ref := range q.s.workflowResults {
@@ -339,20 +393,26 @@ func (q notebookReader) readArtifact(caller ParentRef, a driver.NotebookArgs) (w
 		if !slices.Contains(body.TextPorts, a.PortID) {
 			return workflowArtifactPage{}, driver.NotebookNotInline
 		}
-		if a.Offset > len(text) ||
-			a.Offset < len(text) && !utf8.RuneStart(text[a.Offset]) {
-			return workflowArtifactPage{}, driver.NotebookFailed
+		page := workflowArtifactPage{NodeID: a.NodeID, AttemptNo: a.AttemptNo, ResultSeq: w.ResultSeq(a.NodeID), PortID: a.PortID, SHA256: a.SHA256, Text: text}
+		return page.chunk(a.Offset)
+	}
+	return workflowArtifactPage{}, driver.NotebookFailed
+}
+
+func (page workflowArtifactPage) chunk(offset int) (workflowArtifactPage, error) {
+	text := page.Text
+	if offset < 0 || offset > len(text) || offset < len(text) && !utf8.RuneStart(text[offset]) {
+		return workflowArtifactPage{}, driver.NotebookFailed
+	}
+	page.Offset = offset
+	for n := driver.MaxNotebookResultBytes; n > 0; n /= 2 {
+		page.Text = handoffExcerpt(text[offset:], n, "")
+		if end := offset + len(page.Text); end < len(text) {
+			page.NextOffset = end
 		}
-		page := workflowArtifactPage{NodeID: a.NodeID, AttemptNo: a.AttemptNo, ResultSeq: w.ResultSeq(a.NodeID), PortID: a.PortID, SHA256: a.SHA256, Offset: a.Offset}
-		for n := driver.MaxNotebookResultBytes; n > 0; n /= 2 {
-			page.Text = handoffExcerpt(text[a.Offset:], n, "")
-			if end := a.Offset + len(page.Text); end < len(text) {
-				page.NextOffset = end
-			}
-			raw, err := json.Marshal(page)
-			if err == nil && len(raw) <= driver.MaxNotebookResultBytes {
-				return page, nil
-			}
+		raw, err := json.Marshal(page)
+		if err == nil && len(raw) <= driver.MaxNotebookResultBytes {
+			return page, nil
 		}
 	}
 	return workflowArtifactPage{}, driver.NotebookFailed

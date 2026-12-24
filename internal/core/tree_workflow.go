@@ -53,8 +53,9 @@ func (r *workflowAttemptRecord) UnmarshalJSON(raw []byte) error {
 }
 
 type workflowSeedRecord struct {
-	Root    workflowCallRecord `json:"root"`
-	Outputs []workflow.Output  `json:"outputs"`
+	Root              workflowCallRecord `json:"root"`
+	Outputs           []workflow.Output  `json:"outputs"`
+	TaskSummarySource *string            `json:"task_summary_source,omitempty"`
 }
 
 type workflowReworkRecord struct {
@@ -387,6 +388,14 @@ func (s *treeState) projectWorkflow(seq int64, record any) (*workflow.Runtime, e
 	case workflowSeedRecord:
 		if !s.workflowRootReady(row.Root) {
 			return nil, driver.TaskParentMismatch
+		}
+		if source := row.TaskSummarySource; source != nil {
+			star, _ := r.Graph.Node(r.Graph.StarID())
+			// Seed checks the entire publication against these declarations,
+			// including uniqueness, type, modality, digest and byte count.
+			if !s.taskSummaryEnabled() || (*source != "text" && *source != "path") || !slices.Contains(star.Outputs, taskSummaryPort) {
+				return nil, workflow.ErrInvalid
+			}
 		}
 		if err := s.checkWorkflowPublication(r.Graph.StarID(), row.Outputs, s.seedMedia); err != nil {
 			return nil, err

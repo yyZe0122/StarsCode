@@ -175,6 +175,7 @@ type treeState struct {
 	acceptance         *workflowAcceptance
 	gapApproval        workflowGapApproval
 	mixedSupplementOK  bool
+	taskSummary        *workflowTaskSummary
 	workflowResults    map[int64]workflowResultRef
 	workflowReworkSeq  int64
 }
@@ -735,7 +736,8 @@ func decodeVersionedTreeRecord(row session.TreeEvent, interactions int) (any, er
 		return record, err
 	case workflowSeeded:
 		var record workflowSeedRecord
-		err := decodeRecordFields(row.Payload, map[string]any{"root": &record.Root, "outputs": &record.Outputs}, nil)
+		err := decodeRecordFields(row.Payload, map[string]any{"root": &record.Root, "outputs": &record.Outputs},
+			map[string]any{"task_summary_source": &record.TaskSummarySource})
 		return record, err
 	case workflowReworked:
 		var record workflowReworkRecord
@@ -1817,6 +1819,7 @@ func (s *treeState) apply(view treeProjection, record any, history v2DriverRules
 		call.state = queued
 		s.calls[row.TaskID] = call
 	case workflowSeedRecord:
+		s.bindTaskSummary(view.Seq, row)
 		if s.seedMedia != nil {
 			s.bindWorkflowMedia(s.workflow.Graph.StarID(), *s.seedMedia)
 		}

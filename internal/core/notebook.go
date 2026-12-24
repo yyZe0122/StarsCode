@@ -141,9 +141,13 @@ func (c *Core) taskNotebook(call *scheduledCall) (driver.Notebook, driver.Notebo
 			if err != nil {
 				return empty, err
 			}
-			deadline, _ := ctx.Deadline()
 			raw, _ := json.Marshal(page)
-			return driver.NotebookResult{JSON: string(raw), Received: c.artifactReceipt(call, deadline, policy, []workflowArtifactPage{page})}, nil
+			out := driver.NotebookResult{JSON: string(raw)}
+			if page.ResultSeq != 0 {
+				deadline, _ := ctx.Deadline()
+				out.Received = c.artifactReceipt(call, deadline, policy, []workflowArtifactPage{page})
+			}
+			return out, nil
 		case "write":
 			key := notebookKey{s.notebookTarget(), args.Section}
 			if !notebookWritable(args.Section) || args.ExpectedVersion < 0 ||
@@ -235,6 +239,7 @@ type notebookSummary struct {
 }
 
 func (q notebookReader) render(budget int) (string, error) {
+	q.rendering = true
 	s := q.s
 	call := s.calls[s.view.TreeID]
 	workflowVisible := s.workflow != nil && s.supplementRecipient()

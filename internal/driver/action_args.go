@@ -198,11 +198,14 @@ func ActionHint(err error, lang promptlang.Language) string {
 			return lang.Text("确认前须从 offset=0 连续读完 requirements 并处理补充。through_seq 用最后处理的补充序号字符串。",
 				"Read requirements from offset=0 without gaps and address them before acknowledging. Use the last handled supplement sequence string for through_seq.")
 		case NotebookArtifactStale:
-			return lang.Text("read_artifact 版本已失效。重读 state，核对 attempt_no、port_id 和 sha256，即使摘要相同也要核对尝试。",
-				"Stale read_artifact version. Reread state and check attempt_no, port_id and sha256 even if the digest is unchanged.")
+			return lang.Text("read_artifact 版本不符。重读 state，按 artifacts 核对 node_id、attempt_no、port_id 和 sha256，即使摘要相同也要核对尝试。不要重复 seed。",
+				"Stale read_artifact version. Reread state and check node_id, attempt_no, port_id and sha256 in artifacts even if the digest is unchanged. Do not repeat seed.")
 		case NotebookNotInline:
 			return lang.Text("read_artifact 只接受内联文本。按路径交付的文件不能通过此通道读取。",
 				"read_artifact accepts inline text only. Files delivered by path are unavailable here.")
+		case NotebookSummaryUnavailable:
+			return lang.Text("task_summary 由路径交付或缺少来源记录。用 task_notebook 读取 requirements 核对用户原要求，禁止重复 seed。",
+				"task_summary came from a path or has no recorded source. Read requirements in task_notebook to check the original request. Do not repeat seed.")
 		}
 	}
 	return ""
@@ -215,6 +218,7 @@ const (
 	NotebookReadRequired
 	NotebookArtifactStale
 	NotebookNotInline
+	NotebookSummaryUnavailable
 )
 
 func (notebookProblem) Error() string { return string(NotebookFailed) }

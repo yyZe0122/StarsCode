@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/session"
 )
 
 // Offset counts visible UTF-8 fragments, including multiple fragments of
@@ -29,12 +30,21 @@ type notebookItem struct {
 
 type notebookReader struct {
 	sharedReader
-	target  notebookTarget
-	visible map[workflowArtifactKey]bool // filtered during this walk, never inferred from a receipt
+	target    notebookTarget
+	visible   map[workflowArtifactKey]bool // filtered during this walk, never inferred from a receipt
+	copies    map[session.TreeArtifactRef]workflowArtifactCopy
+	rendering bool
 }
 
 func (c *Core) notebookReader(ctx context.Context, s *treeState) notebookReader {
-	return notebookReader{sharedReader{c, ctx, s, s.selection.Permission, make(map[string]bool), s.promptLanguage}, s.notebookTarget(), make(map[workflowArtifactKey]bool)}
+	q := notebookReader{
+		sharedReader: sharedReader{c, ctx, s, s.selection.Permission, make(map[string]bool), s.promptLanguage},
+		target:       s.notebookTarget(), visible: make(map[workflowArtifactKey]bool),
+	}
+	if s.workflow != nil {
+		q.copies = make(map[session.TreeArtifactRef]workflowArtifactCopy)
+	}
+	return q
 }
 
 func (q notebookReader) restrictedRun(id string) (bool, error) {
@@ -294,11 +304,14 @@ func (q notebookReader) walk(section string, visit func(notebookItem) bool) erro
 				}
 				report, pages, err := q.planetDelivery(node.NodeID)
 				if err != nil {
+					if q.rendering {
+						// An optional report cannot block context reconstruction.
+						// The summary checks each remaining reference independently.
+						continue
+					}
 					return err
 				}
-				for _, p := range pages {
-					q.visible[workflowArtifactKey{resultSeq, p.PortID}] = true
-				}
+				q.notePlanetPorts(node.NodeID, report, pages)
 				var text strings.Builder
 				fmt.Fprintf(&text, "%s #%d %s", node.NodeID, state.AttemptNo, state.Status)
 				if state.Review != "" {

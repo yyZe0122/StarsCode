@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -58,7 +59,7 @@ type workflowPage struct {
 	Blocked           *workflowPageDecision     `json:"blocked,omitempty"`
 	Nodes             []workflowPageNode        `json:"nodes"`
 	SeedOutputs       []workflow.Port           `json:"seed_outputs,omitempty"`
-	Artifacts         []workflowPageOutput      `json:"artifacts"`
+	Artifacts         []workflowPageArtifact    `json:"artifacts"`
 	NextAfterID       string                    `json:"next_after_id,omitempty"`
 	Input             string                    `json:"input,omitempty"`
 	ReadOnlyNote      string                    `json:"read_only_instruction,omitempty"`
@@ -68,6 +69,8 @@ type workflowPage struct {
 	Inline            []workflowArtifactPage    `json:"inline_artifacts,omitempty"`
 	ReadArtifact      []workflowArtifactRequest `json:"read_artifact,omitempty"`
 	step              *workflowStepDelivery
+	reader            *notebookReader
+	rootInput         bool
 	Usage             map[string]string `json:"usage,omitempty"`
 	Example           map[string]string `json:"example,omitempty"`
 }
@@ -144,6 +147,7 @@ type workflowGuidance struct {
 	Access            workflowAccess `json:"access"`
 	CompleteRequested bool           `json:"complete_requested"`
 	NextAction        string         `json:"next_action"`
+	deliveryAccess    workflowAccess
 }
 
 type workflowAccess struct {
@@ -202,6 +206,14 @@ type workflowPageOutput struct {
 	workflowPublishedOutput
 }
 
+// Only the supervisor sees delivery information. Previous outputs supplied
+// to a rework target keep their original graph-only representation.
+type workflowPageArtifact struct {
+	workflowPageOutput
+	Delivery string `json:"delivery"`
+	Offset   int    `json:"offset,omitempty"`
+}
+
 func workflowStatePage(r *workflow.Runtime, afterID string) (string, error) {
 	return (&treeState{workflow: r}).encodeWorkflowPage(afterID, workflowPage{}, nil, workflowApprovals{})
 }
@@ -216,15 +228,13 @@ func (s *treeState) canShowPlanetFailure(access workflowAccess) bool {
 func (s *treeState) workflowOptions(a workflow.Actions, rules *tools.ParsedPermissionRules) workflowGuidance {
 	w := s.workflow
 	g := workflowGuidance{AvailableActions: []string{}, CompleteRequested: w.CompleteRequested}
-	access := &g.Access
-	access.Sharing = s.workflowGrants != nil && s.workflowGrants.Share
+	g.Access.Sharing = s.workflowGrants != nil && s.workflowGrants.Share
 	switch {
 	case w.Completed || w.Terminated:
 		g.NextAction = "terminal"
 		return g
 	case w.CompleteRequested:
 		g.NextAction = "final_answer"
-		return g
 	case w.NeedsDecision != nil:
 		g.NextAction = "end_turn_and_wait_for_user"
 		return g
@@ -233,6 +243,10 @@ func (s *treeState) workflowOptions(a workflow.Actions, rules *tools.ParsedPermi
 		return g
 	}
 
+	// An accepted completion request ends tool guidance while the supervisor
+	// is still active. Keep checking delivery under its current permissions.
+	access := &g.deliveryAccess
+	access.Sharing = g.Access.Sharing
 	b, summary := s.rootEvidence(), s.selection.PermissionRules
 	access.Recipient = b.Identity != "" && b.same(s.firstBinding) &&
 		s.selection.BackendRef == s.firstRoot.BackendRef && s.selection.Model == s.firstRoot.Model &&
@@ -269,6 +283,10 @@ func (s *treeState) workflowOptions(a workflow.Actions, rules *tools.ParsedPermi
 		access.Reports = true
 		access.ArtifactScope = "current_inline_text"
 	}
+	if w.CompleteRequested {
+		return g
+	}
+	g.Access = *access
 	if !access.Task {
 		g.NextAction = "end_turn_and_wait_for_user"
 		return g
@@ -314,8 +332,8 @@ func (s *treeState) workflowOptions(a workflow.Actions, rules *tools.ParsedPermi
 func (s *treeState) workflowSharing(access workflowAccess) string {
 	lang := s.promptLanguage
 	if !access.Sharing {
-		return lang.Text("本次共享已关闭。仅有行星状态和引用，无简报或正文。",
-			"Sharing is off. Only planet status and references are available, without reports or contents.")
+		return lang.Text("行星共享已关闭。可见行星状态和引用，不能读取行星简报或正文。",
+			"Sharing is off. Planet states and references are visible. Planet reports and contents are unavailable.")
 	}
 	if !access.Reports {
 		return lang.Text("共享已开启，本轮无权读取简报或正文。",
@@ -336,9 +354,10 @@ func workflowHandleApprovals(handle driver.Handle) (ask workflowApprovals) {
 	return ask
 }
 
-func (s *treeState) workflowRootInput(input string, rules *tools.ParsedPermissionRules, handle driver.Handle) (string, error) {
+func (q notebookReader) workflowRootInput(input string, rules *tools.ParsedPermissionRules, handle driver.Handle) (string, error) {
+	s := q.s
 	w, lang := s.workflow, s.promptLanguage
-	hints := workflowPage{Input: input, ReadOnlyNote: s.workflowGrants.grant(w.Graph.StarID()).instruction(lang)}
+	hints := workflowPage{Input: input, ReadOnlyNote: s.workflowGrants.grant(w.Graph.StarID()).instruction(lang), reader: &q, rootInput: true}
 	if s.selection.Mode == driver.Plan {
 		hints.ReadOnlyNote = lang.Text("本轮严格只读。", "This turn is strictly read-only.")
 	} else if s.strictAcceptance != nil && s.selection.Driver == driver.NativeID {
@@ -352,7 +371,13 @@ func (s *treeState) workflowRootInput(input string, rules *tools.ParsedPermissio
 		hints.Supervision += lang.Text(" 发布前从 task_notebook 的 requirements 核对首轮目标（seq=1）。",
 			" Check the original goal (seq=1) in task_notebook requirements before publishing.")
 	}
-	return s.encodeWorkflowPage("", hints, rules, workflowHandleApprovals(handle))
+	ask, policy := workflowHandleApprovals(handle), q.c.sharedReadPolicy()
+	page, err := s.encodeWorkflowPage("", hints, rules, ask)
+	if !policy.matches(q.c.sharedReadPolicy()) {
+		hints.reader = nil
+		return s.encodeWorkflowPage("", hints, rules, ask)
+	}
+	return page, err
 }
 
 func (s *treeState) encodeWorkflowPage(afterID string, hints workflowPage, rules *tools.ParsedPermissionRules, ask workflowApprovals) (string, error) {
@@ -388,7 +413,7 @@ func (s *treeState) encodeWorkflowPage(afterID string, hints workflowPage, rules
 	if !access.Reports || access.TaskApproval != "" || access.NotebookApproval != "" {
 		hints.step = nil
 	}
-	if access.Task && hints.Input != "" {
+	if access.Task && hints.rootInput {
 		hints.Supervision += " " + s.workflowSharing(*access)
 		if slices.Contains(guide.AvailableActions, "request_decision") {
 			hints.Supervision += lang.Text(
@@ -401,12 +426,16 @@ func (s *treeState) encodeWorkflowPage(afterID string, hints workflowPage, rules
 		for _, action := range guide.AvailableActions {
 			hints.Usage[action] = driver.WorkflowActionUsage(lang, action, s.strictAcceptance == nil)
 		}
+		if access.Task {
+			hints.Usage["state"] += lang.Text(" artifacts 的 valid 仅表示图版本有效。按 delivery 判断，reference_only 仅供引用。",
+				" In artifacts, valid only describes the graph version. Check delivery. reference_only gives no read access.")
+		}
 		if access.Notebook {
 			for _, action := range []string{"read", "write"} {
 				hints.Usage[action] = driver.ActionUsage(lang, action)
 			}
 			if access.Reports {
-				hints.Usage["read_artifact"] = driver.ActionUsage(lang, "read_artifact")
+				hints.Usage["read_artifact"] = s.artifactUsage()
 			}
 			if hints.RequirementsInstruction != "" {
 				hints.Usage["ack_requirements"] = driver.ActionUsage(lang, "ack_requirements")
@@ -414,6 +443,7 @@ func (s *treeState) encodeWorkflowPage(afterID string, hints workflowPage, rules
 		}
 	}
 	showFailure := s.canShowPlanetFailure(*access)
+	delivery := guide.deliveryAccess
 	// Bound the actual wire object, including its cursor. The initial user
 	// instruction has its own admission limit and never appears on tool pages.
 	for limit := 64; limit > 0; limit /= 2 {
@@ -435,22 +465,20 @@ func (s *treeState) encodeWorkflowPage(afterID string, hints workflowPage, rules
 			}
 		}
 		page.Example = page.actionExample()
-		raw, err := json.Marshal(page)
+		raw, err := page.fit(hints.step, limit)
+		// Size the references first. A private copy outside the selected
+		// page should not be opened just to decide where to put the cursor.
+		if raw != nil && hints.reader != nil && delivery.Task && delivery.Notebook && delivery.Recipient && len(page.Artifacts) != 0 {
+			page.describeDelivery(*hints.reader)
+			raw, err = page.fit(hints.step, limit)
+		}
 		if err != nil {
 			return "", err
 		}
-		// All three task drivers wrap this JSON as a string. Count that
-		// escaping too and reserve room for the safe error classification.
-		envelope, _ := json.Marshal(map[string]string{"result": string(raw)})
-		if len(envelope) > workflowPageBytes-256 {
+		if raw == nil {
 			continue
 		}
 		if d := hints.step; d != nil {
-			// Prefer a smaller graph page when its cursor can recover space.
-			if limit > 1 && page.NextAfterID != "" && (len(envelope) > workflowPageBytes/2 ||
-				d.tokens != nil && contextpack.EstimateText(string(envelope)) > *d.tokens/2) {
-				continue
-			}
 			return d.pack(page, raw), nil
 		}
 		if hints.Input != "" {
@@ -460,6 +488,52 @@ func (s *treeState) encodeWorkflowPage(afterID string, hints workflowPage, rules
 		return string(raw), err
 	}
 	return "", driver.RuntimeIssue{Reason: "workflow_supervision", Cause: errStorage}
+}
+
+// Count the drivers' outer escaping and leave room for an error. Prefer
+// a smaller graph page when a cursor can recover space for a step result.
+func (p workflowPage) fit(d *workflowStepDelivery, limit int) ([]byte, error) {
+	raw, err := json.Marshal(p)
+	if err != nil {
+		return nil, err
+	}
+	envelope, _ := json.Marshal(map[string]string{"result": string(raw)})
+	if len(envelope) > workflowPageBytes-256 {
+		return nil, nil
+	}
+	if d != nil && limit > 1 && p.NextAfterID != "" && (len(envelope) > workflowPageBytes/2 ||
+		d.tokens != nil && contextpack.EstimateText(string(envelope)) > *d.tokens/2) {
+		return nil, nil
+	}
+	return raw, nil
+}
+
+func (s *treeState) artifactUsage() string {
+	return s.promptLanguage.Text(
+		"用 task_notebook，按 state.artifacts 原样传 node_id、attempt_no、port_id、sha256。readable 从 offset=0 开始，partial 可从 offset 续读，按 next_offset 逐页读 UTF-8 字节。delivered 仅表示全文送达。拒绝后停止。",
+		"Use task_notebook. Copy node_id, attempt_no, port_id and sha256 from state.artifacts. Start readable at offset=0 or resume partial at offset. Follow next_offset in UTF-8 bytes. delivered only confirms full receipt. Stop on denial.")
+}
+
+func (p *workflowPage) describeDelivery(q notebookReader) {
+	ports := workflowPortReader{notebookReader: q, access: p.deliveryAccess}
+	for i := range p.Artifacts {
+		a := &p.Artifacts[i]
+		if !a.Valid {
+			continue
+		}
+		port := ports.describe(a.NodeID, workflow.Output(a.workflowPublishedOutput))
+		a.Delivery, a.Offset = port.Delivery, port.Offset
+		if !p.CompleteRequested && a.NodeID == p.StarID && a.Delivery == "readable" {
+			if !p.Access.Reports {
+				p.Access.ArtifactScope = "task_summary"
+				p.Usage = maps.Clone(p.Usage)
+				p.Usage["read_artifact"] = q.s.artifactUsage()
+			}
+			p.Supervision += q.lang.Text(
+				" 可按需用 read_artifact 查回自己的 task_summary（node_id=star_id），沿用产物发布时的 attempt_no。自读不计行星签收，不能用于 verified 或 ask。原要求见 requirements，禁止重复 seed。",
+				" You may use read_artifact for your own task_summary (node_id=star_id). Keep its publishing attempt_no. It gives no planet receipt or evidence for verified or ask. Check requirements for the original request. Never repeat seed.")
+		}
+	}
 }
 
 // Never synthesize a target from another page or invent user content.
@@ -496,7 +570,7 @@ func makeWorkflowPage(r *workflow.Runtime, a workflow.Actions, afterID string, l
 		StateSeq: r.StateSeq, StarID: r.Graph.StarID(), CanSeed: a.CanSeed, CanComplete: a.CanComplete,
 		RemainingAttempts: a.RemainingAttempts, Ready: []string{}, Unmet: []string{}, Reworks: []workflowPageRework{},
 		RemainingRetries: make(map[string]int), RemainingReworks: make(map[string]int),
-		Nodes: []workflowPageNode{}, Artifacts: []workflowPageOutput{},
+		Nodes: []workflowPageNode{}, Artifacts: []workflowPageArtifact{},
 	}
 	if d := a.Blocked; d != nil {
 		p.Blocked = &workflowPageDecision{
@@ -585,7 +659,10 @@ func makeWorkflowPage(r *workflow.Runtime, a workflow.Actions, afterID string, l
 		s := r.Nodes[n.NodeID]
 		for _, output := range s.Outputs {
 			if take("version/" + segment(n.NodeID) + "/" + segment(output.PortID)) {
-				p.Artifacts = append(p.Artifacts, workflowPageOutput{n.NodeID, s.OutputAttemptNo, s.Valid, workflowPublishedOutput(output)})
+				p.Artifacts = append(p.Artifacts, workflowPageArtifact{
+					workflowPageOutput: workflowPageOutput{n.NodeID, s.OutputAttemptNo, s.Valid, workflowPublishedOutput(output)},
+					Delivery:           "reference_only",
+				})
 			}
 		}
 	}

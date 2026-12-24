@@ -51,13 +51,18 @@ func (o *workflowOutputSource) UnmarshalJSON(raw []byte) error {
 }
 
 func (c *Core) publishWorkflowSeed(ctx context.Context, s *treeState, root ParentRef, outputs json.RawMessage) ([]workflow.Output, error) {
+	row, err := c.prepareWorkflowSeed(ctx, s, root, outputs)
+	return row.Outputs, err
+}
+
+func (c *Core) prepareWorkflowSeed(ctx context.Context, s *treeState, root ParentRef, outputs json.RawMessage) (workflowSeedRecord, error) {
 	r := s.workflow
 	if r == nil || root != r.Root || !r.Actions().CanSeed {
-		return nil, workflow.ErrConflict
+		return workflowSeedRecord{}, workflow.ErrConflict
 	}
 	var sources []workflowOutputSource
 	if !utf8.Valid(outputs) || json.Unmarshal(outputs, &sources) != nil || len(sources) == 0 {
-		return nil, workflow.ErrInvalid
+		return workflowSeedRecord{}, workflow.ErrInvalid
 	}
 	star, _ := r.Graph.Node(r.Graph.StarID())
 	if s.seedMedia != nil {
@@ -65,11 +70,27 @@ func (c *Core) publishWorkflowSeed(ctx context.Context, s *treeState, root Paren
 			return o.declaration && o.port.PortID == s.seedPortID
 		})
 		if i < 0 || !slices.Contains(star.Outputs, sources[i].port) {
-			return nil, workflow.ErrInvalid
+			return workflowSeedRecord{}, workflow.ErrInvalid
 		}
 		sources = slices.Delete(sources, i, i+1)
 	}
-	return c.storeWorkflowOutputs(ctx, s, root, star.NodeID, sources, "", s.seedMedia)
+	row := workflowSeedRecord{Root: recordWorkflowCall(root)}
+	// Capture provenance before resolving paths. Equal bytes do not imply
+	// that the supervisor supplied those bytes inline.
+	if s.taskSummaryEnabled() {
+		for _, source := range sources {
+			if source.port == taskSummaryPort {
+				row.TaskSummarySource = new("text")
+				if source.file {
+					row.TaskSummarySource = new("path")
+				}
+				break
+			}
+		}
+	}
+	var err error
+	row.Outputs, err = c.storeWorkflowOutputs(ctx, s, root, star.NodeID, sources, "", s.seedMedia)
+	return row, err
 }
 
 func (c *Core) publishWorkflowResult(ctx context.Context, s *treeState, child ParentRef, final string) ([]workflow.Output, string, error) {
@@ -393,6 +414,12 @@ func (in workflowInputText) MarshalJSON() ([]byte, error) {
 // inputs must come from this admission, never from the supervisor or from
 // the latest producer state. The returned bodies are private prompt data.
 func (c *Core) readWorkflowInputs(ctx context.Context, treeID string, inputs []workflow.Input) ([]workflowInputText, error) {
+	return readPinnedInputs(ctx, treeID, inputs, c.log.ReadTreeArtifact)
+}
+
+func readPinnedInputs(ctx context.Context, treeID string, inputs []workflow.Input,
+	read func(context.Context, session.TreeArtifactRef) (string, error),
+) ([]workflowInputText, error) {
 	result := make([]workflowInputText, len(inputs))
 	var budget workflow.PortBudget
 	for i, in := range inputs {
@@ -407,7 +434,7 @@ func (c *Core) readWorkflowInputs(ctx context.Context, treeID string, inputs []w
 			TreeID: treeID, NodeID: in.NodeID, AttemptNo: in.AttemptNo,
 			PortID: in.OutputPort, SHA256: in.SHA256, Bytes: in.Bytes,
 		}
-		text, err := c.log.ReadTreeArtifact(ctx, ref)
+		text, err := read(ctx, ref)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()

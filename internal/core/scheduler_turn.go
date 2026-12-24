@@ -50,7 +50,7 @@ func (c *Core) runScheduledRoot(root *scheduledCall, ready <-chan struct{}, hand
 			if t.state.workflow.RecoveringSeed && input != "" && !c.safeSharedText(input) {
 				runErr = driver.PermissionUnsupported
 			} else {
-				input, runErr = t.state.workflowRootInput(input, r.snapshot.PermissionRules, handle)
+				input, runErr = c.notebookReader(root.ctx, t.state).workflowRootInput(input, r.snapshot.PermissionRules, handle)
 			}
 			t.mu.Unlock()
 		}

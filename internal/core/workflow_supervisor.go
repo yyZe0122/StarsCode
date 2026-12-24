@@ -110,6 +110,13 @@ func (c *Core) dispatchWorkflow(ctx context.Context, root *scheduledCall, batch 
 	// report. Rejected choices and ordinary state pages carry references.
 	s = t.state
 	hints := workflowPage{}
+	if root.notebookReceipt != nil && s.notebookReady(root.ref, false) {
+		if answer == nil {
+			policy = c.sharedReadPolicy()
+		}
+		q := c.notebookReader(ctx, s)
+		hints.reader = &q
+	}
 	allowed, taskAsk := root.run.snapshot.PermissionRules.WorkflowToolAccess("task")
 	automatic := allowed && !taskAsk && !work.TaskApprovalRequired && !work.NotebookApprovalRequired &&
 		root.notebookReceipt != nil && root.run.snapshot.PermissionRules.AllowsNotebookContext() &&
@@ -180,13 +187,13 @@ func (c *Core) dispatchWorkflow(ctx context.Context, root *scheduledCall, batch 
 			stepErr = driver.SelectionError("task_failed")
 		}
 	}
-	if err == nil && action.Action == "step" && automatic && s.notebookReady(root.ref, false) {
+	if err == nil && action.Action == "step" && automatic && hints.reader != nil {
 		id, ok := s.workflow.NodeForTask(producer.TaskID)
 		state := s.workflow.Nodes[id]
 		if ok && producer.TreeID == root.ref.TreeID && producer.RunID == root.ref.RunID &&
 			state.AdmissionSeq == producer.Seq && s.workflow.ResultSeq(id) > action.StateSeq {
-			policy = c.sharedReadPolicy()
-			report, pages, readErr := c.notebookReader(ctx, s).planetDelivery(id)
+			report, pages, readErr := hints.reader.planetDelivery(id)
+			hints.reader.notePlanetPorts(id, report, pages)
 			if s.strictAcceptance == nil {
 				pages = nil // Keep the originally registered report-only step.
 			}
@@ -199,6 +206,7 @@ func (c *Core) dispatchWorkflow(ctx context.Context, root *scheduledCall, batch 
 	page, pageErr := s.encodeWorkflowPage(after, hints, root.run.snapshot.PermissionRules, ask)
 	if pageErr == driver.InvalidSelection && after != "" {
 		stepErr = pageErr
+		after = ""
 		if !s.workflow.CompleteRequested {
 			hints.Supervision = s.promptLanguage.Text("after_id 无效。请从本页开始，照录 next_after_id 续页。", "Invalid after_id. Start here and page using the exact next_after_id.")
 		}
@@ -208,15 +216,15 @@ func (c *Core) dispatchWorkflow(ctx context.Context, root *scheduledCall, batch 
 		return nil, pageErr
 	}
 	result := driver.TaskResult{Text: page, Err: stepErr}
-	if d := hints.step; d != nil {
+	if d := hints.step; d != nil || hints.reader != nil {
 		if !policy.matches(c.sharedReadPolicy()) || ctx.Err() != nil || !c.canExecute(root) ||
 			!work.Deadline.IsZero() && !time.Now().Before(work.Deadline) {
-			hints.step = nil
+			hints.step, hints.reader = nil, nil
 			result.Text, pageErr = s.encodeWorkflowPage(after, hints, root.run.snapshot.PermissionRules, ask)
 			if pageErr != nil {
 				return nil, pageErr
 			}
-		} else if len(d.included) > 0 {
+		} else if d != nil && len(d.included) > 0 {
 			result.TrackWorkflowDelivery(c.artifactReceipt(root, work.Deadline, policy, d.included))
 		}
 	}
@@ -285,14 +293,14 @@ func (c *Core) applyWorkflowAction(ctx context.Context, root *scheduledCall, wor
 	call := recordWorkflowCall(root.ref)
 	switch a.Action {
 	case "seed":
-		outputs, err := c.publishWorkflowSeed(ctx, s, root.ref, a.Outputs)
+		seed, err := c.prepareWorkflowSeed(ctx, s, root.ref, a.Outputs)
 		if err != nil {
 			return err
 		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		return c.commitRunning(root, workflowSeeded, workflowSeedRecord{Root: call, Outputs: outputs})
+		return c.commitRunning(root, workflowSeeded, seed)
 	case "rework":
 		if _, err := r.Rework(r.HeadSeq+1, root.ref, a.EdgeID, a.ReviewSeq); err != nil {
 			return err

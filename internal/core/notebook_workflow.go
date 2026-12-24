@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strconv"
 
+	"github.com/yyZe0122/starscode/v2/internal/agentprofile"
 	"github.com/yyZe0122/starscode/v2/internal/workflow"
 )
 
@@ -38,6 +39,59 @@ type notebookPort struct {
 	SHA256   string `json:"sha256"`
 	Delivery string `json:"delivery"`
 	Offset   int    `json:"offset,omitempty"`
+}
+
+// If the whole publication passed the delivery filter, its pages identify
+// every readable port. Otherwise a sibling may still be readable on demand.
+func (q notebookReader) notePlanetPorts(id string, report *workflowPageReport, pages []workflowArtifactPage) {
+	if report == nil && len(pages) == 0 {
+		return
+	}
+	seq := q.s.workflow.ResultSeq(id)
+	for _, out := range q.s.workflow.Nodes[id].Outputs {
+		q.visible[workflowArtifactKey{seq, out.PortID}] = false
+	}
+	for _, page := range pages {
+		q.visible[workflowArtifactKey{seq, page.PortID}] = true
+	}
+}
+
+// State pages and rebuilt context group ports by producer. Reuse the
+// results already inspected for a step or progress and read pinned inputs
+// just once for any remaining ports on the page.
+type workflowPortReader struct {
+	notebookReader
+	access workflowAccess
+	nodeID string
+	body   workflowResultBody
+}
+
+func (q *workflowPortReader) describe(nodeID string, out workflow.Output) notebookPort {
+	p := notebookPort{PortID: out.PortID, SHA256: out.SHA256, Delivery: "reference_only"}
+	if !q.access.Task || !q.access.Notebook || !q.access.Recipient || out.Modality != agentprofile.Text {
+		return p
+	}
+	if nodeID == q.s.workflow.Graph.StarID() {
+		if isTaskSummary(out) && q.s.taskSummary != nil && q.s.taskSummary.source == "text" {
+			if _, err := q.taskSummaryText(q.s.workflow.Nodes[nodeID].OutputAttemptNo, out.SHA256, true); err == nil {
+				p.Delivery = "readable"
+			}
+		}
+		return p
+	}
+	if !q.access.Reports {
+		return p
+	}
+	key := workflowArtifactKey{q.s.workflow.ResultSeq(nodeID), out.PortID}
+	if _, checked := q.visible[key]; !checked {
+		if q.nodeID != nodeID {
+			q.nodeID = nodeID
+			// A missing or damaged result only withholds access to its body.
+			q.body, _ = q.planetResult(q.s.workflow.Root, nodeID, "")
+		}
+		q.visible[key] = q.planetPortReadable(nodeID, out, q.body)
+	}
+	return q.notebookPort(nodeID, out)
 }
 
 func (q notebookReader) notebookPort(nodeID string, out workflow.Output) notebookPort {
@@ -129,6 +183,7 @@ func (q notebookReader) workflowSummary(limit int) (*notebookWorkflow, bool) {
 	if data, _ := json.Marshal(out); len(data) > limit {
 		out.RemainingReworks, partial = nil, true
 	}
+	ports := workflowPortReader{notebookReader: q, access: guide.deliveryAccess}
 	for i := range out.Nodes {
 		node := &out.Nodes[i]
 		if node.OutputAttemptNo == 0 {
@@ -138,7 +193,7 @@ func (q notebookReader) workflowSummary(limit int) (*notebookWorkflow, bool) {
 			if q.c.shouldWithholdInput(port.PortID) || q.c.shouldWithholdInput(port.SHA256) {
 				continue
 			}
-			node.Outputs = append(node.Outputs, q.notebookPort(node.NodeID, port))
+			node.Outputs = append(node.Outputs, ports.describe(node.NodeID, port))
 			if data, _ := json.Marshal(out); len(data) > limit {
 				node.Outputs = node.Outputs[:len(node.Outputs)-1]
 				return out, true
