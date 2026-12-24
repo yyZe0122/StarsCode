@@ -6794,7 +6794,7 @@
     {
       "name": "DeliveryReason",
       "view": {
-        "type": "\"handoff_history_unverified\" | \"handoff_resume_unverified\" | \"handoff_context_overflow\" | \"handoff_delivery_unconfirmed\""
+        "type": "\"handoff_history_unverified\" | \"handoff_resume_unverified\" | \"handoff_context_overflow\" | \"handoff_delivery_unconfirmed\" | \"handoff_not_sent\""
       }
     },
     {

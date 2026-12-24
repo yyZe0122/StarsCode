@@ -8,6 +8,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/driver/codex"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
+	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
 	"github.com/yyZe0122/starscode/v2/internal/session"
 )
 
@@ -37,6 +38,79 @@ func copyHandoffPrefix(t *testing.T, src treeLog, tree string, rows []session.Tr
 		}
 	}
 	return log
+}
+
+func TestHandoffDispatchEvidence(t *testing.T) {
+	for _, id := range []string{driver.NativeID, codex.ID, "claude", v2ACPDriver, v2Antigravity, "unknown"} {
+		t.Run(id, func(t *testing.T) {
+			a := handoffAttempt{target: driver.Selection{Driver: id}}
+			root := taskCall{selection: a.target}
+			s := treeState{
+				active: "run", calls: make(map[string]taskCall), handoffs: make(map[string]handoffAttempt),
+				ruleStarts: map[string][]turnRuleStart{"run": {{taskID: "root", rules: &rulesRecord{Bytes: 1}}}},
+			}
+			s.view.TreeID = "root"
+			check := func(uncertain bool) {
+				t.Helper()
+				s.calls["root"] = root
+				// Driver setup may conservatively report an unconfirmed delivery.
+				detail := s.handoffFinishError(a, driver.HandoffUnconfirmed)
+				for _, row := range []finishRecord{
+					{RunID: s.active, State: failed, Error: detail},
+					{RunID: s.active, State: cancelled, RunResolution: manualLostRun},
+				} {
+					s.handoffs[s.active] = a
+					s.finishHandoff(row)
+					expected := ""
+					if uncertain {
+						expected = string(driver.HandoffUnconfirmed)
+					} else if row.State == failed {
+						expected = localipc.HandoffNotSent
+					}
+					if got := s.handoffs[s.active].reason; got != expected {
+						t.Fatalf("resolution=%q, reason=%q, want %q", row.RunResolution, got, expected)
+					}
+				}
+			}
+			check(false)
+			root.started = true
+			check(id == "unknown")
+			s.ruleStarts[s.active][0].applied = true
+			check(id == "unknown" || id == driver.NativeID)
+			root.mainCall = 4
+			check(true)
+			if got := s.handoffFinishError(a, driver.HandoffContextOverflow); got != string(driver.HandoffUnconfirmed) {
+				t.Fatalf("dispatch followed by an overflow unlocked the attempt: %q", got)
+			}
+		})
+	}
+}
+
+func TestHandoffNotSentRequiresCommittedFailure(t *testing.T) {
+	for _, action := range []string{"open", "resume", "replace"} {
+		a := handoffAttempt{target: driver.Selection{Driver: codex.ID}, record: handoffRecord{Action: action}}
+		s := treeState{active: "run", handoffs: make(map[string]handoffAttempt)}
+		s.view.TreeID = "root"
+		s.calls = map[string]taskCall{"root": {started: true, selection: a.target}}
+		for _, tc := range []struct{ state, detail, want string }{
+			{failed, "", ""},
+			{cancelled, "", ""},
+			{cancelled, handoffTurnFailed, ""},
+			{failed, string(driver.HandoffUnconfirmed), string(driver.HandoffUnconfirmed)},
+			{failed, handoffTurnFailed, localipc.HandoffNotSent},
+			{failed, string(driver.OfficialPermissionUnavailable), localipc.HandoffNotSent},
+		} {
+			want := tc.want
+			if action == "replace" && want == localipc.HandoffNotSent {
+				want = ""
+			}
+			s.handoffs[s.active] = a
+			s.finishHandoff(finishRecord{RunID: s.active, State: tc.state, Error: tc.detail})
+			if got := s.handoffs[s.active].reason; got != want {
+				t.Errorf("%s %s %q: got %q, want %q", action, tc.state, tc.detail, got, want)
+			}
+		}
+	}
 }
 
 func TestHandoffLostRunSettlement(t *testing.T) {
@@ -78,6 +152,20 @@ func TestHandoffLostRunSettlement(t *testing.T) {
 					t.Fatalf("missing %s", stage)
 				}
 				prefix := rows[:int(preview.BaseSeq)+at+1]
+				if action == "open" && stage == taskState {
+					t.Run("prior unconfirmed verdict", func(t *testing.T) {
+						log := copyHandoffPrefix(t, f.log, run.TreeID, prefix)
+						appendSelectionTestRow(t, log, run.TreeID, int64(len(prefix)), runFinished, finishRecord{
+							RunID: run.RunID, State: failed, ReclaimScope: proctree.Tree, Error: string(driver.HandoffUnconfirmed),
+						})
+						_, _, client := f.open(t, log)
+						got := handoffQueryRun(t, client, run)
+						if got.Reason != string(driver.HandoffUnconfirmed) || got.Effective != preview.Source {
+							t.Fatalf("reclassified an earlier finish without a model call: %+v", got)
+						}
+						handoffWireError(t, callWire(t, client, "retry", localipc.PrepareHandoff, p), "retry", string(driver.HandoffUnconfirmed))
+					})
+				}
 				for _, state := range []string{failed, cancelled} {
 					t.Run(stage+"/"+state, func(t *testing.T) {
 						log := copyHandoffPrefix(t, f.log, run.TreeID, prefix)

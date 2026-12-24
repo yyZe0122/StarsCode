@@ -1984,7 +1984,7 @@ export type HandoffAction = "open" | "resume" | "replace";
 
 export type ReplaceReason = "context_withdrawn" | "resume_unavailable" | "resume_unsupported" | "resume_point_missing" | "handoff_history_unverified" | "handoff_resume_unverified";
 
-export type DeliveryReason = "handoff_history_unverified" | "handoff_resume_unverified" | "handoff_context_overflow" | "handoff_delivery_unconfirmed";
+export type DeliveryReason = "handoff_history_unverified" | "handoff_resume_unverified" | "handoff_context_overflow" | "handoff_delivery_unconfirmed" | "handoff_not_sent";
 
 export type ImportReason = "empty" | "unavailable" | "failed" | "invalid" | "overflow";
 

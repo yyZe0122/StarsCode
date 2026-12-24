@@ -380,6 +380,7 @@ async fn handoff_start_lost_on_the_wire_is_written_once_then_only_original_recei
         "wrong_action",
         "missing",
         "unconfirmed",
+        "not_sent",
         "mismatch",
         "at_start",
         "changed_grant",
@@ -466,7 +467,13 @@ async fn handoff_start_lost_on_the_wire_is_written_once_then_only_original_recei
             .await;
             if !matches!(
                 case,
-                "applied" | "legacy" | "missing" | "unconfirmed" | "mismatch" | "at_start"
+                "applied"
+                    | "legacy"
+                    | "missing"
+                    | "unconfirmed"
+                    | "not_sent"
+                    | "mismatch"
+                    | "at_start"
             ) {
                 return;
             }
@@ -485,9 +492,13 @@ async fn handoff_start_lost_on_the_wire_is_written_once_then_only_original_recei
                 "missing" => record = Value::Null,
                 "mismatch" => record["confirmation_sha256"] = json!("e".repeat(64)),
                 "at_start" => record["effective_binding"]["seq"] = json!("10"),
-                "unconfirmed" => {
+                "unconfirmed" | "not_sent" => {
                     record["state"] = json!("unconfirmed");
-                    record["reason"] = json!("handoff_delivery_unconfirmed");
+                    record["reason"] = json!(if case == "not_sent" {
+                        "handoff_not_sent"
+                    } else {
+                        "handoff_delivery_unconfirmed"
+                    });
                     record["effective_binding"] = record["source"].clone();
                 }
                 _ => {}
@@ -499,7 +510,7 @@ async fn handoff_start_lost_on_the_wire_is_written_once_then_only_original_recei
             .await;
         };
         let (reply, ()) = tokio::join!(within(bridge.submit_turn(ticket.clone(), start)), peer);
-        if matches!(case, "applied" | "legacy") {
+        if matches!(case, "applied" | "legacy" | "not_sent") {
             assert_eq!(reply.unwrap().run_id.as_str(), RUN);
         } else {
             let failure = reply.unwrap_err();

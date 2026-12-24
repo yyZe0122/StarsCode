@@ -255,13 +255,16 @@ func TestClaudeHandoffRoundTripRulesUsageAndColdQueries(t *testing.T) {
 func TestClaudeHandoffDeliveryCancellationAndUnknownCommit(t *testing.T) {
 	for _, tc := range []struct {
 		name, mode, faultAt, fault, state string
-		cancel, applied                   bool
+		cancel, applied, shared           bool
 	}{
 		{name: "echo lost", mode: "turn-handoff-eof", state: failed},
 		{name: "output before echo", mode: "turn-handoff-assistant", state: failed},
 		{name: "cancel before echo", mode: "turn-handoff-no-replay", state: cancelled, cancel: true},
 		{name: "cancel after receipt", mode: "turn-handoff-hold", state: cancelled, cancel: true, applied: true},
 		{name: "start refused", faultAt: runStarted, fault: "refused"},
+		{name: "rules receipt refused", faultAt: rulesApplied, fault: "refused", state: failed},
+		{name: "dispatch refused", faultAt: modelCalled, fault: "refused", state: failed},
+		{name: "shared open dispatch refused", faultAt: modelCalled, fault: "refused", state: failed, shared: true},
 		{name: "unknown start confirmed", faultAt: runStarted, fault: "confirmed", state: completed, applied: true},
 		{name: "unknown start seals tree", faultAt: runStarted, fault: "missing"},
 		{name: "unknown receipt confirmed", faultAt: handoffApplied, fault: "confirmed", state: completed, applied: true},
@@ -308,13 +311,21 @@ func TestClaudeHandoffDeliveryCancellationAndUnknownCommit(t *testing.T) {
 			finishClaudeCase(t, c, peer, source, completed)
 			writeCoreRule(t, f.config, "AGENTS.md", "Delivery receipt requires these rules.")
 			to := f.switchParams(source.TreeID, claude.ID, claudeModel, new(handoffSentinel))
+			beforeDispatch := tc.faultAt == rulesApplied || tc.faultAt == modelCalled
+			confirm := confirmedHandoff
+			if tc.shared {
+				to.Context = contextQuestion("handoff attempt")
+				confirm = sharedConfirmation
+			}
 			proposal := handoffPrepare(t, peer, to)
+			params := confirm(to, proposal, "handoff attempt")
 			armed.Store(true)
-			frame := callWire(t, peer, "attempt", "start_turn", confirmedHandoff(to, proposal, "handoff attempt"))
+			frame := callWire(t, peer, "attempt", "start_turn", params)
+			var run localipc.StartTurnResult
 			if tc.state == "" {
 				handoffWireError(t, frame, "attempt", "storage_error")
 			} else {
-				run := resultWire[localipc.StartTurnResult](t, frame, "attempt")
+				run = resultWire[localipc.StartTurnResult](t, frame, "attempt")
 				if tc.cancel {
 					awaitClaudeCondition(t, "Claude user message", func() bool { return len(f.events(t, "input:user")) == 1 })
 					awaitClaudeCondition(t, "expected handoff boundary", func() bool {
@@ -329,13 +340,37 @@ func TestClaudeHandoffDeliveryCancellationAndUnknownCommit(t *testing.T) {
 				} else {
 					finish := finishClaudeCase(t, c, peer, run, tc.state)
 					requireClaudeReclaimed(t, finish)
-					if tc.state == failed && finish.Error != string(driver.HandoffUnconfirmed) {
+					want := string(driver.HandoffUnconfirmed)
+					if beforeDispatch {
+						want = handoffTurnFailed
+					}
+					if tc.state == failed && finish.Error != want {
 						t.Fatalf("incorrect delivered or unconfirmed finish: %+v", finish)
 					}
 					assertHandoffBinding(t, handoffQueryRun(t, peer, run), proposal.Source.Selection, tc.applied)
 				}
 			}
 			armed.Store(false)
+			var next localipc.PrepareHandoffResult
+			if beforeDispatch {
+				for _, cold := range []bool{false, true} {
+					if cold {
+						if err := c.Close(); err != nil {
+							t.Fatal(err)
+						}
+						c = f.open(t, f.log)
+						peer = claudePeer(t, c)
+					}
+					got := handoffQueryRun(t, peer, run)
+					next = handoffPrepare(t, peer, to)
+					if tc.shared && (next.Plan == nil || next.Plan.Action != "open") ||
+						got.State != localipc.HandoffUnconfirmed || got.Reason != localipc.HandoffNotSent ||
+						got.Effective != proposal.Source || got.ConfirmationSHA256 != proposal.ConfirmationSHA256 ||
+						next.Source != proposal.Source || next.BaseSeq <= proposal.BaseSeq || next.ConfirmationSHA256 == proposal.ConfirmationSHA256 {
+						t.Fatalf("cold=%v: wrong source or preview after an unsent handoff: %+v", cold, got)
+					}
+				}
+			}
 			if tc.fault == "missing" {
 				handoffWireError(t, callWire(t, peer, "sealed", localipc.PrepareHandoff, to), "sealed", "storage_error")
 			}
@@ -346,11 +381,14 @@ func TestClaudeHandoffDeliveryCancellationAndUnknownCommit(t *testing.T) {
 			if got := confirmationCount.Load(); got != wantConfirms {
 				t.Fatalf("confirmed %d candidates, want %d", got, wantConfirms)
 			}
-			if len(f.events(t, "initialize")) != 1 || len(f.events(t, "input:user")) != map[bool]int{true: 0, false: 1}[tc.state == ""] {
+			if len(f.events(t, "initialize")) != 1 || len(f.events(t, "input:user")) != map[bool]int{true: 0, false: 1}[tc.state == "" || beforeDispatch] {
 				t.Fatal("Claude handoff retried the open or delivered a rejected start")
 			}
 			rows := readTree(t, f.log, source.TreeID)[proposal.BaseSeq:]
 			kinds := eventKinds(rows)
+			if beforeDispatch && (slices.Contains(kinds, modelCalled) || slices.Contains(kinds, rulesApplied) != (tc.faultAt == modelCalled)) {
+				t.Fatalf("wrong pre-dispatch evidence: %v", kinds)
+			}
 			if receipt := slices.Index(kinds, handoffApplied); tc.applied != (receipt >= 0) ||
 				tc.applied && (slices.Index(kinds, rulesApplied) < 0 || slices.Index(kinds, rulesApplied) >= receipt) ||
 				!tc.applied && (slices.Contains(kinds, driverOutput) || slices.Contains(kinds, interactionRequested)) {
@@ -358,6 +396,14 @@ func TestClaudeHandoffDeliveryCancellationAndUnknownCommit(t *testing.T) {
 			}
 			if len(f.decisions(t)) != 0 {
 				t.Fatal("unrequested decision reached the fixture")
+			}
+			if beforeDispatch {
+				retry := handoffStart(t, peer, "reconfirmed", confirm(to, next, params.Input))
+				finishClaudeCase(t, c, peer, retry, completed)
+				if len(f.events(t, "input:user")) != 1 || handoffQueryRun(t, peer, retry).State != localipc.HandoffApplied ||
+					handoffQueryRun(t, peer, run).Reason != localipc.HandoffNotSent {
+					t.Fatal("the new confirmation did not send exactly once or changed the earlier delivery evidence")
+				}
 			}
 			if tc.cancel {
 				f.mode(t, claudeInstance, "turn-simple")

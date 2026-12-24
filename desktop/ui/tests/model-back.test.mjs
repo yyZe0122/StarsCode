@@ -3145,6 +3145,9 @@ test("the first verified handoff run survives automatic recovery and late manual
   await checkUnknownHandoff(ctx, "manual");
 });
 
+test("a late unsent handoff receipt cannot unlock a changed head until the original request is checked again",
+  ctx => checkUnknownHandoff(ctx, "not_sent"));
+
 async function checkUnknownHandoff(ctx, first) {
   const { stage, session, owner, composer, input, send, enter, prepares } = await switchWindow({ action: "open" });
   const { tree_id, selection } = session.root;
@@ -3194,6 +3197,27 @@ async function checkUnknownHandoff(ctx, first) {
   assert.equal(queries.length, 0);
   session.connection = { status: "connected", negotiated: { ...owner } };
   const done = (value, id = request_id) => ({ state: "done", reply: JSON.stringify({ kind: "result", request_id: id, value }) });
+  if (first === "not_sent") {
+    receipt = done({ tree_id, run_id });
+    session.root = { ...session.root, run_id, start_seq: "10", head_seq: "12", state: "failed", handoff_state: "unconfirmed" };
+    const unsent = { ...applied, state: "unconfirmed", reason: "handoff_not_sent", effective_binding: applied.source };
+    const delayed = Promise.withResolvers();
+    delivery = delayed.promise;
+    const checking = check().onclick();
+    await ctx.waitFor(() => assert.equal(lookups.length, 1));
+    session.root = { ...session.root, head_seq: "13" };
+    delayed.resolve(unsent);
+    await checking;
+    locked();
+    delivery = unsent;
+    await check().onclick();
+    assert.ok(!send.disabled && !stage.querySelector(".model-trigger").disabled);
+    assert.equal(input.value, "original text");
+    assert.deepEqual(lookups, [{ tree_id, run_id }, { tree_id, run_id }]);
+    assert.equal(starts.length, 1);
+    assert.equal(prepares.length, 1);
+    return;
+  }
   if (first) {
     const { root } = session;
     receipt = done({ tree_id, run_id });
@@ -3433,6 +3457,68 @@ test("open and resume keep direct delivery while unsupported and unconfirmed han
     assert.ok(!dialog());
     assert.equal(starts.length, 0);
     assert.equal(input.value, "original text");
+  }
+});
+
+test("a verified unsent handoff restores the original request for preview without overwriting a newer draft", async ctx => {
+  const { ThreadProjection } = await source("projection");
+  for (const action of ["open", "resume"]) {
+    const { session, composer, stage, input, edit, enter, dialog, prepares, starts, get } = await switchWindow({ action });
+    const { tree_id, selection } = session.root;
+    const run_id = "5".repeat(32);
+    const receipt = Promise.withResolvers();
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    const lookups = [];
+    window.__TAURI_INTERNALS__.invoke = async (method, data) => {
+      if (method === "get_turn_handoff") {
+        lookups.push(JSON.parse(data.__TAURI_TO_IPC_KEY__().params));
+        return receipt.promise;
+      }
+      const result = await invoke(method, data);
+      if (method === "prepare_handoff") result.base_seq = session.root.head_seq;
+      if (method === "start_turn" && starts.length === 2) return { tree_id, run_id: "6".repeat(32) };
+      return result;
+    };
+    enter();
+    await ctx.waitFor(() => assert.ok(starts.length === 1 && input.value === ""));
+    const { handoff } = starts[0];
+    const target = { ...selection, driver: "acp", provider: "b", model: "b/other",
+      backend_ref: action === "open" ? "assigned" : selection.backend_ref };
+    const source = { seq: "1", selection };
+    const metadata = { source, base_seq: handoff.base_seq, confirmation_sha256: handoff.confirmation_sha256,
+      bytes: Buffer.byteLength(handoff.body), sha256: createHash("sha256").update(handoff.body).digest("hex") };
+    const projection = new ThreadProjection({ ...session.root, start_seq: "1" });
+    projection.apply({ seq: "10", type: "run.started", payload: { run_id, task_id: tree_id, selection: target, handoff: metadata } });
+    session.root = projection.view;
+    composer.update();
+    projection.apply({ seq: "11", type: "task.state", payload: { run_id, task_id: tree_id, state: "running" } });
+    projection.apply({ seq: "12", type: "run.finished", payload: { run_id, task_id: tree_id, state: "failed" } });
+    session.root = projection.view;
+    composer.update();
+    if (action === "resume") edit(input, "newer draft");
+    receipt.resolve({ ...metadata, target, effective_binding: source, state: "unconfirmed", reason: "handoff_not_sent" });
+    if (action === "resume") {
+      const restore = () => stage.querySelectorAll("button").find(b => !b.hidden && b.textContent === "恢复原问题和选排");
+      await ctx.waitFor(() => assert.ok(restore()?.disabled));
+      assert.equal(input.value, "newer draft");
+      edit(input, "");
+      restore().click();
+    }
+    const preview = get("turn-tools").querySelector(".preview-handoff");
+    await ctx.waitFor(() => assert.ok(!preview.hidden && !preview.disabled && input.value === "original text"));
+    assert.deepEqual(lookups, [{ tree_id, run_id }]);
+    assert.equal(starts.length, 1);
+    assert.equal(prepares.length, 1);
+    assert.ok(!dialog());
+    enter();
+    const confirm = () => dialog()?.querySelectorAll("button").find(b => b.textContent === "确认交接并发送");
+    await ctx.waitFor(() => assert.ok(dialog()?.open && prepares.length === 2 && confirm() && !confirm().disabled));
+    assert.deepEqual(prepares[1], { ...prepares[0], context: { ...handoff.context, exclude: ["3:3:1"] } });
+    assert.equal(starts.length, 1);
+    assert.equal(session.root.selection, selection);
+    confirm().click();
+    await ctx.waitFor(() => assert.equal(starts.length, 2));
+    assert.deepEqual(starts[1].handoff, { ...handoff, context: prepares[1].context, base_seq: "12", confirmation_sha256: "2".repeat(64) });
   }
 });
 

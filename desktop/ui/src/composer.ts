@@ -1171,9 +1171,11 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
         } else if (start.code === "handoff_context_overflow") review = request;
         owner.error = t("原交接请求已被拒绝，草稿已保留。", "The original handoff was refused. Your draft is safe.") + modelHint(start.code);
       } else {
+        const head = session.root?.head_seq;
         const receipt = await get_turn_handoff({ params: start, ack, current });
         if (!current() || !receipt || !matchesAttempt(receipt, pending)) return;
         const root = session.root;
+        if (receipt.reason === "handoff_not_sent" && (!session.caughtUp || root?.head_seq !== head)) return;
         const attempt = { ...pending, run: start.run_id };
         if (root && root.run_id === start.run_id && !observeReceipt(root, receipt, pending.hash, attempt)) return;
         if (receipt.state === "applied") {
@@ -1435,7 +1437,8 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
         if (receipt.state === "applied" && owner.attempt === saved) delete owner.attempt;
         return;
       }
-      const reason = confirmedFailure(root, receipt, saved);
+      const original = saved && owner.attempt === saved && catalog === saved.catalog;
+      const reason = confirmedFailure(root, receipt, original ? saved : undefined);
       if (!reason) {
         state.state = "recorded";
         state.notice = [state.notice, receipt.import?.result ? verifyHandoff : modelHint("handoff_delivery_unconfirmed")].filter(Boolean).join(" ");
@@ -1444,7 +1447,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
       state.state = "unsent";
       const hint = reason === "import_incomplete" ? t("导入未完成。", "Import incomplete.") : modelHint(reason);
       state.notice = [state.notice, hint, t("目标未收到本轮内容。", "The target did not receive this turn.")].filter(Boolean).join(" ");
-      if (!saved || owner.attempt !== saved || catalog !== saved.catalog) return;
+      if (!original) return;
       delete owner.attempt;
       state.restore = () => {
         if (!current() || catalog !== saved.catalog || !emptyForRestore(owner)) return;
@@ -1758,11 +1761,12 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
         throw { code: "run_unresolved", request_id: query?.request_id };
       }
       if (connection === session.connection) session.notifications?.started("agent", params.workspace, result.tree_id, root?.head_seq);
-      if (params.handoff?.action && transfer?.context && generation === session.generation && version === catalog
+      if (params.handoff && transfer?.reviewed && generation === session.generation && version === catalog
         && connection === session.connection && ack.instance_id === instance && owner === draft && !session.isRemoved(result.tree_id)) {
-        owner.attempt = { request: transfer, run: result.run_id, hash: params.handoff.confirmation_sha256, action: params.handoff.action,
+        const action = params.handoff.action ?? "open";
+        owner.attempt = { request: transfer, run: result.run_id, hash: params.handoff.confirmation_sha256, action,
           ack, instance, generation, catalog: version, revision, edits: submitted, picked, effort: submittedEffort };
-        handoffHistory.get(session)?.submitted(result.run_id, params.handoff.confirmation_sha256, params.handoff.action);
+        handoffHistory.get(session)?.submitted(result.run_id, params.handoff.confirmation_sha256, action);
       }
       if (owner === draft) retry = undefined;
       if (owner.revision === revision) delete owner.skip_history_media;

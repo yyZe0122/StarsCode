@@ -39,6 +39,38 @@ func TestHandoffReceiptEffectiveSequence(t *testing.T) {
 	}
 }
 
+func TestHandoffNotSentReceipt(t *testing.T) {
+	v := sharedTestPreview()
+	v.Source.Selection.Driver, v.Source.Selection.Model, v.Source.Selection.BackendRef = "native", "desk/original", "source"
+	v.Target.BackendRef = "assigned"
+	r := TurnHandoffRecord{HandoffMetadata: v.HandoffMetadata, State: HandoffUnconfirmed, Reason: HandoffNotSent, Effective: v.Source}
+	check := func(record TurnHandoffRecord, valid bool) {
+		t.Helper()
+		_, err := EncodeFrame(Result{RequestID: "detail", Value: TurnHandoffResult{Handoff: &record}})
+		if (err == nil) != valid {
+			t.Fatalf("valid=%t: %+v, err=%v", valid, record, err)
+		}
+	}
+	check(r, true)
+	for _, change := range []func(*TurnHandoffRecord){
+		func(r *TurnHandoffRecord) { r.State = HandoffPending },
+		func(r *TurnHandoffRecord) {
+			r.State, r.Effective = HandoffApplied, HandoffBinding{Seq: 7, Selection: r.Target}
+		},
+		func(r *TurnHandoffRecord) { r.Effective.Seq++ },
+		func(r *TurnHandoffRecord) { r.Target = r.Source.Selection },
+		func(r *TurnHandoffRecord) { r.Target.BackendRef = "" },
+		func(r *TurnHandoffRecord) { r.Import = &HandoffImport{Mode: "local"} },
+		func(r *TurnHandoffRecord) {
+			r.Import = &HandoffImport{Mode: "local", Result: &HandoffImportResult{Mode: "local", Bytes: 3, SHA256: v.SHA256}}
+		},
+	} {
+		bad := r
+		change(&bad)
+		check(bad, false)
+	}
+}
+
 type handoffTestHost struct{ fakeHost }
 
 func (h *handoffTestHost) PrepareHandoff(p PrepareHandoffParams) (PrepareHandoffResult, error) {

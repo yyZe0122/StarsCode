@@ -47,6 +47,8 @@ function terminal(state: string): state is Exclude<RunState, "running"> {
 // not change any task's state. The initial root view has no such information.
 export interface ProjectedRoot extends RootView {
   handoffConfirmation?: string;
+  handoffTarget?: HandoffSelection;
+  handoffReason?: string;
   // The private event proves a product exists. Only a matching read supplies its metadata.
   handoffProduct?: true | HandoffImport;
   cancelRequests?: ReadonlySet<string>;
@@ -64,7 +66,6 @@ export class ThreadProjection {
   readonly admission = new Map<string, Sequence>();
   private readonly cancelled = new Set<string>();
   private readonly batches = new Map<string, Set<string>>();
-  private target?: HandoffSelection;
   private targetProfile: string | undefined;
   acpProfile: string | undefined;
   private ahead: RootView | null = null;
@@ -131,7 +132,7 @@ export class ThreadProjection {
     if (effort && (event.type === "run.started" || event.type === "handoff.applied")) return true;
     const row = event.payload as RecordData;
     if (event.type === "candidate.switched") return row.task_id === this.view.tree_id;
-    if (event.type === "handoff.applied") return !this.target;
+    if (event.type === "handoff.applied") return !this.view.handoffTarget;
     if (event.type === "task.state" && row.state === "waiting") return !this.batch(row);
     const id = event.type === "driver.event" && row.event.type === "task_end" ? row.event.task_id
       : event.type === "task.state" && terminal(row.state) ? row.task_id : "";
@@ -263,7 +264,7 @@ export class ThreadProjection {
       if (row.handoff) {
         this.bindingSeq = "";
         this.view.handoffConfirmation = row.handoff.confirmation_sha256;
-        this.target = row.selection;
+        this.view.handoffTarget = row.selection;
         this.targetProfile = profile;
         this.view.selection = row.handoff.source.selection;
         this.view.handoff_state = "pending";
@@ -274,7 +275,6 @@ export class ThreadProjection {
         this.acpProfile = profile;
         if (this.ahead && this.ahead.selection.model === row.selection.model
             && this.ahead.selection.driver === row.selection.driver) this.syncEffort(this.ahead);
-        delete this.target;
       }
       return;
     }
@@ -321,8 +321,8 @@ export class ThreadProjection {
         break;
       case "handoff.applied":
         if (root.handoff_state !== "pending" || task_id !== root.tree_id
-          || (!this.target && this.ahead?.handoff_state !== "applied")) throw new Error(t("交接回执与当前轮次不符。", "Handoff receipt does not match this turn."));
-        root.selection = this.target ?? this.ahead!.selection;
+          || (!root.handoffTarget && this.ahead?.handoff_state !== "applied")) throw new Error(t("交接回执与当前轮次不符。", "Handoff receipt does not match this turn."));
+        root.selection = root.handoffTarget ?? this.ahead!.selection;
         this.bindingHead = event.seq;
         this.bindingSeq = event.seq;
         this.acpProfile = this.targetProfile;

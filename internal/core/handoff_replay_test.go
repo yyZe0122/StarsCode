@@ -82,7 +82,7 @@ func TestHandoffColdReplayAndCorruptCommitBoundaries(t *testing.T) {
 	for _, name := range []string{
 		"source anchor", "base sequence", "target model", "target reference", "historical reference",
 		"body bytes", "body digest", "confirmation digest", "plaintext field", "receipt start sequence", "receipt order",
-		"receipt digest", "duplicate receipt", "different run receipt", "complete without receipt",
+		"receipt digest", "duplicate receipt", "receipt after cancellation", "different run receipt", "complete without receipt",
 		"backend interrupt without receipt", "unconfirmed error after receipt", "unconfirmed change of binding",
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -186,6 +186,12 @@ func TestHandoffColdReplayAndCorruptCommitBoundaries(t *testing.T) {
 						replacement = finishRecord{RunID: cancelledRun.RunID, ReclaimScope: proctree.Tree, State: failed, Error: string(driver.HandoffUnconfirmed)}
 					case "duplicate receipt":
 						appendSelectionTestRow(t, bad, source.TreeID, seq, kind, receipt)
+						seq++
+						hasMutation = true
+					case "receipt after cancellation":
+						appendSelectionTestRow(t, bad, source.TreeID, seq, taskCancel, taskCancelRecord{
+							RunID: receipt.RunID, TaskID: receipt.TaskID, Seq: receipt.StartSeq, Reason: cancelRun,
+						})
 						seq++
 						hasMutation = true
 					}

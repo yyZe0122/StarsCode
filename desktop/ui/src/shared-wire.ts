@@ -349,6 +349,8 @@ export function validReceipt(v: TurnHandoff, ack: Negotiated) {
     && (!("reason" in v) || supportsShared(ack) && (v.reason === "handoff_history_unverified"
       ? v.state === "applied" && v.target.driver === "codex" && !("import" in v)
         && (v.source.selection.driver !== v.target.driver || v.source.selection.model !== v.target.model)
+      : v.reason === "handoff_not_sent" ? v.state === "unconfirmed" && !("import" in v) && !!v.target.backend_ref
+        && (v.source.selection.driver !== v.target.driver || v.source.selection.model !== v.target.model)
       : v.state === "unconfirmed" && ["handoff_resume_unverified", "handoff_context_overflow", "handoff_delivery_unconfirmed"].includes(v.reason)))
     && (v.state === "applied" ? !!v.target.backend_ref && BigInt(v.effective_binding.seq) > BigInt(v.base_seq) + 1n
       && sameSelection(v.target, v.effective_binding.selection) : ["pending", "unconfirmed"].includes(v.state)

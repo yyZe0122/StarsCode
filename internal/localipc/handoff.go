@@ -13,6 +13,9 @@ const (
 	HandoffPending     = "pending"
 	HandoffApplied     = "applied"
 	HandoffUnconfirmed = "unconfirmed"
+
+	// Receipt detail only. This is never a start_turn refusal.
+	HandoffNotSent = "handoff_not_sent"
 )
 
 // BindHandoffTree pins the preview's generation. Core calls it under the
@@ -228,7 +231,14 @@ func (r *TurnHandoffRecord) UnmarshalJSON(raw []byte) error {
 	if err := checkHandoffMetadata(r.HandoffMetadata); err != nil {
 		return err
 	}
-	if r.Reason == string(driver.HandoffHistoryUnverified) {
+	if r.Reason == HandoffNotSent {
+		source := r.Source.Selection
+		if r.State != HandoffUnconfirmed || r.Import != nil || strings.TrimSpace(source.BackendRef) == "" ||
+			strings.TrimSpace(r.Target.BackendRef) == "" || source.Role != r.Target.Role ||
+			source.Driver == r.Target.Driver && source.Model == r.Target.Model {
+			return errSharedContext
+		}
+	} else if r.Reason == string(driver.HandoffHistoryUnverified) {
 		if r.State != HandoffApplied || r.Import != nil || r.Target.Driver != "codex" ||
 			r.Source.Selection.Driver == r.Target.Driver && r.Source.Selection.Model == r.Target.Model {
 			return errSharedContext

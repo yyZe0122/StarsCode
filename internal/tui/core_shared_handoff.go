@@ -45,7 +45,7 @@ func removeSharedRef(list []string, ref string) []string {
 func (m *coreModel) finishSharedStart(w *coreWork) tea.Cmd {
 	a := w.attempt
 	if w.result.err == nil {
-		if a != nil && a.action != "" && w.result.started.RunID == m.root.RunID && w.result.started.TreeID == m.root.TreeID &&
+		if a != nil && w.result.started.RunID == m.root.RunID && w.result.started.TreeID == m.root.TreeID &&
 			a.instance == m.client.Negotiated().InstanceID {
 			a.turn = m.turnView().RunParams
 			m.attempt = a
@@ -88,6 +88,7 @@ func (m *coreModel) matchesSharedAttempt(p *coreHandoffInfo) bool {
 	if r.BaseSeq != m.root.StartSeq-1 || r.State != m.root.HandoffState || r.Effective.Selection != m.root.Selection ||
 		r.State == localipc.HandoffApplied && (r.Effective.Seq <= m.root.StartSeq || r.Effective.Seq > m.root.HeadSeq) ||
 		r.State == localipc.HandoffUnconfirmed && p.head != m.root.HeadSeq ||
+		r.Reason == localipc.HandoffNotSent && m.root.State != "failed" ||
 		r.Import != nil && m.root.EffortLocked != nil && *m.root.EffortLocked {
 		return false
 	}
@@ -181,7 +182,7 @@ func (m *coreModel) finishHandoffCheck(w *coreWork) tea.Cmd {
 const importIncomplete = "import_incomplete"
 
 func unsentHandoff(reason string) bool {
-	return reason == "handoff_resume_unverified" || reason == "handoff_context_overflow" || reason == importIncomplete
+	return reason == localipc.HandoffNotSent || reason == "handoff_resume_unverified" || reason == "handoff_context_overflow" || reason == importIncomplete
 }
 
 func (m *coreModel) checkSharedReceipt(p *coreHandoffInfo) {
@@ -194,6 +195,9 @@ func (m *coreModel) checkSharedReceipt(p *coreHandoffInfo) {
 	a := m.attempt
 	original := a != nil && a.turn == p.turn.RunParams && a.meta.ConfirmationSHA256 == r.ConfirmationSHA256 && a.instance == p.instance
 	reason := r.Reason
+	if reason == localipc.HandoffNotSent && !original {
+		return
+	}
 	if reason == "" {
 		reason = "handoff_delivery_unconfirmed"
 		if original && r.Import != nil && r.Import.Result == nil {
@@ -271,6 +275,8 @@ func sharedReason(code string) string {
 		return "Codex 已签收交接，但原线程历史未通过核验。请勿重发原问题，核对资料后可确认新开线程"
 	case "handoff_context_overflow":
 		return "窗口不足，请减少资料或缩短问题"
+	case localipc.HandoffNotSent:
+		return "交接在发送前失败，请重新预览并确认"
 	case "handoff_delivery_unconfirmed":
 		return "交接投递未确认，勿重复发送或改投"
 	}

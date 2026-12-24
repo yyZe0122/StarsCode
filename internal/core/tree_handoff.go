@@ -261,6 +261,27 @@ func (s *treeState) handoffReady() bool {
 	return !ok || attempt.appliedSeq != 0
 }
 
+// For an attempt without a receipt, use the same committed evidence during
+// live cleanup and lost-run settlement. RunTurn also includes local setup.
+func (s *treeState) handoffMayHaveSent(a handoffAttempt) bool {
+	root := s.calls[s.view.TreeID]
+	switch {
+	case a.record.Action == "replace":
+		// The import call alone cannot reach the target. Keep the existing
+		// lock once a product has been sealed, including on lost runs.
+		return a.product != nil
+	case a.target.Driver == driver.NativeID:
+		// Native appends the input before its first model call.
+		return root.started && s.rulesReady(s.view.TreeID)
+	case publishedV2DriverRules[a.target.Driver].official:
+		// These drivers commit mainCall before writing any user input, even
+		// if they also report inconclusive errors during preparation.
+		return root.mainCall != 0
+	default:
+		return root.started // No known dispatch boundary.
+	}
+}
+
 func (s *treeState) finishHandoff(row finishRecord) {
 	a, ok := s.handoffs[row.RunID]
 	if !ok {
@@ -272,23 +293,21 @@ func (s *treeState) finishHandoff(row finishRecord) {
 			a.reason = row.Error
 		}
 	case row.RunResolution == manualLostRun:
-		// Manual settlement says nothing about delivery. Official drivers
-		// record a model call before dispatch. Native appends the question
-		// before its first model call, once the root and rules are ready.
-		root := s.calls[s.view.TreeID]
-		possible := root.mainCall != 0
-		if a.record.Action == "replace" {
-			possible = a.product != nil
-		} else if a.target.Driver == driver.NativeID {
-			possible = root.started && s.rulesReady(s.view.TreeID)
-		}
-		if possible {
+		if s.handoffMayHaveSent(a) {
 			a.reason = string(driver.HandoffUnconfirmed)
 		}
 	default:
+		// A committed finish already settled the attempt. In particular,
+		// never clear an older unconfirmed verdict on replay.
 		switch row.Error {
 		case string(driver.HandoffResumeUnverified), string(driver.HandoffContextOverflow), string(driver.HandoffUnconfirmed):
 			a.reason = row.Error
+		case handoffTurnFailed, string(driver.OfficialPermissionUnavailable):
+			// Capture the dispatch boundary while the calls still belong to
+			// this run. Cancellation and a bare finish are not a failed send.
+			if row.State == failed && a.record.Action != "replace" && !s.handoffMayHaveSent(a) {
+				a.reason = localipc.HandoffNotSent
+			}
 		}
 	}
 	s.handoffs[row.RunID] = a

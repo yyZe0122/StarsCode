@@ -139,6 +139,7 @@ export function modelHint(code?: string) {
   if (code === "resume_unavailable") return t("本轮未发送。无法恢复原会话，即使继续使用同一模型，也须新开后端线程。",
     "Nothing was sent. The original session cannot resume. Even the same model needs a new backend thread.");
   if (code === "handoff_context_overflow") return t("目标窗口不足，请减少资料或缩短问题。", "The target context window is too small. Select less material or shorten your question.");
+  if (code === "handoff_not_sent") return t("交接在发送前失败，请重新预览并确认。", "The handoff failed before sending. Preview and confirm again.");
   if (code === "handoff_delivery_unconfirmed") return handoffStatus.unconfirmed + t("。", ". ") + verifyHandoff;
   if (code === "invalid_shared_context") return t("资料已变化或不可共享。请核对授权、选排与全局排除。", "Context changed or cannot be shared. Check access, choices and chat-wide exclusions.");
   if (code === "model_route_failed") return t("自动选模失败，任务未启动。已保留草稿，不会自动重发。选模请求可能已计费。请核对主模型和候选目录。主模型使用 Kimi Code、通用 ACP 或 Antigravity 时，请为恒星指定执行模型。",

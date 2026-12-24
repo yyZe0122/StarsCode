@@ -41,7 +41,6 @@ func (c *Core) runScheduledRoot(root *scheduledCall, ready <-chan struct{}, hand
 	r, t := root.run, root.run.tree
 	defer c.releaseTree(t)
 	var runErr error
-	var invoked bool
 	var exhausted *candidateExhaustion
 	if c.waitSlot(root, ready) {
 		runErr = c.markRunning(root)
@@ -77,7 +76,6 @@ func (c *Core) runScheduledRoot(root *scheduledCall, ready <-chan struct{}, hand
 			var prepared driver.Handle
 			prepared, runErr = c.prepareRootHandle(root, handle, &opts, nil)
 			if runErr == nil && c.canExecute(root) {
-				invoked = true
 				_, runErr = prepared.RunTurn(root.ctx, input, opts)
 			}
 		}
@@ -142,15 +140,9 @@ func (c *Core) runScheduledRoot(root *scheduledCall, ready <-chan struct{}, hand
 		if state == completed && t.state.calls[root.ref.TaskID].state != running {
 			state = failed
 		}
-		if handoff != nil || r.material != nil {
-			ready := t.state.handoffReady()
-			if r.material != nil {
-				// A Native engine enters RunTurn before resolving the import.
-				// Only a sealed product could have reached either destination.
-				invoked = t.state.handoffs[r.id].product != nil
-			}
-			finish.Error = handoffFinishError(runErr, invoked, ready)
-			if state == completed && !ready {
+		if attempt, ok := t.state.handoffs[r.id]; ok {
+			finish.Error = t.state.handoffFinishError(attempt, runErr)
+			if state == completed && attempt.appliedSeq == 0 {
 				state = failed
 			}
 		}
@@ -210,15 +202,17 @@ const maxTurnErrorBytes = 1024
 
 const handoffTurnFailed = "handoff_turn_failed"
 
-func handoffFinishError(err error, invoked, applied bool) string {
+func (s *treeState) handoffFinishError(a handoffAttempt, err error) string {
+	applied := a.appliedSeq != 0
+	preflight := !applied && s.calls[s.view.TreeID].mainCall == 0 && !errors.Is(err, driver.HandoffUnconfirmed)
 	switch {
 	case applied && errors.Is(err, driver.HandoffHistoryUnverified):
 		return string(driver.HandoffHistoryUnverified)
-	case !applied && errors.Is(err, driver.HandoffResumeUnverified) && !errors.Is(err, driver.HandoffUnconfirmed):
+	case preflight && errors.Is(err, driver.HandoffResumeUnverified):
 		return string(driver.HandoffResumeUnverified)
-	case !applied && errors.Is(err, driver.HandoffContextOverflow) && !errors.Is(err, driver.HandoffUnconfirmed):
+	case preflight && errors.Is(err, driver.HandoffContextOverflow):
 		return string(driver.HandoffContextOverflow)
-	case !applied && invoked:
+	case !applied && s.handoffMayHaveSent(a):
 		return string(driver.HandoffUnconfirmed)
 	case officialPermissionUnavailable(err):
 		return string(driver.OfficialPermissionUnavailable)

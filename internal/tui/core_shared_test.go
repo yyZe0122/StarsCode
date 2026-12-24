@@ -251,6 +251,99 @@ func TestCoreTUISharedDeliveryReasonAndFreshPreview(t *testing.T) {
 	}
 }
 
+func TestCoreTUIHandoffNotSentRequiresOriginalAttempt(t *testing.T) {
+	for _, name := range []string{"open", "resume", "newer draft", "cancelled", "missing", "error", "digest", "target", "conflict", "late", "no attempt"} {
+		t.Run(name, func(t *testing.T) {
+			w := openSharedWire(t)
+			m := w.coreModel
+			tuiStageHandoff(t, m, "codex", "desk/one", "original")
+			req := tuiSharedQuestion(w)
+			v := tuiHandoffResult(m.root, req.Driver, req.Model, "reviewed")
+			v.Plan = &localipc.HandoffPlan{Action: "open", Sent: []string{"1:1:1"}, Skipped: []string{"2:2:1"}}
+			if name == "resume" {
+				v.Plan.Action, v.Target.BackendRef = "resume", "assigned"
+			}
+			m.Update(w.handoffReply(t, tuiPress(m, tea.KeyEnter), localipc.PrepareHandoff, req, localipc.Result{Value: v}))
+			write := tuiConfirmHandoff(m)
+			start := tuiRequest(t, w.peer, "start_turn")
+			target := v.Target
+			target.BackendRef = "assigned"
+			w.applyEvent(t, tuiEvent(t, tuiTreeA, 4, "run.started", map[string]any{"run_id": tuiChild, "selection": target, "handoff": v.HandoffMetadata}))
+			tuiSend(t, w.peer, localipc.Result{RequestID: start.RequestID, Value: localipc.StartTurnResult{TreeID: tuiTreeA, RunID: tuiChild}})
+			tuiStep(t, m, write)
+			state := "failed"
+			if name == "cancelled" {
+				state = "cancelled"
+			}
+			w.applyEvent(t, tuiEvent(t, tuiTreeA, 5, "run.finished", map[string]any{"run_id": tuiChild, "state": state}))
+			r := &localipc.TurnHandoffRecord{HandoffMetadata: v.HandoffMetadata, Effective: v.Source, State: localipc.HandoffUnconfirmed, Reason: localipc.HandoffNotSent}
+			r.Target = target
+			read := func() {
+				t.Helper()
+				var reply localipc.Frame = localipc.Result{Value: localipc.TurnHandoffResult{Handoff: r}}
+				if name == "error" {
+					reply = localipc.Error{Code: "not_found"}
+				}
+				msg := w.handoffReply(t, tuiPress(m, tea.KeyF7), localipc.GetTurnHandoff, m.turnView().RunParams, reply)
+				if name == "late" {
+					w.applyEvent(t, tuiEvent(t, tuiTreeA, 6, "context.changed", map[string]any{}))
+				}
+				if name == "no attempt" {
+					m.attempt = nil
+				}
+				m.Update(msg)
+			}
+			switch name {
+			case "newer draft":
+				m.input.SetValue("newer")
+				read()
+				if m.input.Value() != "newer" || tuiPress(m, 'n') != nil {
+					t.Fatal("the original request replaced a newer draft")
+				}
+				tuiPress(m, tea.KeyEscape)
+				m.input.Reset()
+			case "missing":
+				r = nil
+			case "digest":
+				r.ConfirmationSHA256 = strings.Repeat("d", 64)
+			case "target":
+				r.Target.BackendRef = "different"
+			case "conflict":
+				r.Reason = "handoff_delivery_unconfirmed"
+				read()
+				tuiPress(m, tea.KeyEscape)
+				r.Reason = localipc.HandoffNotSent
+			}
+			read()
+			cmd := tuiPress(m, 'n')
+			if name != "open" && name != "resume" && name != "newer draft" {
+				if cmd != nil || m.input.Value() != "" || m.handoff != nil {
+					t.Fatal("unverified attempt offered another preview")
+				}
+				tuiPress(m, tea.KeyEscape)
+				m.input.SetValue("different")
+				if tuiPress(m, tea.KeyEnter) == nil || m.handoffInfo == nil || m.work != nil {
+					t.Fatal("unverified attempt permitted another start")
+				}
+				return
+			}
+			if m.input.Value() != "original" || m.binding.selection != v.Source.Selection {
+				t.Fatal("the original question or binding was lost")
+			}
+			req.Context.Exclude = v.Plan.Skipped
+			v.BaseSeq, v.ConfirmationSHA256 = 5, strings.Repeat("c", 64)
+			m.Update(w.handoffReply(t, cmd, localipc.PrepareHandoff, req, localipc.Result{Value: v}))
+			if !m.handoffReady(m.handoff) || m.handoff.confirm || w.starts.Load() != 1 {
+				t.Fatal("retry bypassed review or requested a new thread")
+			}
+			tuiPress(m, tea.KeyEnter)
+			if m.input.Value() != "original" || w.starts.Load() != 1 {
+				t.Fatal("cancelling the preview lost the draft or submitted it")
+			}
+		})
+	}
+}
+
 func TestCoreTUIWithdrawnCurrentBinding(t *testing.T) {
 	w := openSharedWire(t)
 	m := w.coreModel

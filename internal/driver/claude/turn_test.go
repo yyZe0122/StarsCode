@@ -124,6 +124,43 @@ func TestTurnRuleReceiptFailureSendsNoUser(t *testing.T) {
 	}
 }
 
+func TestTurnHandoffPreflightDoesNotDispatch(t *testing.T) {
+	for _, stage := range []string{"checkLive", "inputLine"} {
+		t.Run(stage, func(t *testing.T) {
+			f := newFixture(t, "turn-simple")
+			h := f.open(t)
+			handoff := newHandoff(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			opts := driver.TurnOptions{
+				Handoff: &handoff,
+				ModelCall: func(string, string, string, bool) error {
+					t.Error("dispatched before the user frame was ready")
+					return nil
+				},
+				HandoffApplied: func(string) error {
+					t.Error("acknowledged an unsent frame")
+					return nil
+				},
+			}
+			want := context.Canceled
+			if stage == "checkLive" {
+				cancel()
+			} else {
+				opts.Media = new(providerapi.MediaRef) // inputLine requires a reader.
+				want = driver.ModalityUnsupported
+			}
+			_, err := runWithBridge(h, ctx, turnInput, opts)
+			checkTurnError(t, err, want)
+			checkTurnError(t, err, driver.HandoffUnconfirmed)
+			f.checkTurnReclaimed(t, h, 0, 0)
+			if len(f.eventsOf(t, "input:user")) != 0 {
+				t.Fatal("sent user input after failed preflight")
+			}
+		})
+	}
+}
+
 func TestTurnHandoffRuleReceiptCancellationIsUnconfirmed(t *testing.T) {
 	f := newFixture(t, "turn-simple")
 	h := f.bindTurn(t, t.Context(), "", ruleBundle("handoff rules"))
@@ -131,6 +168,10 @@ func TestTurnHandoffRuleReceiptCancellationIsUnconfirmed(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	_, err := runWithBridge(h, ctx, turnInput, driver.TurnOptions{
+		ModelCall: func(string, string, string, bool) error {
+			t.Error("dispatched after the rule receipt failed")
+			return nil
+		},
 		RulesApplied: func(string) error {
 			cancel()
 			return ctx.Err()

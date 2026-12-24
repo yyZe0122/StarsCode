@@ -64,8 +64,11 @@ export function matchesReceipt(root: ProjectedRoot, receipt: TurnHandoff, attemp
     || prior.result?.sha256 !== result?.sha256 || prior.result?.bytes !== result?.bytes || prior.result?.mode !== result?.mode
     || prior.result?.attempted !== result?.attempted || prior.result?.reason !== result?.reason)) return false;
   if (receipt.state !== root.handoff_state || BigInt(receipt.base_seq) + 1n !== BigInt(root.start_seq)
+    || receipt.reason === "handoff_not_sent" && root.state !== "failed"
     || root.effort_locked === true && !!receipt.import
     || root.handoffConfirmation && root.handoffConfirmation !== receipt.confirmation_sha256
+    || root.handoffTarget && !sameSelection(root.handoffTarget, receipt.target)
+    || root.handoffReason !== undefined && root.handoffReason !== (receipt.reason ?? "")
     || !sameSelection(receipt.effective_binding.selection, root.selection)
     || (receipt.state === "applied" ? BigInt(receipt.effective_binding.seq) <= BigInt(root.start_seq)
       || BigInt(receipt.effective_binding.seq) > BigInt(root.head_seq) || !sameSelection(receipt.target, root.selection)
@@ -96,6 +99,11 @@ export function matchesAttempt(receipt: TurnHandoff, attempt: Omit<Attempt, "run
 // Both automatic and manual reads retain only verified metadata for this turn.
 export function observeReceipt(root: ProjectedRoot, receipt: TurnHandoff, expected?: string, attempt?: Attempt) {
   if (expected && expected !== receipt.confirmation_sha256 || !matchesReceipt(root, receipt, attempt)) return false;
+  // A second lookup cannot turn a settled unknown outcome into permission to retry.
+  if (receipt.state === "unconfirmed") {
+    root.handoffConfirmation = receipt.confirmation_sha256;
+    root.handoffReason = receipt.reason ?? "";
+  }
   if (receipt.import?.result) {
     root.handoffConfirmation = receipt.confirmation_sha256;
     root.handoffProduct = receipt.import;
@@ -106,6 +114,8 @@ export function observeReceipt(root: ProjectedRoot, receipt: TurnHandoff, expect
 export function confirmedFailure(root: ProjectedRoot, receipt: TurnHandoff | null, attempt?: Attempt) {
   if (root.handoff_state !== "unconfirmed" || root.state !== "failed" && root.state !== "cancelled"
     || !receipt || !matchesReceipt(root, receipt, attempt)) return;
+  if (receipt.reason === "handoff_not_sent" && !receipt.import && receipt.target.backend_ref
+    && (attempt?.action === "open" || attempt?.action === "resume")) return receipt.reason;
   if (receipt.reason === "handoff_context_overflow") return receipt.reason;
   if (receipt.reason === "handoff_resume_unverified" && (!attempt || attempt.action === "resume")) return receipt.reason;
   // The target cannot receive an import before Core commits its final bytes.

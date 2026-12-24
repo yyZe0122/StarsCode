@@ -429,6 +429,40 @@ fn strict_plan_probe_and_delivery_reason() {
 }
 
 #[test]
+fn handoff_not_sent_requires_an_unapplied_non_import_attempt() {
+    let mut r = preview();
+    r.as_object_mut().unwrap().remove("plan");
+    r.as_object_mut().unwrap().remove("body");
+    r["target"]["backend_ref"] = json!("assigned");
+    r["state"] = json!("unconfirmed");
+    r["reason"] = json!("handoff_not_sent");
+    r["effective_binding"] = r["source"].clone();
+    let receipt = |v: &Value| parse(&result(json!({"handoff":v})));
+    receipt(&r).unwrap().check_shared_context(&ack()).unwrap();
+    for (field, value) in [
+        ("state", json!("pending")),
+        (
+            "effective_binding",
+            json!({"seq":"3","selection":r["source"]["selection"]}),
+        ),
+        ("target", r["source"]["selection"].clone()),
+        ("target", preview()["target"].clone()),
+        ("import", json!({"mode":"local"})),
+        (
+            "import",
+            json!({"mode":"local","result":{"mode":"local","attempted":false,"bytes":7,"sha256":"c".repeat(64)}}),
+        ),
+    ] {
+        let mut bad = r.clone();
+        bad[field] = value;
+        assert!(receipt(&bad).is_err(), "{field}");
+    }
+    r["state"] = json!("applied");
+    r["effective_binding"] = json!({"seq":"12","selection":r["target"]});
+    assert!(receipt(&r).is_err());
+}
+
+#[test]
 fn applied_handoff_must_follow_run_started_even_at_the_sequence_limit() {
     let mut receipt = preview();
     receipt.as_object_mut().unwrap().remove("plan");

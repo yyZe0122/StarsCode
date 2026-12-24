@@ -463,9 +463,11 @@ impl TurnHandoff {
                 || h.action == Some(HandoffAction::Resume))
             && (self.state == HandoffState::Applied
                 || self.state == HandoffState::Unconfirmed
-                    && (self.reason.as_deref() == Some("handoff_context_overflow")
-                        || h.action == Some(HandoffAction::Resume)
-                            && self.reason.as_deref() == Some("handoff_resume_unverified")
+                    && (matches!(
+                        self.reason.as_deref(),
+                        Some("handoff_context_overflow" | "handoff_not_sent")
+                    ) || h.action == Some(HandoffAction::Resume)
+                        && self.reason.as_deref() == Some("handoff_resume_unverified")
                         || self
                             .import
                             .as_ref()
@@ -485,6 +487,13 @@ impl TurnHandoff {
                     && p.valid(self.state == HandoffState::Applied)
             })
             && self.reason.as_deref().is_none_or(|code| {
+                if code == "handoff_not_sent" {
+                    return self.state == HandoffState::Unconfirmed
+                        && self.import.is_none()
+                        && self.target.backend_ref.is_some()
+                        && (self.source.selection.driver != self.target.driver
+                            || self.source.selection.model != self.target.model);
+                }
                 if code == "handoff_history_unverified" {
                     return self.state == HandoffState::Applied
                         && self.import.is_none()

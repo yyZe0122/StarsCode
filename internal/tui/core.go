@@ -645,7 +645,7 @@ func (m *coreModel) startTurn(input string) tea.Cmd {
 		outcome := m.handoffOutcomes[m.turnView().RunParams]
 		a := m.attempt
 		if !c.Negotiated().Supports(localipc.GroupCore) || !unsentHandoff(outcome.reason) ||
-			outcome.reason == importIncomplete && (a == nil || a.turn != m.turnView().RunParams) {
+			(outcome.reason == importIncomplete || outcome.reason == localipc.HandoffNotSent) && (a == nil || a.turn != m.turnView().RunParams) {
 			return m.openHandoffInfo()
 		}
 		if a != nil && a.turn == m.turnView().RunParams && a.selection == selection {

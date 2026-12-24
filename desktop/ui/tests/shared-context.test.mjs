@@ -406,6 +406,27 @@ test("only a matching, explicitly undelivered attempt permits recovery", () => {
   assert.equal(wire.validReceipt({ ...receipt, effective_binding: { seq: "1", selection: target } }, ack), false);
 });
 
+test("a pre-dispatch failure must match a failed open or resume, never an import or a conflicting receipt", () => {
+  const attempt = { run: run_id, hash: metadata.confirmation_sha256, action: "resume", request: nextPreparation({ input, prepare }, prepared) };
+  const unsent = { ...receipt, reason: "handoff_not_sent" };
+  assert.ok(wire.validReceipt(unsent, ack));
+  assert.equal(confirmedFailure(root, unsent, attempt), unsent.reason);
+  for (const change of [{ state: "pending" }, { state: "applied", effective_binding: imported.effective_binding },
+    { effective_binding: { ...metadata.source, seq: "2" } }, { target: selection }, { target: replacement.target },
+    { import: route }, { import: imported.import }]) {
+    assert.equal(wire.validReceipt({ ...unsent, ...change }, ack), false);
+  }
+  assert.equal(confirmedFailure(root, unsent), undefined);
+  for (const change of [{ state: "cancelled" }, { state: "running" }, { state: "completed" }, { run_id: tree_id },
+    { start_seq: "11" }, { handoffConfirmation: metadata.sha256 }, { handoffTarget: { ...target, backend_ref: "other" } }]) {
+    assert.equal(confirmedFailure({ ...root, ...change }, unsent, attempt), undefined);
+  }
+  const locked = { ...root };
+  assert.ok(observeReceipt(locked, { ...receipt, reason: "handoff_delivery_unconfirmed" }, attempt.hash, attempt));
+  assert.equal(observeReceipt(locked, unsent, attempt.hash, attempt), false);
+  assert.equal(confirmedFailure(locked, unsent, attempt), undefined);
+});
+
 test("a failure after delivery keeps the target binding", () => {
   const projection = new ThreadProjection({ ...root, state: "completed" });
   const payload = { run_id: "3".repeat(32), task_id: tree_id };
