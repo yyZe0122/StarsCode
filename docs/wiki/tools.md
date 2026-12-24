@@ -167,7 +167,9 @@ Core 按 ID 升序检查全局、工作区和项目合并后的前 200 个 ID，
 
 子任务共享根轮的预算。Core 下每次执行还受本节点及祖先链的有效预算约束。Core 若已为节点记录首次显式绝对截止，续接也须遵守该截止。`task` 的外层超时只约束这次工具调用。[预算计量](../../internal/agent/budget.go) · [截止记录](../../internal/core/tree_tasks.go)
 
-子任务同步返回 `result`、获准后的 `task_id` 和可选 `error`，子会话消息独立保存。宿主回执按最后实际准入的尝试给出 `model`、`driver` 和已记录的 `effort`，包含角色候选切换后的选择。空强度表示未向后端指定档位。该记录不依赖子任务自述，也不能证明官方程序内部未回退。[子任务结果正文](../../internal/agent/feature_task.go)最多 24 KiB。已确认绑定 worktree 的子任务还返回 `worktree_key` 和 `base_commit`，可在 `<config>/platform/v2/worktrees/<worktree_key>` 找到成果。Codex 将这些字段编码为单个 `inputText` JSON 结果，以 `success` 表示工具是否成功。Claude 将同组字段编码为 `mcp__starscode__task` 的文本 JSON 结果，以 `isError` 标识失败。通用 ACP 在 MCP 的文本内容中返回 JSON，以外层 `isError` 标识失败。[Codex 工具结果](../../internal/driver/codex/tasks.go) · [Claude 工具结果](../../internal/driver/claude/tasks.go) · [ACP 工具结果](../../internal/driver/acp/mcp.go)
+子任务同步返回 `result`、获准后的 `task_id` 和可选 `error`，子会话消息独立保存。宿主回执按最后实际准入的尝试给出 `model`、`driver` 和已记录的 `effort`，包含角色候选切换后的选择。空强度表示未向后端指定档位。该记录不依赖子任务自述，也不能证明官方程序内部未回退。[普通子任务结果](../../internal/driver/task_projection.go)的正文最多 24 KiB，按完整 UTF-8 字符截断。Native 用截断前的正文和安全错误计算摘要。已确认绑定 worktree 的子任务还返回 `worktree_key` 和 `base_commit`，可在 `<config>/platform/v2/worktrees/<worktree_key>` 找到成果。Codex 将这些字段编码为单个 `inputText` JSON 结果，以 `success` 表示工具是否成功。Claude 将同组字段编码为 `mcp__starscode__task` 的文本 JSON 结果，以 `isError` 标识失败。通用 ACP 在 MCP 的文本内容中返回 JSON，以外层 `isError` 标识失败。[Codex 工具结果](../../internal/driver/codex/tasks.go) · [Claude 工具结果](../../internal/driver/claude/tasks.go) · [ACP 工具结果](../../internal/driver/acp/mcp.go)
+
+宿主完成子任务和父模型收到结果是两件事。如果回包时连接中断，子任务可能已经写入文件。请按原任务 ID 核对任务历史、产物和文件差异。宿主不会因为这次回包失败就重新分派子任务。外部程序自行调用的工具还须核对该程序的执行记录。
 
 Codex 子任务的 `result` 不含标为 `commentary` 的进度或交互问题。普通回复可以包含多条消息，消息间空一行。要作为[共享资料](database.md#共享资料与查回记录)的可信子任务终答，最后一条消息还须在完成时明确标为 `final_answer`，且本次执行成功。缺少该标记时，普通回复仍能交给父任务。[消息归类](../../internal/driver/codex/events.go) · [终答确认](../../internal/driver/codex/turn.go)
 
@@ -216,7 +218,7 @@ Codex 子任务的 `result` 不含标为 `commentary` 的进度或交互问题�
 | `action` | 参数与效果 |
 | --- | --- |
 | `state` | 读取就绪节点、可选回边、产物引用、剩余额度和未满足项。将 `next_after_id` 原样填入下一页的 `after_id`。只有在查询已就绪且标记 `auto_model` 的行星候选模型时才加 `node_id`，翻页时保留它。 |
-| `seed` | 首轮恒星在 `can_seed=true` 时先逐页读齐 `seed_outputs`。推进节点前一次发布全部 `outputs`，每个声明端口恰好一次。图片或视频端口只填 `port_id`、`type_id` 和 `modality`，宿主绑定启动时指定的原件。 |
+| `seed` | 恒星仅在 `can_seed=true` 时逐页读齐 `seed_outputs`，一次发布全部 `outputs`，每个声明端口恰好一次。发布前失败可由用户手动继续，发布成功后续轮沿用原产物。图片或视频端口只填 `port_id`、`type_id` 和 `modality`，宿主绑定启动时指定的原件。 |
 | `step` | 用 `node_id` 推进 `ready` 中的行星或人工门。例如 `{"action":"step","state_seq":"42","node_id":"draft","brief":"核对错误示例"}`。可选的 `brief` 仅供本次行星参考，须非空白且不超过 8 KiB，不得用于人工门。宿主在准入后将它标为恒星建议，不代表用户指令、审查意见或新增权限。仅上述自动行星首次分派可带候选中的完整 `model`，省略则采用合规预选项。有启动权限方案时只能用已核准的模型。固定节点、人工门、有人工换模决定的节点和续接都不能带 `model`。续接行星也可用已绑定的 `task_id`，同时给出两个 ID 时必须匹配。 |
 | `rework` | 从 `reworks` 选一条指向责任节点的回边，原样复制 `edge_id` 和当前 `review_seq`。同一次退回只能处理一次。新星链还须有回边次数及足够完成返工路线和剩余必经行星的总额度。 |
 | `ask` | 先核对现有证据。仍有缺口时，用 `node_id`、正整数 `attempt_no`、`port_id` 和 `question` 对已完整交付的当前版本只读补查。须允许共享、能保证只读且有剩余额度。额外调用可能收费，答复不替换产物。拒绝、超时或结果未知时不自动重发。 |
@@ -241,7 +243,7 @@ Codex 子任务的 `result` 不含标为 `commentary` 的进度或交互问题�
 
 恒星应向用户说明已知数值和未完成项。仅当节点仍在 `ready`、剩余次数允许且能精简交付时，才可再次 `step`。同一轮中，若同一行星上次因截断失败，输入版本、补充要求和返工状态均未变化，且没有一次性输入，下一次获准尝试可收到精简交付的提醒。提示不附带截断正文。换轮或重启后仍可按权限查看匹配的失败记录，不会据此自动重试。[行星重试](../../internal/core/workflow_planet.go)
 
-Core 在树锁内核对根租约、图版本、唯一委派边、全部 `precedes` 前置和 `artifact` 输入。恒星须具备 `HostTasks` 和 `Task`，行星须满足 `CanBeChild`、角色与祖先权限上限、深度、节点数、worktree 和执行预算。行星没有 `Task` 权限。续接沿用原父节点、角色、模型和目录绑定，错绑时拒绝。恒星收到更新的状态页。审批详情和行星的完整答复不随工具结果返回。授权后，成功的 `step` 可另带本次简报和内联文本产物。[行星模型分页](../../internal/core/workflow_state_page.go) · [监督分派](../../internal/core/workflow_supervisor.go) · [行星准入](../../internal/core/workflow_planet.go) · [权限收窄](../../internal/core/profile_child.go)
+Core 在树锁内核对根租约、图版本、唯一委派边、全部 `precedes` 前置和 `artifact` 输入。驱动须明确支持相应的[工作流角色](architecture.md#core-driver-注册与能力)。恒星还须具备 `HostTasks` 和 `Task`，行星须满足 `CanBeChild`、角色与祖先权限上限、深度、节点数、worktree 和执行预算。行星没有 `Task` 权限。续接沿用原父节点、角色、模型和目录绑定，错绑时拒绝。恒星收到更新的状态页。审批详情和行星的完整答复不随工具结果返回。授权后，成功的 `step` 可另带本次简报和内联文本产物。[行星模型分页](../../internal/core/workflow_state_page.go) · [监督分派](../../internal/core/workflow_supervisor.go) · [行星准入](../../internal/core/workflow_planet.go) · [权限收窄](../../internal/core/profile_child.go)
 
 **任务摘要。** 委派本身不传正文。[快捷连线](configuration.md#快捷连线)用独立的产物边把恒星的 `task_summary` 送到相连行星。仅对这一精确声明，监督指令要求模型用非空白 `text` 概括本次目标、约束和交付要求，禁止转发完整历史。**非空要求只写在模型指令里。** Core 对该端口沿用普通文本规则，仍允许空内容或相对文件 `path`。行星只读本次准入锁定的输入版本。[监督指令](../../internal/driver/workflow_task.go) · [行星输入](../../internal/core/workflow_planet.go)
 

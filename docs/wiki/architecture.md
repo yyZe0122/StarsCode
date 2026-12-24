@@ -68,6 +68,10 @@ providers 不依赖 tools，tools 不依赖 providerconfig。session 负责会�
 
 持久和临时 Core 从同一份编译期注册表选择 Driver。Core 在启动时校验 ID 和工厂，在根轮、子任务、续接和交接准入时读取实际选中的条目。条目提供能力、选择校验和装配工厂。新根从当前配置解析绑定，子任务使用父轮快照，续接前先核验原绑定。实际执行时按绑定装配 Driver。官方进程调用要求持久 Core。[Core 注册表](../../internal/core/driver_registry.go) · [Driver 生命周期](../../internal/driver/turn.go)
 
+模型目录、模板预检和启动都按[驱动能力](../../internal/driver/selection.go)判断角色，再与实例限制、权限上限和审批条件取交集。实例和运行时的协商只能收窄可用能力。需要继承父轮审批时，子节点还必须能执行该审批策略。工作流单独检查恒星的调度能力和行星的执行能力。Native 可按节点权限执行，Codex 和 Claude Code 要求完整的写文件、Shell 和 MCP 权限。通用 ACP 只允许普通委派，Kimi Code 和 Antigravity CLI 只允许普通根轮。
+
+新绑定按可用能力和本轮权限选择[宿主工具](../../internal/driver/host_tools.go)。续接沿用原绑定的注册记录，即使升级后支持更多工具也不追加。历史回放依据当时保存的证据核对。
+
 | Driver | `CanBeChild` | `HostTasks` | `StrictPlan` | `NeedsApprovalBridge` | `NativeResume` | `SupportsHandoff` | `ProgressProof` | `ContextRecall` |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Native | 是 | 是 | 是 | 否 | 是 | 是 | 是 | 是 |
@@ -112,6 +116,8 @@ TUI 和 CLI 的 `--ephemeral` 都在客户端进程内通过 `net.Pipe` 连接�
 ### Core 诊断采集
 
 Core 在实际执行操作时记录结果。`result` 使用 `ok`、`failed`、`cancelled`、`deadline_exceeded` 或该操作允许的原因码。未知失败归为 `failed`。磁盘和实时流使用同一份[脱敏记录](database.md#core-诊断日志)。[操作与结果白名单](../../internal/diagnostics/entry.go)
+
+[运行失败原因](../../pkg/providerapi/failure.go)按来源、阶段和细码限定在失败终态。Core 可保留已核实的工具协议、审批和签收信息，工作流的监督状态页无法生成时标为 `workflow_supervision`。用户可修正的业务参数错误仍由工具回包。树记录、[IPC](../../internal/localipc/frame.go) 和[桌面桥](../../desktop/src-tauri/src/wire/types/failure.rs)核对允许的组合。没有细分证据时省略该字段，日志和桌面复制摘要不附原始报文。
 
 | `component` | `operation` | 如何解读 |
 | --- | --- | --- |
@@ -162,6 +168,8 @@ Core 在实际执行操作时记录结果。`result` 使用 `ok`、`failed`、`c
 | `replace` | 切回缺乏恢复或核验条件的目标时，保留原绑定并暂停。目标没有普通恢复能力时，下一轮也可为同一目标预览替换。用户核对导入范围、接手方和替换原因，明确确认新开线程后，才用 `Open` 新建唯一引用并执行[压缩导入](#压缩结果与签收)。 |
 
 `run.started` 记录尝试。规则就绪后提交唯一匹配的 `handoff.applied` 才切换绑定、记录交付并放行目标输出、交互和子任务。签收后取消或失败仍保留目标。签收前终止保留源，投递不明时须查原回执。目标实际收到的引文与新问题合为一条用户消息，历史资料不授予权限。[消息边界](../../internal/driver/handoff.go) · [交接记录](database.md#轮次交接记录)
+
+实时收尾与失租裁决共用[交接投递证据](../../internal/core/tree_handoff.go)。进入 `RunTurn` 后仍有本地准备步骤。已支持的外部驱动在发送用户输入前先记录主模型调用。没有该记录时，准备阶段的失败可以确定尚未发送。Native 可在请求模型前追加输入，根轮开始且规则就绪后就要考虑可能已写入。替换线程时以已保存的压缩产物为界。只要可能已经投递且未签收，就保留原尝试供核实。重读已结束的轮次沿用已提交的结论。
 
 **Native** 恢复时在私有租约内核实根 ID、空父边、工作区、末条助手消息 ID 和校验值。校验覆盖完整末条记录及 `SummaryThrough`、`Summary`、`SummaryReplay`，有未执行工具调用时不能作为末轮。只展开新问题。首个交接请求按实际历史、工具定义、规则、输出预留和完整消息核验已知窗口，不裁剪、不预防性压缩也不重试。放不下时返回 `handoff_context_overflow`，不追加合成消息。非空规则确认后才持租约追加一次、提交签收，再请求 Provider。成功退出前按真实末条提交进度。[私有租约](../../internal/agent/lease.go) · [请求与签收](../../internal/agent/loop.go)
 
@@ -227,6 +235,8 @@ Core 支持以 `codex` 执行持久化 `agent` 根轮和子任务。完整模型
 
 [`agentenv.PrepareContext`](../../internal/platform/agentenv/prepare.go) 在访问认证目录或探测版本前拒绝临时模式，为持久化实例设置 `CODEX_HOME`，并核验 `auth.json`、`.credentials.json` 等入口的文件元数据。隔离模式默认支持 `codex-cli 0.171.0`，若程序已通过来源与兼容版本校验也支持不低于 `0.171.0` 的新版。本机登录支持已知发行摘要，在 Windows 上还可通过官方 Authenticode 签名、控制台原生程序身份与最低版本门禁（`>= 0.171.0`）识别新版独立、npm 及已注册 Store 桌面包随附 `codex.exe`。Core 在装配时重新核对认证范围，要求同一程序的 `--version`、握手版本及官方线程版本满足最低兼容版本且前后一致。
 
+升级程序时分开核对协议和运行行为。[协议检查](../../scripts/check_codex_protocol.py)用官方导出的定义对照[收发契约](../../protocol/codex-contract.json)，允许无关的扩展信息，检查请求归属、发送方必填项、审批和工具响应。[群星回放与本地联调](../../internal/core/codex_workflow_loopback_test.go)分别使用脱敏报文和真实 app-server，验证读取需求、发布初始产物、执行依赖节点和结束流程。本地联调用回环地址模拟模型，不使用登录账户。参见[升级核对步骤](../release.md#checking-a-codex-upgrade)。
+
 本机模式在启动时限内检查机器配置、用户配置及相应的执行规则，不用命令行参数覆盖登录存储。启动 app-server 前检查管理策略。Unix 检查系统要求文件，macOS 还检查托管偏好，Windows 使用 `RequirementsPath` 或系统默认要求文件。策略须与所选凭据存储一致，冲突或无法核实时拒绝启动。[版本与策略探测](../../internal/platform/agentenv/codex.go) · [Windows 策略来源](../../internal/platform/agentenv/codex_policy_windows.go)
 
 Codex 本机登录按[系统和用户配置的加载顺序](https://github.com/openai/codex/blob/rust-v0.171.0/codex-rs/config/src/loader/mod.rs#L260-L291)核对[凭据存储方式](https://github.com/openai/codex/blob/rust-v0.171.0/codex-rs/config/src/types.rs#L128-L138)。机器配置目录在 Windows 上位于系统 ProgramData 下的 `OpenAI/Codex`，在 Linux 和 macOS 上为 `/etc/codex`。`RequirementsPath` 只改变要求文件的位置。由于 Codex [独立加载各配置层的执行规则](https://github.com/openai/codex/blob/rust-v0.171.0/codex-rs/core/src/exec_policy.rs#L715-L740)，本机模式也会检查机器配置目录下的 `rules/*.rules`。
@@ -259,7 +269,7 @@ Codex 的 `turn/start` 按输入顺序传入本轮 `localImage` 文件。Driver 
 
 #### Codex 原生审批与提问
 
-Driver 先核对当前官方线程、已确认的活动轮及所需权限和操作归属，再通过 Core 的 `Approve`、`Ask` 或 `AskGroup` 登记待项。每个原生请求保留原始 RPC ID 和类型用于回包，同一命令项可凭不同 `approvalId` 分别审批。审批摘要限制为 4 KiB，只含动作与受限目标。[请求校验与回包](../../internal/driver/codex/requests.go) · [交互账本](#core-人工交互)
+Driver 先核对当前官方线程、已确认的活动轮及所需权限和操作归属，再通过 Core 的 `Approve`、`Ask` 或 `AskGroup` 登记待项。普通审批请求会在登记前检查重复键和所用关键字段的大小写，避免后一个值覆盖已声明的操作目标。无关的新增说明字段不参与授权。每个原生请求保留原始 RPC ID 和类型用于回包，同一命令项可凭不同 `approvalId` 分别审批。审批摘要限制为 4 KiB，只含动作与受限目标。[请求校验与回包](../../internal/driver/codex/requests.go) · [交互账本](#core-人工交互)
 
 | 锁定版 `ServerRequest` 方法（10 种） | 处理 |
 | --- | --- |
@@ -283,7 +293,7 @@ Driver 先核对当前官方线程、已确认的活动轮及所需权限和操�
 
 新建 Codex 线程时，Driver 通过 `thread/start.dynamicTools` 按实际授权注册宿主工具。普通任务有分派权时注册 `task`、`list_models` 和 `task_batch`，工作流恒星用 `task` 监督图。已核实的普通根、角色根和恒星还可注册 [`task_notebook`](tools.md#任务记录)。普通根轮另可分别注册 `generate_image` 和 `recall_context`，即使没有 `Task` 权限也可使用。`thread/resume` 省略工具列表，沿用原 UUID 的[注册记录](database.md#轮次绑定与规则记录)。未注册的工具不会在续接时补入，失去原工具所需权限时拒绝续接。[动态工具注册](../../internal/driver/codex/driver.go) · [续接准入](../../internal/core/session_binding.go)
 
-Driver 只受理已确认线程和轮次内、当次已注册且有权执行的 `item/tool/call`。`callId` 须匹配已收到 `item/started` 的活动 `dynamicToolCall` 项且当轮唯一，`namespace` 只接受省略或 `null`。`task_batch` 还核验活动工具项和 RPC 的参数指纹，在按需审批时逐项请求同意。普通 `task` 可按[队首规则](#core-执行槽调度)合并分派。`list_models` 与 `recall_context` 在原调用内只读查询，`task_notebook` 和 `generate_image` 各有独立的根轮回调。每个请求保留自己的 RPC ID、活动工具项和接收时间，整批结算后按原顺序回包。[请求校验与派发](../../internal/driver/codex/tasks.go)
+Driver 只受理已确认线程和轮次内、当次已注册且有权执行的 `item/tool/call`。`callId` 须匹配已收到 `item/started` 的活动 `dynamicToolCall` 项且当轮唯一，`namespace` 只接受省略或 `null`。`supportedResultFormat` 可省略，传入时只接受 `"structuredContent"`。Driver 忽略不参与执行的外层扩展字段，不从中读取身份、权限或参数。重复键、关键字段的大小写变体及归属冲突会导致协议错误（`protocol_invalid`）。工具另行校验 `arguments`，参数错误通过工具回包说明。工作流 `task` 已在 `item/started` 中声明参数时，调用须与原声明一致，删去验收项或简报也会被拒绝。Driver 用 `success` 和 `contentItems` 中的 `inputText` 回包，收到完整回显才签收。`task_batch` 还核验活动工具项和 RPC 的参数指纹，在按需审批时逐项请求同意。普通 `task` 可按[队首规则](#core-执行槽调度)合并分派。`list_models` 与 `recall_context` 在原调用内只读查询，`task_notebook` 和 `generate_image` 各有独立的根轮回调。每个请求保留自己的 RPC ID、活动工具项和接收时间，整批结算后按原顺序回包。[请求校验与派发](../../internal/driver/codex/tasks.go)
 
 新 Codex 子节点先以 `task.admitted` 提交宿主 `task_id`、父边、选择与预算。子节点获槽并绑定工作区后，Core 打开并核验独立官方线程，在 `driver.event` 的 `task_start` 载荷中提交官方 UUID、当次 `admission_seq`、实际选择与规则摘要，同时将该调用投影为 `running`。此后才投递规则和启动推理。原父节点用宿主 `task_id` 续接同一子节点时，Core 核验节点空闲且实例、模型、角色和官方 UUID 均与已提交绑定一致，再按该 UUID 续接。首次准入后缺少已确认 UUID 的节点会拒绝续接。[子任务启动与绑定](../../internal/core/task_backends.go) · [子任务投影](../../internal/core/tree_scheduler.go)
 
@@ -399,6 +409,8 @@ Core 在树锁内核验活动运行租约和父节点的本次执行，校验归
 父节点须具有 `Task` 权限，子节点的权限沿父链收窄，续接时还受首次获准权限约束。有 `Task` 权限的只读父节点可派生只读 Native 子节点。节点达到 `max_depth` 时清除 `Task` 位。根深度为 0，默认上限 2。设为 0 禁止分派，设为 1 仅主任务可分派。深度低于上限时，有效权限含 `Task` 且已绑定宿主分派回调的 Native、Codex、Claude 和通用 ACP 子节点可继续分派子任务。通用 ACP 新节点用完树节点额度时不再注册分派工具。[根轮选择](../../internal/core/selection.go) · [子节点准入](../../internal/core/tree_tasks.go)
 
 父任务要求审批时，官方后代也必须使用 `approval`。官方子节点首次以审批模式准入后，续接仍受该限制。[Native 子任务](../../internal/core/interaction.go)保留 Plan 模式，非 Plan 有人工交互通道时按 Work 执行，无通道时拒绝。子任务还须满足父级权限上限和本轮工具规则。目录、准入、候选切换、工作流预检和重放均核对相应限制。[子任务策略](../../internal/core/profile_child.go) · [行星预检](../../internal/core/workflows_preflight.go) · [重放校验](../../internal/core/tree_tasks.go)
+
+普通任务和批量任务使用[共享结果处理](../../internal/driver/task_projection.go)生成安全错误、正文和节点回执。Native 在加入节点信息和限制长度前对完整正文与安全错误计算摘要。外部驱动按各自协议封装普通任务结果，截断时保留完整 UTF-8 字符。要求精确签收的私有页面单独核对完整回包。写出工具结果失败不会重新执行宿主操作，也不表示对方已签收。
 
 `chat.max_iterations` 仅限制 Native。官方 Agent 和 ACP 不消耗 Native 推理步数，仍受有效耗时和绝对截止限制。Core 以祖先上限、准入时采样的实际余量及节点自身已记录的上限共同限制本次预算，显式请求可进一步收窄。Native 推理、按需绘图、自动压缩或导入摘要调用每次领步时，原子核验并扣减当前节点及祖先链上的有限步数。等待子批次计入有效耗时，人工等待按调用暂停计时。[预算校验](../../internal/core/tree_budget.go) · [Native 计量](../../internal/agent/budget.go)
 
@@ -615,7 +627,7 @@ Go 客户端可用 `HelloAck.Supports(localipc.GroupMedia)` 检查视频能力�
 
 请求了非空节点意图或开启共享时，通过预检的结果必须含 `permission_plan`。Core 优先选择已有授权覆盖的可行组合，逐节点列出实际后端、模型、模式、权限、只读保证和新增项。需要额外权限时 `requires_confirmation=true`。客户端须先取得用户确认，或核实本机记住的同一方案。若仅在已有权限内运行，仍须核对方案。**两种情况启动都要把预检的 `digest` 原样传为 `accepted_permission_digest`，只开启简报共享也一样。** 没有节点意图且不开启共享时，不传摘要。
 
-摘要绑定配置范围、目标工作区身份、星链和角色版本、节点策略、主模型选择、实际模型连接、权限与审批、共享选择和接收者。Core 在冻结实例、选模或启动后端前重新计算。缺少摘要、摘要不符或超出原方案时拒绝启动。该方案只允许预检确定的模型组合，首次分派、重试、改参和续轮仍受核验。[启动校验](../../internal/core/workflow_start.go) · [原权限与重放](../../internal/core/tree_workflow_permissions.go) · [桌面确认](../../desktop/ui/src/workflow-permission-review.ts)
+摘要绑定配置范围、目标工作区身份、星链和角色版本、节点策略、主模型选择、实际模型连接、权限与审批、共享选择和接收者。Core 在冻结实例、选模或启动后端前重新计算。缺少摘要、摘要不符或超出原方案时拒绝启动。该方案只允许预检确定的模型组合，首次分派、重试、改参和续轮仍受核验。恒星续轮在准入前沿用原有的只读或审批限制。即使实例后来允许 Full，原来要求审批的恒星和后续分派仍须遵守该限制。[启动校验](../../internal/core/workflow_start.go) · [原权限与重放](../../internal/core/tree_workflow_permissions.go) · [桌面确认](../../desktop/ui/src/workflow-permission-review.ts)
 
 ### 工作流运行与控制
 
@@ -650,7 +662,7 @@ Go 客户端可用 `HelloAck.Supports(localipc.GroupMedia)` 检查视频能力�
 
 先调 `workflow_view(workspace, tree_id)`。`workflow_view.items` 按键返回 `graph`、`state`、`node/<id>`、`edge/<id>` 和可选的 `pending`，含冻结执行图、尝试号、有效性、产物引用、已走边、额度和允许动作。非工作流树或工作区不匹配返回 `not_found`。每页至多 64 项，受 1 MiB 帧载荷上限约束。有 `next_after_key` 时，用它作 `after_key`，连同首页的 `head_seq` 取下一页。所有页读完后再交付快照。[图查询](../../internal/core/workflow_view.go) · [字段](../../internal/localipc/workflow_view.go)
 
-`head_seq` 是物理树头，`state_seq` 是最近改变图的提交序号。用后者作 `workflow_subscribe(workspace, tree_id, after_state_seq)` 的游标。普通输出可使序号跳跃。每帧 `workflow_delta` 的 `prev_state_seq` 必须等于已应用游标。按键整项替换 `changes` 中的条目，移除 `deleted=true` 的项，全部成功后再推进到新的 `state_seq`。节点失效时以 `valid` 判断现有产物能否使用。[增量发布](../../internal/core/workflow_stream.go) · [订阅传输](../../internal/localipc/workflow_stream.go)
+`head_seq` 是物理树头，`state_seq` 是最近改变图的提交序号。用后者作 `workflow_subscribe(workspace, tree_id, after_state_seq)` 的游标。普通输出可使序号跳跃。每帧 `workflow_delta` 的 `prev_state_seq` 必须等于已应用游标。按键整项替换 `changes` 中的条目，移除 `deleted=true` 的项，全部成功后再推进到新的 `state_seq`。节点失效时以 `valid` 判断现有产物能否使用。恒星与下游节点在同一帧时，Go 和 Rust 核对每条恒星输入的发布版本 `output_attempt_no`、输出端口、类型、模态、字节数与 SHA-256 摘要。Go 客户端和桌面端在合并分页或增量后对全图作相同核对。同一实例首次出现的初始产物不能归到已确认结束且未发布产物的尝试。后续刷新不得替换、删除已发布的初始产物或改变其版本。[增量发布](../../internal/core/workflow_stream.go) · [订阅传输](../../internal/localipc/workflow_stream.go)
 
 Go 客户端可用 `Client.WatchWorkflow` 串行接收完整的只读 `WorkflowSnapshot`。配置 `Redial` 后，同代断线从已应用游标续订，换代重读全图。前序不符、历史淘汰或增量超帧时按 `cursor_expired` 重取快照。两次成功应用增量之间最多重连一次、因缺口重取一次。游标超前直接返回 `cursor_ahead`，回调报错即停止。慢端断连只影响该连接。[游标确认](../../internal/coreclient/workflow_stream.go) · [跟随与恢复](../../internal/coreclient/workflow_watch.go)
 
@@ -661,6 +673,8 @@ Go 客户端可用 `Client.WatchWorkflow` 串行接收完整的只读 `WorkflowS
 **恒星提请决定。** 新星链需要修改却没有合法返工路线时，恒星可通过 [`request_decision`](tools.md) 提交问题、依据和拟改范围。提交后暂停推进，即使正常结束本轮也会挂起为 `supervisor_request`。在任务记录的进度页查看有权读取的请求及费用提示。图和订阅只显示决策元数据。继续仍受原图和已有权限约束，无法增设回边或授予写入权限。[私有请求](../../internal/core/workflow_decision.go) · [暂停与返工](../../internal/workflow/runtime_supervision.go)
 
 **写入效果待核对。** 新星链的尝试失败、中断或失租时，若可能已写入，Core 会保留原请求和尝试版本，挂起为 `write_unconfirmed`。先核对工作区和外部效果，再决定是否继续、改派或改参，也可直接终止。失租仍须先裁决原轮。Native 行星只有在具体写入工具通过授权、进入执行前才记录凭据。读取、拒绝审批和只读补查不产生这条凭据。官方程序可在宿主不可见时直接写入，因此已投递且具备写权限的轮次即使没有工具通知，也可能需要核对。[写入凭据](../../internal/core/workflow_effect.go) · [终态与失租重放](../../internal/core/tree_workflow.go)
+
+**初始产物发布前失败。** 新星链的恒星执行失败，且必经节点缺少恒星的初始产物、没有其他合法下一步时，可从原待项手动继续。Core 以最终失败状态区分失败收尾和用户取消。预算须能覆盖新恒星轮及剩余必需行星，额度不足时只能提高总尝试上限后继续或终止。新轮获准时才扣一次尝试，沿用冻结图、原接收方和已绑定的媒体。普通续轮、自动调度和待决状态均不授予补发权限。首次发布成功后，下游和后续轮次固定引用这次尝试，禁止重复发布。[动作判定](../../internal/workflow/runtime_actions.go) · [恢复准入](../../internal/workflow/runtime_control.go)
 
 **自动续轮未启动。** 旧轮已结算，下一轮在本地准入时因配置、凭据或启动策略被明确拒绝，Core 会在[核实树头和租约](../../internal/core/workflow_start.go)后挂起。这也包括 Codex 或 Claude 在投递前明确报告的运行目录或权限错误（`runtime_directory_error`、`official_permission_unavailable`）。图快照和增量的 `pending.reason` 保留拒绝原因，例如原连接改变（`session_connection_changed`）、配置检查失败（`config_error`）、凭据或模型不可用（`credential_unavailable`、`model_unavailable`）。此时只允许恢复原配置后手动继续或终止。保存配置、查看进度和重启都不会重发。超时、传输中断或提交、投递结果未明时，不能据此生成可重试的待项。
 
@@ -1092,7 +1106,8 @@ Core 在会话锁内分批取出已完成轮次的来源和状态，释放锁后
 **本地精简。** [本地摘录](../../internal/contextpack/import.go)与模型失败后的回退使用同一批获准编号块，每块最多取前 240 个字符，过长时加省略号。摘录总预算从最多 24 KiB 开始。若目标窗口装不下，每次缩减都按原选材优先级分配字节，再按来源顺序排列摘录。优先级只保留在内存中。媒体提示、手写引文和新问题独立保留。5 MiB 是交接正文的传输上限。无材料时使用空标记。仍然超窗时停止。取消、主任务超时、失去租约或身份与权限失效时停止交接。[执行与回退](../../internal/core/scheduler_import.go) · [结果校验](../../internal/localipc/handoff_import.go)
 
 - “等待交接回执”（`pending`）表示等待签收，“交接投递未确认”（`unconfirmed`）表示已结算但未取得签收回执。两者的 `effective_binding` 都是原绑定。“交接已生效”（`applied`）表示接手方已签收并切换绑定，压缩交接此时必有 `result`。签收摘要仅按来源记录可能已暴露，未收到的原片仍可查回。[存储与重放](database.md#轮次交接记录)
-- 若同一实例、树、轮次和确认摘要相符，原绑定仍生效，最新终态为 `unconfirmed`，且有 `import` 但无 `result` 和交接 `reason`，可以确认接手方未收。压缩服务仍可能已经调用并计费。`handoff_context_overflow` 也表示本次明确未发。仅可恢复草稿与选择，重新准备并确认。
+- 普通交接在发送用户输入前失败时，Core 可在 `get_turn_handoff` 回执中附 `reason=handoff_not_sent`。它只说明该次目标未收到输入。桌面和 TUI 核对失败终态、原绑定和交接详情后允许重新预览。不根据空原因推断未发。
+- 压缩替换时，若同一实例、树、轮次和确认摘要相符，原绑定仍生效，最新终态为 `unconfirmed`，且有 `import` 但无 `result` 和交接 `reason`，可以确认接手方未收。压缩服务仍可能已经调用并计费。`handoff_context_overflow` 也表示本次明确未发。仅可恢复草稿与选择，重新准备并确认。
 - 已有成品却无可靠的未发证据、`handoff_delivery_unconfirmed`、回执缺失或不符时，不自动重发、改投或申请替代。先核实原轮回执。人工裁决失租只结算轮次，无法证明目标未收。[终态判定](../../internal/core/scheduler_turn.go) · [桌面核对](../../desktop/ui/src/handoff-recovery.ts) · [TUI 核对](../../internal/tui/core_shared_handoff.go)
 
 #### 交接大小与并发
