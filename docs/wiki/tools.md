@@ -95,7 +95,7 @@ Core TUI 的 `F6` 面板显示主任务和子任务的待审批、待回答卡�
 | `read` | 指定 `section` 为 `overview`、`requirements`、`progress`、`plan`、`notes` 或 `data`。从 `offset=0` 开始，按返回的 `next_offset` 续读。偏移按可见分片计，一条记录可能跨页。 |
 | `write` | 用 `text` 整体替换当前接收者自己的 `plan`、`notes` 或 `data` 分区。须传 `section` 和 `expected_version`，首次版本为 0。正文非空白，最多 8 KiB（UTF-8）。版本冲突时先重读。 |
 | `ack_requirements` | 仅恒星。按顺序读完并处理[补充要求](installation.md#给星链补充要求)后，以十进制字符串 `through_seq` 指明最后一条已处理的补充。 |
-| `read_artifact` | 仅获准的恒星。可直接复制成功步骤的 `read_artifact` 数组中的单个对象，也可从状态页的 `artifacts` 复制当前有效产物的 `node_id`、`attempt_no`、`port_id` 和 `sha256`。从 `offset=0` 开始，用返回的 `next_offset` 按 UTF-8 字节续页。只接受本树当前版本的内联文本，不接受路径或媒体。 |
+| `read_artifact` | 仅获准的恒星，可读本树内允许共享的行星文本和自己发布的[内联任务摘要](#工作流监督)。复制成功步骤的 `read_artifact` 数组中的单个对象，或按 `state.artifacts` 的 `delivery` 选取可读版本，原样复制 `node_id`、`attempt_no`、`port_id` 和 `sha256`。从 `offset=0` 开始，用返回的 `next_offset` 按 UTF-8 字节续页。不能读取路径或媒体。 |
 
 单次工具结果连同 JSON 封装最多 10,000 字节。写入只更新私有会话数据，不修改项目文件，也不能改写用户要求、Core 记录或权限。模型给计划标记进度不会推进工作流。工具回显不公开参数和正文。[工具协议](../../internal/driver/notebook.go) · [读取与写入](../../internal/core/notebook.go) · [可见范围](database.md#任务记录与可见范围)
 
@@ -211,7 +211,8 @@ Codex 子任务的 `result` 不含标为 `commentary` 的进度或交互问题�
 恒星每轮开始、查询普通状态或收到动作结果时，都能查看[本轮可用范围](../../internal/core/workflow_state_page.go)。
 
 - `available_actions` 列出整张图当前允许的 `task` 动作，`next_action` 提示下一步。可选节点、回边和产物按页列出。例如第一页没有 `ready` 节点，但仍可 `step` 时，请继续翻页。
-- `access` 区分两个工具的使用权限、审批要求、启动时的共享选择和接收者是否匹配。共享允许查阅简报及当前有效的内联文本，仍须逐次核验授权和版本。状态、引用和审批提示都不能代替获准读取。
+- `access` 区分两个工具的使用权限、审批要求、启动时的行星共享选择和接收者是否匹配。状态、引用和审批提示都不能代替获准读取。
+- `artifacts` 的 `valid` 只表示该版本在图中有效。查阅权限看 `delivery`，与压缩后任务记录使用同一判据。`reference_only` 仅供引用，`readable` 可申请读取，`partial` 的 `offset` 是从头连续签收的字节数，可从该处续读。`delivered` 表示驱动已确认收到该版本全文。工具要求审批时仍须获准，拒绝后停止。
 - `usage` 说明适用字段，方括号表示可选。`example` 只使用当页已知的值。参数不合要求时，三种驱动保留原错误码，并在能安全定位时说明需要更正的字段。宿主不会自动修改参数或重发。[动作校验与提示](../../internal/driver/action_args.go)
 - `next_action=end_turn_and_wait_for_user` 时结束本轮等待用户处理。`complete_requested=true` 且 `next_action=final_answer` 时停止调用工具，给出最终答复。只有恒星正常结束后才能确认完成。
 
@@ -247,6 +248,10 @@ Core 在树锁内核对根租约、图版本、唯一委派边、全部 `precede
 
 **任务摘要。** 委派本身不传正文。[快捷连线](configuration.md#快捷连线)用独立的产物边把恒星的 `task_summary` 送到相连行星。仅对这一精确声明，监督指令要求模型用非空白 `text` 概括本次目标、约束和交付要求，禁止转发完整历史。**非空要求只写在模型指令里。** Core 对该端口沿用普通文本规则，仍允许空内容或相对文件 `path`。行星只读本次准入锁定的输入版本。[监督指令](../../internal/driver/workflow_task.go) · [行星输入](../../internal/core/workflow_planet.go)
 
+**查回自己的摘要。** 当 `artifacts` 中 `node_id` 等于 `star_id`、端口和类型均为 `task_summary`、模态为 `text` 且 `delivery=readable` 时，原恒星可通过 `task_notebook` 的 `read_artifact` 按需查阅。关闭行星共享也可用。续轮要复制产物的实际发布尝试号，不能用恒星当前尝试号替换。版本不符时重查 `state`。由 `path` 交付或没有来源记录时，改读 `requirements` 核对用户原要求，不要重复 `seed`。[自读校验](../../internal/core/workflow_task_summary.go)
+
+摘要不会随步骤自动附送。即使恒星逐页读完全篇，它也最多标为 `readable`，没有行星的 `result_seq` 或签收记录，不能用作 `verified` 的证据或 `ask` 的目标。自读不会授权行星把摘要原文转回恒星。
+
 **交付文本。** 行星用单个最终 JSON 对象交付全部文本端口。仅有出向返工边时需要 `review`。没有文本端口时给 `{"outputs":[]}`。仅生成图片且无需审阅决定时，可省略整个文字答复。例如[起草节点](configuration.md#工作流模板)可返回以下内容。
 
 ```json
@@ -257,7 +262,7 @@ Core 在树锁内核对根租约、图版本、唯一委派边、全部 `precede
 
 **交付媒体。** `step` 按产物边核验类型、模态及当前有效的生产节点、尝试号、输出端口和 SHA-256。同一版本可交给多个消费者。行星只接收本次准入的媒体，图片输出由宿主填入本次生成的 WebP，视频输出只能原样转交本次输入视频。模型不能用自报 ID、路径、URL 或摘要替代。媒体不占文本额度，仅客户端可请求预览和导出。[种子与产物](../../internal/core/workflow_artifacts.go) · [行星执行](../../internal/core/workflow_planet.go)
 
-**简报和查阅。** [共享](installation.md#行星简报和文本产物)关闭时，恒星能看到状态和引用，不能通过这条通道取得简报和产物正文。已获准的普通任务记录仍可使用。开启共享后，行星可在最终对象顶层另附 `report` 字符串，或按下面的方式选填交付结论、实际检查和风险或缺口。新任务的简报按 UTF-8 合计最多保留 8 KiB，三个字段共用额度。启用这套监督机制前启动的任务仍限 1,536 字节。Core 先检查完整内容，再按字符边界截短超长简报。缺报、可选字段无效或超长都不影响合规的正式交付。必需端口、审阅决定、重复或多余的顶层字段仍按交付规则校验。
+**简报和查阅。** [共享](installation.md#行星简报和文本产物)关闭时，恒星能看到行星状态和引用，不能通过这条通道取得行星简报和产物正文。已获准的普通任务记录仍可使用。开启共享后，行星可在最终对象顶层另附 `report` 字符串，或按下面的方式选填交付结论、实际检查和风险或缺口。新任务的简报按 UTF-8 合计最多保留 8 KiB，三个字段共用额度。启用这套监督机制前启动的任务仍限 1,536 字节。Core 先检查完整内容，再按字符边界截短超长简报。缺报、可选字段无效或超长都不影响合规的正式交付。必需端口、审阅决定、重复或多余的顶层字段仍按交付规则校验。
 
 ```json
 {"outputs":[{"port_id":"draft","type_id":"article","modality":"text","text":"待审稿件"}],"report":{"summary":"已交付初稿","evidence":"核对了标题和段落数","gaps":"引用来源待核实"}}
@@ -267,7 +272,7 @@ Core 在树锁内核对根租约、图版本、唯一委派边、全部 `precede
 
 由 `path` 交付的文件仍可沿产物边传递，恒星不能通过共享通道取回文件正文。下游行星如果把本次收到的受限文件全文照抄进简报或内联端口，Core 会拦下对应的简报或端口正文，保留正常的正式交付。这项检查只识别完整原文，无法识别改写或零散摘录。[交付与原文检查](../../internal/core/workflow_artifacts.go)
 
-任务记录按节点、尝试和本次 `task_end` 的 `result_seq` 标出产物引用和可读范围。`reference_only` 表示仅见引用，`readable` 表示可申请读取，`partial` 带有连续收到的字节数 `offset`，`delivered` 表示驱动已确认收到对应版本全文。摘要、桌面查看、跳页及未确认的回包均不算全文送达。返工后重新核对版本。行星自述和送达回执均不能单独证明验收通过。启用这套监督机制前启动的实例沿用原授权和手动读取能力，不自动追加正文或签收。[签收规则](../../internal/core/workflow_artifact_receipt.go)
+行星的签收绑定节点、尝试和本次 `task_end` 的 `result_seq`。摘要、桌面查看、跳页及未确认的回包均不算全文送达。返工后重新核对版本。行星自述和送达回执均不能单独证明验收通过。启用这套监督机制前启动的实例沿用原授权和手动读取能力，不自动追加正文或签收。[签收规则](../../internal/core/workflow_artifact_receipt.go)
 
 **补充和完成。** 待处理数随监督输入和状态页提供。恒星须从 `requirements` 首页连续读取，处理后再用 `ack_requirements` 确认。只有本次调用完整收到的连续部分可确认，自动摘录、跳页或桌面阅读都不计入。确认会更新 `state_seq`，不会消费更晚的补充。只剩补充要求时仍须处理，未清零前不能 `complete`。[确认规则](../../internal/core/workflow_supplement.go)
 

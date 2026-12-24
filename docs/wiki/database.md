@@ -219,7 +219,11 @@ Native 须按同一调用 ID 完整配对并成功保存工具结果。Codex 须
 
 等待、重新获槽、准入被拒或重取回执都不扣额。最后一次已准入的调用仍可结算、过门并完成。例如总额为 2 时，恒星启动和行星首次失败已用完总额。若行星还有一次重试机会，人工把总额提高到 4 后，新恒星轮和行星重试各用一次，总尝试为 4、重试为 1、返工为 0。[计数规则](../../internal/workflow/runtime.go)
 
-恒星初始产物随 `workflow.seeded` 发布一次。`output_attempt_no` 记录实际发布它的恒星尝试号，后续轮次和下游输入沿用这个版本。行星产物和审阅随成功的 `task_end` 一起发布。人工门随 `interaction.requested` 绑定输入版本和交互 ID，`interaction.answered` 确认放行或退回。待处理补充要求须先清零。`workflow.complete_requested` 封住后续分派和补充，恒星成功的 `run.finished` 才确认实例完成。熔断时 `run.finished` 同行记录 `needs_decision`，随后释放租约和执行槽。恢复时在新 `run.started` 同行消费待项，直接终止则提交 `workflow.terminated`。失租裁决随旧轮 `run.finished` 确认。[挂起决策与失租裁决](architecture.md#挂起决策与失租裁决)
+恒星初始产物随 `workflow.seeded` 发布一次。`output_attempt_no` 记录实际发布它的恒星尝试号，后续轮次和下游输入沿用这个版本。已登记任务记录工具且启动时记录了 `strict_acceptance`（含 `false`）的实例发布[任务摘要](tools.md#工作流监督)时，私有事件用 `task_summary_source` 区分 `text` 和 `path`。普通订阅只见 `{}`。该字段不含正文或文件名。来源缺失时不根据摘要值推断，也不补记。
+
+仅 `text` 来源可供原恒星自读。Core 按提交序号、实际发布轮和原接收者核对绑定、权限及输入，再检查同一不可变副本的全文。自读不写入 `workflow.artifact_read`，不能充当行星证据。[来源与发布](../../internal/core/workflow_artifacts.go) · [事件校验](../../internal/core/tree_workflow.go) · [自读范围](../../internal/core/workflow_task_summary.go)
+
+行星产物和审阅随成功的 `task_end` 一起发布。人工门随 `interaction.requested` 绑定输入版本和交互 ID，`interaction.answered` 确认放行或退回。待处理补充要求须先清零。`workflow.complete_requested` 封住后续分派和补充，恒星成功的 `run.finished` 才确认实例完成。熔断时 `run.finished` 同行记录 `needs_decision`，随后释放租约和执行槽。恢复时在新 `run.started` 同行消费待项，直接终止则提交 `workflow.terminated`。失租裁决随旧轮 `run.finished` 确认。[挂起决策与失租裁决](architecture.md#挂起决策与失租裁决)
 
 若自动续轮在投递前被配置、凭据、运行目录或权限检查明确拒绝，`workflow.resume_rejected` 单独记录原 Core 实例 ID、最后已结算的轮次 ID 和安全原因码。该行的序号成为图版本并确定 `needs_decision` 的待项 ID。重放保留原轮结果、尝试次数、产物版本和剩余额度，不创建新轮，也不读取当前配置。[拒绝记录与重放](../../internal/core/tree_workflow.go)
 
