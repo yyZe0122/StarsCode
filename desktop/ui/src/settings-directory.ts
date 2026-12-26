@@ -180,7 +180,9 @@ export function createSettingsDirectory(root: HTMLFieldSetElement, open: (params
         const row = element("div", "", "provider-entry");
         const button = element("button", "", "quiet provider-row");
         button.type = "button";
-        button.append(element("bdi", current === "readonly" && index !== 0 ? group.name : caption), element("small", "", "sc-dot"));
+        const label = current === "readonly" && index !== 0 ? group.name : caption;
+        const matched = words.some(word => word && label.toLowerCase().includes(word));
+        button.append(element("bdi", label, matched ? "sc-match" : ""), element("small", "", "sc-dot"));
         markModel(button, index === 0 ? key as keyof typeof officialProducts : index === 1 ? "native" : "local-command");
         if (localChecks.has(key) && (!saved.length || createOnly)) {
           button.setAttribute("aria-describedby", "setup-network");
@@ -318,6 +320,8 @@ export function createSettingsDirectory(root: HTMLFieldSetElement, open: (params
       renderInstances();
       manual.open = !manual.hidden;
       status.textContent = t("目录读取失败，请刷新或按 ID 打开。", "Catalog unavailable. Refresh or open by ID.");
+    } finally {
+      if (live()) status.classList.remove("sc-busy");
     }
   }
 
@@ -330,6 +334,7 @@ export function createSettingsDirectory(root: HTMLFieldSetElement, open: (params
     current = view;
     createOnly = addingOnly;
     loading = view === "readonly" || !!catalog && !!editable();
+    status.classList.toggle("sc-busy", loading);
     entries.clear();
     versions.clear();
     page = undefined;

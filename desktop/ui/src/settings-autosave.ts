@@ -17,6 +17,8 @@ export function createSettingsSaves(idle?: () => SettingsBadge | undefined) {
 
   function paint(state: string, text: string, title = text) {
     badge.dataset.state = state;
+    badge.classList.toggle("sc-busy", state === "reading" || state === "saving");
+    badge.classList.toggle("sc-done", state === "saved");
     badge.title = title;
     badge.textContent = text;
   }

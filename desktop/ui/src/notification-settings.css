@@ -3,7 +3,8 @@
   margin-block: 1rem;
   overflow-wrap: anywhere;
 }
-#notification-settings label { cursor: pointer; padding-block: 0.25rem; }
+#notification-settings label { cursor: pointer; padding: .5rem; border-radius: var(--radius-control); background: var(--raised); }
+#notification-settings label:has(:checked) { background: var(--tint); }
 #notification-settings:disabled label { cursor: default; color: var(--muted); }
 #notification-settings #notification-hint { grid-column: 1 / -1; margin: 0; }
 #notification-problem {

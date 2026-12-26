@@ -1,9 +1,11 @@
 #preferences-page { font-size: var(--text-ui); overflow-wrap: anywhere; }
-#preferences-page section + section {
-  border-top: 1px solid var(--line);
-  margin-top: var(--pad);
-  padding-top: var(--pad);
+#preferences-page section {
+  padding: calc(var(--cell-pad) + .5625rem) 1rem;
+  background: var(--raised);
+  border-radius: var(--radius-overlay);
+  border: 1px solid var(--hairline);
 }
+#preferences-page section + section { margin-top: calc(var(--field-gap) + .25rem); }
 #preferences-page h3 { font-size: .9375rem; font-weight: 600; margin-right: auto; }
 #preferences-page p { margin: .375rem 0 .625rem; }
 #preferences-page .preference-status {
@@ -25,6 +27,7 @@
   margin-inline: -.375rem;
   padding: .375rem;
   border-radius: var(--radius-control);
+  transition: background-color var(--motion-feedback);
 }
 .preference-row:hover { background: color-mix(in srgb, var(--hover) 60%, var(--surface)); }
 .preference-row:focus-within { background: var(--tint); }
@@ -46,7 +49,17 @@
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: var(--field-gap);
 }
-.layout-option { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; }
+.layout-option {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: .25rem;
+  padding: var(--cell-pad);
+  border-radius: var(--radius-card);
+  background: var(--side);
+}
+.layout-option:focus-within { box-shadow: inset 0 0 0 1px var(--accent-line); }
 .layout-details { flex-basis: 100%; text-align: center; font-size: var(--text-meta); color: var(--muted); }
 .apply-layout { width: 100%; gap: .875rem; text-align: left; color: var(--accent); }
 .apply-layout strong { display: block; color: var(--ink); }

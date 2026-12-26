@@ -12,7 +12,8 @@
 #diagnostics-panel header {
   padding-block: 0.75rem;
   gap: 0.875rem;
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--hairline);
+  background: var(--panel-glow), var(--raised);
 }
 #diagnostics-panel header span, #diagnostics-panel .quiet, .log-tools, #diagnostics-panel footer {
   color: var(--muted);
@@ -56,7 +57,10 @@
   overscroll-behavior: contain;
   scrollbar-gutter: stable;
   outline-offset: -2px;
-  border-block: 1px solid var(--line);
+  margin-inline: .875rem;
+  border-radius: var(--radius-card);
+  background: var(--side);
+  box-shadow: inset 0 0 0 1px var(--hairline);
 }
 .log-scroll summary {
   display: grid;
@@ -76,9 +80,12 @@
   border: solid var(--muted);
   border-width: 0 1.5px 1.5px 0;
   transform: rotate(-45deg);
+  transition: transform var(--motion-control) var(--motion-ease);
 }
+.log-scroll details[open] > :not(summary) { animation: sc-reveal var(--motion-control) var(--motion-ease); }
 .log-scroll details[open] summary::before { transform: rotate(45deg); }
-.log-scroll details[open], .log-scroll summary:hover { background: var(--side); }
+.log-scroll details[open] { background: var(--raised); }
+.log-scroll summary:hover { background: var(--hover); }
 .log-scroll details + details { border-top: 1px solid var(--line); }
 .log-scroll summary :is(span:first-child, span:last-child, [data-level="debug"]) { color: var(--muted); }
 .log-scroll summary span:last-child { text-align: right; }

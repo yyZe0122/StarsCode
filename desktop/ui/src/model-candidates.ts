@@ -237,6 +237,7 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
   let pending: AbortController | undefined;
   let inspection: ReturnType<typeof watchInspection> | undefined;
   let hideResults = false;
+  let catalogOnly = false;
   let loading = false;
   let section: "all" | "favorites" | "recent" = "all";
   let highlighted: HTMLButtonElement | undefined;
@@ -249,6 +250,11 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
 
   function reset() {
     request++;
+    if (loading) {
+      clearRows();
+      setLoading(false);
+      status.textContent = "";
+    }
     hideResults = false;
     inspection?.dispose();
     inspection = undefined;
@@ -327,7 +333,11 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
   // A completed application refresh can update the open menu without a
   // catalog reload, a new inspection, or invalidating a draft confirmation.
   function refreshOptions() {
-    if (!live() || loading || pending) return;
+    if (loading) {
+      if (!live() || !canRead() || ack.mode === "persistent" && !currentCatalog(ack)) reset();
+      return;
+    }
+    if (!live() || pending) return;
     const latest = currentReport();
     if (latest === displayed) return;
     if (instance) status.textContent = latest ? officialSummary(latest)
@@ -342,6 +352,8 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
     displayed = report;
     const selected = reportedLevels(ack, page?.basis, report, revision);
     if (instance?.manual && officialEffortDriver(instance.driver)) official = selected.reported;
+    // Even the all-instances list can include effort data from a program.
+    catalogOnly = !hideResults && !report && !official.size && !remote.length;
     const levels = new Map<string, typeof selected>();
     function withLevels<T extends ModelItem>(item: T): T {
       if (instance || !discover || !manage() || !page || !revision || !officialEffortDriver(item.driver)
@@ -349,6 +361,7 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
       let source = levels.get(item.provider_id);
       if (!source) {
         const cached = cachedOfficial(ack, item.provider_id, item.driver, revision, page.basis, true);
+        if (cached) catalogOnly = false;
         source = reportedLevels(ack, page.basis, cached, revision);
         levels.set(item.provider_id, source);
       }
@@ -396,6 +409,7 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
       markModel(pick, driverAgent(item.driver, item.agent));
       pick.disabled ||= !!item.requiresSave || !!readOnly || !!allowDriver && !allowDriver(item.driver);
       if (section !== "all" && pick.disabled) return;
+      if (!item.configured) catalogOnly = false;
       const pair = element("div", "", "model-row");
       pair.append(pick);
       if (pick.disabled) pair.tabIndex = 0;
@@ -438,7 +452,7 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
       });
       const detail = !pick.disabled && details?.(item);
       const highlight = () => {
-        if (highlighted === pick || !live() || !list.contains(pick)) return;
+        if (highlighted === pick || !currentRow()) return;
         clearDetails();
         highlighted = pick;
         pick.dataset.highlight = "true";
@@ -455,7 +469,7 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
           (favorite ? t("取消收藏", "Remove favorite") : t("收藏", "Favorite")) + " · " + item.model);
         star.setAttribute("aria-pressed", String(favorite));
         star.onclick = () => {
-          if (!live() || !list.contains(star)) return;
+          if (!currentRow()) return;
           favorites.record(item, favorite);
           preferenceWarning.hidden = !failedPreferences.size;
           filter();
@@ -520,7 +534,7 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
       const control = button(text);
       if (active) control.setAttribute("aria-current", "true");
       const use = (event: MouseEvent | KeyboardEvent) => {
-        if (!event.isTrusted || event.detail > 1 || !live() || !sidebar.contains(control)) return;
+        if (!event.isTrusted || event.detail > 1 || loading || !live() || !sidebar.contains(control)) return;
         select();
       };
       control.onclick = use;
@@ -554,7 +568,7 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
         bindContextMenu(control, () => {
           const items = [copyItem(t("复制实例 ID", "Copy instance ID"), item.provider_id)];
           if (instance !== item) items.unshift(controlItem(control, t("查看实例候选", "View instance candidates"), use));
-          return { current: live, items };
+          return { current: () => !loading && live(), items };
         });
         markModel(control, identity);
         control.title = agentNames[identity] + " · " + label;
@@ -762,6 +776,10 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
       event.preventDefault();
       return;
     }
+    if (loading) {
+      if (event.key === "Enter" && event.target === search) event.preventDefault();
+      return;
+    }
     const target = event.target as HTMLElement;
     // Keep caret navigation intact when the user has typed a search.
     if (event.key === "ArrowLeft" && (list.contains(target) || target === search && !search.value)) {
@@ -805,20 +823,42 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
     moveChoice(event, search, list, ".choice-model:enabled, summary");
   };
 
+  function sameCatalog(previous: { page: CatalogPage; revision: string; generation: number }) {
+    const owner = currentCatalog(ack);
+    return owner?.generation === previous.generation && owner.revision === previous.revision && (view === "saved"
+      || owner.runtime === (previous.page.basis === "running" ? previous.revision : null));
+  }
+
+  function clearRows() {
+    sidebar.replaceChildren();
+    list.replaceChildren();
+    count.textContent = "";
+  }
+
+  function setLoading(active: boolean) {
+    loading = sidebar.inert = list.inert = active;
+    nav.hidden = !canRead();
+    refresh.disabled = active || nav.hidden;
+    refresh.setAttribute("aria-busy", String(active));
+    refresh.classList.toggle("sc-busy", active);
+    iconReason(refresh, active ? t("正在读取模型目录…", "Loading model catalog…") : "");
+  }
+
   async function load(_to = 0, restarted = false, force = false): Promise<void> {
-    const previous = force && page && revision ? { page, revision } : undefined;
+    const owner = force && currentCatalog(ack);
+    const previous = owner && page && revision ? { page, revision, generation: owner.generation } : undefined;
     reset();
     const id = request;
     const valid = () => id === request && live() && canRead();
     page = undefined;
     revision = undefined;
-    loading = canRead();
-    refresh.disabled = true;
-    iconReason(refresh, t("正在读取模型目录…", "Loading model catalog…"));
-    nav.hidden = !loading;
-    sidebar.replaceChildren();
-    list.replaceChildren();
-    count.textContent = "";
+    setLoading(canRead());
+    if (previous && catalogOnly && live() && sameCatalog(previous)) {
+      // Inert blocks direct input. Disable the old buttons until replaced so
+      // a programmatic click cannot commit a choice either.
+      for (const region of [sidebar, list]) region.querySelectorAll("button").forEach(button => { button.disabled = true; });
+      count.textContent = sources[previous.page.basis] + t(" · 刷新中，显示上次读取的目录（只读）", " · Refreshing. Previous catalog is read-only.");
+    } else clearRows();
     filter();
     status.textContent = loading ? t("正在读取本机模型目录…", "Reading the local model catalog…") : manual
       ? t("无目录权限，可手填完整引用，由 Core 核对。", "No catalog access. Enter a full reference for Core to verify.")
@@ -833,33 +873,33 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
       revision = snapshot.revision;
       // Disabled instances remain editable in Providers but are never candidates.
       page = { ...result, items: result.items.filter(item => item.enabled !== false) };
-      loading = false;
+      setLoading(false);
       showPage();
       if (restarted) status.textContent = t("目录已变化，已重新加载。 ", "Catalog changed and reloaded. ") + status.textContent;
     } catch (error) {
       if (!valid()) return;
       if (!restarted && (error as BridgeError)?.code === "config_conflict") return load(0, true);
-      loading = false;
-      const owner = currentCatalog(ack);
-      if (previous && owner?.revision === previous.revision && (view === "saved"
-        || owner.runtime === (previous.page.basis === "running" ? previous.revision : null))) {
+      setLoading(false);
+      if (previous && sameCatalog(previous)) {
         page = previous.page;
         revision = previous.revision;
         showPage();
         status.textContent = t("目录刷新失败，显示上次的完整目录。", "Refresh failed. Showing the last complete catalog.");
       } else {
+        clearRows();
         filter();
         status.textContent = t("未能完整读取目录，请刷新。", "Could not load the complete catalog. Refresh to retry.");
       }
       const failure = failureOf(error);
       if (failure) status.append(failureCapsule(failure));
+    } finally {
+      if (id === request && loading) reset();
     }
-    refresh.disabled = false;
-    iconReason(refresh, "");
   }
   refresh.onclick = () => { search.focus(); void load(0, false, true); };
   const forgetCatalog = onCatalogChange(ack, () => {
-    if (live() && !loading) void load();
+    if (loading) clearRows();
+    else if (live()) void load();
   });
   const forgetModels = observeInspections(ack, (id, operation) => {
     if (operation === "models" && !instance && !loading && live() && discover && manage()

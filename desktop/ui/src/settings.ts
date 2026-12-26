@@ -301,6 +301,7 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
       || creation && (!newConnection || !adding || !creation.request.current())) return;
     const proceed = () => {
       const direct = directAdd;
+      providerPlace = undefined;
       closeEditor();
       if (newConnection) directAdd = direct;
       autoSelect = assignments = false;
@@ -340,6 +341,14 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
   let enterAdd = false;
   let directAdd: (() => boolean) | undefined;
   let origin: HTMLElement | undefined;
+  let providerPlace: ReturnType<typeof providerPosition>;
+  // Retain a local reading position only. Rebuild the editor from the next
+  // authorised read, as usual, and never carry field values over a switch.
+  function providerPosition() {
+    if (!editor?.ui) return;
+    return { id: editor.params.provider_id, revision: editor.revision, section: editor.ui.active(),
+      filters: { ...editor.ui.filters }, top: detail.scrollTop, focus: editorFocus(document.activeElement) };
+  }
   let credentials: ReturnType<typeof createCredentialEditor> | undefined;
   // Inspection capabilities are independent of the configuration write guard.
   let connection: Negotiated | undefined;
@@ -1121,7 +1130,9 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
       && result.instance === ack?.instance_id && result.receipt.restart_required);
     const badge = writing ? t("保存中", "Saving") : check ? t("待核实", "Verify") : readError ? t("读取失败", "Load failed")
       : needsSetup ? t("待设置", "Setup needed") : view?.state === "invalid" ? t("需修复", "Needs repair") : restart ? t("需重启", "Restart needed") : "";
-    byId("settings-badge").textContent = badge;
+    const settingsBadge = byId("settings-badge");
+    settingsBadge.textContent = badge;
+    if (settingsBadge.title !== badge) settingsBadge.title = badge;
     const canInspect = supportsMethod(connection,"provider_probe");
     const canBrowse = connection?.capabilities.includes("profiles") ?? false;
     const access = !connection ? t("未连接", "Disconnected")
@@ -1161,6 +1172,7 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
       || (readOnlyModels ? t("官方模型目录只读。请重新连接支持配置修改的持久 Core 后保存。",
         "The official model catalog is read-only. Reconnect to a Core that allows configuration changes in persistent mode before saving.") : "");
     message(status, hint);
+    status.classList.toggle("sc-busy", busy && !blocked && !readOnly && !check);
     status.classList.toggle("warning", !!readError || !!stale || readOnlyModels);
     byId("settings-overview").hidden = !stale && !readOnly && (!view || (needsSetup && !view.runtime_revision)
       || editing && !comparison.childElementCount && !view.diagnostic);
@@ -1248,6 +1260,7 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
       : check || blocked ? t("请先核实更改", "Verify changes first") : t("当前无法修改此配置", "These settings cannot be changed right now"));
     refresh.hidden = !check && !readError && !!editor && !comparison.childElementCount && view?.state === "editable" || !ack && !check;
     refresh.disabled = busy || !ack;
+    refresh.setAttribute("aria-busy", String(reading && !!ack && !check));
     if (check) {
       refresh.classList.remove("icon");
       refresh.textContent = credentials ? t("核实凭据目标", "Verify credential target") : t("核实配置", "Verify configuration");
@@ -1311,9 +1324,10 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
   async function load(verify = false, params: ConfigGetParams = credentials?.params ?? editor?.params ?? {},
     intent: "open" | "select" | "reuse" | "create" | "bindings" | "delete"
       | { revision: string; discovered?: readonly string[]; configured?: boolean } = assignments ? "bindings" : "open",
-    reconcile = false, repair?: ProviderRepair) {
+    reconcile = false, repair?: ProviderRepair, returning?: ReturnType<typeof providerPosition>) {
     if (!ack || reading || writing) return;
     const owner = ack;
+    const from = typeof intent === "object" || intent === "delete" ? providerPosition() : undefined;
     if (!form.hidden) setup.stop();
     const token = ++generation;
     reading = !reconcile;
@@ -1359,6 +1373,8 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
         return render();
       }
       const { provider_id, model_key: selectedModel } = params;
+      if (returning && (returning.id !== provider_id || returning.revision !== next.saved_revision
+          || next.provider?.id !== provider_id || owner !== ack)) returning = undefined;
       if (intent === "reuse" && (next.state !== "editable" || next.provider?.id !== provider_id
         || !creation && view?.saved_revision !== next.saved_revision)) {
         throw { code: "config_conflict" };
@@ -1442,7 +1458,7 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
           ui = createProviderConsole(provider, {
             title: hub.name(productKey(provider)), setMain, toggle: enabled => toggleProvider(provider.id, enabled),
             ...(supportsMethod(owner, "model_rule_save") && provider.enabled !== false && { prompt }),
-          }, next.failure, reconcile ? previous?.ui?.filters : undefined);
+          }, next.failure, reconcile ? previous?.ui?.filters : returning?.filters);
         }
         if (intent === "bindings") draft = createBindingEditor(next, catalog);
         else if (provider_id && next.provider?.driver && next.state === "editable" && !candidate) {
@@ -1474,6 +1490,8 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
         }
       }
       if (draft) {
+        if (from) providerPlace = from;
+        host.dataset.direction = returning ? "back" : "forward";
         editor = { ...draft, params, instance: owner.instance_id, loadedRevision: next.saved_revision, revision: next.saved_revision, deleting: intent === "delete", officialModels,
           newModel: !!params.model_key && !next.model, ...(ui && { ui }) };
         const target = [params.provider_id, params.model_key];
@@ -1527,6 +1545,13 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
         editor.ui.select("connection");
         editor.ui.root.querySelector<HTMLElement>('[aria-selected="true"]')?.focus();
       }
+    } else if (returning && editor?.ui && !readError && providersOpen() && !needsCheck()) {
+      editor.ui.select(returning.section);
+      detail.scrollTop = returning.top;
+      if ((document.activeElement === title || document.activeElement === back) && !returning.focus?.()) {
+        if (detail.scrollTop) detail.focus({ preventScroll: true });
+        else editor.ui.focus();
+      }
     } else if (editor?.deleting && editor !== previous && providersOpen()) {
       detail.scrollTop = 0;
       back.focus({ preventScroll: true });
@@ -1552,6 +1577,8 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
 
   function openCredentials(targets: ReturnType<typeof credentialBindings>, revision: string, secondStep: boolean) {
     const source = directAdd;
+    providerPlace = secondStep ? undefined : providerPosition();
+    host.dataset.direction = "forward";
     closeEditor();
     if (secondStep) directAdd = source;
     credentials = createCredentialEditor(targets, revision, secondStep, saveCredential, undefined, (binding, value) => {
@@ -1993,6 +2020,8 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
   }
 
   function returnToList() {
+    const returning = providerPlace;
+    providerPlace = undefined;
     const provider_id = credentials?.params.provider_id ?? editor?.params.provider_id ?? hub.preferred();
     const parent = editor?.deleting ? editor.params : provider_id ? { provider_id } : undefined;
     generation++;
@@ -2002,7 +2031,7 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     closeEditor();
     detail.scrollTop = 0;
     const target = origin;
-    if (ack && parent && view?.state === "editable") return void load(false, parent, "select");
+    if (ack && parent && view?.state === "editable") return void load(false, parent, "select", false, undefined, returning);
     if (ack && !view) {
       origin = undefined;
       void load();
@@ -2026,6 +2055,7 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     if (event.detail <= 1) goBack();
   };
   function leave(navigating = false) {
+    providerPlace = undefined;
     // A changed source cancels selection, not an unsaved settings edit.
     const interrupted = creation && !creation.request.current() && (editor?.hasDraft() || adding && setup.dirty());
     creation = undefined;
@@ -2092,6 +2122,7 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     void load(false, editor?.params, "select", true);
   }
   function update(state: ConnectionState) {
+    providerPlace = undefined;
     if (providersOpen()) saves.cancel();
     generation++;
     hub.show(undefined);
@@ -2117,6 +2148,7 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     else render();
   }
   return { open, create, leave, goBack, protect, update, closed: management.clear, writing: () => writing, workspaceChanged() {
+    providerPlace = undefined;
     if (!providersOpen()) return;
     generation++;
     saves.cancel();

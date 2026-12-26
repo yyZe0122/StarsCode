@@ -5,11 +5,13 @@
   overflow-y: auto;
   color: var(--ink-secondary);
   font-size: var(--text-meta);
+  border-radius: var(--radius-control);
+  background: var(--accent-wash);
 }
 #setup-detail { min-width: 0; }
 #setup-detail .provider-heading { margin-bottom: var(--field-gap); }
 #setup-detail .provider-identity { margin-inline-end: auto; }
-#setup-scope { font-size: var(--text-meta); border-radius: var(--radius-xs); padding: 0.25rem 0.5rem; }
+#setup-scope { font-size: var(--text-meta); border-radius: 1rem; padding: .25rem .625rem; }
 #setup-endpoint:empty, #setup-detail p:empty { display: none; }
 #setup-detail .sc-telemetry dd { flex-wrap: wrap; }
 #setup-detail .provider-connection button.quiet, #setup-detail .setup-manual-row > button { color: var(--accent); }
@@ -33,6 +35,11 @@
 #setup-detail #setup-source { font-size: var(--text-meta); }
 #setup-program { margin-top: var(--field-gap); }
 #setup-program > summary { color: var(--accent); cursor: pointer; }
+#setup-program[open] > :not(summary) {
+  --enter-x: 0;
+  --enter-y: -.375rem;
+  animation: sc-reveal var(--motion-control) var(--motion-ease);
+}
 #setup-versions > p { color: var(--ink-secondary); margin: 0; }
 #setup-detail #setup-program-hint { overflow-wrap: anywhere; user-select: text; }
 #setup-detail .provider-basics label:not(.provider-toggle) > input { width: 100%; }
