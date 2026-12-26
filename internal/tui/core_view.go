@@ -30,6 +30,7 @@ func (m *coreModel) setPanel(mode corePanelMode) {
 	if m.agentControlActive() {
 		m.closeAgentControl()
 	}
+	m.closeReview()
 	m.closeConnect()
 	m.motion.openPanel()
 	if m.rewind != nil {
@@ -70,7 +71,7 @@ func (m *coreModel) togglePanel(mode corePanelMode) {
 
 func (m *coreModel) hasPanel() bool {
 	if m.palette.panel != nil || m.terminalActive() || m.starProfiles.panel != nil || m.directory != nil ||
-		m.chatMedia.panel != nil || m.agentControlActive() {
+		m.chatMedia.panel != nil || m.agentControlActive() || m.review != nil {
 		return true
 	}
 	return m.connectActive() || m.rewind != nil || m.panel != "" || m.sessions != nil || m.modelPicker != nil || m.handoff != nil || m.handoffInfo != nil || m.shared != nil || m.panelMode != coreNoPanel
@@ -463,6 +464,9 @@ func (m *coreModel) View() tea.View {
 	if m.agentControlActive() {
 		return m.agentControlView()
 	}
+	if m.review != nil {
+		return m.reviewView()
+	}
 	if _, standalone := m.panelLayout(); standalone {
 		lines := strings.Split(m.renderPanel(m.panelText()), "\n")
 		lines = lines[:min(len(lines), max(1, m.height-1))]
@@ -562,7 +566,7 @@ func (m *coreModel) keyHints() string {
 		return tr("F10 选项  ↑↓ 选择  PgUp/PgDn 翻页  Enter 暂存  + 添加  F2 管理  Esc 返回", "F10 options  ↑↓ select  PgUp/PgDn page  Enter stage  + add  F2 manage  Esc back")
 	case m.panelMode == coreTasksPanel:
 		if m.root.TreeKind != localipc.TreeKindWorkflow {
-			return tr("↑↓ 选 · C 取消本次执行 · ←→ 折叠/展开 · Esc 返回", "↑↓ select · C cancel execution · ←→ fold · Esc back")
+			return tr("↑↓ 选 · H 执行 · B 记录 · D 差异 · R 规则 · C 取消本次执行 · ←→ 折叠/展开 · Esc 返回", "↑↓ select · H runs · B notes · D diff · R rules · C cancel execution · ←→ fold · Esc back")
 		}
 		if m.taskCandidateText() != "" {
 			return tr("↑↓ 选择 · ←→ 折叠/展开 · PgUp/PgDn 候选详情 · Esc/F5 收起", "↑↓ select · ←→ fold · PgUp/PgDn candidates · Esc/F5 close")

@@ -47,6 +47,10 @@ var paletteCommands = []paletteCommand{
 	{"worktree", "Git 工作树", "Git worktrees", "branch 分支 工作区"},
 	{"logs", "诊断日志", "Diagnostic logs", "diagnostics"},
 	{"tasks", "任务树", "Task tree", "f5 子任务"},
+	{"h", "主任务执行历史", "Root execution history", "history failures 失败详情"},
+	{"b", "任务记录", "Task notebook", "progress notes 进度 需求 笔记"},
+	{"r", "本轮规则", "Turn rules", "prompts 来源"},
+	{"d", "项目与轮次差异", "Project and turn diffs", "git changes 引用 改动"},
 	{"interactions", "审批与提问", "Approvals and questions", "f6 pending 待办 回答"},
 	{"handoff", "交接详情与核实", "Handoff details and verification", "f7 回执 切换"},
 	{"shared", "共享资料", "Shared context", "f8 历史"},
@@ -252,6 +256,8 @@ func (m *coreModel) runPaletteCommand(id string) tea.Cmd {
 		return m.openTerminal(id)
 	case "tasks":
 		m.togglePanel(coreTasksPanel)
+	case "h", "b", "r", "d":
+		return m.openReview(id)
 	case "interactions":
 		return m.toggleInteractions()
 	case "handoff":

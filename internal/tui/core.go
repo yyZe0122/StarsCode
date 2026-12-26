@@ -142,6 +142,7 @@ type coreModel struct {
 	sessionBook  sessionBook
 	agentControl coreAgentControl
 	chatMedia    coreChatMedia
+	review       *coreReview
 	terminal     coreTerminal
 	palette      corePalette
 	preferences  corePreferences
@@ -257,6 +258,7 @@ func (m *coreModel) close() error {
 		m.closeAgentControl()
 	}
 	m.closeChatMedia()
+	m.closeReview()
 	m.closeTerminal()
 	m.closeStarProfiles()
 	m.closeStars()
@@ -449,6 +451,8 @@ func (m *coreModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.receiveDraftSave(msg)
 	case paletteCopyMsg:
 		m.receivePaletteCopy(msg)
+	case coreReviewMsg:
+		cmd = m.receiveReview(msg)
 	case coreModelReadMsg:
 		cmd = m.receiveModelRead(msg)
 	case coreModelRuleMsg:
@@ -511,6 +515,8 @@ func (m *coreModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.terminalPaste(msg.Content)
 		} else if m.agentControlActive() {
 			m.agentControlPaste(msg.Content)
+		} else if m.review != nil {
+			break
 		} else if m.connectActive() {
 			m.connectPaste(msg.Content)
 		} else if p := m.shared; p != nil {
@@ -561,6 +567,7 @@ func (m *coreModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		p.show("expired")
 	}
 	m.syncSessionDirectory()
+	m.syncReview()
 	m.syncChatMedia()
 	m.syncTerminal()
 	m.syncModelOptions()
@@ -600,6 +607,9 @@ func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
 	}
 	if m.agentControlActive() && pressed != "ctrl+c" {
 		return m.agentControlKey(msg)
+	}
+	if m.review != nil && pressed != "ctrl+c" {
+		return m.reviewKey(msg)
 	}
 	if p := m.modelPicker; p != nil && p.options != nil && pressed != "ctrl+c" {
 		return m.modelOptionKey(msg)
@@ -703,6 +713,8 @@ func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
 			switch key := strings.ToLower(pressed); key {
 			case "c":
 				return m.openAgentCancel()
+			case "h", "b", "d", "r":
+				return m.openReview(key)
 			}
 		}
 		m.tasksKey(pressed)
