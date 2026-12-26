@@ -2,7 +2,7 @@
 
 桌面端、TUI 和轮次 CLI 共用持久 Core。它把平台状态保存在 `<config>/platform/v2/core.db` 的 SQLite WAL 数据库里，换代后按已提交事件恢复。Core 的 Native Store 位于 `<config>/platform/v2/native-sessions/<sha256_hex(session_id)>/`，按绑定的私有会话 ID 恢复模型上下文。此目录名由完整会话 ID 的小写 SHA-256 得出。[Core 生命周期](architecture.md#core-生命周期)
 
-`starscode tui --session T` 按当前工作区打开 v2 根树视图并等待输入。`starscode run --session T "任务"` 在该工作区的普通根树上直接发起新轮。TUI 的 `/sessions` 显示工作区最近活跃的最多 50 棵未归档根树。指定轮次可用 `/resume T R` 查看，或用 `starscode attach T R` 跟随。跨项目查找星链及其归档任务请用 [`F4` → `1`](usage.md#终端群星工作台)。子会话由原父节点通过 `task_id` 续接。[CLI 与 TUI 使用说明](usage.md)
+`starscode tui --session T` 按当前工作区打开 v2 根树视图并等待输入。`starscode run --session T "任务"` 在该工作区的普通根树上直接发起新轮。TUI 的 `Ctrl+S` 或 `/sessions` 显示工作区最近活跃的最多 50 棵未归档根树。在最近列表按 `Tab` 进入[跨项目会话目录](usage.md#跨项目会话目录)，按页查找普通会话和归档。指定轮次可用 `/resume T R` 查看，或用 `starscode attach T R` 跟随。跨项目查找星链及其归档任务请用 [`F4` → `1`](usage.md#终端群星工作台)。子会话由原父节点通过 `task_id` 续接。[CLI 与 TUI 使用说明](usage.md)
 
 ## 模型调用与独立选模
 
@@ -137,6 +137,8 @@ Core 持树锁核对权限、租约和预期树头。私有输入、媒体、工
 Core 在提交前和冷重放时使用同一套固定的 v2 记录规则，核验父边和权限、绑定引用、交接确认和收据顺序，以及已发布的 ACP profile 名称和版本。回放只使用已提交记录和这些规则。即使某个 Driver 已从运行时注册表移除，仍可通过 `status`、`get_turn_handoff`、`root_view` 和 `root_history` 查看已提交的树。记录违反 v2 规则时返回 `storage_error`，向已移除的绑定发起续轮时返回 `unknown_driver`。[v2 记录规则](../../internal/core/tree_driver_rules.go) · [树投影](../../internal/core/tree.go)
 
 ### 输入归档与隐私
+
+**未发送的正文。** 持久 TUI 可在 [`F1` 开启明文草稿](usage.md#命令搜索与终端偏好)，默认关闭。草稿按工作区和普通会话区分，随终端偏好保存在 `<config>/tui-preferences.json`，不进入 Core 的输入归档。备份配置目录时也会复制这些明文。保存或清除失败时磁盘可能仍有旧稿。临时 TUI 不读写此文件。
 
 新轮的 `run.started` 带 `input_version=1`。普通任务树的根 `input` 取原始 `start_turn.input`（`kind=user`），子任务的 `task.admitted.input` 取宿主分派的 `TaskWork.Prompt`（`kind=delegation`）。规则、交接摘要、审批决定、问答、原始工具参数和 Provider 请求均不作为输入来源。准入前取消不会产生可读输入。[根轮](../../internal/core/turn.go) · [子任务](../../internal/core/tree_tasks.go)
 
@@ -277,7 +279,7 @@ Core 只将首条事件为 `run.started` 且末条已提交事件不是 `root.ar
 
 | 事件 | 对会话的影响 |
 | --- | --- |
-| `root.pinned` / `root.unpinned` | 设置或清除 `pinned_at`。桌面在当前项目已加载的会话中优先显示置顶项。 |
+| `root.pinned` / `root.unpinned` | 设置或清除 `pinned_at`。桌面侧栏和 TUI 会话目录在当前项目已加载的会话中优先显示置顶项。 |
 | `root.archived` | 记录 `archived_at`，同时清除置顶。工作流须已完成或终止，且无待决策项。 |
 | `root.unarchived` | 清除归档时间，恢复可写，不恢复置顶。再次归档从新事件重新计时。 |
 

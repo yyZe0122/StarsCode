@@ -82,7 +82,7 @@ shell 的 `timeout_seconds` 只结束当次调用。整轮取消时，shell 在�
 
 Native `ask_user` 的 `question` 须含非空白正文，最多 4 KiB。`options` 可省略，接受至多 12 个非 `null` 字符串，每项最多 512 字节。`multiple` 默认 `false`。有选项时也可输入自由文本。单选提交选项标签，多选按原选项顺序用 `"; "` 拼接。Core 将非空且最多 8 KiB 的 UTF-8 `answer` 原样交给发起调用。[题面与答复校验](../../internal/core/interaction.go)
 
-在 TUI 普通对话中按 `F6` 查看主任务和子任务的待审批、待回答卡片及发起来源。用 `←` / `→` 切卡，`↑` / `↓` 选择决定、选项或手输答案行，空格勾选多选项。官方多题请求用 `Ctrl+P` / `Ctrl+N` 切题，末题按 `Enter` 整组提交。在[星链执行图](usage.md#介入与恢复)按 `F6` 后用 `Tab` 切卡，先核对待项和版本，再确认提交。从会话列表打开星链且已获 `workflows` 权限时，`F6` 也会进入同一核对页。Esc 收起面板，持久 TUI 断开后可从另一客户端应答同一待处理项。让槽等待及重新获槽前只暂停发起方本次执行的有效计时，墙钟截止继续计时。[TUI 快捷键](usage.md#快捷键与命令) · [卡片按键](../../internal/tui/core_interaction_keys.go)
+在 TUI 普通对话中按 `F6` 查看主任务和子任务的待审批、待回答卡片及发起来源。用 `←` / `→` 切卡，`↑` / `↓` 选择决定、选项或手输答案行，空格勾选多选项。按 `Enter` 提交单题答案或审批决定。结果未知时，原卡按 `Ctrl+R` 查回执，卡片已消失可用 [`F9` 核实](usage.md#运行控制与回执)。官方多题请求用 `Ctrl+P` / `Ctrl+N` 切题，末题按 `Enter` 整组提交。在[星链执行图](usage.md#介入与恢复)按 `F6` 后用 `Tab` 切卡，先核对待项和版本，再确认提交。从会话列表打开星链且已获 `workflows` 权限时，`F6` 也会进入同一核对页。Esc 收起面板，持久 TUI 断开后可从另一客户端应答同一待处理项。让槽等待及重新获槽前只暂停发起方本次执行的有效计时，墙钟截止继续计时。[TUI 快捷键](usage.md#快捷键与命令) · [卡片按键](../../internal/tui/core_interaction_keys.go)
 
 ### 任务记录
 
@@ -131,7 +131,7 @@ Native `ask_user` 的 `question` 须含非空白正文，最多 4 KiB。`options
 
 普通 Native、Codex、Claude Code 调用会收到本次身份、实际后端、完整模型引用、职责、生效模式及可用工具说明。主 Agent 决定自行完成或分工、核实并汇总结果。子代理只处理受托工作并向父节点报告。未获授权时，说明中会明确禁止分派子任务。ACP 和 Antigravity CLI 不注入这组说明。工作流恒星用[图监督动作](#工作流监督)推进，也可使用已注册的[任务记录](#任务记录)，工作流行星不能再分派。[身份与工具说明](../../internal/driver/host_tools.go)
 
-普通任务树中的 Native、Codex、Claude Code 和符合条件的通用 ACP 父节点使用同一组 `task` 参数。根深度为 0，`chat.task.max_depth` 默认 2，允许两级子任务，设为 1 仅主任务可分派子任务，设为 0 禁止分派。有效权限含 `Task` 且深度低于上限的子节点可继续分派子任务。Core 先提交准入，再在子节点获槽并绑定工作区后打开 Native 私有会话、Codex 官方线程、Claude 官方会话或通用 ACP 会话。TUI 按 `F5` 可查看多级任务树，按子任务短 ID 找到节点，选中后可核对完整 ID。[Core 任务树准入](architecture.md#core-任务树准入) · [Native 子会话](../../internal/agent/feature_task.go)
+普通任务树中的 Native、Codex、Claude Code 和符合条件的通用 ACP 父节点使用同一组 `task` 参数。根深度为 0，`chat.task.max_depth` 默认 2，允许两级子任务，设为 1 仅主任务可分派子任务，设为 0 禁止分派。有效权限含 `Task` 且深度低于上限的子节点可继续分派子任务。Core 先提交准入，再在子节点获槽并绑定工作区后打开 Native 私有会话、Codex 官方线程、Claude 官方会话或通用 ACP 会话。TUI 按 `F5` 可查看多级任务树，按子任务短 ID 找到节点，选中后可核对完整 ID。普通对话中按 [`C` 核对取消范围](usage.md#任务树与应答)，确认后取消本次子任务执行及活动后代。[Core 任务树准入](architecture.md#core-任务树准入) · [Native 子会话](../../internal/agent/feature_task.go)
 
 `task`、`list_models` 和外部助手的 `task_batch` 需要后端支持由宿主分派子任务、启用子任务、当前权限含 `Task`，还须有实际注册与对应的宿主回调。官方会话按[原会话的注册集](database.md#轮次绑定与规则记录)续接。每次使用工具时重新核对发起方的本次执行与权限。提示文本、历史记录和目录本身不能授权。
 
@@ -195,6 +195,8 @@ Codex 子任务的 `result` 不含标为 `commentary` 的进度或交互问题�
 ### 按需绘图
 
 普通根轮在已协商 `media` 组的连接上启动，并通过[模型和角色检查](installation.md#绘图预览与另存)后，Native、Codex、Claude Code 的主模型可以调用 `generate_image({prompt,use_attachment?})`。只有 Native 可自绘。专用目标优先，未设置时才检查会话模型本身。普通子任务、ACP、Antigravity CLI 和群星工作流不提供这个工具。行星的图片产物按冻结图的端口单独执行。
+
+在持久 TUI 中，[普通对话媒体](usage.md#普通对话媒体)按需单独协商 `media`。附图或申请回放视频也会申请这组权限。`D` 关闭不能单独禁止绘图，但新视频或需回放视频的轮次不会绘图。
 
 - `prompt` 是独立的绘图指令，须为非空白 UTF-8，最多 8 KiB。内嵌图片、音频或视频的 data URL 会被拒绝，Native 会在保存工具调用前清除无效参数和相应的回放数据。`use_attachment` 默认 `false`，为 `true` 时本轮必须恰有一张已获准的用户图片，多图不会自动选择其中一张，且目标须支持识图。工具没有模型、路径、URL 或媒体 ID 参数，不能取用历史和交接源附件。
 - 聊天请求本身不强制出图。工具发出实际请求前核实主任务的本次执行、规则和交接回执、预算与取消状态，并占用本轮唯一一次机会。失败、超时、限流和结果未知均不自动重试或改投。请求可能另行计费。
