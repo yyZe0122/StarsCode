@@ -51,6 +51,7 @@ export function createUsageCenter(session: ThreadSession, roles: ReturnType<type
       if (focus) tabs[index].focus({ preventScroll: true });
       return;
     }
+    views[next].dataset.direction = !panel.hidden && next !== index ? next > index ? "forward" : "back" : "";
     leave();
     index = next;
     panel.hidden = views[index].hidden = false;

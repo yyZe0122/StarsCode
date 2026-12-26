@@ -1,0 +1,32 @@
+#drawer:is(.docked, .detail) {
+  background-image: var(--panel-glow);
+  background-size: 100% 14rem;
+  background-repeat: no-repeat;
+}
+#drawer > header.line {
+  gap: .375rem;
+  border-color: var(--hairline);
+  background: color-mix(in srgb, var(--raised) 24%, transparent);
+}
+#drawer #drawer-title {
+  font-size: .9375rem;
+  line-height: 1.45;
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+#drawer :is(summary, button, [tabindex]):focus-visible { outline-offset: -2px; }
+#drawer :is(summary, button, code):focus-visible { border-radius: var(--radius-control); }
+#drawer code:focus { background-color: var(--selected); }
+#drawer .sc-busy:not(.icon)::before { margin-inline-end: .4375rem; }
+@media (prefers-reduced-motion: no-preference) {
+  #drawer > :is(#status-card, #task-card, #task-notebook, #diff-panel, #turn-inspector) {
+    transition: translate var(--motion-panel) var(--motion-ease), opacity var(--motion-panel);
+  }
+  @starting-style {
+    #drawer > :is(#status-card, #task-card, #task-notebook, #diff-panel, #turn-inspector) {
+      translate: .875rem;
+      opacity: .62;
+    }
+    #drawer > #status-card.returning { translate: -.625rem; }
+  }
+}

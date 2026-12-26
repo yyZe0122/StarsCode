@@ -14,13 +14,13 @@
   grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: 0.25rem;
   padding: 0.75rem;
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--hairline);
 }
 @container (width < 35rem) {
   .notebook-tabs { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
-.notebook-tabs button { padding-inline: 0.25rem; color: var(--ink-secondary); }
-.notebook-tabs button[aria-selected="true"] { font-weight: 600; }
+.notebook-tabs button { padding-inline: 0.25rem; color: var(--ink-secondary); font-size: var(--text-ui); }
+.notebook-tabs button[aria-selected="true"] { font-weight: 600; box-shadow: inset 0 -2px var(--accent); }
 .notebook-page {
   flex: 1;
   overflow: auto;
@@ -28,20 +28,47 @@
   padding: 0 1.125rem 1rem;
   outline-offset: -3px;
 }
-.notebook-entry { padding-block: 1rem; }
+.notebook-entry {
+  --record-tone: var(--muted);
+  position: relative;
+  padding: .875rem 0 .375rem 1.125rem;
+  overflow-wrap: anywhere;
+}
+.notebook-entry[data-author="user"] { --record-tone: var(--accent); }
+.notebook-entry[data-author="core"] { --record-tone: var(--running); }
+.notebook-entry[data-kind="decision_request"] { --record-tone: var(--warn); }
+.notebook-entry:not(:last-child)::before {
+  content: "";
+  position: absolute;
+  inset: 1.5rem auto -1.5rem .3125rem;
+  border-inline-start: 1px solid var(--line);
+}
+.notebook-entry::after {
+  content: "";
+  position: absolute;
+  top: 1.25rem;
+  left: .0625rem;
+  width: .5rem;
+  height: .5rem;
+  border-radius: 50%;
+  background: var(--record-tone);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--record-tone) 12%, transparent);
+}
+.notebook-entry:is([data-kind="decision_request"], [data-kind="decision"])::after {
+  border-radius: 1px;
+  rotate: 45deg;
+}
 .notebook-groups > details { padding-block: .75rem; }
 .notebook-groups > details + details { border-top: 1px solid var(--line); }
 .notebook-groups > details > summary { font-weight: 600; font-size: .9375rem; }
 .notebook-groups > details[open] > summary { color: var(--accent); }
 .notebook-groups > details .notebook-entry:last-child { padding-bottom: 0; }
-.notebook-entry + .notebook-entry, .notebook-pager { border-top: 1px solid var(--line); }
+.notebook-pager { margin-top: .75rem; border-top: 1px solid var(--hairline); }
 .notebook-meta, .notebook-pager, .notebook-step { display: flex; gap: 0.625rem; align-items: baseline; }
 .notebook-meta, .notebook-note, .notebook-pager { font-size: var(--text-meta); color: var(--muted); }
 .notebook-meta { flex-wrap: wrap; justify-content: space-between; font-variant-numeric: tabular-nums; }
-.notebook-meta strong { font-size: var(--text-ui); }
-.notebook-meta .user { color: var(--accent); }
-.notebook-meta .core, .notebook-step .done { color: var(--ok); }
-.notebook-meta .model { color: var(--ink-secondary); }
+.notebook-meta strong { font-size: var(--text-ui); color: var(--record-tone); }
+.notebook-step .done { color: var(--ok); }
 .notebook-note:not(:empty), .notebook-text, .notebook-entry details { margin-top: 0.5rem; }
 .notebook-page [role="status"]:not(:empty) { margin: 1rem 0 0.5rem; }
 .notebook-entry summary { color: var(--ink-secondary); unicode-bidi: plaintext; }
@@ -84,5 +111,25 @@
   resize: vertical;
 }
 #notebook-supplement [role="status"] { white-space: pre-wrap; }
+#notebook-supplement [role="status"]:not(:empty) {
+  padding: .4375rem .625rem;
+  border-radius: var(--radius-control);
+  background: color-mix(in srgb, currentColor 8%, transparent);
+}
+#notebook-supplement [data-receipt="accepted"] { color: var(--running); }
+#workflow-supplement[data-receipt="unknown"] { color: var(--warn); background: var(--note); }
+#notebook-supplement[open] { background: color-mix(in srgb, var(--raised) 55%, transparent); }
+#notebook-supplement textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--focus-halo); }
 #notebook-supplement .line { flex-wrap: wrap; justify-content: flex-end; }
 #notebook-supplement .warning { color: var(--warn); }
+@media (prefers-reduced-motion: no-preference) {
+  .notebook-entry details[open] > .notebook-text, #notebook-supplement[open] > textarea {
+    transition: opacity var(--motion-control), translate var(--motion-control) var(--motion-ease);
+  }
+  @starting-style {
+    .notebook-entry details[open] > .notebook-text, #notebook-supplement[open] > textarea {
+      opacity: .65;
+      translate: 0 -.25rem;
+    }
+  }
+}

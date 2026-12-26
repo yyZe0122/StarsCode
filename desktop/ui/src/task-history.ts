@@ -154,6 +154,8 @@ export function createTaskHistory(session: ThreadSession) {
 
   function controls(message: string, error = false) {
     status.textContent = message;
+    status.classList.toggle("sc-busy", busy);
+    status.setAttribute("aria-busy", String(busy));
     status.classList.toggle("error", error);
     older.textContent = !busy && !pages.length ? t("重试", "Retry") : t("更早", "Older");
     older.disabled = busy || (!!pages.length && !earlier);

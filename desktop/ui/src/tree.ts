@@ -56,21 +56,28 @@ export function revealTask(id: string) {
 
 function renderSnapshots(panel: HTMLDetailsElement, snapshots?: DriverSnapshots) {
   const { context_usage: usage, plan, commands, notification } = snapshots ?? {};
-  const lines: string[] = [];
+  const lines: HTMLElement[] = [];
   if (usage) {
-    lines.push(t("上下文", "Context") + " · " + usage.used_tokens + " / " + usage.window_tokens);
+    lines.push(element("p", t("上下文", "Context") + " · " + usage.used_tokens + " / " + usage.window_tokens + " tokens"));
   }
-  if (notification) lines.push(t("最新通知", "Latest notice") + " · " + notification.level + "\n" + notification.message);
+  if (notification) lines.push(element("p", t("最新通知", "Latest notice") + " · " + notification.level + "\n" + notification.message));
   if (plan?.entries.length) {
     const status = { pending: t("待办", "Pending"), in_progress: t("进行中", "In progress"), completed: t("已完成", "Completed") };
-    lines.push(t("计划", "Plan"), ...plan.entries.map(e => [status[e.status], e.priority, e.content].filter(Boolean).join(" · ")));
+    const list = element("ol", "", "model-plan");
+    for (const entry of plan.entries) {
+      const item = element("li");
+      item.dataset.step = entry.status;
+      item.append(element("span", status[entry.status]), element("bdi", [entry.priority, entry.content].filter(Boolean).join(" · ")));
+      list.append(item);
+    }
+    lines.push(element("strong", t("模型计划 · 由模型标记", "Plan · Reported by the model")), list);
   }
   if (commands?.commands.length) {
-    lines.push(t("程序命令（仅展示）", "Program commands (display only)"),
-      ...commands.commands.map(c => [c.name, c.description, c.input_hint].filter(Boolean).join(" · ")));
+    lines.push(element("strong", t("程序命令（仅展示）", "Program commands (display only)")),
+      ...commands.commands.map(c => element("p", [c.name, c.description, c.input_hint].filter(Boolean).join(" · "))));
   }
   panel.hidden = !lines.length;
-  panel.lastElementChild!.textContent = lines.join("\n");
+  panel.lastElementChild!.replaceChildren(...lines);
 }
 
 function addTask(node: TreeNode, tree: string) {
@@ -101,6 +108,7 @@ function addTask(node: TreeNode, tree: string) {
   toggle.setAttribute("aria-expanded", "true");
   toggle.onclick = () => {
     children.hidden = !children.hidden;
+    children.classList.toggle("revealed", !children.hidden);
     toggle.setAttribute("aria-expanded", String(!children.hidden));
   };
   actions.className = "task-actions";
@@ -159,6 +167,7 @@ export function renderTree(root: ProjectedRoot | null, previous: ProjectedRoot |
     }
   }
   if (root.tree_state === previous?.tree_state && root.pending === previous?.pending && root.candidates === previous?.candidates
+    && root.state === previous?.state && root.cancelRequests === previous?.cancelRequests && root.waitingForChildren === previous?.waitingForChildren
     && root.snapshots === previous?.snapshots
     && root.taskDrivers === previous?.taskDrivers && root.taskFailures === previous?.taskFailures
     && branches.get(root.tree_id)?.agent.dataset.agent === currentAgent) return;
@@ -173,7 +182,9 @@ export function renderTree(root: ProjectedRoot | null, previous: ProjectedRoot |
     }
     const early = node.state === "failed" && root.failedBeforeStart?.has(node.task_id) === true;
     const child = !!node.parent_task_id;
-    showState(branch.state, node.state, early, child, taskStatus(root, node.task_id, node.state));
+    const status = taskStatus(root, node.task_id, node.state);
+    if (branch.row.dataset.status !== status) branch.row.dataset.status = status;
+    showState(branch.state, node.state, early, child, status);
     const notice = root.candidates?.get(node.task_id);
     const admission = child ? admissions?.get(node.task_id) : undefined;
     const displayed = child ? admission ?? notice?.admission_seq : undefined;

@@ -10,7 +10,7 @@ import { createSessionQuota } from "./official-quotas";
 import { cleanedWorktreeHint, type ThreadSession } from "./session";
 import { element } from "./turn";
 import type { BridgeError, GitStats } from "./types";
-import { meter, percent, usageToggle, visualHint } from "./usage-display";
+import { meter, percent, updateMeter, usageToggle, visualHint } from "./usage-display";
 
 const reason = {
   conflicts: t("冲突", "conflicts"), binary: t("二进制文件", "binary files"), truncated: t("截断", "truncated"),
@@ -151,7 +151,7 @@ export function currentContext(session: ThreadSession) {
   return { used, windowSize, at: reading.at };
 }
 
-function contextBar(session: ThreadSession, host: HTMLElement, note: HTMLElement) {
+function contextBar(session: ThreadSession, host: HTMLElement, note: HTMLElement, sameBinding: boolean) {
   const value = currentContext(session);
   if (!value && host.contains(document.activeElement)) document.getElementById("all-quotas")!.focus({ preventScroll: true });
   host.hidden = !value;
@@ -163,11 +163,8 @@ function contextBar(session: ThreadSession, host: HTMLElement, note: HTMLElement
   const { used, windowSize, at } = value;
   const name = t("上下文已用", "Context used");
   const exact = used.toLocaleString(locale) + " / " + windowSize.toLocaleString(locale) + t(" Token", " tokens");
-  const label = element("span", "", "quota-label");
   const rate = percent(used, windowSize);
-  label.append(element("span", name), element("strong", rate));
-  const track = meter(name, Math.min(100, Number(used) / Number(windowSize) * 100), exact);
-  track.classList.add("context-meter");
+  const valueNow = Math.min(100, Number(used) / Number(windowSize) * 100);
   let detail = host.querySelector("p");
   if (!detail) {
     detail = element("p", "", "usage-reading");
@@ -175,7 +172,18 @@ function contextBar(session: ThreadSession, host: HTMLElement, note: HTMLElement
   }
   const toggle = host.querySelector("button")!;
   toggle.setAttribute("aria-label", name + " " + rate);
-  toggle.replaceChildren(starIcon("chevron"), label, track);
+  const track = sameBinding && toggle.querySelector<HTMLElement>(".context-meter");
+  if (track) {
+    updateMeter(track, valueNow, exact);
+    toggle.querySelector("strong")!.textContent = rate;
+    toggle.querySelector(".context-amount")!.textContent = exact;
+  } else {
+    const label = element("span", "", "quota-label");
+    label.append(element("span", name), element("strong", rate));
+    const bar = meter(name, valueNow, exact);
+    bar.classList.add("context-meter");
+    toggle.replaceChildren(starIcon("chevron"), label, bar, element("span", exact, "context-amount"));
+  }
   detail.textContent = name + " " + exact + "\n" + t("采样于 ", "Sampled ") + new Date(at).toLocaleString(locale);
   visualHint(toggle, detail.textContent);
 }
@@ -247,6 +255,16 @@ export function createWorkspaceStatus(session: ThreadSession, inspector: ReturnT
     failure.textContent = errors ? t("失败 ", "Failed ") + errors : "";
     details.hidden = tasks.hidden = !root;
     tree.textContent = (progress?.total ? count.textContent + " · " + progress.activity : prefix + t("任务树", "Task tree")) + " ›";
+    if (progress?.total) {
+      const distribution = element("span", "", "task-distribution");
+      distribution.setAttribute("aria-hidden", "true");
+      for (const key of ["completed", "active", "failed"] as const) {
+        const portion = element("span", "", key);
+        portion.style.width = progress[key] / progress.total * 100 + "%";
+        distribution.append(portion);
+      }
+      tree.append(distribution);
+    }
     tree.dataset.visualHint = "";
     tree.title = [t("打开任务树", "Open task tree"), progress?.total && prefix + progress.summary, progress?.breakdown]
       .filter(Boolean).join(" · ");
@@ -264,6 +282,7 @@ export function createWorkspaceStatus(session: ThreadSession, inspector: ReturnT
     const supported = !session.worktreeCleaned && session.allows("workspace_git_summary");
     refresh.disabled = !supported;
     refresh.ariaDisabled = "false";
+    refresh.setAttribute("aria-busy", "false");
     gitNote.textContent = "";
     summary.classList.remove("status-failed");
     branch.replaceChildren();
@@ -280,6 +299,7 @@ export function createWorkspaceStatus(session: ThreadSession, inspector: ReturnT
       return;
     }
     refresh.ariaDisabled = "true";
+    refresh.setAttribute("aria-busy", "true");
     summary.textContent = t("正在读取 Git 摘要…", "Reading Git status…");
     iconReason(refresh, summary.textContent);
     try {
@@ -308,6 +328,7 @@ export function createWorkspaceStatus(session: ThreadSession, inspector: ReturnT
     } finally {
       if (current()) {
         refresh.ariaDisabled = "false";
+        refresh.setAttribute("aria-busy", "false");
         iconReason(refresh, "");
       }
     }
@@ -405,14 +426,17 @@ export function createWorkspaceStatus(session: ThreadSession, inspector: ReturnT
       editorNote.textContent = "";
       void editors(external, session, tree_id, workspace, valid);
     }
-    if (changed || root?.tree_state !== previous?.tree_state || root?.pending !== previous?.pending || synced !== session.caughtUp) updateTasks();
+    if (changed || root?.tree_state !== previous?.tree_state || root?.pending !== previous?.pending || root?.state !== previous?.state
+      || root?.cancelRequests !== previous?.cancelRequests || root?.waitingForChildren !== previous?.waitingForChildren
+      || synced !== session.caughtUp) updateTasks();
     const items = session.caughtUp ? root!.pending.length : 0;
     pending.textContent = items ? t("待处理 ", "Pending ") + items : "";
     if (!items && document.activeElement === waiting) tree.focus({ preventScroll: true });
     waiting.hidden = !items;
     waiting.textContent = pending.textContent;
-    if (changed || root?.snapshots !== previous?.snapshots || root?.run_id !== previous?.run_id || root?.handoff_state !== previous?.handoff_state
-      || synced !== session.caughtUp || binding !== session.bindingSeq) contextBar(session, context, contextNote);
+    const sameBinding = !changed && root?.tree_id === previous?.tree_id && root?.run_id === previous?.run_id && binding === session.bindingSeq;
+    if (!sameBinding || root?.snapshots !== previous?.snapshots || root?.handoff_state !== previous?.handoff_state
+      || synced !== session.caughtUp) contextBar(session, context, contextNote, sameBinding);
     quota.update();
     previous = root;
     synced = session.caughtUp;

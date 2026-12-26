@@ -63,6 +63,8 @@ function planText(text: string) {
 
 function entry({ author, kind, seq, version, text }: TaskNotebookItem) {
   const row = element("li", "", "notebook-entry");
+  row.dataset.kind = kind;
+  row.dataset.author = author;
   const meta = element("div", "", "notebook-meta");
   meta.append(element("strong", authors[author] + " · " + kinds[kind], author), element("span", "#" + seq + " · v" + version));
   row.append(meta);
@@ -178,6 +180,7 @@ export function createTaskNotebook(session: ThreadSession, inspector: ReturnType
       if (content.contains(document.activeElement)) body.focus();
       content.replaceChildren();
       body.scrollTop = 0;
+      status.classList.remove("sc-busy");
       status.textContent = message;
     }
 
@@ -187,11 +190,13 @@ export function createTaskNotebook(session: ThreadSession, inspector: ReturnType
       const params = { workspace: session.workspace, tree_id: session.selectedTree, head_seq: head, section, offset: offsets.at(-1)! };
       const current = () => token === request && available() && sameSelection() && session.root!.head_seq === params.head_seq;
       clear(t("正在读取…", "Loading…"));
+      status.classList.add("sc-busy");
       try {
         const page = await read_task_notebook({ params, ack, current });
         if (!current()) return;
         if (version !== undefined && page.version !== version) throw { code: "invalid_result" };
         version = page.version;
+        status.classList.remove("sc-busy");
         status.textContent = page.items.length ? "" : t("此分区暂无可见记录。", "No records to show in this section.");
         content.append(entries(page, session.workflowTree, preferred));
         const next = page.next_offset;

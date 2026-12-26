@@ -10,6 +10,7 @@ import { element } from "./turn";
 import { liveFacts, pastFacts, ruleReader } from "./turn-review";
 import { usageReader } from "./turn-usage";
 import { createWorkspaceDiff } from "./workspace-diff";
+import "./inspector.css";
 
 type PendingState = "empty" | "folded" | "open";
 
@@ -43,14 +44,21 @@ export function createInspector(session: ThreadSession, leaveHistory: () => void
     const label = t("复制轮次 ID", "Copy turn ID");
     const copy = iconButton(element("button", "", "quiet icon copy-turn-id"), "copy", label);
     copy.type = "button";
+    let attempt = 0;
     copy.onclick = async () => {
       const id = code.textContent!;
+      const token = ++attempt;
+      const current = () => token === attempt && code.isConnected && id === code.textContent && !code.closest("[hidden]");
+      iconButton(copy, "copy", label);
       try {
         await navigator.clipboard.writeText(id);
+        if (!current()) return;
         iconButton(copy, "check", t("已复制", "Copied"));
-        window.setTimeout(() => iconButton(copy, "copy", label), 1400);
+        window.setTimeout(() => {
+          if (token === attempt && copy.isConnected) iconButton(copy, "copy", label);
+        }, 1400);
       } catch {
-        if (!code.isConnected || id !== code.textContent) return;
+        if (!current()) return;
         code.focus();
         window.getSelection()?.selectAllChildren(code);
       }
@@ -172,6 +180,7 @@ export function createInspector(session: ThreadSession, leaveHistory: () => void
 
   function displayOverview(open: boolean) {
     if (!overview.hidden) overviewTop = overview.scrollTop;
+    overview.classList.toggle("returning", drawer.classList.contains("detail"));
     drawer.hidden = overview.hidden = !open || !available();
     drawer.classList.remove("detail");
     heading.textContent = t("概览", "Overview");
@@ -253,6 +262,7 @@ export function createInspector(session: ThreadSession, leaveHistory: () => void
 
   function update() {
     sync();
+    tree.classList.toggle("live-tree", session.caughtUp && session.root?.state === "running");
     const { connection, generation, selectedTree, workspace } = session;
     const changedSession = !sameSession?.();
     if (changedSession) {

@@ -147,6 +147,7 @@ export function previewContent(preview: DiffPreview, navigation: HTMLElement, pa
     let index = 0;
     function mark(at: number) {
       hunks[index].removeAttribute("aria-current");
+      hunks[index].classList.remove("diff-located");
       index = at;
       hunks[index].setAttribute("aria-current", "true");
       position.textContent = `${index + 1} / ${hunks.length}`;
@@ -157,6 +158,7 @@ export function previewContent(preview: DiffPreview, navigation: HTMLElement, pa
     }
     function jump(at: number) {
       mark(at);
+      hunks[at].classList.add("diff-located");
       patch.scrollTop = hunks[at].offsetTop;
     }
     prev.onclick = () => jump(index - 1);
@@ -189,7 +191,8 @@ export function createWorkspaceDiff(session: ThreadSession, insertQuote: (text: 
   view.append(preview);
   let ownsView: (() => boolean) | undefined;
   let request = 0;
-  const positions = new Map<string, { file?: Position; listTop: number }>();
+  const positions = new Map<string, { file?: Position; listTop: number; folded: Set<string> }>();
+  let folded = new Set<string>();
   let repository = "";
   let listTop = 0;
   let position: Position | undefined;
@@ -209,7 +212,11 @@ export function createWorkspaceDiff(session: ThreadSession, insertQuote: (text: 
   }
 
   function remember() {
-    if (!list.hidden && list.childElementCount) listTop = list.scrollTop;
+    if (!list.hidden && list.childElementCount) {
+      listTop = list.scrollTop;
+      folded = new Set(Array.from(list.querySelectorAll<HTMLDetailsElement>("details"))
+        .filter(section => !section.open).map(section => section.dataset.group!));
+    }
     const patch = preview.querySelector("pre");
     if (position && patch) {
       position.top = patch.scrollTop;
@@ -219,6 +226,7 @@ export function createWorkspaceDiff(session: ThreadSession, insertQuote: (text: 
 
   function forget() {
     positions.clear();
+    folded.clear();
     listTop = 0;
     position = undefined;
   }
@@ -234,12 +242,13 @@ export function createWorkspaceDiff(session: ThreadSession, insertQuote: (text: 
     if (!ownsView) return;
     if (current() && !baseline) {
       remember();
-      positions.set(repository, { listTop, ...(position && { file: position }) });
+      positions.set(repository, { listTop, folded, ...(position && { file: position }) });
     } else if (!current()) forget();
     baseline = undefined;
     explanation.textContent = ordinary;
     ownsView = undefined;
     request++;
+    refresh.setAttribute("aria-busy", "false");
     status.textContent = "";
     resetPreview();
     list.replaceChildren();
@@ -259,6 +268,7 @@ export function createWorkspaceDiff(session: ThreadSession, insertQuote: (text: 
     const instance = connection.negotiated.instance_id;
     repository = target;
     const saved = baseline ? undefined : positions.get(target);
+    folded = saved?.folded ?? new Set();
     position = saved?.file;
     listTop = saved?.listTop ?? 0;
     ownsView = () => repository === target && session.connection === connection && connection.negotiated.instance_id === instance
@@ -311,6 +321,18 @@ export function createWorkspaceDiff(session: ThreadSession, insertQuote: (text: 
     });
   }
 
+  function fileGroup(group: string, heading: HTMLElement, files: HTMLElement, paths: string[]) {
+    if (!paths.length) return heading;
+    const section = element("details");
+    section.dataset.group = group;
+    section.open = !folded.has(group);
+    const summary = element("summary");
+    summary.append(heading);
+    groupMenu(summary, files, paths);
+    section.append(summary, files);
+    return section;
+  }
+
   function previewFile(file: DiffPreview) {
     // The fresh list determines both neighbours. Even identical paths in
     // different groups have separate opaque entry IDs.
@@ -333,6 +355,8 @@ export function createWorkspaceDiff(session: ThreadSession, insertQuote: (text: 
     choose.append(name, starIcon("chevron"));
     choose.onclick = () => {
       position = undefined;
+      const section = selected.closest("details");
+      if (section) section.open = true;
       resetPreview();
       list.scrollTop = listTop;
       selected.focus({ preventScroll: true });
@@ -409,8 +433,7 @@ export function createWorkspaceDiff(session: ThreadSession, insertQuote: (text: 
         heading.append(element("span", scope));
         const files = element("ul");
         for (const entry of items) files.append(tracked(group, entry, title));
-        groupMenu(heading, files, items.map(file => file.path));
-        contents.append(heading, files);
+        contents.append(fileGroup(group, heading, files, items.map(file => file.path)));
       }
       const files = element("ul");
       const repo = repository, ticket = request;
@@ -420,8 +443,7 @@ export function createWorkspaceDiff(session: ThreadSession, insertQuote: (text: 
         files.append(item);
       }
       const heading = element("h3", t("未跟踪 · ", "Untracked · ") + page.untracked.length);
-      groupMenu(heading, files, page.untracked);
-      contents.append(heading, files);
+      contents.append(fileGroup("untracked", heading, files, page.untracked));
     }
     list.replaceChildren(contents);
     if (page.preview) previewFile(page.preview);
@@ -434,6 +456,7 @@ export function createWorkspaceDiff(session: ThreadSession, insertQuote: (text: 
     if (!current() || connection.status !== "connected") return;
     const ticket = ++request;
     const valid = () => ticket === request && current(workspace);
+    refresh.setAttribute("aria-busy", "true");
     if (list.contains(document.activeElement) || selection.contains(document.activeElement)) view.focus({ preventScroll: true });
     resetPreview();
     list.replaceChildren();
@@ -479,6 +502,8 @@ export function createWorkspaceDiff(session: ThreadSession, insertQuote: (text: 
       const code = (error as BridgeError | null)?.code ?? "";
       if (code === "worktree_cleaned") return session.markWorktreeCleaned();
       status.textContent = code.startsWith("worktree_") ? worktreeError(error) : errors.get(code) ?? t("无法读取项目改动，请稍后刷新。", "Could not load project changes. Refresh later.");
+    } finally {
+      if (valid()) refresh.setAttribute("aria-busy", "false");
     }
   }
 

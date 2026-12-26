@@ -1,8 +1,11 @@
+.task-cancel-card, .task-cancel-notice {
+  background: color-mix(in srgb, var(--warn) 8%, var(--raised));
+  border-radius: var(--radius-card);
+  box-shadow: inset 2px 0 var(--warn);
+}
 .task-cancel-card {
   flex: 1 0 100%;
-  padding: 0.5rem;
-  border-radius: 0.5rem;
-  background: var(--note);
+  padding: .625rem .75rem;
   font-size: 0.8125rem;
   overflow-wrap: anywhere;
 }
@@ -24,9 +27,7 @@
   overflow-wrap: anywhere;
   margin-block: 0.625rem;
   padding: 0.5rem 0.625rem;
-  background: var(--note);
   color: var(--warn);
   font-size: 0.8125rem;
-  border-radius: 0.5rem;
 }
 .task-cancel-notice button { color: var(--accent); }

@@ -8,6 +8,7 @@ import { markGuidance, recordedSteer, steerText } from "./steer-card";
 import { MarkdownReply } from "./markdown";
 import { starIcon } from "./star-icons";
 import { execution, taskLabel, thisExecution, turnStart } from "./task-labels";
+import { elapsed } from "./reply-activity";
 import { ToolActivity, type ToolFolds } from "./tool-activity";
 import { showState } from "./tree";
 import { element, modelHint } from "./turn";
@@ -62,13 +63,17 @@ function inputRow(
     const id = ++request;
     const valid = () => request === id && details.open && details.isConnected && current();
     body.textContent = "";
+    body.classList.remove("sc-busy");
     if (!valid()) return;
+    body.classList.add("sc-busy");
     body.textContent = t("正在读取…", "Loading…");
     try {
       const full = await readText(target, bytes, valid);
       if (valid() && full !== undefined) resize(() => { body.textContent = full; });
     } catch {
       if (valid()) resize(() => { body.textContent = t("读取失败，请收起后重新展开。", "Could not load. Collapse and reopen to try again."); });
+    } finally {
+      if (request === id) body.classList.remove("sc-busy");
     }
   };
   return details;
@@ -98,7 +103,7 @@ function planetFailureNotes(f: PlanetFailure) {
   return lines;
 }
 
-function eventRow(row: Exclude<TaskHistoryRecord, { input: HistoryInput } | { child: LineageEntry }>) {
+function eventRow(row: Exclude<TaskHistoryRecord, { input: HistoryInput } | { child: LineageEntry }>, start?: TaskHistoryRecord) {
   switch (row.type) {
     case "candidate.switched":
       return candidateNotice(row.candidate);
@@ -118,6 +123,12 @@ function eventRow(row: Exclude<TaskHistoryRecord, { input: HistoryInput } | { ch
     case "task_end": {
       const state = element("p", "", "state");
       showState(state, row.state, row.type === "task.state" && row.state === "failed");
+      if (start && start.run_id === row.run_id && start.admission_seq === row.admission_seq
+        && (start.type === "run.started" ? row.type === "run.finished" : row.type === "task_end"
+          || row.type === "task.state" && (row.state === "cancelled" || row.state === "failed"))) {
+        const ms = Date.parse(row.at) - Date.parse(start.at);
+        if (ms >= 0) state.append(element("span", t("用时 ", "Elapsed ") + elapsed(ms), "task-duration"));
+      }
       if (row.state === "failed" && row.failure) {
         const group = element("div");
         const planet = row.type === "task_end" && row.planet_failure;
@@ -150,6 +161,7 @@ export function taskRows(
   const { tree_id, task_id, head_seq } = page;
   const rows = element("div", "", "task-records");
   const delivered = new Set<string>();
+  let start: TaskHistoryRecord | undefined;
   let previous: TaskHistoryRecord | undefined;
   let activity: ToolActivity | undefined;
   const calls: ToolFolds = new Map();
@@ -223,11 +235,12 @@ export function taskRows(
         : element("p", steerText(row.input), "task-note");
       markGuidance(node, seq, false);
     } else if (row.type === "run.started" || row.type === "task.admitted") {
+      start = row;
       node = inputs.get(seq) ?? inputRow(row.input, { workspace, tree_id, run_id, task_id, admission_seq, head_seq }, current, resize);
       inputs.set(seq, node);
       if (task_id === tree_id && row.type === "run.started" && row.steered) markGuidance(node, seq, true);
     } else {
-      node = eventRow(row)!;
+      node = eventRow(row, start)!;
     }
     if (row.type !== "candidate.switched" && "candidate" in row && row.candidate) {
       const group = element("div");

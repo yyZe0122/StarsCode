@@ -75,12 +75,15 @@ export function meter(name: string, value: number, exact: string) {
   const track = element("span", "", "usage-meter");
   track.setAttribute("role", "progressbar");
   track.setAttribute("aria-label", name);
+  track.append(element("span"));
+  updateMeter(track, value, exact);
+  return track;
+}
+
+export function updateMeter(track: HTMLElement, value: number, exact: string) {
   track.setAttribute("aria-valuenow", String(value));
   track.setAttribute("aria-valuetext", exact);
-  const fill = element("span");
-  fill.style.width = value + "%";
-  track.append(fill);
-  return track;
+  (track.firstElementChild as HTMLElement).style.width = value + "%";
 }
 
 export function usageRates(s: Record<typeof counts[number], bigint | string>, showFractions = false) {

@@ -4,7 +4,26 @@
   overflow-wrap: anywhere;
 }
 .turn-rules .line { flex-wrap: wrap; gap: 0.5rem; }
-.turn-rules article { padding-block: 0.625rem; border-top: 1px solid var(--line); }
+.turn-rules article { padding: .625rem 0 .625rem .75rem; border-inline-start: 2px solid var(--accent-line); }
+.turn-rules article + article { margin-top: var(--field-gap); }
+.turn-rules article > strong { color: var(--ink); }
+#drawer :is(.turn-usage, .turn-rules) > button, #drawer .turn-rules > .line button { color: var(--accent); }
+#drawer .turn-usage details[open] > summary, #drawer #binding[open] > summary { color: var(--accent); }
+#drawer :is(.turn-rules, .turn-usage):has(> button[aria-disabled="true"], > .line button[aria-disabled="true"]) > [role="status"] {
+  color: var(--running);
+  &::before {
+    content: "";
+    display: inline-block;
+    width: .875em;
+    height: .875em;
+    margin-inline-end: .4375rem;
+    border: .125em solid currentColor;
+    border-inline-end-color: transparent;
+    border-radius: 50%;
+    vertical-align: -.125em;
+    animation: sc-spin 1s linear infinite;
+  }
+}
 .turn-rules p { margin: 0.375rem 0; color: var(--muted); }
 .turn-rules ol { padding-inline-start: 1.25rem; margin-block: 0.375rem; }
 .turn-rules li + li { margin-top: 0.375rem; }
@@ -42,7 +61,7 @@
 .turn-usage-summary .usage-rate .usage-meter { grid-column: 2; grid-row: 1; }
 .turn-usage-summary .turn-metrics { margin-bottom: 0.875rem; }
 .turn-usage :is(dd, bdi) { unicode-bidi: plaintext; white-space: pre-wrap; }
-.turn-usage details { border-top: 1px solid var(--line); }
+.turn-usage details { border-top: 1px solid var(--hairline); }
 #binding .turn-usage summary, .turn-usage summary {
   padding-block: 0.5rem;
   line-height: 1.5;
@@ -62,3 +81,10 @@
 .turn-metrics th { color: var(--muted); font-weight: 500; }
 .turn-metrics th:first-child { width: 40%; text-align: start; }
 .turn-metrics td { padding-inline-start: 0.25rem; }
+.turn-metrics tr:hover { background: var(--hover); }
+#drawer .turn-usage-totals { font-weight: 600; color: var(--ink); }
+#drawer .turn-usage-summary .fields > div {
+  padding: .25rem .4375rem;
+  border-radius: var(--radius-control);
+  background: var(--accent-wash);
+}
