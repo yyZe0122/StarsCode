@@ -103,6 +103,19 @@ func (c *Client) ACPInspect(ctx context.Context, p localipc.ACPInspectParams) (l
 	return result, inspectionError(err)
 }
 
+func (c *Client) MCPProbe(ctx context.Context, p localipc.MCPProbeParams) (localipc.ConfigGetResult, error) {
+	result, _, err := query[localipc.ConfigGetResult](ctx, c, localipc.MCPProbe, p)
+	if ctx.Err() != nil {
+		return localipc.ConfigGetResult{}, ctx.Err()
+	}
+	report := result.Config.MCPProbe
+	if err == nil && (report == nil || !report.Valid() || report.ServerID != p.ServerID ||
+		report.Workspace != p.Workspace || result.Config.SavedRevision != p.ExpectedRevision) {
+		return localipc.ConfigGetResult{}, localipc.Error{Code: "invalid_result"}
+	}
+	return result, inspectionError(err)
+}
+
 // Only expose stable IPC codes and local cancellation or shutdown signals.
 // Transport errors and diagnostic details may contain paths or request data.
 func inspectionError(err error) error {

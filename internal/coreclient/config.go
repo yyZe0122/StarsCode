@@ -88,6 +88,10 @@ func (c *Client) CredentialSetOnce(ctx context.Context, p localipc.CredentialSet
 	return c.configWriteOnce(ctx, localipc.CredentialSet, p)
 }
 
+func (c *Client) CredentialDeleteOnce(ctx context.Context, p localipc.CredentialDeleteParams) (localipc.ConfigWriteResult, error) {
+	return c.configWriteOnce(ctx, localipc.CredentialDelete, p)
+}
+
 func (c *Client) configWriteOnce(ctx context.Context, method string, params any) (localipc.ConfigWriteResult, error) {
 	id := newID()
 	reply := c.exchange(ctx, id, method, params)
@@ -114,7 +118,7 @@ func (c *Client) configWriteOnce(ctx context.Context, method string, params any)
 func (c *Client) CheckConfigWrite(ctx context.Context, p localipc.GetCommandReceiptParams) (localipc.ConfigWriteResult, bool, error) {
 	var frame localipc.Frame
 	switch p.Method {
-	case localipc.ConfigInit, localipc.ConfigApply, localipc.CredentialSet:
+	case localipc.ConfigInit, localipc.ConfigApply, localipc.CredentialSet, localipc.CredentialDelete:
 		if c.Negotiated().Allows(p.Method) {
 			frame = c.receiptFrame(ctx, p)
 		}
