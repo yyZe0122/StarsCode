@@ -99,7 +99,7 @@ Core 通过 [`driverAdapter` 和 `driverBinding`](../../internal/core/driver_reg
 
 ## Core 生命周期
 
-持久 TUI 和轮次 CLI 通过 `STARSCODE_HOME`（默认 `~/.starscode`）选择本机端点。首次拨号遇到 `ErrNotRunning` 时，只读检查已有配置，再通过当前二进制的内部入口 `core serve --config-dir` 启动后台 Core。缺少配置时提示在目标目录执行 `starscode config validate`。监听胜者由操作系统用户和规范化配置目录确定，每次启动生成独立实例 ID。Core 与启动方终端的生命周期独立。[连接入口](../../cmd/starscode/core_connection.go) · [按需启动](../../cmd/starscode/core.go)
+持久 TUI 和轮次 CLI 通过 `STARSCODE_HOME`（默认 `~/.starscode`）选择本机端点。需要按需启动时，客户端通过当前二进制的内部入口 `core serve --config-dir` 启动后台 Core。轮次 CLI 要求已有可读配置。持久 TUI 允许首次设置，在两份配置都缺失时可连接 Core，由用户确认后初始化。启动时不会写入示例配置。监听胜者由操作系统用户和规范化配置目录确定，每次启动生成独立实例 ID。Core 与启动方终端的生命周期独立。[连接入口](../../cmd/starscode/core_connection.go) · [按需启动](../../cmd/starscode/core.go)
 
 启动、握手、`ping`、`status`、`latest_root`、`list_roots`、`root_view` 和 `root_history` 无需 Engine。`start_turn`、工作流首轮和 `prepare_handoff` 交接预览与配置保存共用配置锁。Core 在锁内读取活动文件和 `env`，核对修订、外部凭据引用与所选依赖，在锁外打开 Engine 和后端。每轮及其子任务共用一份不可变快照。持久 Core 按实际工作目录和快照共享 Engine。不同版本的轮次可并行，旧版 Engine 在最后一个使用者退出后释放，仅缓存当前版本的空闲 Engine。若未使用的默认 HTTP 模型缺失凭据，Core 可按明确的替代选择加载同一份配置，保留原全局主模型和它的不可用原因。MCP 单服务凭据错误单独留存，压缩和绘图目标留到调用时核验，普通文字任务可继续。预检不固定快照。实际使用缺凭据模型时仍会失败。会话 Store 保持在 Engine 内部，持久 Core 的 Native 会话存入 `<config>/platform/v2/native-sessions/`。[工作区装配](../../internal/core/workspace.go)
 
@@ -475,11 +475,15 @@ Core 通过 `StartTrackedWithCleanup` 启动全部自有 Git 命令，包括探�
 
 | 客户端 | IPC 版本 | 必需能力组 | 可选能力组 |
 | --- | --- | --- | --- |
-| Core TUI、轮次 CLI（含临时模式） | 2.0 | `core` | `profiles` |
+| 持久 TUI 主连接 | 2.0 | `core` | `profiles`、`workflows`、`inspection` |
+| 持久 TUI 未获 `workflows` 时的星链单题应答、审批和整轮取消短连接 | 2.0 | `core` | — |
+| 持久 TUI [星链媒体连接](#会话媒体) | 2.0 | `media`，按操作另需 `workflows`、`core` 或 `profiles` | — |
+| 临时 TUI | 2.0 | `core` | `profiles`、`workflows` |
+| 轮次 CLI（含临时模式） | 2.0 | `core` | `profiles` |
 | [Windows 桌面桥](#windows-桌面桥)主连接及检查短连接 | 2.0 | `core` | `media`、`profiles`、`workflows`、`inspection` |
 | [Windows 桌面诊断专线](#诊断日志查询与订阅) | 2.0 | 仅 `diagnostics` | — |
 
-方法按所属组、连接类别及运行模式授权，`ping` 可用于主连接和诊断专线。`unsubscribe` 只能撤销本连接创建的订阅，按原订阅方法校验能力组。`subscribe` 需要 `core`，`workflow_subscribe` 需要 `workflows`。诊断专线只用 `logs_unsubscribe` 退订。条件字段另查契约。例如 `start_turn.attachments` 和 `root_history.include_media` 需要 `media`，`start_turn.profile_ref` 需要 `profiles`。获得某个组仍须满足具体方法和字段的限制。缺少必需组时客户端停止握手流程，缺少操作授权时拒绝该操作，返回 `unsupported_command`。[TUI 握手](../../cmd/starscode/tui.go) · [CLI 握手](../../cmd/starscode/turn_ipc.go) · [握手校验](../../internal/coreclient/client.go)
+方法按所属组、连接类别及运行模式授权，`ping` 可用于主连接和诊断专线。`unsubscribe` 只能撤销本连接创建的订阅，按原订阅方法校验能力组。`subscribe` 需要 `core`，`workflow_subscribe` 需要 `workflows`。诊断专线只用 `logs_unsubscribe` 退订。条件字段另查契约。例如 `start_turn.attachments` 和 `root_history.include_media` 需要 `media`，`start_turn.profile_ref` 需要 `profiles`。获得某个组仍须满足具体方法和字段的限制。缺少必需组时客户端停止握手流程，缺少操作授权时拒绝该操作，返回 `unsupported_command`。[TUI 装配](../../cmd/starscode/tui.go) · [终端握手](../../cmd/starscode/turn_ipc.go) · [握手校验](../../internal/coreclient/client.go)
 
 TUI 的 `--continue` 使用 `latest_root`，会话列表使用 `list_roots`，`F6` 查看待审批和待回答项，`F7` 查询当轮交接详情，`F8` 查看和管理[共享资料](#轮次交接请求)。真正断线时重拨已有端点，按新的 `hello_ack` 更新能力。允许重试的写命令仅在同一实例用原请求 ID 和参数重试一次。交接启动丢失响应时，只按原键[核实命令回执](#跨重启核实写回执)，再按原对话和轮次核对交接回执。即使连接到同一实例，也不会再次提交交接正文。[Core 连接](../../cmd/starscode/core_connection.go) · [交接面板](../../internal/tui/core_handoff.go)
 
@@ -558,7 +562,9 @@ TUI 用 `root_view` 打开已提交的根轮首屏，从 `head_seq` 订阅后续
 
 ### 会话媒体
 
-Windows 桌面端在主连接协商 `media` 组，用于[对话图片](installation.md#发送图片)、[短视频与追问](installation.md#发送短视频与追问)、[绘图、预览与另存](installation.md#绘图预览与另存)和[工作流媒体](installation.md#启动工作流)。CLI、TUI 没有媒体操作入口。服务端先核验 `instance_id`，再检查能力，最后解析专属参数。只传 ID 时，Core 根据受控元数据核验视频权限，缺少能力返回 `unsupported_command`。[能力协商](../../internal/localipc/protocol.go) · [Go 客户端](../../internal/coreclient/media.go)
+Windows 桌面端在主连接协商 `media` 组，用于[对话图片](installation.md#发送图片)、[短视频与追问](installation.md#发送短视频与追问)、[绘图、预览与另存](installation.md#绘图预览与另存)和[工作流媒体](installation.md#启动工作流)。轮次 CLI 和 TUI 主连接均不协商 `media`。服务端先核验 `instance_id`，再检查能力，最后解析专属参数。只传 ID 时，Core 根据受控元数据核验视频权限，缺少能力返回 `unsupported_command`。[能力协商](../../internal/localipc/protocol.go) · [Go 客户端](../../internal/coreclient/media.go)
+
+**终端星链。** 持久 TUI 为[星链媒体](usage.md#星链媒体)另连主连接对应的同一 Core 实例。启动含媒体的任务需 `media` 和 `workflows`，保留主连接已获的 `profiles`。用户确认后在该连接复核预检与原件，再上传种子或启动含绘图行星的任务。待审媒体需 `media`、`core` 和 `workflows`。客户端按人工门、输入端口和生产尝试核对引用。图片分片读回后核验摘要，视频只查 `media_stat`。仅可导出当前待审的行星生成图。上传、启动和导出各步只发一次，核实回执另需 `core`，不会续传或代答审批。[连接与回执](../../internal/coreclient/workflow_media.go) · [上传与启动](../../internal/tui/core_star_media_start.go) · [人工门](../../internal/tui/core_star_media_preview.go) · [导出](../../internal/tui/core_star_media_export.go)
 
 | 媒体操作 | 方法与字段 |
 | --- | --- |
@@ -592,7 +598,7 @@ Go 客户端可用 `HelloAck.Supports(localipc.GroupMedia)` 检查视频能力�
 
 ### 模板接口与预检
 
-角色模板归 `profiles`，工作流模板归 `workflows`。服务端先核对 `instance_id`，再核对能力组，最后解析专属参数。临时 Core 只开放读取和使用，冻结副本仅驻内存，管理命令返回 `unsupported_command`。[Windows 桌面桥](#windows-桌面桥)的主连接请求这两个组，轮次 CLI 和 TUI 只额外请求 `profiles`。[能力装配](../../internal/core/core.go) · [协议分发](../../internal/localipc/protocol.go)
+角色模板归 `profiles`，工作流模板归 `workflows`。服务端先核对 `instance_id`，再核对能力组，最后解析专属参数。临时 Core 对模板只开放读取和使用，冻结副本仅驻内存，管理命令返回 `unsupported_command`。[Windows 桌面桥](#windows-桌面桥)和 [TUI](usage.md#终端群星工作台) 的主连接请求这两个组。轮次 CLI 只请求其中的 `profiles`。[能力装配](../../internal/core/core.go) · [协议分发](../../internal/localipc/protocol.go)
 
 | 操作 | 角色模板（`profiles`） | 工作流模板（`workflows`） |
 | --- | --- | --- |
@@ -625,13 +631,15 @@ Go 客户端可用 `HelloAck.Supports(localipc.GroupMedia)` 检查视频能力�
 
 **星链启动权限。** `workflow_preflight` 和 `workflow_start` 接受相同的可选 `permission_intents` 和 `share_task_reports`。前者是最多 64 个 `{node_id,intent}` 的数组，仅接受本图中不重复的恒星或行星。未列出的节点沿用模板。`strict_read_only` 要求可强制的 Plan。`prefer_read_only` 对 Native 使用 Plan，对 Codex 和 Claude Code 则保留只读指令，并标明仍有写入能力。`execute` 走正常执行检查。后者仅在为真时授权[简报和文本产物](installation.md#行星简报和文本产物)，不增加工具权限。[意图校验](../../internal/localipc/workflow_permissions.go) · [执行权限](../../internal/core/workflow_permissions.go)
 
-请求了非空节点意图或开启共享时，通过预检的结果必须含 `permission_plan`。Core 优先选择已有授权覆盖的可行组合，逐节点列出实际后端、模型、模式、权限、只读保证和新增项。需要额外权限时 `requires_confirmation=true`。客户端须先取得用户确认，或核实本机记住的同一方案。若仅在已有权限内运行，仍须核对方案。**两种情况启动都要把预检的 `digest` 原样传为 `accepted_permission_digest`，只开启简报共享也一样。** 没有节点意图且不开启共享时，不传摘要。
+指定节点意图、开启共享或设置 `review_sharing=true` 时，通过预检的结果必须含 `permission_plan`。Core 优先选择已有授权覆盖的可行组合，逐节点列出实际后端、模型、模式、权限、只读保证和新增项。需要额外权限时 `requires_confirmation=true`。客户端须先取得用户确认，或核实桌面端记住的同一方案。若仅在已有权限内运行，仍须核对方案。**启动要把预检的 `digest` 原样传为 `accepted_permission_digest`。**
+
+TUI 在沿用全部节点权限且关闭共享时，预检和启动均带 `review_sharing=true`。此时摘要仅核对方案是否改变，核验后保留原自动选模和续轮策略，不新增授权。三项均未启用时不传摘要。[终端预检与启动](../../internal/tui/core_star_chain_start.go)
 
 摘要绑定配置范围、目标工作区身份、星链和角色版本、节点策略、主模型选择、实际模型连接、权限与审批、共享选择和接收者。Core 在冻结实例、选模或启动后端前重新计算。缺少摘要、摘要不符或超出原方案时拒绝启动。该方案只允许预检确定的模型组合，首次分派、重试、改参和续轮仍受核验。恒星续轮在准入前沿用原有的只读或审批限制。即使实例后来允许 Full，原来要求审批的恒星和后续分派仍须遵守该限制。[启动校验](../../internal/core/workflow_start.go) · [原权限与重放](../../internal/core/tree_workflow_permissions.go) · [桌面确认](../../desktop/ui/src/workflow-permission-review.ts)
 
 ### 工作流运行与控制
 
-一个 `tree_id` 标识一个工作流实例，`run_id` 只标识一轮恒星监督。Go 客户端和 [Windows 桌面桥](#windows-桌面桥)通过 IPC 2.0 的 `workflows` 组调用下表方法。轮次 CLI 和 TUI 不请求该组。[能力装配](../../internal/core/core.go) · [协议分发](../../internal/localipc/protocol.go)
+一个 `tree_id` 标识一个工作流实例，`run_id` 只标识一轮恒星监督。[终端群星工作台](usage.md#终端群星工作台)通过 Go 客户端调用下表方法，与 [Windows 桌面桥](#windows-桌面桥)共用 IPC 2.0 的 `workflows` 组。轮次 CLI 不请求该组。[能力装配](../../internal/core/core.go) · [协议分发](../../internal/localipc/protocol.go)
 
 | 操作 | 方法 | 用途 |
 | --- | --- | --- |
@@ -665,6 +673,10 @@ Go 客户端可用 `HelloAck.Supports(localipc.GroupMedia)` 检查视频能力�
 `head_seq` 是物理树头，`state_seq` 是最近改变图的提交序号。用后者作 `workflow_subscribe(workspace, tree_id, after_state_seq)` 的游标。普通输出可使序号跳跃。每帧 `workflow_delta` 的 `prev_state_seq` 必须等于已应用游标。按键整项替换 `changes` 中的条目，移除 `deleted=true` 的项，全部成功后再推进到新的 `state_seq`。节点失效时以 `valid` 判断现有产物能否使用。恒星与下游节点在同一帧时，Go 和 Rust 核对每条恒星输入的发布版本 `output_attempt_no`、输出端口、类型、模态、字节数与 SHA-256 摘要。Go 客户端和桌面端在合并分页或增量后对全图作相同核对。同一实例首次出现的初始产物不能归到已确认结束且未发布产物的尝试。后续刷新不得替换、删除已发布的初始产物或改变其版本。[增量发布](../../internal/core/workflow_stream.go) · [订阅传输](../../internal/localipc/workflow_stream.go)
 
 Go 客户端可用 `Client.WatchWorkflow` 串行接收完整的只读 `WorkflowSnapshot`。配置 `Redial` 后，同代断线从已应用游标续订，换代重读全图。前序不符、历史淘汰或增量超帧时按 `cursor_expired` 重取快照。两次成功应用增量之间最多重连一次、因缺口重取一次。游标超前直接返回 `cursor_ahead`，回调报错即停止。慢端断连只影响该连接。[游标确认](../../internal/coreclient/workflow_stream.go) · [跟随与恢复](../../internal/coreclient/workflow_watch.go)
+
+TUI 在 `F4` → `1` 选定任务后按项目与树跟随执行图，按当前图和所选节点读取[历史、差异、用量和记录](usage.md#核对执行与验收)。切换任务或连接变化后，旧图返回的结果不能更新新图。角色首轮、模板、启动和控制写入只发送一次。跟随中断时重读原树，写入结果未知时按原实例、方法和请求 ID [核实回执](usage.md#核实群星写入)。[跟随执行图](../../internal/tui/core_stars_watch.go) · [记录查询](../../internal/tui/core_star_inspect.go) · [启动](../../internal/coreclient/workflow_start_once.go) · [控制](../../internal/tui/core_star_control_write.go)
+
+通过会话列表或 `--session` 打开星链时，对话区和群星共用该树的控制回执。已获 `workflows` 时，`F6` 和整轮取消会先核实原轮次和待项，再打开群星核对页。仅有 `core` 时，持久 TUI 对星链的单题回答、普通审批和整轮取消使用同一实例的短连接，关闭自动重发。换代或权限变化不解除原请求锁定。[快捷键分流](../../internal/tui/core_stars_agent.go) · [写入与回执](../../internal/tui/core_stars_agent_write.go)
 
 #### 挂起决策与失租裁决
 
@@ -757,7 +769,7 @@ Go 客户端可用 `Client.WatchWorkflow` 串行接收完整的只读 `WorkflowS
 
 ### 实例检查与元数据刷新
 
-持久 Core 通过 `inspection` 组提供下列命令。临时 Core 不开放这些方法。[Windows 桌面设置](configuration.md#检查实例与发现模型)按已授予的能力提供操作。通用 ACP 的配置读写属于 `profiles`，手动检查使用 `inspection` 组的 `acp_inspect`。轮次 CLI 和 TUI 均不请求检查组。[`starscode models refresh`](usage.md#模型列表与刷新) 直接更新本地缓存。[Core 能力表](../../internal/core/core.go) · [能力协商](../../internal/localipc/protocol.go)
+持久 Core 通过 `inspection` 组提供下列命令。临时 Core 不开放这些方法。[Windows 桌面设置](configuration.md#检查实例与发现模型)按已授予的能力提供操作。[持久 TUI](usage.md#tui-操作)在用户明确选择查询时使用[独立检查连接](../../internal/coreclient/inspection.go)，取消查询时保留主连接的会话订阅。通用 ACP 的配置读写属于 `profiles`，手动检查使用 `inspection` 组的 `acp_inspect`。轮次 CLI 不请求检查组。[`starscode models refresh`](usage.md#模型列表与刷新) 直接更新本地缓存。[Core 能力表](../../internal/core/core.go) · [能力协商](../../internal/localipc/protocol.go)
 
 | 命令 | 操作范围 | 返回内容 |
 | --- | --- | --- |
@@ -868,7 +880,7 @@ Core 接受整数 `timeout_ms`，目录刷新等检查为 1–30000 毫秒，默
 
 持久和临时 Core 通过 `core` 组提供项目和会话列表、会话管理、归档、置顶、失租裁决、[任务历史和取消](#任务历史与取消)。请求信封有效时，服务端依次校验 `instance_id`、方法和选项所需的能力、专属参数，失败分别为 `instance_changed`、`unsupported_command`、`protocol_error`。Go 客户端在发帧前检查能力。列表和历史读取不占用写回执。临时 Core 只操作本实例的内存会话和输入。[能力表](../../internal/core/core.go) · [能力协商](../../internal/localipc/protocol.go) · [终端使用范围](usage.md#会话管理与输入历史)
 
-`core` 提供两种只读列表。[Windows 桌面侧栏](installation.md#查看线程与任务树)用它们浏览项目和按标题打开会话。TUI 用 `list_roots` 列出当前工作区的最近会话，轮次 CLI 不调用这两项查询。索引每页重新扫描当前集合，`limit` 为 1–50，默认 50。若 `truncated=true`，下一页用返回的游标从末项之后继续。
+`core` 提供两种只读列表。[Windows 桌面侧栏](installation.md#查看线程与任务树)用它们浏览项目和按标题打开会话。TUI 用 `list_roots` 列出当前工作区的最近会话，准备星链时用 `list_workspaces` [选择工作目录](usage.md#从预设或已有星链启动)。跨项目查看星链用 `list_workflow_sessions`，另需 `workflows`。轮次 CLI 不查询项目和星链目录。索引每页重新扫描当前集合，`limit` 为 1–50，默认 50。若 `truncated=true`，下一页用返回的游标从末项之后继续。
 
 | 方法与参数 | 列表和每项字段 | 下一页游标 |
 | --- | --- | --- |

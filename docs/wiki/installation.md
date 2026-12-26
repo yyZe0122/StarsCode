@@ -116,7 +116,7 @@ $starscode = "$env:LOCALAPPDATA\Programs\StarsCode Desktop\starscode.exe"
 
 ### 配置与启动
 
-桌面端、持久 CLI 和 TUI 在同一机器、同一系统用户和同一规范化配置目录下共用一个 Core、配置与会话。三端使用 `STARSCODE_HOME`，默认是 `%USERPROFILE%\.starscode`。首次打开时，桌面端可按当前用户的私有权限创建缺失的配置目录。即使 `agent.local.json` 和 `agent.json` 都不存在，也能启动并连接 Core。这个过程不会生成配置模板。已有文件时优先使用 `agent.local.json`，遇到访问错误、目录或重解析点会停止冷启动。
+桌面端、持久 CLI 和 TUI 在同一机器、同一系统用户和同一规范化配置目录下共用一个 Core、配置与会话。三端使用 `STARSCODE_HOME`，默认是 `%USERPROFILE%\.starscode`。首次打开时，桌面端和持久 TUI 可按当前用户的私有权限创建缺失的配置目录。即使 `agent.local.json` 和 `agent.json` 都不存在，也能启动并连接 Core。这个过程不会生成配置模板。已有文件时优先使用 `agent.local.json`，遇到访问错误、目录或重解析点会停止冷启动。
 
 要[跨端接管](usage.md#跨端续聊与接管)，请在同一项目用原树 ID 打开。另一端只能使用本次连接已协商的能力。关闭窗口或终端只结束跟随。临时会话不能接管。
 
@@ -704,7 +704,7 @@ Codex 有时会在一段文字结束时才说明它是进度还是回答。这�
 
 ##### 行星简报和文本产物
 
-启动前在“**共享行星简报和文本产物**”里选“共享”或“不共享”。已有星链首次使用时会提醒你选择，未选时不共享。新预设“创建并运行”默认共享，保存后会列出本次接收恒星、发送行星、文本端口和模型，请核对后再启动。只点“创建星链”不会启动，也不会记住默认值。
+桌面端启动前在“**共享行星简报和文本产物**”里选“共享”或“不共享”。已有星链首次使用时会提醒你选择，未选时不共享。新预设“创建并运行”默认共享，保存后会列出本次接收恒星、发送行星、文本端口和模型，请核对后再启动。只点“创建星链”不会启动，也不会记住默认值。[交互式终端](usage.md#从预设或已有星链启动)的新草稿默认不共享，在准备页按 `S` 切换。
 
 - **已关闭**时，恒星仍能看到节点状态和产物引用，例如端口、版本和摘要值。这条通道不传行星简报或产物正文。节点显示“已完成”也不能证明恒星读过交付内容。
 - **已开启**时，权限和审批允许的简报、能放入本次结果的短文会随结果送达恒星。长文或当前放不下的文字可由恒星用[任务记录工具](tools.md#任务记录)按需分页查阅。仅限当前有效的内联文本，即行星直接写在交付结果里的文字。要求逐次审批时不会自动发送。
@@ -975,13 +975,17 @@ Windows PowerShell：
 
 ## 首次启动
 
-使用 Windows 桌面端可直接在[首次设置](#配置与启动)中创建配置。以下步骤适用于命令行。
+**直接进入终端。** 在工作目录运行 `starscode`。还没有配置时，按提示[添加官方 Agent 或直连 API](usage.md#在终端添加和管理连接)。如果安装脚本已生成配置模板，按 `Ctrl+L` 再按 `+` 添加连接，或输入 `/model manage` 查看已有实例。也可以在 Windows 桌面端的[首次设置](#配置与启动)中完成配置。
+
+在新对话按 `Ctrl+L` → `F3` [选恒星](usage.md#选用和管理角色)。需要多个角色协作时，按 `F4` 或输入 `/stars` 打开[终端群星工作台](usage.md#终端群星工作台)。按 `2` → `P` 浏览星链预设，按 `1` 查看任务。脚本用的 `starscode run` 只启动普通轮次。
+
+**手工配置或用于脚本。** 也可以先生成模板再填写配置。
 
 1. 用 `starscode config validate` 在 `STARSCODE_HOME`（默认 `~/.starscode`）创建缺失的 `agent.json`、`env` 和[全局默认规则文件](skills.md#运行规则)。
 2. 在生成的 `env` 中填写默认模型 `deepseek1/deepseek-chat` 需要的 `DEEPSEEK1_API_KEY`，或按配置说明更换 provider。模板生成后，配置检查会报告缺少的密钥。[配置说明](configuration.md)
 3. 再次执行 `starscode config validate`，通过本地检查后在工作目录运行 `starscode`、`starscode --mode plan` 或 `starscode tui --mode plan`，三种方式均进入 Core TUI。stdin 和 stdout 都须连接到终端。脚本使用 `starscode run "任务"`。
 
-持久 TUI 和轮次 CLI 连接同一 `STARSCODE_HOME` 对应的 Core，首次启动 Core 时只读检查已有配置。缺少配置时会提示执行 `starscode config validate`。`--config-dir` 是内部 `core serve` 的专用参数。[配置加载](configuration.md#加载与密钥)
+持久 TUI 和轮次 CLI 连接同一 `STARSCODE_HOME` 对应的 Core。轮次 CLI 冷启动仍需已有配置，缺少时会提示执行 `starscode config validate`。`--config-dir` 是内部 `core serve` 的专用参数。[配置加载](configuration.md#加载与密钥)
 
 首次设置客户端可直接通过内部 `core serve` 入口启动持久 Core。若配置根尚不存在，该入口仅可创建宿主选定的 `STARSCODE_HOME` 或默认目录。两份 JSON 都不存在时可连接并通过 `config_init` 初始化，已有 `env` 保留，启动和查询均不补模板。[本机配置管理](configuration.md#本机配置管理)
 

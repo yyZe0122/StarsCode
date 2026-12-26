@@ -39,7 +39,7 @@ StarsCode 集成了 [Codex、Claude Code、Kimi Code 和 Antigravity CLI](docs/w
 
 ## 群星 · 自定义多 Agent 工作流
 
-在[群星](docs/wiki/installation.md#启动工作流)里，选好项目或 Git 工作树就能运行星链。你可以从[六套预设](docs/wiki/configuration.md#从群星预设新建)开始，也可以自定义角色、模型和步骤之间的连接。群星首页集中显示各项目正在运行和等待处理的任务。你可以在运行中[补充要求](docs/wiki/installation.md#给星链补充要求)，无需打断当前步骤。
+在[桌面端](docs/wiki/installation.md#启动工作流)和[交互式终端](docs/wiki/usage.md#终端群星工作台)都能编排和运行星链。选好项目或 Git 工作树，从[六套预设](docs/wiki/configuration.md#从群星预设新建)开始，或自定义角色、模型和步骤之间的连接。你可以跨项目查看进度、核对交付并处理审批，也可以在运行中[补充要求](docs/wiki/installation.md#给星链补充要求)，无需打断当前步骤。
 
 恒星负责分派任务、核对行星交付的证据，并逐项说明哪些要求已经核实、哪些还有待验证。你可以选择是否向恒星共享行星简报和文本产物。开启严格验收后，如果证据不足，由你决定是否接受缺口。
 
@@ -49,6 +49,7 @@ StarsCode 集成了 [Codex、Claude Code、Kimi Code 和 Antigravity CLI](docs/w
 
 ## 本地开发，桌面与终端接力
 
+- **只用键盘接入模型。** 在[终端](docs/wiki/usage.md#tui-操作)里复用官方 Agent 的本机登录，或添加直连 API。写到一半也能搜索并切换下一轮模型，回来继续编辑原稿。
 - **并行尝试不同方案。** [独立 Git 工作树](docs/wiki/installation.md#独立工作树)让不同分支上的任务各用一份工作目录，互不覆盖未提交的修改。
 - **从改动发起讨论。** 在桌面端把 [Git 差异](docs/wiki/installation.md#查看项目改动)中的一行连同文件名和行号引用到草稿。代码和对话可以[分别回退或一起回退](docs/wiki/usage.md#回滚轮次)。
 - **跨项目跟进任务。** 从[待办与失败清单](docs/wiki/installation.md#待办与失败清单)回到已加载会话中的提问、审批和失败任务。

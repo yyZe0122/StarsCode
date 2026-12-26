@@ -2,7 +2,7 @@
 
 [下载 StarsCode](installation.md#下载) · [常见问题与注意事项](faq.md) · [升级前核对](installation.md#升级前核对)
 
-Windows [桌面工作台](installation.md#切换工作台)有两个主面板。**Agent** 用于对话和委派，**群星** 用于运行星链、管理角色和编辑工作流。Windows、macOS 和 Linux 也可使用 [CLI 与 TUI](usage.md)。三端共用按需启动的本机 Core。
+Windows [桌面工作台](installation.md#切换工作台)有两个主面板。**Agent** 用于对话和委派，**群星** 用于运行星链、管理角色和编辑工作流。Windows、macOS 和 Linux 用户也可以在交互式终端按 `F4` 进入[群星](usage.md#终端群星工作台)，或用 [CLI](usage.md#cli) 从脚本发起普通轮次。三端共用按需启动的本机 Core。
 
 在[桌面设置](configuration.md#桌面设置)管理[模型连接](configuration.md#检查实例与发现模型)和[权限](configuration.md#权限档位与工具规则)，调整[外观与字体](configuration.md#外观与字体)、[布局和快捷键](configuration.md#工作台偏好)。
 
@@ -24,7 +24,8 @@ Windows [桌面工作台](installation.md#切换工作台)有两个主面板。*
 | [群星 → 任务](installation.md#查看工作流进度) | [补充要求](installation.md#给星链补充要求)、[行星简报和文本产物](installation.md#行星简报和文本产物)、[挂起决策](installation.md#处理工作流决策)与[失租裁决](installation.md#裁决失租轮次) |
 | [通用 ACP 程序](configuration.md#通用-acp-程序) | OpenCode、GitHub Copilot CLI、Gemini CLI、Node.js 和 Python 适配器示例、手动检查、权限与[简单表单](tools.md#acp-工具与审批) |
 | [桌面检查与诊断](installation.md#查看诊断日志) | [检查实例与发现模型](configuration.md#检查实例与发现模型)、[模型限额与参考价格](configuration.md#模型元数据)、[本机官方程序、版本和推理强度](configuration.md#官方-cli-版本检查)、[筛选诊断日志、实时跟随与断线补读](installation.md#查看诊断日志) |
-| [CLI 与 TUI](usage.md) | Core 入口、[`--role` 与轮次参数](usage.md#持久轮次)、v2 会话选择、快捷键、[跨端续聊与接管](usage.md#跨端续聊与接管)、取消、事件输出 |
+| [CLI 与 TUI](usage.md) | [在终端添加和管理连接](usage.md#在终端添加和管理连接)、[`--role` 与轮次参数](usage.md#持久轮次)、v2 会话选择、快捷键、[跨端续聊与接管](usage.md#跨端续聊与接管)、取消、事件输出 |
+| [终端群星工作台](usage.md#终端群星工作台) | [选用和管理角色](usage.md#选用和管理角色)、[从预设或已有星链启动](usage.md#从预设或已有星链启动)、[星链媒体](usage.md#星链媒体)、[编辑星链图](usage.md#编辑星链图)、[核对执行与验收](usage.md#核对执行与验收)、[介入与恢复](usage.md#介入与恢复)、[核实群星写入](usage.md#核实群星写入) |
 | [配置与模型](configuration.md) | [桌面首次设置](installation.md#配置与启动)、[模型与连接](configuration.md#桌面设置)、[默认分配](configuration.md#默认分配)、[官方连接权限](configuration.md#官方连接权限)、[自动保存与编辑草稿](configuration.md#自动保存与编辑草稿)、[本地凭据](configuration.md#桌面凭据)、[本机配置管理](configuration.md#本机配置管理)、[外观与字体](configuration.md#外观与字体)、[模型推理强度](configuration.md#推理强度与可选档位)、配置字段、功能开关、启动校验、模型目录与运行快照、模型角色和 MCP |
 | [工具](tools.md) | [普通任务分派](tools.md#普通任务分派)、[按需绘图](tools.md#按需绘图)、[查回共享资料](tools.md#查回共享资料)、工具目录、参数、启用条件和模式限制 |
 | [规则、技能与模板](skills.md) | [自带提示词的语言](skills.md#自带提示词的语言)、[全局默认规则](skills.md#运行规则)、[模型提示词](skills.md#模型提示词)、规则路径、技能加载和 slash 模板 |

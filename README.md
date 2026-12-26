@@ -39,7 +39,7 @@ When you switch agents, you can [preview and choose what to share](docs/wiki/ins
 
 ## Stars · Custom multi-agent workflows
 
-In [Stars](docs/wiki/installation.md#启动工作流), choose a project or Git worktree and run a workflow. Start with one of [six presets](docs/wiki/configuration.md#从群星预设新建) or customize the roles, models and connections between steps. The home view brings together running tasks and open decisions across projects. You can [add requirements](docs/wiki/installation.md#给星链补充要求) during a run without interrupting the current step.
+Build and run workflows on the [desktop](docs/wiki/installation.md#启动工作流) or in the [interactive terminal](docs/wiki/usage.md#终端群星工作台). Choose a project or Git worktree, then start with one of [six presets](docs/wiki/configuration.md#从群星预设新建) or customize the roles, models and connections between steps. Track progress across projects, review results and handle approvals. You can also [add requirements](docs/wiki/installation.md#给星链补充要求) without interrupting the current step.
 
 The supervisor assigns work, checks the evidence returned by each agent, and shows which requirements were verified and which still need review. You control whether agents share their reports and text outputs. With strict acceptance enabled, you decide whether to accept any gaps in the evidence.
 
@@ -49,6 +49,7 @@ In this example, a reviewer can send code back for changes. You can also add a h
 
 ## Local development across desktop and terminal
 
+- **Set up models from the keyboard.** In the [terminal](docs/wiki/usage.md#tui-操作), use an official agent’s existing local login or connect directly to an API. Search for a different model for the next turn and pick up where you left off in your draft.
 - **Parallel experiments.** [Git worktrees](docs/wiki/installation.md#独立工作树) give each branch its own directory, keeping uncommitted changes separate.
 - **Discuss a change.** Quote a line from a [Git diff](docs/wiki/installation.md#查看项目改动) in a desktop draft with its file name and line number. You can [rewind code and conversation history independently or together](docs/wiki/usage.md#回滚轮次).
 - **Follow up across projects.** The [review queue](docs/wiki/installation.md#待办与失败清单) takes you back to questions, approval requests and failed tasks in loaded sessions.

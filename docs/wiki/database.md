@@ -2,7 +2,7 @@
 
 桌面端、TUI 和轮次 CLI 共用持久 Core。它把平台状态保存在 `<config>/platform/v2/core.db` 的 SQLite WAL 数据库里，换代后按已提交事件恢复。Core 的 Native Store 位于 `<config>/platform/v2/native-sessions/<sha256_hex(session_id)>/`，按绑定的私有会话 ID 恢复模型上下文。此目录名由完整会话 ID 的小写 SHA-256 得出。[Core 生命周期](architecture.md#core-生命周期)
 
-`starscode tui --session T` 按当前工作区打开 v2 根树视图并等待输入；`starscode run --session T "任务"` 则在该工作区的普通根树上直接发起新轮。TUI 的会话选择器显示工作区最近活跃的最多 50 棵根树。指定轮次可用 `/resume T R` 查看，或用 `starscode attach T R` 跟随。子会话由原父节点通过 `task_id` 续接。[CLI 与 TUI 使用说明](usage.md)
+`starscode tui --session T` 按当前工作区打开 v2 根树视图并等待输入。`starscode run --session T "任务"` 在该工作区的普通根树上直接发起新轮。TUI 的 `/sessions` 显示工作区最近活跃的最多 50 棵未归档根树。指定轮次可用 `/resume T R` 查看，或用 `starscode attach T R` 跟随。跨项目查找星链及其归档任务请用 [`F4` → `1`](usage.md#终端群星工作台)。子会话由原父节点通过 `task_id` 续接。[CLI 与 TUI 使用说明](usage.md)
 
 ## 模型调用与独立选模
 
