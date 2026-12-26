@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 	"unicode"
@@ -26,10 +27,13 @@ type coreModelRow struct {
 
 type coreModelPicker struct {
 	stop      context.CancelFunc
+	all       []coreModelRow
 	rows      []coreModelRow
+	names     map[coreModelRow]string
 	declared  []providerconfig.ProviderInstance
 	available bool
 	focus     int
+	search    coreAnswerEditor
 	editor    *coreAnswerEditor
 	notice    string
 }
@@ -48,19 +52,29 @@ func (m *coreModel) loadModelSnapshot() *providerconfig.Snapshot {
 }
 
 func (m *coreModel) openModelPicker() tea.Cmd {
-	picker := &coreModelPicker{}
+	picker := &coreModelPicker{names: make(map[coreModelRow]string)}
 	if snapshot := m.loadModelSnapshot(); snapshot != nil {
 		picker.available = true
 		picker.declared = snapshot.ProviderInstances()
+		instances := make(map[string]providerconfig.CatalogInstance)
+		for _, inst := range snapshot.Catalog().Instances {
+			if inst.Enabled {
+				instances[inst.ID] = inst
+			}
+		}
 		for _, model := range snapshot.Models {
-			if _, _, ok := driver.SplitModelRef(model.ID); ok {
+			if instance, key, ok := driver.SplitModelRef(model.ID); ok {
 				id, _ := snapshot.ModelDriver(model.ID)
-				picker.rows = append(picker.rows, coreModelRow{ref: model.ID, driverID: id})
+				row := coreModelRow{ref: model.ID, driverID: id}
+				picker.rows = append(picker.rows, row)
+				picker.names[row] = coreModelName(instances[instance], key)
 			}
 		}
 		for _, instance := range picker.declared {
 			if instance.Driver != driver.NativeID {
-				picker.rows = append(picker.rows, coreModelRow{instanceID: instance.ID, driverID: instance.Driver})
+				row := coreModelRow{instanceID: instance.ID, driverID: instance.Driver}
+				picker.rows = append(picker.rows, row)
+				picker.names[row] = coreModelName(instances[instance.ID], "")
 			}
 		}
 	}
@@ -69,6 +83,7 @@ func (m *coreModel) openModelPicker() tea.Cmd {
 		picker.rows = append(picker.rows, coreModelRow{driverID: id})
 	}
 	picker.rows = append(picker.rows, coreModelRow{clear: true})
+	picker.all = picker.rows
 	m.setPanel(coreNoPanel)
 	m.modelPicker = picker
 	m.continuity = nil
@@ -131,9 +146,27 @@ func (m *coreModel) stopCatalog() {
 }
 
 func (m *coreModel) modelCommand(tail string) tea.Cmd {
-	if strings.TrimSpace(tail) == "" {
+	args := strings.Fields(tail)
+	if len(args) == 0 {
 		m.input.Reset()
 		return m.openModelPicker()
+	}
+	// A provider name may start with "add " or "manage ". Only model references contain '/'.
+	if !strings.Contains(tail, "/") && (args[0] == "add" || args[0] == "manage") {
+		manage := args[0] == "manage"
+		var product string
+		if len(args) == 2 && !manage {
+			switch args[1] {
+			case "codex", "claude", "kimi", "antigravity", "openai", "anthropic", "gemini", "deepseek", "custom":
+				product = args[1]
+			}
+		}
+		if len(args) != 1 && product == "" {
+			m.selectionNotice("用法 /model add [codex|claude|kimi|antigravity|openai|anthropic|gemini|deepseek|custom] 或 /model manage")
+			return nil
+		}
+		m.input.Reset()
+		return m.openConnect(product, manage)
 	}
 	// Consume just the argument delimiter so model references keep their exact bytes.
 	_, n := utf8.DecodeRuneInString(tail)
@@ -143,6 +176,7 @@ func (m *coreModel) modelCommand(tail string) tea.Cmd {
 		driverID, ref = ref[:i], ref[i+n:]
 	}
 	notice, err := m.stageModelFromConfig(ref, driverID)
+	m.motion.result(err == nil)
 	if err != nil {
 		m.selectionNotice(err.Error())
 		return nil
@@ -162,12 +196,22 @@ func (m *coreModel) stageModelFromConfig(ref, driverID string) (string, error) {
 	return m.stageModel(ref, driverID, declared)
 }
 
-func (m *coreModel) modelPickerKey(msg tea.KeyPressMsg) {
+func (m *coreModel) modelPickerKey(msg tea.KeyPressMsg) tea.Cmd {
 	p := m.modelPicker
-	row := p.rows[p.focus]
 	pressed := msg.String()
+	if pressed == "esc" {
+		if p.search.text != "" {
+			p.editor, p.search, p.notice = nil, coreAnswerEditor{}, ""
+			p.filter()
+			m.refresh(false)
+		} else {
+			m.closePanel()
+		}
+		return nil
+	}
 	if p.editor != nil {
 		if pressed == "enter" {
+			row := p.rows[p.focus]
 			ref := p.editor.text
 			if row.instanceID != "" {
 				ref = row.instanceID + "/" + ref
@@ -181,40 +225,70 @@ func (m *coreModel) modelPickerKey(msg tea.KeyPressMsg) {
 			}
 			m.refresh(false)
 		}
-		return
+		return nil
 	}
 	switch pressed {
-	case "up":
-		p.focus = max(0, p.focus-1)
-	case "down":
-		p.focus = min(len(p.rows)-1, p.focus+1)
+	case "f2":
+		return m.openConnect("", true)
+	case "+", "shift++":
+		return m.openConnect("", false)
+	case "up", "down", "pgup", "pgdown":
+		step := 1
+		if pressed == "pgup" || pressed == "pgdown" {
+			step = m.modelPageSize()
+		}
+		if pressed == "up" || pressed == "pgup" {
+			step = -step
+		}
+		p.focus = max(0, min(len(p.rows)-1, p.focus+step))
 	case "enter":
+		if len(p.rows) == 0 {
+			return nil
+		}
+		row := p.rows[p.focus]
 		if row.clear {
 			m.setModelSelection(nil)
 			m.stopCatalog()
 			m.modelPicker = nil
+			m.motion.result(true)
 			m.selectionNotice("")
-			return
+			return nil
 		}
 		if m.needsPersistentDriver(row.driverID) {
 			p.notice = row.driverID + " 需要持久 Core"
+			m.motion.result(false)
 			m.refresh(false)
-			return
+			return nil
 		}
 		if row.ref != "" {
 			m.pickModel(row.ref, "")
-			return
+			return nil
 		}
 		p.editor = &coreAnswerEditor{}
+	case "tab", "shift+enter", "ctrl+j":
+		return nil
 	default:
-		return
+		if msg.Text == "+" {
+			return m.openConnect("", false)
+		}
+		previous := p.search.text
+		if pressed == "ctrl+u" {
+			p.search = coreAnswerEditor{}
+		} else {
+			p.search.key(msg)
+		}
+		if previous != p.search.text {
+			p.filter()
+		}
 	}
 	p.notice = ""
 	m.refresh(false)
+	return nil
 }
 
 func (m *coreModel) pickModel(ref, driverID string) {
 	notice, err := m.stageModel(ref, driverID, m.modelPicker.declared)
+	m.motion.result(err == nil)
 	if err != nil {
 		m.modelPicker.notice = err.Error()
 		m.refresh(false)
@@ -225,29 +299,115 @@ func (m *coreModel) pickModel(ref, driverID string) {
 	m.selectionNotice(notice)
 }
 
-func (m *coreModel) modelPickerText() string {
-	p := m.modelPicker
-	lines := []string{"选择下一轮模型"}
-	if !p.available {
+// Use only catalog labels. Never search credentials, programs or connection URLs.
+func coreModelName(inst providerconfig.CatalogInstance, model string) string {
+	var parts []string
+	switch inst.Driver {
+	case providerconfig.ClaudeDriver:
+		parts = append(parts, "Claude Code")
+	case providerconfig.ACPDriver:
+		if inst.Profile == providerconfig.KimiCodeACPProfile {
+			parts = append(parts, "Kimi Code")
+		}
+	case providerconfig.AntigravityDriver:
+		parts = append(parts, "Antigravity CLI")
+	case driver.NativeID:
+		parts = append(parts, "API "+inst.Protocol)
+	}
+	if inst.DisplayName != inst.ID {
+		parts = append(parts, inst.DisplayName)
+	}
+	if label := inst.Models[model]; label != "" && label != model {
+		parts = append(parts, label)
+	}
+	return cleanCoreText(answerLine.Replace(strings.Join(parts, " · ")))
+}
+
+func (p *coreModelPicker) filter() {
+	p.focus = 0
+	if p.search.text == "" {
+		p.rows = p.all
+		return
+	}
+	terms := strings.Fields(strings.ToLower(p.search.text))
+	p.rows = nil
+	for _, row := range p.all {
+		if row.clear {
+			continue
+		}
+		text := strings.ToLower(strings.Join([]string{row.driverID, row.instanceID, row.ref, p.names[row]}, " "))
+		if len(terms) != 0 && !slices.ContainsFunc(terms, func(term string) bool { return !strings.Contains(text, term) }) {
+			p.rows = append(p.rows, row)
+		}
+	}
+}
+
+func (m *coreModel) modelDetails(row coreModelRow, width int) []string {
+	var lines []string
+	if name := m.modelPicker.names[row]; name != "" {
+		lines = append(lines, name)
+	}
+	if !m.modelPicker.available {
 		lines = append(lines, "本地候选不可用")
 	} else {
 		lines = append(lines, "本地候选仅供参考，发送时由 Core 核验")
 	}
-	row := p.rows[p.focus]
 	if !row.clear {
 		switch {
 		case !m.client.HandoffNegotiated():
 			lines = append(lines, continuityText(nil))
-		case p.stop != nil:
+		case m.modelPicker.stop != nil:
 			lines = append(lines, "正在读取模型目录")
 		case m.continuity[row] != nil:
-			lines = append(lines, m.handoffLines("目录上限 · "+continuityText(m.continuity[row]))...)
+			lines = append(lines, "目录上限 · "+continuityText(m.continuity[row]))
 		default:
 			lines = append(lines, "未取得该目标的目录能力，交接时由 Core 核实")
 		}
 	}
+	return coreWrappedLines(strings.Join(lines, "\n"), width)
+}
+
+const corePickerColumns = 106
+
+func (m *coreModel) modelPageSize() int {
+	// Keep the page stable when the catalog arrives or the focused row changes.
+	reserve := 3
+	if m.width < corePickerColumns {
+		reserve += 5
+	}
+	return max(1, min(10, m.outputAndPanelHeight()-reserve))
+}
+
+func (m *coreModel) modelRow(i, width int) string {
+	p := m.modelPicker
+	row := p.rows[i]
+	cursor := "  "
+	if i == p.focus {
+		cursor = "› "
+	}
+	prefix := fmt.Sprintf("%s%2d  ", cursor, i+1)
+	if row.ref != "" {
+		if cur := m.binding.selection; cur.Driver == row.driverID && cur.Model == row.ref {
+			prefix += "[当前] "
+		}
+		if next := m.selections[m.draftKey].model; next != nil && next.ref == row.ref && next.targetDriver(m.currentDriver()) == row.driverID {
+			prefix += "[下轮] "
+		}
+	}
+	text := prefix + coreAbbreviate(m.modelPickerLabel(row), width-ansi.StringWidth(prefix))
+	return m.connectRow(ansi.Truncate(text, width, "…"), i == p.focus)
+}
+
+func (m *coreModel) modelPickerText() string {
+	p := m.modelPicker
+	budget := max(1, m.outputAndPanelHeight()-1)
+	title := "选择下一轮模型"
+	if len(p.rows) != 0 {
+		title += fmt.Sprintf("  %d/%d", p.focus+1, len(p.rows))
+	}
+	lines := []string{ansi.Truncate(title, m.width, "…")}
 	if p.notice != "" {
-		lines = append(lines, p.notice)
+		lines = append(lines, danger.Render(ansi.Truncate(cleanCoreText(p.notice), m.width, "…")))
 	}
 	if p.editor != nil {
 		row := p.rows[p.focus]
@@ -257,19 +417,52 @@ func (m *coreModel) modelPickerText() string {
 		} else if row.driverID != "" {
 			prompt += " · " + row.driverID
 		}
-		return strings.Join(append(lines, prompt, coreAnswerEditorText(*p.editor, m.width)), "\n")
+		lines = append(lines, coreAbbreviate(cleanCoreText(answerLine.Replace(prompt)), m.width), handoffEditorText(*p.editor, m.width))
+		lines = append(lines, m.modelDetails(row, m.width)...)
+		return strings.Join(lines[:min(len(lines), budget)], "\n")
 	}
-	selected := ansi.Hardwrap("› "+m.modelPickerLabel(p.rows[p.focus]), m.width, true)
-	visible := min(len(p.rows), max(1, m.outputAndPanelHeight()-len(lines)-2-strings.Count(selected, "\n")))
+	query := "筛选  ▏助手、实例或模型"
+	if p.search.text != "" {
+		query = "筛选" + handoffEditorText(p.search, max(4, m.width-4))
+	}
+	lines = append(lines, ansi.Truncate(query, m.width, "…"))
+	if len(p.rows) == 0 {
+		lines = append(lines, ansi.Truncate("无匹配 · Esc 清空筛选，或按 + 添加连接", m.width, "…"))
+		return strings.Join(lines[:min(len(lines), budget)], "\n")
+	}
+	wide := m.width >= corePickerColumns
+	listWidth, detailWidth := m.width, m.width
+	if wide {
+		listWidth = m.width * 2 / 5
+		detailWidth = m.width - listWidth - 3
+	}
+	detail := m.modelDetails(p.rows[p.focus], detailWidth)
+	if wide {
+		detail = append([]string{"焦点 · " + coreAbbreviate(m.modelPickerLabel(p.rows[p.focus]), detailWidth-7)}, detail...)
+	}
+	visible := min(len(p.rows), m.modelPageSize(), max(1, budget-len(lines)))
 	start := min(max(0, p.focus-visible/2), len(p.rows)-visible)
-	for i := start; i < start+visible; i++ {
-		if i == p.focus {
-			lines = append(lines, selected)
-		} else {
-			lines = append(lines, ansi.Truncate("  "+m.modelPickerLabel(p.rows[i]), m.width, "…"))
-		}
+	count := visible
+	if wide {
+		count = min(max(count, len(detail)), max(1, budget-len(lines)))
 	}
-	return strings.Join(lines, "\n")
+	for i := 0; i < count; i++ {
+		line := ""
+		if i < visible {
+			line = m.modelRow(start+i, listWidth)
+		}
+		if wide {
+			line += strings.Repeat(" ", listWidth-ansi.StringWidth(line)) + muted.Render(" │ ")
+			if i < len(detail) {
+				line += detail[i]
+			}
+		}
+		lines = append(lines, line)
+	}
+	if !wide {
+		lines = append(lines, detail...)
+	}
+	return strings.Join(lines[:min(len(lines), budget)], "\n")
 }
 
 func (m *coreModel) modelPickerLabel(row coreModelRow) string {

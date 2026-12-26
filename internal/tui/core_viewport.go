@@ -364,7 +364,7 @@ func (m *coreModel) viewportView() string {
 		b, row, text := m.outputRow(v.offset + i)
 		if b != nil {
 			focused := m.panelMode == coreOutputPanel && (m.output.focus == b.id || b.prefix != nil && m.output.focus == b.prefix.id)
-			text = b.row(row, m.width, focused)
+			text = m.outputStyle(b, row, b.row(row, m.width, focused), focused)
 		}
 		view.WriteString(text)
 		m.paintStats.joinedRows++

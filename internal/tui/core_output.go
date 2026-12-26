@@ -241,6 +241,8 @@ func (m *coreModel) projectRootOutput(seq int64, event driver.Event) bool {
 	b := o.tail()
 	history := m.supportsRootHistory()
 	switch event.Type {
+	case "usage", driver.EventContextUsage:
+		m.usage.observe(event)
 	case driver.EventMessagePreview:
 		if m.root.State != "running" || event.TaskID != "" || m.root.Selection.Driver != "codex" || m.tasks.cancelled[m.root.TreeID] {
 			return false
@@ -295,6 +297,7 @@ func (m *coreModel) projectRootOutput(seq int64, event driver.Event) bool {
 }
 
 func (m *coreModel) sealOutput() {
+	m.motion.pendingText, m.motion.blockFrames = coreBlockID{}, 0
 	o := &m.output
 	anchor, follow := m.outputAnchor(), m.atOutputBottom()
 	if m.shouldTrimLiveOutput() {

@@ -21,6 +21,7 @@ type coreStream struct {
 	ctx        context.Context
 	stop       context.CancelFunc
 	gen        uint64
+	liveAfter  time.Time
 	msgs       chan coreStreamMsg
 	applied    chan string              // the active run after projection, or empty while idle
 	subscribed chan struct{}            // closed after the subscribe request is sent
@@ -45,7 +46,7 @@ type coreRunStatus struct {
 func (m *coreModel) follow() tea.Cmd {
 	ctx, stop := context.WithCancel(m.ctx)
 	s := &coreStream{
-		ctx: ctx, stop: stop, gen: m.gen,
+		ctx: ctx, stop: stop, gen: m.gen, liveAfter: time.Now(),
 		msgs: make(chan coreStreamMsg), applied: make(chan string, 1), subscribed: make(chan struct{}),
 	}
 	m.stream = s
@@ -58,6 +59,9 @@ func (m *coreModel) follow() tea.Cmd {
 }
 
 func (m *coreModel) detach() {
+	m.motion.reset()
+	m.usage = coreUsage{}
+	m.viewport.invalidate()
 	m.output.preview = ""
 	m.stopImport()
 	m.stopShared()
@@ -340,6 +344,9 @@ func (m *coreModel) projectEvent(event localipc.TreeEvent) (coreEventEffect, err
 	if err := json.Unmarshal(event.Payload, &row); err != nil {
 		return coreEventOther, fmt.Errorf("tui: invalid %s event: %w", event.Type, err)
 	}
+	if m.motion.enabled && m.stream != nil {
+		defer m.liveMotion(event, row, m.atOutputBottom())
+	}
 	turn := localipc.RunParams{TreeID: event.TreeID, RunID: row.RunID}
 	if event.Type == "run.started" {
 		if !coreID.MatchString(row.RunID) || row.Selection.Driver == "" {
@@ -381,6 +388,7 @@ func (m *coreModel) projectEvent(event localipc.TreeEvent) (coreEventEffect, err
 		return coreEventOther, nil
 	}
 	if event.Type == "handoff.applied" && row.RunID == m.binding.runID && m.binding.handoffState != "" {
+		m.usage = coreUsage{}
 		if !m.observeHandoffOutcome(turn, localipc.HandoffApplied, localipc.HandoffBinding{Seq: event.Seq}) {
 			return coreEventRebuild, nil
 		}
@@ -451,6 +459,7 @@ func (m *coreModel) projectEvent(event localipc.TreeEvent) (coreEventEffect, err
 			m.tasks.setCandidate(row.TaskID, event.Candidate)
 			break
 		}
+		m.usage = coreUsage{}
 		m.output.preview = ""
 		if n := event.Candidate; n != nil {
 			if n.AdmissionSeq != m.root.StartSeq {

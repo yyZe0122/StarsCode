@@ -246,6 +246,7 @@ func TestWithTUILoggingTeaDiagnosticsLifetime(t *testing.T) {
 		{"ephemeral with both set", true, values},
 		{"ephemeral with empty and unset", true, map[string]string{"TEA_TRACE": ""}},
 		{"persistent with both set", false, values},
+		{"persistent with empty and unset", false, map[string]string{"TEA_TRACE": ""}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			for _, key := range keys {
@@ -259,12 +260,8 @@ func TestWithTUILoggingTeaDiagnosticsLifetime(t *testing.T) {
 			}
 			err := withTUILogging(t.TempDir(), test.ephemeral, func() error {
 				for _, key := range keys {
-					want, wantExists := test.values[key]
-					if test.ephemeral {
-						want, wantExists = "", false
-					}
-					if got, exists := os.LookupEnv(key); got != want || exists != wantExists {
-						t.Errorf("%s during TUI = %q, %t; want %q, %t", key, got, exists, want, wantExists)
+					if _, exists := os.LookupEnv(key); exists {
+						t.Errorf("%s can record private input while the TUI is active", key)
 					}
 				}
 				return nil

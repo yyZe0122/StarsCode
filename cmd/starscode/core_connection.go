@@ -40,6 +40,18 @@ func defaultCoreConnector() coreConnector {
 	}
 }
 
+// The persistent TUI can initialize an empty home through Core. Turn
+// commands still require a readable config before starting a new process.
+func tuiCoreConnector() coreConnector {
+	o := defaultCoreConnector()
+	o.resolve = serveEndpoint
+	o.launch = func(ctx context.Context, configDir string) error {
+		_, err := spawnCore(ctx, configDir, os.Executable)
+		return err
+	}
+	return o
+}
+
 func openCoreConnection(ctx context.Context, configDir string, ephemeral bool) (*coreConnection, error) {
 	return defaultCoreConnector().open(ctx, configDir, ephemeral)
 }

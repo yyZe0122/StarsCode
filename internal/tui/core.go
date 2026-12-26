@@ -34,6 +34,7 @@ type CoreConfig struct {
 	Workspace    string
 	ConfigDir    string // optional, used for local model and slash candidates
 	Persistent   bool
+	FirstSetup   bool // offer a connection when starting without a configuration
 	Target       CoreTarget
 	Redial       coreclient.Redial
 	InitialModel string      // empty leaves the model unset
@@ -75,6 +76,7 @@ func runCore(ctx context.Context, cfg CoreConfig, hangup <-chan struct{}, option
 		return CoreExit{}, localipc.Error{Code: "unsupported_command", Detail: "Core TUI requires IPC 2.0 with core"}
 	}
 	m := newCoreModel(ctx, cfg)
+	m.configureTerminal()
 	programOptions := []tea.ProgramOption{tea.WithContext(ctx), tea.WithOutput(cfg.Output)}
 	if cfg.Input != nil {
 		programOptions = append(programOptions, tea.WithInput(cfg.Input))
@@ -152,6 +154,7 @@ type coreModel struct {
 	panelMode   corePanelMode
 	sessions    *coreSessionPicker
 	modelPicker *coreModelPicker
+	connect     coreConnectState
 	continuity  map[coreModelRow]*localipc.HandoffContinuity
 	slash       coreSlashState
 	slashReads  sync.RWMutex
@@ -179,12 +182,19 @@ type coreModel struct {
 
 	input         textarea.Model
 	viewport      coreViewport
+	motion        coreMotion
+	usage         coreUsage
 	width, height int
 }
 
 func newCoreModel(ctx context.Context, cfg CoreConfig) *coreModel {
 	ctx, stop := context.WithCancel(ctx)
 	input := textarea.New()
+	input.Prompt = "❯ "
+	styles := input.Styles()
+	styles.Focused.Prompt = accent.Bold(true)
+	styles.Focused.Placeholder = muted
+	input.SetStyles(styles)
 	input.Placeholder = "输入消息"
 	input.ShowLineNumbers = false
 	input.CharLimit = 0
@@ -209,6 +219,7 @@ func (m *coreModel) Init() tea.Cmd {
 	next := m.enterView(m.cfg.Target)
 	if role := m.cfg.InitialRole; role != "" {
 		m.saveSelection(m.draftKey, coreTurnSelection{role: &role})
+		m.refresh(false)
 	}
 	if mode := m.cfg.InitialMode; mode != "" {
 		m.stageMode(mode)
@@ -220,10 +231,14 @@ func (m *coreModel) Init() tea.Cmd {
 		}
 		m.selectionNotice(notice)
 	}
-	return next
+	if m.cfg.Persistent && m.cfg.FirstSetup {
+		next = tea.Batch(next, m.openConnect("", false))
+	}
+	return tea.Batch(next, m.scheduleMotion())
 }
 
 func (m *coreModel) close() error {
+	m.closeConnect()
 	m.stop()
 	c := m.client
 	err := c.Close()
@@ -263,8 +278,14 @@ func (m *coreModel) enterView(target CoreTarget) tea.Cmd {
 func (m *coreModel) resetView(target CoreTarget) {
 	hadHandoff := m.handoff != nil
 	m.attempt = nil
-	m.setPanel(coreNoPanel)
 	m.gen++
+	// A lookup can finish mid-paste. Invalidate the old connection editor
+	// with its generation, but keep capturing input until the user leaves.
+	if m.connectActive() {
+		m.connect.panel.note = "会话已切换，连接输入已清除。按 Esc 返回"
+	} else {
+		m.setPanel(coreNoPanel)
+	}
 	m.slash = coreSlashState{}
 	if target.TreeID == "" && !target.Continue {
 		m.blankGen = m.gen
@@ -334,7 +355,10 @@ func (m *coreModel) busy() bool {
 func (m *coreModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmd tea.Cmd
 	switch msg := msg.(type) {
+	case coreMotionTick:
+		return m, m.stepMotion(msg)
 	case tea.WindowSizeMsg:
+		m.motion.reset()
 		anchor, follow := m.outputAnchor(), m.atOutputBottom()
 		width := m.width
 		m.width, m.height = max(4, msg.Width), max(1, msg.Height)
@@ -372,11 +396,13 @@ func (m *coreModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.applySessions(msg)
 		cmd = m.retrySessions()
 	case coreCatalogReply:
-		if msg.picker == m.modelPicker && msg.client == m.client {
+		if msg.picker != nil && msg.picker == m.modelPicker && msg.client == m.client && msg.picker.stop != nil {
 			m.continuity = msg.items
 			m.modelPicker.stop = nil
 			m.refresh(false)
 		}
+	case coreConnectMsg:
+		cmd = m.receiveConnect(msg)
 	case coreTreeReply:
 		cmd = m.applyTreeReply(msg)
 	case coreInteractionReply:
@@ -392,7 +418,9 @@ func (m *coreModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case coreSlashReply:
 		m.applySlashCatalog(msg)
 	case tea.PasteMsg:
-		if p := m.shared; p != nil {
+		if m.connectActive() {
+			m.connectPaste(msg.Content)
+		} else if p := m.shared; p != nil {
 			if p.editor != nil {
 				p.editor.insert(msg.Content)
 				p.notice = ""
@@ -407,9 +435,12 @@ func (m *coreModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else if p := m.modelPicker; p != nil {
 			if p.editor != nil {
 				p.editor.insert(msg.Content)
-				p.notice = ""
-				m.refresh(false)
+			} else {
+				p.search.insert(msg.Content)
+				p.filter()
 			}
+			p.notice = ""
+			m.refresh(false)
 		} else if p := m.handoff; p != nil {
 			if p.editor != nil && p.stop == nil {
 				p.editor.insert(msg.Content)
@@ -426,17 +457,21 @@ func (m *coreModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmd = m.updateChatInput(msg)
 		}
 	}
-	return m, tea.Batch(cmd, m.checkInteraction(), m.checkImport(), m.updateSlash())
+	return m, tea.Batch(cmd, m.checkInteraction(), m.checkImport(), m.updateSlash(), m.scheduleMotion())
 }
 
 func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
 	pressed := msg.String()
-	if msg.IsRepeat && (pressed == "enter" || pressed == "esc") {
-		return nil
+	if msg.IsRepeat {
+		switch pressed {
+		case "enter", "esc", "ctrl+l", "ctrl+s", "ctrl+o", "f2", "f5", "f6", "f7", "f8":
+			return nil
+		}
 	}
 	if m.rewind != nil && pressed != "ctrl+c" {
 		return m.rewindKey(pressed)
 	}
+	m.motion.key(pressed)
 	switch pressed {
 	case "ctrl+c":
 		return tea.Quit
@@ -465,7 +500,14 @@ func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
 	case "ctrl+o":
 		m.togglePanel(coreOutputPanel)
 		return nil
-	case "esc":
+	}
+	if m.connectActive() {
+		return m.connectKey(msg)
+	}
+	if m.modelPicker != nil {
+		return m.modelPickerKey(msg)
+	}
+	if pressed == "esc" {
 		if p := m.shared; p != nil {
 			if p.edit != "" {
 				p.editor, p.edit, p.notice = nil, "", ""
@@ -489,10 +531,6 @@ func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
 	}
 	if m.sessions != nil {
 		return m.sessionsKey(pressed)
-	}
-	if m.modelPicker != nil {
-		m.modelPickerKey(msg)
-		return nil
 	}
 	if p := m.shared; p != nil {
 		return m.sharedKey(p, msg)
@@ -781,6 +819,7 @@ func (m *coreModel) installRoot(root localipc.RootViewSnapshot, keepOutput bool)
 	m.stopTreeQuery()
 	m.treeSync = coreTreeSync{treeSeq: root.HeadSeq}
 	if !sameRun {
+		m.usage = coreUsage{}
 		m.stopImport()
 		m.attempt = nil
 		if w := m.resumeWork(); w != nil && w.turn == m.turnView() && !m.supportsRootHistory() {

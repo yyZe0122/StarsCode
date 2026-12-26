@@ -167,7 +167,14 @@ func (m *coreModel) paintTail() {
 		start--
 	}
 	for i := start; i < len(o.blocks); i++ {
-		o.blocks[i].paint(m.width, &m.paintStats)
+		b := &o.blocks[i]
+		if b.id == m.motion.pendingText && b.stream != nil {
+			m.motion.pendingText = coreBlockID{}
+			if m.atOutputBottom() && m.panelMode != coreOutputPanel {
+				m.motion.block, m.motion.tailStart, m.motion.blockFrames = b.id, len(b.stream.body), coreChangeFrames
+			}
+		}
+		b.paint(m.width, &m.paintStats)
 	}
 	if start != len(o.blocks) {
 		o.indexFrom(start)

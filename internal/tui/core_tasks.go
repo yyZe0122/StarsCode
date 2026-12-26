@@ -452,10 +452,26 @@ func (m *coreModel) taskTreeRow(i int) string {
 	if node.TaskID == m.root.TreeID {
 		seq = m.root.StartSeq
 	}
+	state := m.taskStatus(node)
 	line := cursor + indent + branch + taskName(m.root.TreeID, node.TaskID) +
-		executionSuffix(m.root.TreeID, node.TaskID, seq) + " · " + taskStateName(m.taskStatus(node))
+		executionSuffix(m.root.TreeID, node.TaskID, seq) + " · " + taskStateName(state)
 	if t.candidates[node.TaskID].exhausted {
 		line += " · 角色候选已耗尽"
 	}
-	return ansi.Hardwrap(line, m.width, true)
+	line = ansi.Hardwrap(line, m.width, true)
+	if m.motion.taskFrames > 0 && node.TaskID == m.motion.changedTask {
+		return accent.Bold(m.motion.taskFrames > 1).Render(line)
+	}
+	if node.TaskID == t.focus {
+		return m.connectRow(line, true)
+	}
+	switch state {
+	case "completed":
+		return positive.Render(line)
+	case "failed":
+		return danger.Render(line)
+	case localipc.ApprovalKind, localipc.QuestionKind, "waiting", "children":
+		return caution.Render(line)
+	}
+	return line
 }

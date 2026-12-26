@@ -191,12 +191,19 @@ func (m *coreModel) interactionText() string {
 	card := m.currentInteraction()
 	header := m.interactionHeader(card)
 	notice := m.interactionStatus(card)
-	rows, _, _ := m.interactionRows(card)
+	rows, first, end := m.interactionRows(card)
 	page := m.interactionPage(card)
 	start := min(card.scroll, max(0, len(rows)-page))
+	for i := max(start, first); i < min(start+page, end); i++ {
+		rows[i] = m.connectRow(rows[i], true)
+	}
 	lines := append(header, rows[start:min(len(rows), start+page)]...)
 	if notice != "" {
-		lines = append(lines, m.interactionLines(notice)...)
+		style := caution
+		if card.unknown || card.notice != "" {
+			style = danger
+		}
+		lines = append(lines, style.Render(strings.Join(m.interactionLines(notice), "\n")))
 	}
 	return strings.Join(lines, "\n")
 }

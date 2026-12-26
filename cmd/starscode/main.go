@@ -104,7 +104,7 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 	}
 	switch command {
 	case "tui":
-		return runTUI(ctx, args, out, errOut, isTerminal, defaultCoreConnector(), tui.RunCore)
+		return runTUI(ctx, args, out, errOut, isTerminal, tuiCoreConnector(), tui.RunCore)
 	case "run", "attach", "cancel":
 		return runTurnCommand(ctx, command, args, out, errOut, openCoreConnection)
 	}

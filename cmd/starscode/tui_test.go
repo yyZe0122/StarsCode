@@ -19,10 +19,11 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/localipc/endpoint"
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/tui"
 )
 
-var tuiOffer = localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: []string{localipc.GroupCore, localipc.GroupProfiles}}
+var tuiOffer = localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: []string{localipc.GroupCore, localipc.GroupInspection, localipc.GroupProfiles}}
 
 func fixtureTUICommand(ctx context.Context, args []string, errOut io.Writer, connector coreConnector, render coreTUIRun) error {
 	_, flags := splitCommand(args)
@@ -141,6 +142,8 @@ func TestTUIFlagsAndRedirectedHelp(t *testing.T) {
 	}
 }
 
+// Supplying the strict turn connector must still enforce its launch policy.
+// The production persistent TUI selects tuiCoreConnector instead.
 func TestTUIRequiresExistingConfigBeforeStartup(t *testing.T) {
 	for _, args := range [][]string{nil, {"tui"}, {"--ephemeral"}, {"tui", "--ephemeral"}} {
 		for _, exists := range []bool{false, true} {
@@ -174,6 +177,120 @@ func TestTUIRequiresExistingConfigBeforeStartup(t *testing.T) {
 	}
 }
 
+func tuiPeerConfig(t *testing.T, peer net.Conn, state string) {
+	t.Helper()
+	view := localipc.ConfigView{SavedRevision: strings.Repeat("c", 64)}
+	view.State = state
+	if state != "missing" {
+		view.ActiveFile = new(providerconfig.Filename)
+	}
+	tuiPeerResult(t, peer, localipc.ConfigGet, localipc.ConfigGetParams{}, localipc.ConfigGetResult{Config: view})
+}
+
+func TestTUIPersistentFirstSetup(t *testing.T) {
+	for _, tc := range []struct {
+		name, state string
+		args        []string
+		newHome     bool
+		setup       bool
+	}{
+		{name: "new home", newHome: true, state: "missing", setup: true},
+		{name: "empty home", args: []string{"tui"}, state: "missing", setup: true},
+		{name: "initialized elsewhere", state: "editable"},
+		{name: "invalid", state: "invalid"},
+		{name: "unreadable", state: "config_io_error"},
+		{name: "no profiles"},
+		{name: "explicit tree", args: []string{"--session", fixtureTree}},
+		{name: "latest tree", args: []string{"--continue"}},
+		{name: "existing config"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := fixtureTurnContext(t)
+			home := t.TempDir()
+			if tc.newHome {
+				home = filepath.Join(home, "new home")
+			}
+			t.Setenv("STARSCODE_HOME", home)
+			if tc.name == "existing config" {
+				coreTestCheck(t, os.WriteFile(filepath.Join(home, providerconfig.LocalFilename), []byte("{}"), 0o600))
+			}
+			conn, peer := fixtureTUIPipe(t, ctx)
+			connector := tuiCoreConnector()
+			connector.dialOrLaunch = func(context.Context, endpoint.Endpoint, func(context.Context) error) (net.Conn, error) {
+				return conn, nil
+			}
+			var diagnostics bytes.Buffer
+			render := func(_ context.Context, cfg tui.CoreConfig) (tui.CoreExit, error) {
+				if !cfg.Persistent || cfg.FirstSetup != tc.setup || tc.state == "config_io_error" {
+					t.Errorf("unexpected setup decision: %t", cfg.FirstSetup)
+				}
+				return tui.CoreExit{}, nil
+			}
+			done := make(chan error, 1)
+			go func() { done <- fixtureTUICommand(ctx, tc.args, &diagnostics, connector, render) }()
+			caps := tuiOffer.Capabilities
+			if tc.name == "no profiles" {
+				caps = []string{localipc.GroupCore}
+			}
+			tuiPeerAck(t, peer, localipc.HelloAck{Mode: localipc.ModePersistent, Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: caps, InstanceID: fixtureInstance})
+			switch tc.state {
+			case "":
+			case "config_io_error":
+				frame, err := localipc.ReadFrame(peer)
+				req, ok := frame.(localipc.Request)
+				if !ok || err != nil || req.Method != localipc.ConfigGet {
+					t.Fatal("missing first setup check")
+				}
+				coreTestCheck(t, localipc.WriteFrame(peer, localipc.Error{RequestID: req.RequestID, Code: tc.state, Detail: "private"}))
+			default:
+				tuiPeerConfig(t, peer, tc.state)
+			}
+			err := waitForTurnExit(t, done)
+			tuiPeerClosed(t, peer)
+			if tc.state == "config_io_error" {
+				if err == nil || strings.Contains(err.Error(), "private") {
+					t.Fatal("failed read allowed setup or exposed a diagnostic")
+				}
+				assertCoreDir(t, home)
+				return
+			}
+			coreTestCheck(t, err)
+			if tc.name == "no profiles" && !strings.Contains(diagnostics.String(), "profiles") {
+				t.Fatal("missing setup permission was not explained")
+			}
+			if tc.name == "existing config" {
+				assertCoreDir(t, home, providerconfig.LocalFilename, "starscode.log")
+			} else {
+				assertCoreDir(t, home, "starscode.log")
+			}
+		})
+	}
+}
+
+func TestTUIPreflightRejectsUnsafeOrUnreadableActiveFile(t *testing.T) {
+	for _, tc := range []string{"directory", "unreadable"} {
+		t.Run(tc, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("STARSCODE_HOME", home)
+			coreTestCheck(t, os.WriteFile(filepath.Join(home, providerconfig.Filename), []byte("{}"), 0o600))
+			local := filepath.Join(home, providerconfig.LocalFilename)
+			want := providerconfig.ErrUnsafe
+			if tc == "directory" {
+				coreTestCheck(t, os.Mkdir(local, 0o700))
+			} else {
+				coreTestCheck(t, os.WriteFile(local, []byte("{}"), 0o600))
+				denyReadCoreConfig(t, local)
+				want = os.ErrPermission
+			}
+			connector := rejectPersistentCoreCalls(t)
+			connector.resolve = tuiCoreConnector().resolve
+			if err := fixtureTUICommand(t.Context(), nil, io.Discard, connector, nil); !errors.Is(err, want) {
+				t.Fatalf("unsafe active file: %v, want %v", err, want)
+			}
+		})
+	}
+}
+
 func TestTUIHandshakeRequiresCore(t *testing.T) {
 	cases := []struct {
 		name, missing, code string
@@ -183,6 +300,7 @@ func TestTUIHandshakeRequiresCore(t *testing.T) {
 		{name: "previous major", major: 1, code: "version_mismatch"},
 		{name: "no core", major: 2, missing: localipc.GroupCore, code: "unsupported_command"},
 		{name: "no profiles", major: 2, missing: localipc.GroupProfiles},
+		{name: "no inspection", major: 2, missing: localipc.GroupInspection},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -220,6 +338,9 @@ func TestTUIHandshakeRequiresCore(t *testing.T) {
 				}
 				return
 			}
+			if tc.missing != localipc.GroupProfiles {
+				tuiPeerConfig(t, peer, "editable")
+			}
 			tuiPeerResult(t, peer, "start_turn", localipc.StartTurnParams{Workspace: workspace, Input: "plain draft"},
 				localipc.StartTurnResult{TreeID: fixtureTree, RunID: fixtureRun})
 			if err := waitForTurnExit(t, done); err != nil {
@@ -228,6 +349,75 @@ func TestTUIHandshakeRequiresCore(t *testing.T) {
 			tuiPeerClosed(t, peer)
 		})
 	}
+}
+
+func TestTUIEphemeralHandshakeDoesNotOfferInspection(t *testing.T) {
+	ctx := fixtureTurnContext(t)
+	conn, peer := fixtureTUIPipe(t, ctx)
+	done := make(chan error, 1)
+	go func() {
+		client, err := openTurnIPC(ctx, &coreConnection{conn: conn}, "tui")
+		if err == nil {
+			err = client.Close()
+		}
+		done <- err
+	}()
+	frame, err := localipc.ReadFrame(peer)
+	want := localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: []string{localipc.GroupCore, localipc.GroupProfiles}}
+	if err != nil || !reflect.DeepEqual(frame, want) {
+		t.Fatalf("ephemeral hello: %v, %v", frame, err)
+	}
+	coreTestCheck(t, localipc.WriteFrame(peer, localipc.HelloAck{Mode: localipc.ModeEphemeral, Major: want.Major, Minor: want.Minor, Capabilities: want.Capabilities, InstanceID: fixtureInstance}))
+	tuiPeerResult(t, peer, localipc.HandoffCapabilities, localipc.HandoffCapabilitiesParams{Version: 1}, localipc.HandoffCapabilitiesResult{Version: 1})
+	tuiPeerResult(t, peer, localipc.ToolCallCapabilities, localipc.ToolCallCapabilitiesParams{Version: 1}, localipc.ToolCallCapabilitiesResult{Version: 1})
+	coreTestCheck(t, waitForTurnExit(t, done))
+	tuiPeerClosed(t, peer)
+}
+
+func TestTUIInspectionDoesNotReplaceMainSubscription(t *testing.T) {
+	ctx := fixtureTurnContext(t)
+	t.Setenv("STARSCODE_HOME", t.TempDir())
+	conn, peer := fixtureTUIPipe(t, ctx)
+	short, inspection := fixtureTUIPipe(t, ctx)
+	connector := fixtureTUIConnector(t, conn)
+	connector.dial = func(context.Context, endpoint.Endpoint) (net.Conn, error) { return short, nil }
+	render := func(ctx context.Context, cfg tui.CoreConfig) (tui.CoreExit, error) {
+		sub, err := cfg.Client.Subscribe(ctx, localipc.SubscribeParams{TreeID: fixtureTree})
+		if err != nil {
+			return tui.CoreExit{}, err
+		}
+		check, err := cfg.Client.OpenInspection(ctx, cfg.Redial)
+		if err != nil {
+			return tui.CoreExit{}, err
+		}
+		if err := check.Close(); err != nil {
+			return tui.CoreExit{}, err
+		}
+		ok, err := sub.Next(ctx, nil, func(localipc.Frame) error { return nil })
+		if !ok || sub.LastApplied() != 1 {
+			t.Error("main subscription did not receive the next event")
+		}
+		return tui.CoreExit{}, err
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- fixtureTUICommand(ctx, []string{"--session", fixtureTree}, io.Discard, connector, render)
+	}()
+	ack := localipc.HelloAck{Mode: localipc.ModePersistent, Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: tuiOffer.Capabilities, InstanceID: fixtureInstance}
+	tuiPeerAck(t, peer, ack)
+	frame, err := localipc.ReadFrame(peer)
+	req, ok := frame.(localipc.Request)
+	if !ok || err != nil || req.Method != "subscribe" {
+		t.Fatal("missing main subscription")
+	}
+	coreTestCheck(t, localipc.WriteFrame(peer, localipc.Result{RequestID: req.RequestID, Value: localipc.SubscribeResult{Mode: "replay"}}))
+	tuiPeerAck(t, inspection, ack)
+	tuiPeerClosed(t, inspection)
+	coreTestCheck(t, localipc.WriteFrame(peer, localipc.Event{SubscriptionID: req.RequestID, Event: localipc.TreeEvent{
+		TreeID: fixtureTree, Seq: 1, At: "2026-12-09T00:00:00Z", Type: "fixture.event", Payload: []byte("null"),
+	}}))
+	coreTestCheck(t, waitForTurnExit(t, done))
+	tuiPeerClosed(t, peer)
 }
 
 type tuiDiagnostics func([]byte) (int, error)
@@ -250,6 +440,7 @@ func TestTUIEntryAndTakeoverAfterTerminalRestoration(t *testing.T) {
 		closeErr          error
 	}{
 		{name: "blank", keys: "\x03"},
+		{name: "sensitive input", keys: "private-keypress\x1b[200~private-paste\x1b[201~\x03"},
 		{name: "session", state: "running", keys: "\x03",
 			args:   []string{"--session=" + fixtureTree, "--model=provider/vendor/model", "--mode=plan"},
 			target: tui.CoreTarget{TreeID: fixtureTree}, model: "provider/vendor/model", mode: driver.Plan},
@@ -270,6 +461,10 @@ func TestTUIEntryAndTakeoverAfterTerminalRestoration(t *testing.T) {
 			t.Setenv("STARSCODE_HOME", home)
 			t.Setenv("TERM", "xterm-256color")
 			t.Chdir(workspace)
+			if tc.name == "sensitive input" {
+				t.Setenv("TEA_TRACE", filepath.Join(workspace, "trace.log"))
+				t.Setenv("TEA_DEBUG", "true")
+			}
 			for name, contents := range map[string]string{"agent.json": "{", "sessions": "old Store path is a file"} {
 				if err := os.WriteFile(filepath.Join(home, name), []byte(contents), 0o600); err != nil {
 					t.Fatal(err)
@@ -298,9 +493,12 @@ func TestTUIEntryAndTakeoverAfterTerminalRestoration(t *testing.T) {
 			var terminal, stderr bytes.Buffer
 			render := func(ctx context.Context, cfg tui.CoreConfig) (tui.CoreExit, error) {
 				if cfg.ConfigDir != home || cfg.Workspace != workspace || cfg.Target != tc.target ||
-					cfg.InitialModel != tc.model || cfg.InitialMode != tc.mode || !cfg.Persistent ||
+					cfg.InitialModel != tc.model || cfg.InitialMode != tc.mode || !cfg.Persistent || cfg.FirstSetup ||
 					cfg.Input != os.Stdin || cfg.Output != os.Stdout {
 					t.Errorf("unexpected assembled TUI config: %+v", cfg)
+				}
+				if os.Getenv("TEA_TRACE") != "" || os.Getenv("TEA_DEBUG") != "" {
+					t.Error("Bubble Tea diagnostics enabled during persistent input")
 				}
 				cfg.Input, cfg.Output = reader, &terminal
 				exit, err := tui.RunCore(ctx, cfg)
@@ -383,6 +581,13 @@ func TestTUIEntryAndTakeoverAfterTerminalRestoration(t *testing.T) {
 			}
 			if got, err := os.ReadFile(filepath.Join(home, "sessions")); err != nil || string(got) != "old Store path is a file" {
 				t.Fatalf("legacy sessions path = %q, %v", got, err)
+			}
+			if tc.name == "sensitive input" {
+				assertCoreDir(t, workspace)
+				logs, err := os.ReadFile(filepath.Join(home, "starscode.log"))
+				if err != nil || bytes.Contains(logs, []byte("private-")) {
+					t.Fatal("TUI log unavailable or contains private input")
+				}
 			}
 		})
 	}

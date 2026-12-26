@@ -1,17 +1,17 @@
 package tui
 
 import (
-	"charm.land/lipgloss/v2"
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
-
-var muted = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
-var accent = lipgloss.NewStyle().Foreground(lipgloss.Color("6"))
 
 type corePanelMode uint8
 
@@ -24,6 +24,8 @@ const (
 )
 
 func (m *coreModel) setPanel(mode corePanelMode) {
+	m.closeConnect()
+	m.motion.openPanel()
 	if m.rewind != nil {
 		m.rewind.cancel()
 		m.rewind = nil
@@ -60,7 +62,7 @@ func (m *coreModel) togglePanel(mode corePanelMode) {
 }
 
 func (m *coreModel) hasPanel() bool {
-	return m.rewind != nil || m.panel != "" || m.sessions != nil || m.modelPicker != nil || m.handoff != nil || m.handoffInfo != nil || m.shared != nil || m.panelMode != coreNoPanel
+	return m.connectActive() || m.rewind != nil || m.panel != "" || m.sessions != nil || m.modelPicker != nil || m.handoff != nil || m.handoffInfo != nil || m.shared != nil || m.panelMode != coreNoPanel
 }
 
 func (m *coreModel) closePanel() bool {
@@ -76,6 +78,12 @@ func (m *coreModel) closePanel() bool {
 }
 
 func (m *coreModel) panelText() string {
+	if m.connectActive() {
+		return m.connectText()
+	}
+	if m.modelPicker != nil {
+		return m.modelPickerText()
+	}
 	if p := m.rewind; p != nil {
 		rows, actions := p.lines(m.width)
 		return m.pagedPanel(rows, p.scroll, actions)
@@ -98,15 +106,10 @@ func (m *coreModel) panelText() string {
 	var lines []string
 	if m.sessions != nil {
 		lines = append(lines, cleanCoreText(m.sessionsText()))
-	} else if m.modelPicker != nil {
-		lines = append(lines, m.modelPickerText())
 	} else if m.panelMode == coreOutputPanel && m.output.focus == (coreBlockID{}) {
 		lines = append(lines, "暂无可展开的输出")
 	} else if m.panel != "" {
 		lines = append(lines, cleanCoreText(m.panel))
-	}
-	if m.busy() {
-		lines = append(lines, "本轮运行中，输入保留为下一轮草稿")
 	}
 	if m.confirm.gen != 0 && m.confirm == m.turnView() {
 		lines = append(lines, "取消当前轮？再按 Esc 或 Enter 确认")
@@ -126,7 +129,7 @@ func (m *coreModel) panelText() string {
 }
 
 func (m *coreModel) outputAndPanelHeight() int {
-	// The separator, turn state and key hints each take one row.
+	// Project/state, input separator and key hints each take one row.
 	return m.height - m.input.Height() - 3 - lipgloss.Height(m.selectionText())
 }
 
@@ -171,6 +174,12 @@ func (m *coreModel) scrollPanel(scroll *int, pressed string, rows, actions []str
 func (m *coreModel) selectionText() string {
 	source := m.binding.selection
 	current := "当前 · Core 默认"
+	if source.Driver == "" && (m.target.TreeID != "" || m.target.Continue) {
+		current = "当前 · 绑定未确认"
+		if m.phase == coreCheckingReceipt {
+			current = "当前 · Core 默认 · 等待绑定确认"
+		}
+	}
 	if source.Driver != "" {
 		current = strings.Join([]string{"当前", source.Driver, source.Model, source.Mode}, " · ")
 		if source.Role != "" {
@@ -213,6 +222,9 @@ func (m *coreModel) selectionText() string {
 	}
 	for i, line := range lines {
 		lines[i] = cleanCoreText(answerLine.Replace(line))
+		if i == 0 || next != (coreTurnSelection{}) && i == len(lines)-1 {
+			lines[i] = coreAbbreviate(lines[i], m.width)
+		}
 	}
 	return ansi.Hardwrap(strings.Join(lines, "\n"), m.width, true)
 }
@@ -232,8 +244,42 @@ func (m *coreModel) refresh(bottom bool) {
 	m.placeOutput(bottom)
 }
 
-func (m *coreModel) View() tea.View {
+// Keep the identifying suffix of shared-prefix models and project names.
+func coreAbbreviate(text string, width int) string {
+	if width < 1 {
+		return ""
+	}
+	cells := ansi.StringWidth(text)
+	if cells <= width {
+		return text
+	}
+	tail := ansi.Cut(text, cells-(width-1)/2, cells)
+	return ansi.Truncate(text, max(0, width-1-ansi.StringWidth(tail)), "") + "…" + tail
+}
+
+// Only the most recent report from the visible root is known. Neither this
+// counter nor an instantaneous context reading is the cost of the whole turn.
+type coreUsage struct {
+	window, last string
+}
+
+func (u *coreUsage) observe(e driver.Event) {
+	if e.Type == driver.EventContextUsage {
+		u.window = ""
+		if c := e.ContextUsage; c != nil && !c.Cleared && !c.Estimated && c.WindowTokens > 0 && c.UsedTokens >= 0 {
+			u.window = fmt.Sprintf("上下文 %d/%d tokens", c.UsedTokens, c.WindowTokens)
+		}
+	} else if e.Purpose == "" && e.Usage != nil {
+		u.last = ""
+		if e.Usage.Has(providerapi.UsageTotal) && e.Usage.TotalTokens >= 0 {
+			u.last = fmt.Sprintf("最近报告 %d tokens", e.Usage.TotalTokens)
+		}
+	}
+}
+
+func (m *coreModel) header() string {
 	state := taskStateName(m.root.State)
+	style := muted
 	switch m.phase {
 	case coreOpening:
 		state = "正在打开会话"
@@ -242,49 +288,143 @@ func (m *coreModel) View() tea.View {
 	case coreReconnecting:
 		state = "正在重新连接"
 	case coreBlocked:
+		style = danger
 		if state == "" {
 			state = "会话不可用"
 		}
-	}
-	if state == "" {
-		state = "新会话"
-	}
-	footer := []string{state}
-	if n := len(m.root.Pending); n != 0 {
-		pending := fmt.Sprintf("待处理 %d", n)
-		if m.panelMode != coreInteractionPanel {
-			pending += " (F6)"
+	default:
+		switch m.root.State {
+		case "completed":
+			state, style = "✓ "+state, positive
+		case "failed", "run_unresolved":
+			state, style = "! "+state, danger
+		case "cancelled":
+			style = caution
+		case "running":
+			style = accent
+		case "":
+			state = "新会话"
 		}
-		footer = append(footer, pending)
 	}
-	if id := m.root.TreeID; id != "" {
-		footer = append(footer, "会话 "+id[:min(8, len(id))]+"…")
+	if m.waiting() {
+		state = m.waitMark() + " " + state
+	}
+	project := cleanCoreText(answerLine.Replace(filepath.Base(m.cfg.Workspace)))
+	title := coreAbbreviate(project, min(22, m.width/4))
+	if m.width >= 72 {
+		title = "StarsCode  " + title
+	}
+	parts := []string{accent.Bold(true).Render(title), style.Render(cleanCoreText(answerLine.Replace(state)))}
+	if n := len(m.root.Pending); n != 0 {
+		parts = append(parts, caution.Render(fmt.Sprintf("待处理 %d (F6)", n)))
+	}
+	if tier := m.binding.selection.PermissionTier; tier.Valid() {
+		parts = append(parts, "权限 "+string(tier))
 	}
 	if id := m.root.RunID; id != "" {
-		footer = append(footer, "轮次 "+id[:min(8, len(id))]+"…", "F7 交接详情")
+		parts = append(parts, "F7 交接")
 		if m.client.Negotiated().Supports(localipc.GroupCore) {
-			footer = append(footer, "F8 共享资料")
+			parts = append(parts, "F8 共享")
 		}
 	}
-	before := m.viewportView() + "\n"
-	if panel := m.panelText(); panel != "" {
-		before += accent.Render(panel) + "\n"
+	for _, item := range []struct{ label, id string }{{"会话", m.root.TreeID}, {"轮次", m.root.RunID}} {
+		if item.id != "" {
+			parts = append(parts, muted.Render(item.label+" "+item.id[:min(8, len(item.id))]+"…"))
+		}
 	}
-	separator := strings.Repeat("─", m.width)
-	if m.output.preview != "" && !m.history.newer {
+	return ansi.Truncate(strings.Join(parts, "  "), m.width, "…")
+}
+
+func (m *coreModel) inputLine() string {
+	if !m.atOutputBottom() && !m.hasPanel() && m.notice != "" {
+		return caution.Render(ansi.Truncate(cleanCoreText(answerLine.Replace(m.notice)), m.width, "…"))
+	}
+	if m.output.preview != "" && m.atOutputBottom() {
 		text := strings.Join(strings.Fields(cleanCoreText(m.output.preview)), " ")
 		const label = "临时预览 · "
 		if start := ansi.StringWidth(label+text) - m.width; start > 0 {
-			// Reserve the ellipsis and a cell for a wide character at the cut.
 			text = ansi.TruncateLeft(text, start+2, "…")
 		}
-		separator = ansi.Truncate(label+text, m.width, "…")
+		return caution.Render(ansi.Truncate(label+text, m.width, "…"))
 	}
-	before += muted.Render(separator) + "\n"
-	view := tea.NewView(before + m.input.View() + "\n" +
-		accent.Render(ansi.Truncate(cleanCoreText(strings.Join(footer, " · ")), m.width, "…")) + "\n" +
-		accent.Render(m.selectionText()) + "\n" +
-		muted.Render(ansi.Truncate(m.keyHints(), m.width, "…")))
+	label := "下一轮 · 沿用当前绑定"
+	switch {
+	case m.busy():
+		label = "本轮运行中，输入保留为下一轮草稿"
+	case m.selections[m.draftKey] != (coreTurnSelection{}):
+		label = "下一轮草稿"
+	case m.binding.selection.Driver == "" && (m.target.TreeID != "" || m.target.Continue):
+		label = "下一轮 · 绑定未确认"
+	case m.binding.selection.Driver == "":
+		label = "下一轮 · Core 默认"
+	}
+	usage := m.usage.window
+	if usage == "" {
+		usage = m.usage.last
+	}
+	if usage != "" && ansi.StringWidth(usage)+8 <= m.width {
+		usage = "  " + usage
+	} else {
+		usage = ""
+	}
+	style, mark := muted, "─ "
+	if m.motion.feedback > 0 {
+		style, mark = danger, "! "
+		if m.motion.success {
+			style, mark = positive, "✓ "
+		}
+		style = style.Bold(m.motion.feedback > 1)
+	} else if m.motion.focus > 0 && !m.hasPanel() {
+		style = accent
+	}
+	left := ansi.Truncate(mark+label+" ", m.width-ansi.StringWidth(usage), "…")
+	return style.Render(left+strings.Repeat("─", max(0, m.width-ansi.StringWidth(left+usage)))) + muted.Render(usage)
+}
+
+func (m *coreModel) renderPanel(panel string) string {
+	lines := strings.Split(panel, "\n")
+	for i, line := range lines {
+		switch {
+		case (m.sessions != nil || !m.hasPanel()) && strings.HasPrefix(line, "› "):
+			lines[i] = m.connectRow(line, true)
+		case m.handoff != nil && m.shared == nil && i == len(lines)-1 && m.handoffReady(m.handoff):
+			lines[i] = m.connectRow(line, true)
+		case i == 0:
+			lines[i] = m.panelTitle(line)
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func (m *coreModel) View() tea.View {
+	current, staged, _ := strings.Cut(m.selectionText(), "\n")
+	binding := accent
+	switch m.binding.handoffState {
+	case localipc.HandoffPending:
+		binding = caution
+	case localipc.HandoffUnconfirmed:
+		binding = danger
+	case localipc.HandoffApplied:
+		binding = positive
+	}
+	before := m.header() + "\n" + binding.Bold(m.motion.feedback > 0).Render(current) + "\n" + m.viewportView() + "\n"
+	if panel := m.panelText(); panel != "" {
+		before += m.renderPanel(panel) + "\n"
+	}
+	before += m.inputLine() + "\n"
+	after := ""
+	if staged != "" {
+		after = accent.Render(staged) + "\n"
+	}
+	hints := m.keyHints()
+	if m.connectActive() && m.connectWaiting() {
+		hints = m.waitMark() + " " + hints
+	}
+	content := before + m.input.View() + "\n" + after + muted.Render(ansi.Truncate(hints, m.width, "…"))
+	if m.motion.plain {
+		content = ansi.Strip(content)
+	}
+	view := tea.NewView(content)
 	view.AltScreen = true
 	view.KeyboardEnhancements.ReportEventTypes = true
 	if cursor := m.input.Cursor(); cursor != nil && !m.hasPanel() {
@@ -296,6 +436,8 @@ func (m *coreModel) View() tea.View {
 
 func (m *coreModel) keyHints() string {
 	switch {
+	case m.connectActive():
+		return m.connectHints()
 	case m.shared != nil:
 		return m.sharedHints(m.shared)
 	case m.handoff != nil:
@@ -324,7 +466,10 @@ func (m *coreModel) keyHints() string {
 		if m.modelPicker.editor != nil {
 			return "←→ 编辑 · Enter 暂存 · Esc 收起"
 		}
-		return "↑↓ 选择 · Enter 确认 · Esc 收起"
+		if m.width < 62 {
+			return "↑↓ 选  Enter 暂存  + 添加  F2 管理  Esc 退"
+		}
+		return "↑↓ 选择  PgUp/PgDn 翻页  Enter 暂存  + 添加  F2 管理  Esc 清空/返回"
 	case m.panelMode == coreTasksPanel:
 		if m.taskCandidateText() != "" {
 			return "↑↓ 选择 · ←→ 折叠/展开 · PgUp/PgDn 候选详情 · Esc/F5 收起"
@@ -343,12 +488,18 @@ func (m *coreModel) keyHints() string {
 		}
 		return "Esc 收起候选 · Tab 模式"
 	}
-	hints := "Ctrl+L 模型 · Tab 模式 · F5 任务树 · F6 待处理 · Ctrl+O 输出 · Ctrl+S 会话"
+	send := "PgUp/PgDn 滚动"
 	if m.canCancel() {
-		return hints + " · Esc 取消 · Ctrl+C 退出"
+		send = "Esc 取消"
+	} else if m.readyToWrite() && !m.busy() && m.initialModelError == "" {
+		send = "Enter 发送"
 	}
-	if m.readyToWrite() && !m.busy() && m.initialModelError == "" {
-		return hints + " · Enter 发送 · Shift+Enter 换行 · Ctrl+C 退出"
+	hints := send + "  Ctrl+L 模型  Tab 模式  Ctrl+S 会话  Ctrl+O 输出  F5 任务  F6 待办"
+	if m.width < 72 {
+		return send + "  Ctrl+L 模型  Tab 模式  F6 待办  Ctrl+S 会话"
 	}
-	return hints + " · PgUp/PgDn 滚动 · Ctrl+C 退出"
+	if m.width >= 100 {
+		hints += "  Shift+Enter 换行  Ctrl+C 退出"
+	}
+	return hints
 }

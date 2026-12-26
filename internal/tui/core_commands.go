@@ -26,6 +26,7 @@ const (
 	coreUpdateShared
 	coreRewind
 	coreCheckHandoff
+	coreCheckConnect
 )
 
 // There is one command that can replace the connection at a time. The stream
@@ -57,6 +58,7 @@ func (w *coreWork) allowsResume() bool { return w.kind == coreStart || w.kind ==
 
 type coreWorkResult struct {
 	client          *coreclient.Client
+	connect         *coreConnectMsg
 	rewind          localipc.CheckpointReply
 	started         localipc.StartTurnResult
 	check           *coreclient.HandoffCheck
@@ -73,7 +75,7 @@ type coreWorkResult struct {
 func (m *coreModel) begin(w *coreWork, fn func(context.Context) coreWorkResult) tea.Cmd {
 	w.gen, w.done = m.gen, make(chan struct{})
 	ctx := m.ctx
-	if w.kind == coreLoad || w.kind == coreResume || w.kind == coreListSessions {
+	if w.kind == coreLoad || w.kind == coreResume || w.kind == coreListSessions || w.kind == coreCheckConnect {
 		ctx, w.stop = context.WithCancel(ctx)
 	}
 	if w.kind == coreResume && m.work != nil {
@@ -100,6 +102,20 @@ func (m *coreModel) finishWork(w *coreWork) tea.Cmd {
 		w.stop()
 	}
 	r := w.result
+	if w.kind == coreCheckConnect && r.client != nil {
+		if r.client.Disconnected() {
+			r.connect.outcome = connectOutcome{unknown: true, problem: "连接再次断开，请重新核实原请求"}
+		}
+		// A healthy main connection still owns its live subscriptions.
+		if !m.client.Disconnected() || r.connect.outcome.unknown || !m.currentConnectJob(r.connect.job) {
+			_ = r.client.Close()
+			r.client = nil
+		}
+	}
+	if (w.kind == coreStart || w.kind == coreCancel || w.kind == coreUpdateShared) && w.turn == m.turnView() ||
+		w.kind == coreAnswer && w.answer.turn == m.turnView() && m.interactions.index(w.answer.Pending) >= 0 {
+		m.motion.result(r.err == nil)
+	}
 	var listCmd, infoCmd tea.Cmd
 	reconnected := r.client != nil && r.client != m.client
 	if reconnected {
@@ -136,6 +152,10 @@ func (m *coreModel) finishWork(w *coreWork) tea.Cmd {
 				oldCaps.Supports(localipc.GroupProfiles) != newCaps.Supports(localipc.GroupProfiles))
 		_ = m.client.Close()
 		m.client = r.client
+		if w.kind == coreCheckConnect {
+			m.connect.panel.client = m.client
+			m.connect.panel.inspection = m.client.Negotiated().Allows(localipc.OfficialModelsDiscover)
+		}
 		if lostCandidates {
 			// detach has invalidated all outstanding history and stream tokens.
 			// A pinned resume may still hold a previous view's live blocks.
@@ -167,6 +187,9 @@ func (m *coreModel) finishWork(w *coreWork) tea.Cmd {
 		if w.kind != coreLoad && m.phase == coreReconnecting {
 			m.phase = coreReady
 		}
+	}
+	if w.kind == coreCheckConnect {
+		return m.receiveConnect(*r.connect)
 	}
 	if w.kind == coreStart {
 		if r.err != nil {

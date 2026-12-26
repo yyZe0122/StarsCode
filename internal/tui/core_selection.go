@@ -153,5 +153,5 @@ func (m *coreModel) selectionNotice(notice string) {
 	m.confirm = coreRunView{}
 	m.notice = notice
 	m.reconcileHandoff()
-	m.refresh(true)
+	m.refresh(false)
 }

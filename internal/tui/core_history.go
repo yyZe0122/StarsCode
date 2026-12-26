@@ -493,6 +493,10 @@ func (m *coreModel) syncOutputSeam() {
 }
 
 func (m *coreModel) pageOutput(older bool) tea.Cmd {
+	if m.motion.blockFrames != 0 || m.motion.pendingText != (coreBlockID{}) {
+		m.motion.pendingText, m.motion.blockFrames = coreBlockID{}, 0
+		m.viewport.invalidate()
+	}
 	h := &m.history
 	if older {
 		m.viewport.offset = max(0, m.viewport.offset-m.viewport.height)

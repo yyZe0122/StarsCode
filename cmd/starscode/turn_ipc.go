@@ -8,12 +8,16 @@ import (
 )
 
 func openTurnIPC(ctx context.Context, connection *coreConnection, command string) (*coreclient.Client, error) {
+	optional := []string{localipc.GroupProfiles}
 	var redial coreclient.Redial
-	if connection.dialAgain != nil {
+	if command == "tui" && connection.dialAgain != nil {
+		optional = append(optional, localipc.GroupInspection)
+		redial = connection.dialAgain
+	} else if connection.dialAgain != nil {
 		redial = connection.redial
 	}
 	return coreclient.Open(ctx, connection.conn, coreclient.Handshake{
-		Capabilities: []string{localipc.GroupCore}, OptionalCapabilities: []string{localipc.GroupProfiles},
+		Capabilities: []string{localipc.GroupCore}, OptionalCapabilities: optional,
 		NegotiateHandoff:   true,
 		NegotiateToolCalls: true,
 	}, redial)

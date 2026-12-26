@@ -142,6 +142,7 @@ func (m *coreModel) applyHandoffPrepared(msg coreHandoffPrepared) {
 		return
 	}
 	p.stopPrepare()
+	m.motion.openPanel()
 	result := msg.result
 	switch {
 	case msg.err != nil:
@@ -368,6 +369,9 @@ func (m *coreModel) applyHandoffInfo(msg coreHandoffInfoReply) {
 		return
 	}
 	p.loading, p.record, p.notice = false, msg.Handoff, ""
+	if p == m.handoffInfo {
+		m.motion.openPanel()
+	}
 	switch {
 	case msg.err != nil:
 		p.notice = msg.err.Error()

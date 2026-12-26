@@ -303,7 +303,7 @@ func (m *coreModel) applyInteractionReply(msg coreInteractionReply) {
 		// A negative reply can retire its own card after focus has moved.
 		if i := q.index(card.key.Pending); i >= 0 && q.cards[i] == card {
 			m.expireInteraction(card.key.Pending)
-			m.refresh(true)
+			m.refresh(false)
 		}
 		return
 	}
@@ -311,6 +311,7 @@ func (m *coreModel) applyInteractionReply(msg coreInteractionReply) {
 		return
 	}
 	m.stopInteractionQuery()
+	m.motion.openPanel()
 	switch {
 	case code == "run_unresolved":
 		m.interactionUnknown(card)

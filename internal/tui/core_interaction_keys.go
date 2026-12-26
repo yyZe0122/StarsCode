@@ -351,7 +351,7 @@ func (m *coreModel) finishQuestionGroup(work *coreWork, err error) {
 		card.detail, card.notice = nil, ""
 		m.notice = "提交失败，请核实原题组"
 	}
-	m.refresh(true)
+	m.refresh(false)
 }
 
 func (m *coreModel) finishInteractionAnswer(key coreInteractionKey, err error) {
@@ -399,7 +399,7 @@ func (m *coreModel) finishInteractionAnswer(key coreInteractionKey, err error) {
 			}
 		}
 	}
-	m.refresh(true)
+	m.refresh(false)
 }
 
 func (m *coreModel) interactionUnknown(card *coreInteractionCard) {

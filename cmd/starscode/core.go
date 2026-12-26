@@ -57,8 +57,8 @@ func runCore(ctx context.Context, args []string) error {
 	return c.Wait()
 }
 
-// Only the host-selected home may be created for first setup. Clients which
-// launch Core on demand still run their existing readable-file preflight.
+// Only the host-selected home may be created for first setup. Both the
+// persistent TUI and core serve validate the active file without seeding it.
 func serveEndpoint(configDir string) (endpoint.Endpoint, error) {
 	if _, err := os.Lstat(configDir); errors.Is(err, os.ErrNotExist) {
 		home, err := homeDir()
@@ -91,6 +91,13 @@ func launchCore(ctx context.Context, configDir string, executable func() (string
 		return nil, err
 	}
 	if err := requireCoreConfig(configDir); err != nil {
+		return nil, err
+	}
+	return spawnCore(ctx, configDir, executable)
+}
+
+func spawnCore(ctx context.Context, configDir string, executable func() (string, error)) (*os.Process, error) {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	path, err := executable()
