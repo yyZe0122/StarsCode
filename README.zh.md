@@ -4,6 +4,17 @@
 
 [English](README.md) · [Windows x64 桌面版（含终端）](https://github.com/yyZe0122/StarsCode/releases/latest) · [仅用终端](docs/wiki/installation.md#包管理器) · [快速上手](docs/wiki/installation.md#下载) · [文档](docs/wiki/README.md)
 
+## GUI 和 TUI 怎么选
+
+| 场景 | 桌面图形界面（GUI） | 交互式终端（TUI） |
+| --- | --- | --- |
+| 使用环境 | Windows x64，适合同时查看对话、任务树和项目改动 | Windows、macOS、Linux，适合键盘操作和 SSH 会话 |
+| 跟进任务 | 收起侧栏可留出阅读空间。上翻或选中文字时，[流式回复](docs/wiki/installation.md#阅读根输出与历史)暂停自动滚动 | [搜索命令](docs/wiki/usage.md#命令搜索与终端偏好)，按项目查找待办，逐级[审阅子任务和差异](docs/wiki/usage.md#审阅记录和差异) |
+| 编排群星 | 在[可缩放画布](docs/wiki/configuration.md#编辑工作流图)上拖动节点、连接步骤，查看并行分支 | 用键盘[编辑节点、端口和连线](docs/wiki/usage.md#编辑星链图)，在执行图中核对交付 |
+| 添加媒体 | [粘贴截图或拖入图片](docs/wiki/installation.md#发送图片)，也可选择短视频 | 输入[图片或短视频的文件路径](docs/wiki/usage.md#普通对话媒体)，核对后上传 |
+
+**同一任务可以换端继续。** 例如，在桌面启动星链，关窗后到终端查看进度、处理审批。两端需在同一台机器上使用同一系统账户、配置目录和配套版本，并连接到同一个[持久 Core](docs/wiki/usage.md#跨端续聊与接管)。脚本和自动化可使用[命令行接口（CLI）](docs/wiki/usage.md#cli)。
+
 ## 按模型和项目定制提示词
 
 每个模型的[全局提示词](docs/wiki/skills.md#模型提示词)可以跨项目复用，各项目还能为它追加指令。例如，审查模型平时标出问题代码和复现步骤，到了支付项目再重点排查重复扣款。
@@ -20,7 +31,7 @@
 - **多个子代理并行工作。** 在 Agent 模式下，主 Agent 可以同时安排子代理排查前端、后端和测试，再汇总各自的发现。
 - **长任务接着做。** [任务记录](docs/wiki/installation.md#查看任务记录)按会话独立保存。压缩上下文后，原生 Agent 可以重新查看你的要求、已完成的步骤和接下来的计划。
 - **同一模型，多种角色。** [角色模板](docs/wiki/configuration.md#角色模板)分别保存职责、提示词、模型和工具权限。开发者可以改代码，审查者专注于找问题。
-- **复用常用分工。** 主任务、子任务和网页检索可以分别绑定模型。桌面端可将常用的模型和角色[设为项目默认组合](docs/wiki/configuration.md#常用组合)，也能[只调整这一轮](docs/wiki/installation.md#新建线程与发送下一轮)。
+- **复用常用分工。** 主任务、子任务、网页检索、压缩和绘图可分别选用模型。在[桌面端](docs/wiki/installation.md#新建线程与发送下一轮)和[终端](docs/wiki/usage.md#本轮选项与常用组合)都能只调整一轮，或将常用的模型和角色[设为项目默认组合](docs/wiki/configuration.md#常用组合)。
 
 ![并行分工示例。前端和后端子代理各自检查上传字段，主 Agent 汇总结果，发现字段名不一致。](docs/assets/agent-delegation.zh.svg)
 
@@ -47,15 +58,15 @@ StarsCode 集成了 [Codex、Claude Code、Kimi Code 和 Antigravity CLI](docs/w
 
 ![自定义工作流示例，包含规划、开发、审查、返工和可选的人工验收。](docs/assets/constellation-workflow.zh.svg)
 
-## 本地开发，桌面与终端接力
+## 两端都能完成的开发任务
 
-- **只用键盘接入模型。** 在[终端](docs/wiki/usage.md#tui-操作)里复用官方 Agent 的本机登录，或添加直连 API。写到一半也能搜索并切换下一轮模型，回来继续编辑原稿。
-- **并行尝试不同方案。** [独立 Git 工作树](docs/wiki/installation.md#独立工作树)让不同分支上的任务各用一份工作目录，互不覆盖未提交的修改。
-- **从改动发起讨论。** 在桌面端把 [Git 差异](docs/wiki/installation.md#查看项目改动)中的一行连同文件名和行号引用到草稿。代码和对话可以[分别回退或一起回退](docs/wiki/usage.md#回滚轮次)。
-- **跨项目跟进任务。** 从[待办与失败清单](docs/wiki/installation.md#待办与失败清单)回到已加载会话中的提问、审批和失败任务。
-- **核对用量与费用。** 在桌面端[按轮查看](docs/wiki/installation.md#查看逐轮用量)主任务和子任务的模型、Token 与缓存命中率。在[模型与缓存](docs/wiki/installation.md#用量与配额)中分别查看服务商上报的费用和按公开价格估算的费用。
-- **关窗后任务继续。** 桌面和终端共用本机会话，进行中的任务可以[从终端接手](docs/wiki/usage.md#跨端续聊与接管)。
-- **轻量运行。** 桌面端复用 Windows 的 WebView2，核心按需启动，空闲后自动退出。[查看并行任务内存实测](docs/wiki/faq.md#桌面内存占用)
+- **调整进行中的任务。** [连接官方 Agent 或直连 API](docs/wiki/usage.md#在终端添加和管理连接) 后，可以在[桌面端](docs/wiki/installation.md#运行中发送引导)或[终端](docs/wiki/usage.md#运行控制与回执)补充要求。两端都会显示当前会话支持的投递方式，方便你判断能否引导本轮或排队等下一轮。
+- **并行尝试不同方案。** 在[桌面端](docs/wiki/installation.md#独立工作树)或[终端](docs/wiki/usage.md#终端工作树)创建独立 Git 工作树，让不同分支上的任务各用一份工作目录，互不覆盖未提交的修改。
+- **从改动发起讨论。** 在[桌面端](docs/wiki/installation.md#查看项目改动)或[终端](docs/wiki/usage.md#审阅记录和差异)把 Git 差异中的一行连同文件名和行号引用到草稿。代码和对话可以[分别回退或一起回退](docs/wiki/usage.md#回滚轮次)。
+- **跨项目跟进任务。** 用[桌面端的待办与失败清单](docs/wiki/installation.md#待办与失败清单)或[终端会话目录](docs/wiki/usage.md#跨项目会话目录)跟进已加载会话中的提问、审批和失败任务。
+- **核对用量与费用。** 在[桌面端](docs/wiki/installation.md#查看逐轮用量)或[终端](docs/wiki/usage.md#终端用量与配额)按轮查看主任务和子任务的模型、Token 与缓存用量。按模型汇总时，服务商上报的费用和按公开价格估算的费用分开显示。
+
+本机 Core 按需启动，空闲后自动退出。桌面端复用 Windows 的 WebView2。[查看并行任务内存实测](docs/wiki/faq.md#桌面内存占用)
 
 ## 安装 StarsCode
 

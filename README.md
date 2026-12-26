@@ -4,6 +4,17 @@
 
 [简体中文](README.zh.md) · [Windows x64 desktop + terminal](https://github.com/yyZe0122/StarsCode/releases/latest) · [Terminal only](docs/wiki/installation.md#包管理器) · [Quick start](docs/wiki/installation.md#下载) · [Documentation](docs/wiki/README.md)
 
+## GUI or TUI?
+
+| Task | Desktop GUI | Interactive terminal (TUI) |
+| --- | --- | --- |
+| Where to work | Windows x64. See the conversation, task tree and project changes side by side. | Windows, macOS and Linux. Work from the keyboard, including over SSH. |
+| Following a task | Collapse the sidebar for more reading space. Scroll up or select text to [pause automatic scrolling](docs/wiki/installation.md#阅读根输出与历史) while a reply streams in. | [Search commands](docs/wiki/usage.md#命令搜索与终端偏好), find pending items by project, and [inspect subtasks and diffs](docs/wiki/usage.md#审阅记录和差异). |
+| Building a Stars workflow | Drag nodes, connect steps and see parallel branches on a [zoomable canvas](docs/wiki/configuration.md#编辑工作流图). | [Edit nodes, ports and connections](docs/wiki/usage.md#编辑星链图) with the keyboard, then review results in the execution graph. |
+| Adding media | [Paste a screenshot or drag in images](docs/wiki/installation.md#发送图片), or select a short video. | Enter the [path to an image or short video](docs/wiki/usage.md#普通对话媒体) and review it before uploading. |
+
+**Pick up the same task in either interface.** For example, start a workflow on the desktop, close the window, then follow progress and handle approvals in the terminal. Use matching versions on the same machine, under the same OS account and configuration directory, so both connect to the same [persistent local Core](docs/wiki/usage.md#跨端续聊与接管). For scripts and automation, use the [command-line interface (CLI)](docs/wiki/usage.md#cli).
+
 ## Prompts by model and project
 
 Each model keeps its [global prompt](docs/wiki/skills.md#模型提示词) across projects. Individual repositories can add their own instructions. A review model might always cite the affected code and steps to reproduce a bug, then also check for duplicate charges in a payments project.
@@ -20,7 +31,7 @@ StarsCode applies the right prompt when a chat starts, a model changes or a suba
 - **Parallel subagents.** In Agent mode, the lead agent can send subagents to investigate the frontend, backend and tests in parallel, then bring their findings together.
 - **Pick up long tasks where you left off.** [Task notebooks](docs/wiki/installation.md#查看任务记录) are scoped to individual conversations. After context compaction, the native agent can revisit your requirements, completed steps and plans for the next turn.
 - **One model, different roles.** [Role templates](docs/wiki/configuration.md#角色模板) define responsibilities, prompts, model choices and tool permissions. A developer can edit code while a reviewer focuses on spotting problems.
-- **Reusable assignments.** Main tasks, subtasks and web research can use different models. On desktop, [save a model and role preset for a project](docs/wiki/configuration.md#常用组合) or [adjust a single turn](docs/wiki/installation.md#新建线程与发送下一轮).
+- **Reusable assignments.** Choose separate models for main tasks, subtasks, web research, compression and image generation. On [desktop](docs/wiki/installation.md#新建线程与发送下一轮) and in the [terminal](docs/wiki/usage.md#本轮选项与常用组合), adjust a single turn or [save a model and role preset for a project](docs/wiki/configuration.md#常用组合).
 
 ![Example of parallel investigation. Frontend and backend subagents check an upload request. The lead agent compares their findings and spots a field name mismatch.](docs/assets/agent-delegation.svg)
 
@@ -47,15 +58,15 @@ In this example, a reviewer can send code back for changes. You can also add a h
 
 ![An example workflow with planning, implementation, review, revisions and an optional human checkpoint.](docs/assets/constellation-workflow.svg)
 
-## Local development across desktop and terminal
+## What you can do in both interfaces
 
-- **Set up models from the keyboard.** In the [terminal](docs/wiki/usage.md#tui-操作), use an official agent’s existing local login or connect directly to an API. Search for a different model for the next turn and pick up where you left off in your draft.
-- **Parallel experiments.** [Git worktrees](docs/wiki/installation.md#独立工作树) give each branch its own directory, keeping uncommitted changes separate.
-- **Discuss a change.** Quote a line from a [Git diff](docs/wiki/installation.md#查看项目改动) in a desktop draft with its file name and line number. You can [rewind code and conversation history independently or together](docs/wiki/usage.md#回滚轮次).
-- **Follow up across projects.** The [review queue](docs/wiki/installation.md#待办与失败清单) takes you back to questions, approval requests and failed tasks in loaded sessions.
-- **Track usage and costs.** [Inspect a turn](docs/wiki/installation.md#查看逐轮用量) on desktop to see models, token counts and cache hit rates for the main task and its subtasks. [Models & Cache](docs/wiki/installation.md#用量与配额) shows provider-reported charges separately from estimates based on public rates.
-- **Tasks outlive the window.** The desktop and terminal share local sessions. Work continues when the desktop app closes and can [resume in the terminal](docs/wiki/usage.md#跨端续聊与接管).
-- **Lightweight by design.** The desktop app uses Windows WebView2. The local core starts on demand and exits when idle. [Memory measurements under parallel workloads](docs/wiki/faq.md#桌面内存占用)
+- **Guide work in progress.** [Connect an official agent or a model API](docs/wiki/usage.md#在终端添加和管理连接), then add instructions on [desktop](docs/wiki/installation.md#运行中发送引导) or in the [terminal](docs/wiki/usage.md#运行控制与回执). Both interfaces show whether the session supports steering the current turn or queuing a follow-up.
+- **Parallel experiments.** Create Git worktrees on [desktop](docs/wiki/installation.md#独立工作树) or in the [terminal](docs/wiki/usage.md#终端工作树) to keep each branch’s uncommitted changes in its own directory.
+- **Discuss a change.** Quote a Git diff line with its file name and line number in a draft on [desktop](docs/wiki/installation.md#查看项目改动) or in the [terminal](docs/wiki/usage.md#审阅记录和差异). You can [rewind code and conversation history independently or together](docs/wiki/usage.md#回滚轮次).
+- **Follow up across projects.** Use the [desktop review queue](docs/wiki/installation.md#待办与失败清单) or [terminal session directory](docs/wiki/usage.md#跨项目会话目录) to find questions, approval requests and failed tasks in loaded sessions.
+- **Track usage and costs.** Inspect a turn on [desktop](docs/wiki/installation.md#查看逐轮用量) or in the [terminal](docs/wiki/usage.md#终端用量与配额) to see models, token counts and cache usage for the main task and its subtasks. Model summaries show provider-reported charges separately from estimates based on public rates.
+
+The local Core starts on demand and exits when idle. The desktop app uses Windows WebView2. [Memory measurements under parallel workloads](docs/wiki/faq.md#桌面内存占用)
 
 ## Install StarsCode
 
