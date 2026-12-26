@@ -42,6 +42,12 @@ func (p *terminalPanel) screen(m *coreModel) terminalScreen {
 	}
 	var s terminalScreen
 	switch p.mode {
+	case "logs":
+		s = p.logScreen()
+	case "usage", "turns", "models":
+		s = p.usageScreen()
+	case "quota":
+		s = p.quotaScreen()
 	default:
 		s = p.treeScreen(m)
 	}

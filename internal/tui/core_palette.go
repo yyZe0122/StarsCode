@@ -42,7 +42,10 @@ var paletteCommands = []paletteCommand{
 	{"connect", "管理连接与凭据", "Manage connections and credentials", "/model manage provider api mcp acp 配置 账号 密钥"},
 	{"control", "引导、取消与核实", "Steer, cancel and verify", "f9 queue pending receipt control 排队 回执 待核实"},
 	{"media", "媒体附件与绘图导出", "Media attachments and image export", "image video upload draw 图片 视频 上传"},
+	{"usage", "逐轮与模型用量", "Turn and model usage", "cost tokens cache 费用 缓存"},
+	{"quota", "官方配额", "Official quotas", "limits 额度 限额"},
 	{"worktree", "Git 工作树", "Git worktrees", "branch 分支 工作区"},
+	{"logs", "诊断日志", "Diagnostic logs", "diagnostics"},
 	{"tasks", "任务树", "Task tree", "f5 子任务"},
 	{"interactions", "审批与提问", "Approvals and questions", "f6 pending 待办 回答"},
 	{"handoff", "交接详情与核实", "Handoff details and verification", "f7 回执 切换"},
@@ -245,7 +248,7 @@ func (m *coreModel) runPaletteCommand(id string) tea.Cmd {
 		return m.openAgentControl()
 	case "media":
 		return m.openChatMedia()
-	case "worktree":
+	case "usage", "quota", "worktree", "logs":
 		return m.openTerminal(id)
 	case "tasks":
 		m.togglePanel(coreTasksPanel)

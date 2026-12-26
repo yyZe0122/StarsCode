@@ -443,6 +443,8 @@ func (m *coreModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmd = m.receiveTerminal(msg)
 	case terminalWriteMsg:
 		cmd = m.receiveTerminalWrite(msg)
+	case terminalLogMsg:
+		cmd = m.receiveTerminalLog(msg)
 	case draftSaveMsg:
 		m.receiveDraftSave(msg)
 	case paletteCopyMsg:

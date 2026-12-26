@@ -31,6 +31,9 @@ type terminalPanel struct {
 	edit          string
 	editor        coreAnswerEditor
 
+	usage terminalUsage
+	quota terminalQuota
+	logs  terminalLogs
 	trees terminalTrees
 }
 
@@ -65,6 +68,7 @@ func (p *terminalPanel) stopRead() {
 		p.read.stop()
 		p.read = nil
 	}
+	p.logs.stopFollow()
 }
 
 func (p *terminalPanel) current(m *coreModel) bool {
@@ -80,6 +84,16 @@ func (p *terminalPanel) current(m *coreModel) bool {
 		return m.cfg.Persistent && ack.Allows(localipc.GetCommandReceipt) && ack.Allows(localipc.RootWorktreeCreate) && ack.Allows(localipc.RootWorktreeClean)
 	case "worktree", "branches":
 		return m.cfg.Persistent && ack.Allows(localipc.ListWorkspaces) && ack.Allows(localipc.RootWorktreeBranches)
+	case "quota":
+		return m.cfg.Persistent && m.cfg.Redial != nil && ack.Allows(localipc.ConfigCatalog) && ack.Allows(localipc.ConfigGet) && ack.Allows(localipc.OfficialQuotaRead)
+	case "logs":
+		// diagnostics is granted on the dedicated connection, never on main.
+		return m.cfg.Redial != nil
+	case "models":
+		return ack.Allows(localipc.ModelUsage)
+	case "usage", "turns":
+		return m.phase == coreReady && !m.treeSync.selection && m.draftKey == p.target.turn.TreeID &&
+			p.usage.head <= m.root.HeadSeq && ack.Allows(localipc.TurnUsage) && (p.mode != "turns" || ack.Allows(localipc.RootTurns))
 	}
 	return false
 }
@@ -96,7 +110,7 @@ func (m *coreModel) syncTerminal() {
 
 func (m *coreModel) openTerminal(key string) tea.Cmd {
 	switch key {
-	case "worktree":
+	case "usage", "quota", "worktree", "logs":
 	default:
 		return nil
 	}
@@ -110,6 +124,9 @@ func (m *coreModel) openTerminal(key string) tea.Cmd {
 	if key == "worktree" && len(m.terminal.pending) > 0 {
 		p.mode = "receipts"
 	}
+	if key == "usage" && (m.root.RunID == "" || !m.client.Negotiated().Allows(localipc.TurnUsage)) {
+		p.mode = "models"
+	}
 	m.syncTerminal()
 	return p.reload(m)
 }
@@ -118,6 +135,12 @@ func (p *terminalPanel) reload(m *coreModel) tea.Cmd {
 	p.stopRead()
 	p.focus, p.scroll, p.detail, p.help, p.note = 0, 0, false, false, ""
 	switch p.mode {
+	case "usage", "turns", "models":
+		return p.openUsage(m, p.mode)
+	case "quota":
+		return p.loadQuotas(m)
+	case "logs":
+		return p.loadLogs(m, p.logs.filter, nil)
 	case "worktree", "branches":
 		return p.loadTrees(m)
 	}
@@ -206,6 +229,8 @@ func (m *coreModel) terminalKey(msg tea.KeyPressMsg) tea.Cmd {
 			p.mode, p.focus, p.note = "worktree", p.trees.selection, ""
 		case p.mode == "receipts" && p.current(m):
 			return p.loadTrees(m)
+		case p.mode == "usage" && p.usage.turnList != nil:
+			return p.readUsage(m, "turns", *p.usage.turnList)
 		default:
 			m.closePanel()
 		}
@@ -226,6 +251,9 @@ func (m *coreModel) terminalKey(msg tea.KeyPressMsg) tea.Cmd {
 	if p.edit != "" {
 		switch key {
 		case "enter":
+			if p.mode == "logs" {
+				return p.editLogTree(m)
+			}
 			p.reviewCreate(m)
 		case "ctrl+u":
 			p.editor, p.note = coreAnswerEditor{}, ""
@@ -267,6 +295,12 @@ func (m *coreModel) terminalKey(msg tea.KeyPressMsg) tea.Cmd {
 		return p.reload(m)
 	}
 	switch p.mode {
+	case "usage", "turns", "models":
+		return p.usageKey(m, key)
+	case "quota":
+		return p.quotaKey(m, key)
+	case "logs":
+		return p.logsKey(m, key)
 	case "worktree", "branches", "receipts":
 		return p.treeKey(m, key)
 	}
