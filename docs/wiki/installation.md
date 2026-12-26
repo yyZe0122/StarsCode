@@ -1,17 +1,17 @@
 # 安装与启动
 
-[StarsCode v2.5.3 发布页](https://github.com/yyZe0122/StarsCode/releases/tag/v2.5.3) · [双语更新说明](../history/changelog/v2.5.3.md) · [升级前核对](#升级前核对)
+[StarsCode v2.6.0 发布页](https://github.com/yyZe0122/StarsCode/releases/tag/v2.6.0) · [双语更新说明](../history/changelog/v2.6.0.md) · [升级前核对](#升级前核对)
 
-> 桌面操作按当前源码说明。下载包有哪些功能，请以对应版本的说明为准。另见[未发布变更](../history/changelog/unreleased.md)。
+> 以下下载链接和命令示例对应 v2.6.0。若该版本尚未提供下载，请从[最新正式版](https://github.com/yyZe0122/StarsCode/releases/latest)选择可用版本并按对应说明安装。桌面和终端操作按当前源码说明。另见[未发布变更](../history/changelog/unreleased.md)。
 
 > **首次发送前，请核对[权限与工具规则](configuration.md#权限档位与工具规则)。** 普通新对话和手动续聊默认请求 Full Access。群星启动前请逐节点核对[本次权限](configuration.md#星链启动权限)。程序可以当前系统账户直接执行命令、写入工作区外的文件。需要审批时，请先配置 `ask` 或把[官方连接权限](configuration.md#官方连接权限)改为“按需审批”并保存。
 
 ## 下载
 
-- **要用图形界面**，请选 [Windows x64 桌面安装包（Intel / AMD）](https://github.com/yyZe0122/StarsCode/releases/download/v2.5.3/StarsCode-Desktop-2.5.3-Windows-x64-Setup.exe)。它会同时安装桌面程序和配套的 `starscode.exe`，后者提供 TUI、CLI 和本机 Core。无需另装终端版，安装器不改 `PATH`。[安装与启动随附终端](#windows-桌面安装包)
+- **要用图形界面**，请选 [Windows x64 桌面安装包（Intel / AMD）](https://github.com/yyZe0122/StarsCode/releases/download/v2.6.0/StarsCode-Desktop-2.6.0-Windows-x64-Setup.exe)。它会同时安装桌面程序和配套的 `starscode.exe`，后者提供 TUI、CLI 和本机 Core。无需另装终端版，安装器不改 `PATH`。[安装与启动随附终端](#windows-桌面安装包)
 - **只用终端**，Windows 首选 [Scoop](#包管理器)，macOS 和支持此 cask 的 Linux 系统首选 [Homebrew](#包管理器)。没有合适的包管理器，可用[安装脚本](#下载发布包的安装器)或直接下载[终端压缩包](#终端压缩包)。
 
-[七个包的 SHA-256 校验清单](https://github.com/yyZe0122/StarsCode/releases/download/v2.5.3/checksums.txt) · [桌面更新独立签名](https://github.com/yyZe0122/StarsCode/releases/download/v2.5.3/StarsCode-Desktop-2.5.3-Windows-x64-Setup.exe.sig)
+[七个包的 SHA-256 校验清单](https://github.com/yyZe0122/StarsCode/releases/download/v2.6.0/checksums.txt) · [桌面更新独立签名](https://github.com/yyZe0122/StarsCode/releases/download/v2.6.0/StarsCode-Desktop-2.6.0-Windows-x64-Setup.exe.sig)
 
 **桌面安装包没有 Windows Authenticode 签名。** 独立的 `.exe.sig` 用于核验安装包和发布说明。升级前请先[核对版本与安装渠道](#升级前核对)。
 
@@ -48,19 +48,19 @@ starscode version
 
 | 终端版 | x64（Intel / AMD） | ARM64 |
 | --- | --- | --- |
-| Windows | [x64 ZIP](https://github.com/yyZe0122/StarsCode/releases/download/v2.5.3/StarsCode-CLI-2.5.3-Windows-x64.zip) | [ARM64 ZIP](https://github.com/yyZe0122/StarsCode/releases/download/v2.5.3/StarsCode-CLI-2.5.3-Windows-ARM64.zip) |
-| macOS | [Intel tar.gz](https://github.com/yyZe0122/StarsCode/releases/download/v2.5.3/StarsCode-CLI-2.5.3-macOS-Intel.tar.gz) | [Apple 芯片 tar.gz](https://github.com/yyZe0122/StarsCode/releases/download/v2.5.3/StarsCode-CLI-2.5.3-macOS-AppleSilicon.tar.gz) |
-| Linux | [x64 tar.gz](https://github.com/yyZe0122/StarsCode/releases/download/v2.5.3/StarsCode-CLI-2.5.3-Linux-x64.tar.gz) | [ARM64 tar.gz](https://github.com/yyZe0122/StarsCode/releases/download/v2.5.3/StarsCode-CLI-2.5.3-Linux-ARM64.tar.gz) |
+| Windows | [x64 ZIP](https://github.com/yyZe0122/StarsCode/releases/download/v2.6.0/StarsCode-CLI-2.6.0-Windows-x64.zip) | [ARM64 ZIP](https://github.com/yyZe0122/StarsCode/releases/download/v2.6.0/StarsCode-CLI-2.6.0-Windows-ARM64.zip) |
+| macOS | [Intel tar.gz](https://github.com/yyZe0122/StarsCode/releases/download/v2.6.0/StarsCode-CLI-2.6.0-macOS-Intel.tar.gz) | [Apple 芯片 tar.gz](https://github.com/yyZe0122/StarsCode/releases/download/v2.6.0/StarsCode-CLI-2.6.0-macOS-AppleSilicon.tar.gz) |
+| Linux | [x64 tar.gz](https://github.com/yyZe0122/StarsCode/releases/download/v2.6.0/StarsCode-CLI-2.6.0-Linux-x64.tar.gz) | [ARM64 tar.gz](https://github.com/yyZe0122/StarsCode/releases/download/v2.6.0/StarsCode-CLI-2.6.0-Linux-ARM64.tar.gz) |
 
-下载后，在文件所在目录运行对应系统的命令，把示例文件名换成实际包名。将结果与 [`checksums.txt`](https://github.com/yyZe0122/StarsCode/releases/download/v2.5.3/checksums.txt) 中同名文件的 SHA-256 比对。若有差异，请停止安装。
+下载后，在文件所在目录运行对应系统的命令，把示例文件名换成实际包名。将结果与 [`checksums.txt`](https://github.com/yyZe0122/StarsCode/releases/download/v2.6.0/checksums.txt) 中同名文件的 SHA-256 比对。若有差异，请停止安装。
 
 按当前[发布流程](../../scripts/publish-release.sh)，预发布版提供 8 个文件（6 个终端包、1 个 Windows 桌面安装包和 `checksums.txt`）。正式版另有桌面安装包同名的 `.exe.sig` 独立签名，共 9 个文件。[校验清单](../../.goreleaser.yaml)只列 7 个安装包和压缩包。较早的版本可能没有独立签名。
 
 | 系统 | 计算 SHA-256 |
 | --- | --- |
-| Windows PowerShell | `Get-FileHash -Algorithm SHA256 -LiteralPath .\StarsCode-CLI-2.5.3-Windows-x64.zip` |
-| macOS | `shasum -a 256 StarsCode-CLI-2.5.3-macOS-AppleSilicon.tar.gz` |
-| Linux | `sha256sum StarsCode-CLI-2.5.3-Linux-x64.tar.gz` |
+| Windows PowerShell | `Get-FileHash -Algorithm SHA256 -LiteralPath .\StarsCode-CLI-2.6.0-Windows-x64.zip` |
+| macOS | `shasum -a 256 StarsCode-CLI-2.6.0-macOS-AppleSilicon.tar.gz` |
+| Linux | `sha256sum StarsCode-CLI-2.6.0-Linux-x64.tar.gz` |
 
 解压核对过的终端包，将 `starscode`（Windows 为 `starscode.exe`）所在目录加入 `PATH`，或直接用程序路径。包内附双语 README、许可证、配置示例、Schema 和用户安装脚本。首次使用请按[首次启动](#首次启动)设置模型。
 
@@ -86,7 +86,7 @@ starscode version
 请从可信来源[下载 Windows x64 安装包和校验清单](#下载)。用 PowerShell 计算安装包的 SHA-256，核对 `checksums.txt` 中的同名项。若使用[本地候选包](#windows-桌面开发版)，请替换文件名，核对打包脚本输出的 SHA-256。摘要不符就停止。哈希可以检查文件是否一致，不能证明发布者身份。已从独立可信渠道取得更新公钥时，也可[离线核验正式版签名](../release.md#desktop-signature-format)。
 
 ```powershell
-Get-FileHash -LiteralPath '.\StarsCode-Desktop-2.5.3-Windows-x64-Setup.exe' -Algorithm SHA256
+Get-FileHash -LiteralPath '.\StarsCode-Desktop-2.6.0-Windows-x64-Setup.exe' -Algorithm SHA256
 ```
 
 1. 先处理待审批和待回答事项，让活动轮结束。退出桌面端、TUI 和 CLI，等待本机 Core 正常退出。关窗不会取消活动轮。持久 Core 连续空闲 60 秒后开始关停。[Core 生命周期](architecture.md#core-生命周期)
@@ -178,7 +178,7 @@ Codex、Claude Code 和 Antigravity CLI 返回的模型显示名缺失或无效�
 
 ### 桌面应用内更新
 
-**从 v2.3.0、v2.4.1–v2.4.3 或 v2.5.0–v2.5.2 升级到 v2.5.3** 请看[升级前核对](#升级前核对)。从 v2.4.1 起，桌面端提供以下三种更新方式。
+**从 v2.3.0、v2.4.1–v2.4.3 或 v2.5.0–v2.5.3 升级到 v2.6.0** 请看[升级前核对](#升级前核对)。从 v2.4.1 起，桌面端提供以下三种更新方式。
 
 在 **设置 → 关于 → 桌面更新** 查看版本、上次成功检查时间和更新状态。点“查看详情”或左栏的下载图标，可核对新旧版本和更新摘要。**检查、下载和校验都不会启动安装器。**
 
@@ -911,20 +911,20 @@ Native、Codex、Claude Code、ACP（Kimi Code 或通用程序）和 Antigravity
 
 ## 下载发布包的安装器
 
-下列安装脚本下载并校验独立终端版。要固定为 v2.5.3，可在仓库根目录或终端包解压目录执行相应命令。桌面端请使用[完整安装包](#windows-桌面安装包)。
+下列安装脚本下载并校验独立终端版。要固定为 v2.6.0，可在仓库根目录或终端包解压目录执行相应命令。桌面端请使用[完整安装包](#windows-桌面安装包)。
 
 **下载 v2.3.0 及后续版本请先换用新版脚本。** 旧脚本只识别旧文件名。新版脚本按最终选定的标签查找附件，只有 v2.0.0、v2.1.0 和 v2.2.1 使用旧文件名。附件缺失、清单中的文件名大小写不符或校验失败时，脚本停止安装，不换名重试。
 
 Linux / macOS：
 
 ```sh
-STARSCODE_VERSION=v2.5.3 sh packaging/scripts/install-user.sh
+STARSCODE_VERSION=v2.6.0 sh packaging/scripts/install-user.sh
 ```
 
 Windows PowerShell：
 
 ```powershell
-./packaging/scripts/install.ps1 -Version v2.5.3
+./packaging/scripts/install.ps1 -Version v2.6.0
 ```
 
 安装器创建缺失的配置和 `env`，保留已有文件。再次运行会安装当前选定版本，可用于更新。
@@ -938,7 +938,7 @@ Windows PowerShell：
 
 脚本内置的下载目标是 `yyZe0122/StarsCode`。请先确认目标仓库已提供所需版本。版本默认 `latest`，只选择正式版。安装预发布版须明确指定版本。Unix 脚本只为新建配置目录设置 `0750`，保留已有目录权限，并用同目录临时文件原子替换程序。Windows 脚本只补齐缺失的配置模板，使用无 BOM 的 UTF-8，不将 `env` 文件内容导入当前 PowerShell 进程。Unix 安装器更新 shell rc 中的 PATH。Windows 安装器更新用户 PATH，设置 `STARSCODE_NO_PATH_UPDATE=1` 可跳过该步骤。修改后重新打开终端。
 
-如需按脚本的默认规则选择版本，请省略命令中的 `STARSCODE_VERSION=v2.5.3` 或 `-Version v2.5.3`，并确认当前环境没有另设 `STARSCODE_VERSION`。
+如需按脚本的默认规则选择版本，请省略命令中的 `STARSCODE_VERSION=v2.6.0` 或 `-Version v2.6.0`，并确认当前环境没有另设 `STARSCODE_VERSION`。
 
 `STARSCODE_CONFIG_DIR` / `-ConfigDir` 只用于安装器。使用自定义配置目录时，将运行环境的 `STARSCODE_HOME` 也设为同一路径。
 
@@ -948,16 +948,16 @@ Windows PowerShell：
 
 先处理完审批和提问，等任务结束，退出使用同一配置的桌面端、TUI 和 CLI。等 Core 退出后[备份整个配置目录](database.md#备份)，再按原安装渠道升级。
 
-**桌面端、独立终端与 Core 要配套更新。** v2.5.3 沿用 IPC 2.0。即使握手成功，旧客户端也可能无法识别[交接未发送的回执](#预览与确认交接)、[运行失败原因](#查看诊断日志)或[恢复后初始产物的发布版本](#处理工作流决策)。旧版 Core 还可能缺少模型限额、用量或验收字段，或不支持[任务记录](#查看任务记录)和[补充要求](#给星链补充要求)。
+**桌面端、独立终端与 Core 要配套更新。** v2.6.0 沿用 [IPC 2.0](architecture.md#本机-ipc-线协议)。要在桌面和终端[接手同一任务](usage.md#跨端续聊与接管)，请在同一台电脑上用同一系统账户和配置目录启动持久客户端。即使握手成功，较早的客户端也可能无法识别[交接未发送的回执](#预览与确认交接)、[运行失败原因](#查看诊断日志)或[恢复后初始产物的发布版本](#处理工作流决策)。旧版 Core 还可能缺少模型限额、用量或验收字段，或不支持[任务记录](#查看任务记录)和[补充要求](#给星链补充要求)。
 
 **升级前已启动的星链**沿用原图、权限和工具。旧任务摘要缺少[来源记录](database.md#工作流实例与产物)时，升级不会补记来源或授予恒星读取权限。没有验收记录的旧任务完成后只显示“群星系统已完成”，不补算验收结论。要使用新的[共享和验收选项](#启动工作流)，请新建任务。
 
-**升级到 v2.5.3。** 使用应用内更新时，请以普通用户从原安装目录重新打开 Windows x64 正式版，连接随附的持久 Core。只有当安装登记和配套程序通过核验、v2.5.3 是 GitHub 最新正式版且内置公钥能验证其独立签名时，才能在应用内更新到此版本。[v2.4.0](https://github.com/yyZe0122/StarsCode/tree/v2.4.0) 只有源码标签，没有正式安装包或终端包。
+**升级到 v2.6.0。** 使用应用内更新时，请以普通用户从原安装目录重新打开 Windows x64 正式版，连接随附的持久 Core。只有当安装登记和配套程序通过核验、v2.6.0 是 GitHub 最新正式版且内置公钥能验证其独立签名时，才能在应用内更新到此版本。[v2.4.0](https://github.com/yyZe0122/StarsCode/tree/v2.4.0) 只有源码标签，没有正式安装包或终端包。
 
-- **v2.4.1 至 v2.4.3 和 v2.5.0 至 v2.5.2 的默认启动或符合条件的隔离启动。** 在“设置 → 关于 → 桌面更新”点“立即检查”。发现新版后点“查看详情”，按需点“下载更新”。显示“已校验，可安装”后点“安装并重启”。[隔离启动](#桌面应用内更新)须同时设置 `STARSCODE_HOME` 和 `WEBVIEW2_USER_DATA_FOLDER`，重启时沿用原环境和工作目录。
+- **v2.4.1 至 v2.4.3 和 v2.5.0 至 v2.5.3 的默认启动或符合条件的隔离启动。** 在“设置 → 关于 → 桌面更新”点“立即检查”。发现新版后点“查看详情”，按需点“下载更新”。显示“已校验，可安装”后点“安装并重启”。[隔离启动](#桌面应用内更新)须同时设置 `STARSCODE_HOME` 和 `WEBVIEW2_USER_DATA_FOLDER`，重启时沿用原环境和工作目录。
 - **v2.3.0 仅限默认启动。** 不设置 `STARSCODE_HOME` 和 `WEBVIEW2_USER_DATA_FOLDER`。在更新提示中点“更新并重启”。旧版会再次核验发布信息、清单和安装包。
-- **v2.3.0 隔离启动、更早版本或不符合应用内更新条件。** 请从可信来源下载并核对 v2.5.3 [完整安装包](#windows-桌面安装包)，[手工升级](#手工升级与卸载)后从原入口启动。不要为更新而移除隔离设置。安装器一并更新桌面程序和随附终端，保留配置和会话。
-- **另装的独立终端版**请另行升级到 v2.5.3。用[包管理器](#包管理器)的更新命令、[安装脚本](#下载发布包的安装器)或同架构的[终端压缩包](#终端压缩包)，再用 `starscode version` 核对版本。
+- **v2.3.0 隔离启动、更早版本或不符合应用内更新条件。** 请从可信来源下载并核对 v2.6.0 [完整安装包](#windows-桌面安装包)，[手工升级](#手工升级与卸载)后从原入口启动。不要为更新而移除隔离设置。安装器一并更新桌面程序和随附终端，保留配置和会话。
+- **另装的独立终端版**请另行升级到 v2.6.0。用[包管理器](#包管理器)的更新命令、[安装脚本](#下载发布包的安装器)或同架构的[终端压缩包](#终端压缩包)，再用 `starscode version` 核对版本。
 
 **需要回退时**，请先完整备份升级后的数据目录，再在单独目录还原升级前的备份供旧版使用。不识别[任务摘要来源](database.md#工作流实例与产物)字段 `task_summary_source` 的旧版 Core 无法恢复含该字段的星链。旧版 Core 恢复含未知检查项、新字段或新操作的[诊断日志](database.md#core-诊断日志)时可能暂停诊断。v2.3.0 的 Core 还可能无法读取带有工具调用编号等新字段的会话。升级前的备份不含此后新增的会话和消息。
 
