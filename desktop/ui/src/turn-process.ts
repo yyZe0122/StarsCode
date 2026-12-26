@@ -40,6 +40,7 @@ export function issueButtons(host: HTMLElement, summary: TurnProcessSummary, loc
     const label = issueLabel[issue.kind] + " " + issue.count;
     const button = element("button", label + t(" · 定位", " · Locate"), "quiet process-issue");
     button.type = "button";
+    button.dataset.issue = issue.kind;
     button.dataset.anchor = issue.first_seq + "-" + issue.kind + "-locate";
     button.title = label + t(" · 跳转到首条记录", " · Go to first occurrence");
     button.onclick = event => {

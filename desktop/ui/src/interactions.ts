@@ -6,7 +6,7 @@ import { t, locale } from "./i18n";
 import { taskLabel } from "./task-labels";
 import { gateMedia } from "./media-gate";
 import type { createInspector } from "./inspector";
-import { iconButton } from "./star-icons";
+import { iconButton, starIcon } from "./star-icons";
 import { submitOnEnter } from "./submit-key";
 
 import type { MediaViewer } from "./media-view";
@@ -193,10 +193,11 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer, 
   let blockClicksUntil = 0;
 
   const title = element("strong");
+  const symbol = element("span", "", "interaction-symbol");
   const source = element("span");
   const badge = element("span", "", "interaction-badge");
   badge.setAttribute("role", "status");
-  summary.append(title, source);
+  summary.append(symbol, title, source);
   const categories = element("div", "", "interaction-categories");
   const questions = element("button", "", "quiet");
   const approvals = element("button", "", "quiet");
@@ -209,10 +210,12 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer, 
   pager.append(previous, position, next);
   const more = iconButton(element("button", "", "quiet icon"), "info", t("详情", "Details"));
   const progressLabel = element("span", "", "question-progress");
-  progressLabel.setAttribute("aria-live", "polite");
+  const progressGroup = element("span", t("组内题号", "Question"), "question-position");
+  progressGroup.setAttribute("aria-live", "polite");
+  progressGroup.append(progressLabel);
   const fold = iconButton(document.querySelector<HTMLButtonElement>("#collapse-pending")!, "chevron", t("收起", "Collapse"));
   const close = iconButton(element("button", "", "quiet icon"), "close", t("关闭卡片，保留草稿", "Close card and keep draft"));
-  for (const part of [badge, categories, pager, more, progressLabel]) fold.before(part);
+  for (const part of [badge, categories, pager, progressGroup, more]) fold.before(part);
   fold.after(close);
 
   function pages(kind: Pending["kind"]) {
@@ -550,16 +553,22 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer, 
     showPath(card, detail);
     content.setAttribute("aria-label", detail.kind === "approval" ? t("审批", "Approval") : t("回答问题", "Answer question"));
     if (detail.kind === "approval") {
-      content.append(element("p", detail.summary, "interaction-text"),
-        element("p", t("影响 · ", "Effects · ") + effects(detail.effects), "interaction-effects"),
+      const impact = element("p", t("影响 · ", "Effects · ") + effects(detail.effects), "interaction-effects");
+      impact.id = "approval-effects-" + detail.id;
+      content.append(element("p", detail.summary, "interaction-text"), impact,
         element("p", t("允许本次将放行，拒绝将要求修改。", "Allow once to proceed or deny to request changes."), "interaction-gate"));
       const review = inspector.reviewButton();
       if (review) content.append(review);
       const deny = element("button", t("拒绝", "Deny"), "danger-outline");
       const allow = element("button", t("允许本次", "Allow once"), "success");
+      const scope = element("span", t("仅授权本次请求，结果以执行记录为准。",
+        "This request only. Check execution records for the outcome."), "interaction-scope");
+      scope.id = "approval-scope-" + detail.id;
+      allow.setAttribute("aria-describedby", impact.id + " " + scope.id);
+      deny.setAttribute("aria-describedby", impact.id);
       deny.onclick = () => void submit(card, detail, { decision: "deny" });
       allow.onclick = () => void submit(card, detail, { decision: "allow" });
-      actions.append(deny, allow);
+      actions.append(scope, deny, allow);
       return;
     }
 
@@ -1025,15 +1034,18 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer, 
     if (detail?.kind === "approval") showGate(card, detail, gate);
     const kind = (human ? t("人工门 · ", "Human gate · ") : "") + interactionLabel(item);
     const form = card.form;
-    progressLabel.hidden = !form || form.total < 2;
+    progressGroup.hidden = !form || form.total < 2;
     if (form && form.total > 1) {
       const progress = (form.index + 1) + "/" + form.total;
       if (progressLabel.textContent !== progress) progressLabel.textContent = progress;
     }
     close.hidden = item.kind !== "question";
-    if (title.textContent !== kind) title.textContent = kind;
+    if (title.textContent !== kind) {
+      title.textContent = kind;
+      symbol.replaceChildren(starIcon(item.kind === "question" ? "question" : "key"));
+    }
     const task = taskLabel(session.selectedTree, item.task_id, detail?.lineage.at(-1)?.admission_seq);
-    source.textContent = task;
+    if (source.textContent !== task) source.textContent = task;
     summary.title = [kind, task, item.task_id].join(" · ");
     summary.setAttribute("aria-label", summary.title);
     panel.classList.toggle("approval", item.kind === "approval");
@@ -1048,6 +1060,7 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer, 
       : card.error ? t("需核实", "Check required")
       : "";
     badge.hidden = !label;
+    badge.classList.toggle("sc-busy", !readOnly && (!!state.reading || state.write === "sending"));
     if (badge.textContent !== label) badge.textContent = label;
   }
 

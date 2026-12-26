@@ -4,13 +4,12 @@
   align-items: center;
   gap: 0.25rem;
   margin-block: 0.375rem;
-  padding: 0.375rem 0.5rem;
-  border: 1px solid var(--line);
-  border-radius: 0.625rem;
-  background: var(--side);
+  padding: 0.375rem 0.625rem;
+  border-radius: var(--radius-card);
+  background: var(--panel-glow), var(--raised);
   font-size: 0.8125rem;
 }
-.media-item span { margin-right: auto; color: var(--muted); }
+.media-item span { margin-right: auto; color: var(--ink-secondary); }
 .media-item button.quiet { color: var(--accent); min-height: 1.75rem; padding: 0.25rem 0.375rem; }
 .media-view {
   width: min(40rem, 100% - 2rem);
@@ -20,14 +19,15 @@
   border-radius: var(--radius-overlay);
   color: inherit;
   background: var(--surface);
+  box-shadow: var(--shadow-overlay);
 }
 .media-view[open] { display: grid; grid-template-rows: auto minmax(0, 1fr); }
-.media-view header { padding: 0.625rem 1rem; justify-content: space-between; border-bottom: 1px solid var(--line); }
+.media-view header { padding: 0.625rem 1rem; justify-content: space-between; background: var(--panel-glow), var(--raised); }
 .media-view section { padding: 1rem; overflow: auto; outline-offset: -2px; }
 .media-view section > * + * { margin-top: 0.75rem; }
 .media-view p { white-space: pre-wrap; unicode-bidi: plaintext; }
 .media-view label, .media-view code { display: block; }
 .media-view code { color: var(--muted); user-select: all; }
 .media-view input { display: block; width: 100%; margin-top: 0.375rem; font-weight: 400; }
-.media-view :is(canvas, video) { display: block; max-width: 100%; max-height: 60vh; margin-inline: auto; object-fit: contain; }
+.media-view :is(canvas, video) { display: block; max-width: 100%; max-height: 60vh; margin-inline: auto; object-fit: contain; border-radius: var(--radius-control); }
 .media-view video { width: 100%; background: #000; }

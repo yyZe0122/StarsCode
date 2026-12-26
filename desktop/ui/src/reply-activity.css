@@ -4,38 +4,58 @@
 }
 
 .reply-activity {
+  --signal: var(--accent);
   padding-top: 0.75rem;
   color: var(--muted);
-  font-size: 0.8125rem;
+  font-size: var(--text-ui);
 }
+.reply-activity[data-phase="tool"] { --signal: var(--running); }
+.reply-activity:is([data-phase="waiting"], [data-phase="cancelling"]) { --signal: var(--warn); }
 .reply-activity > summary {
+  position: relative;
+  isolation: isolate;
   display: flex;
   align-items: center;
-  gap: 0.4375rem;
+  gap: 0.625rem;
   width: fit-content;
   max-width: 100%;
-  border-radius: var(--radius-control);
-  padding: 0.25rem 0.375rem;
+  border-radius: var(--radius-card);
+  padding: 0.375rem 0.5625rem 0.375rem 0.6875rem;
+  background: linear-gradient(105deg, color-mix(in srgb, var(--signal) 11%, transparent), transparent 15rem), var(--raised);
   line-height: 1.5;
   white-space: nowrap;
 }
-.reply-activity > summary:is(:hover, :focus-visible) { background: var(--hover); }
-.reply-activity > summary::before {
+.reply-activity > summary:is(:hover, :focus-visible) { background-color: var(--hover); }
+.reply-activity > summary::after {
   content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  pointer-events: none;
+  background: linear-gradient(110deg, transparent 30%, color-mix(in srgb, var(--signal) 10%, transparent), transparent 70%) no-repeat;
+  background-size: 58% 100%;
+}
+.reply-activity .activity-signal {
   flex: none;
-  width: 0.625rem;
-  height: 0.625rem;
-  box-sizing: border-box;
+  width: 1rem;
+  height: 1rem;
   border-radius: 50%;
-  border: 2px solid var(--running);
-  border-inline-end-color: transparent;
+  border: 2px solid color-mix(in srgb, var(--signal) 25%, transparent);
+  border-top-color: var(--signal);
+  border-right-color: var(--signal);
+  box-shadow: 0 0 0.625rem color-mix(in srgb, var(--signal) 12%, transparent);
 }
-.reply-activity.has-warning > summary::before {
-  border-radius: 1px;
+.reply-activity[data-phase="waiting"] .activity-signal {
+  width: 0.6875rem;
+  height: 0.6875rem;
+  margin-inline: 0.15625rem;
+  border-radius: 0.15rem;
   border: 0;
-  background: var(--warn);
-  transform: rotate(45deg) scale(0.8);
+  background: var(--signal);
+  transform: rotate(45deg);
 }
+.reply-activity.has-warning .tool-count { color: var(--warn); }
 .reply-activity > summary svg { flex: none; vertical-align: -0.15em; }
 .reply-activity[open] > summary > svg:last-child { transform: rotate(180deg); }
 .reply-activity [role="status"] svg { margin-inline: 0.5rem 0.25rem; color: var(--muted); }
@@ -50,6 +70,48 @@
   border-inline-start: 1px solid var(--edge);
 }
 .activity-breakdown button { color: var(--accent); }
+.reply-activity .activity-breakdown strong { color: var(--ink-secondary); }
+.reply-activity .activity-breakdown > span { font-variant-numeric: tabular-nums; }
+.reply-activity .activity-breakdown button { min-height: 1.625rem; padding-block: 0.125rem; }
+.reply-activity .plan-count, .reply-activity .tool-count {
+  padding-inline: 0.375rem;
+  font-size: var(--text-meta);
+  font-weight: 500;
+  border-radius: var(--radius-xs);
+  background: var(--hairline);
+  font-variant-numeric: tabular-nums;
+}
+.reply-activity .plan-count { color: var(--workflow); }
+.reply-activity .activity-plan {
+  max-height: 22vh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  margin: 0.375rem 0 0 0.625rem;
+  padding: 0.375rem 0.75rem;
+  border-inline-start: 1px solid var(--workflow);
+  background: linear-gradient(90deg, color-mix(in srgb, var(--workflow) 5%, transparent), transparent);
+  list-style: none;
+}
+.reply-activity .activity-plan::before {
+  content: attr(aria-label);
+  display: block;
+  margin-bottom: 0.25rem;
+  color: var(--workflow);
+  font-weight: 600;
+}
+.activity-plan li {
+  display: grid;
+  grid-template-columns: 7em minmax(0, 1fr);
+  align-items: baseline;
+  padding-block: 0.125rem;
+  line-height: var(--leading);
+}
+.activity-plan li span { font-size: var(--text-meta); }
+.activity-plan li bdi { white-space: pre-wrap; overflow-wrap: anywhere; }
+.activity-plan [data-step="in_progress"] { color: var(--ink); font-weight: 500; }
+.activity-plan [data-step="in_progress"] span { color: var(--workflow); }
+.activity-plan [data-step="completed"] span { color: var(--ok); }
 .tool-count, .tool-failures { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .reply-activity .tool-count { display: inline-flex; align-items: center; gap: 0.25rem; }
 button.quiet.tool-failures, button.quiet.tool-issue {
@@ -68,11 +130,12 @@ button.quiet.tool-failures, button.quiet.tool-issue {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
-  color: var(--ink-secondary);
-  font-weight: 500;
+  color: var(--ink);
+  font-weight: 600;
 }
 .reply-activity [role="timer"] {
-  font: 0.75rem/1.5 var(--mono);
+  font: var(--text-meta)/1.5 var(--mono);
+  color: var(--muted);
 }
 .reply-activity [role="status"]:has(+ .message-preview:not([hidden])) {
   flex-shrink: 0;
@@ -84,15 +147,25 @@ button.quiet.tool-failures, button.quiet.tool-issue {
   min-width: 0;
   overflow: hidden;
   color: var(--ink-secondary);
+  padding-inline-start: 0.5625rem;
+  border-inline-start: 1px solid var(--accent-line);
+  unicode-bidi: isolate;
 }
 .reply-activity [role="timer"], .output-end { font-variant-numeric: tabular-nums; }
 
+@container (width < 34rem) {
+  .reply-activity > summary { gap: 0.375rem; padding-inline: 0.375rem; flex-wrap: wrap; }
+  .reply-activity [role="status"] { flex: 1 1 8rem; }
+  .reply-activity .message-preview:not([hidden]) { order: 1; flex: 1 1 100%; }
+}
 @media (prefers-reduced-motion: no-preference) {
-  .reply-activity:not([hidden], .has-warning) > summary::before {
-    animation: reply-pulse 1.8s ease-in-out infinite;
+  .reply-activity:not([hidden], [data-phase="waiting"]) .activity-signal { animation: sc-spin 1s linear infinite; }
+  .reply-activity:not([hidden], [data-phase="waiting"], [data-phase="cancelling"]) > summary::after {
+    animation: activity-sheen 2.8s var(--motion-ease) infinite;
   }
-  @keyframes reply-pulse {
-    0%, 100% { opacity: .55; }
-    50% { opacity: 1; }
+  .reply-activity > summary > svg:last-child { transition: transform var(--motion-control) var(--motion-ease); }
+  @keyframes activity-sheen {
+    from { background-position: -160% 0; }
+    65%, to { background-position: 260% 0; }
   }
 }

@@ -30,6 +30,7 @@ export function markGuidance(content: HTMLElement, seq: string, continued: boole
   const host = content.querySelector("summary, strong:not(.steer-label)") ?? content;
   if (host.querySelector(".steer-label")) return content;
   const label = steerLabel();
+  label.dataset.delivery = continued ? "continued" : "applied";
   label.tabIndex = 0;
   label.dataset.link = label.dataset.anchor = seq + "-guidance";
   label.title = continued ? t("来自上一轮的排队引导", "Queued during the previous turn") : t("已送达本轮", "Delivered this turn");

@@ -307,6 +307,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
   const workflowCancel = element("button", stopLabel, "danger-outline");
   const sendGroup = element("div", "", "send-group");
   const cancel = element("button", "", "danger stop");
+  let drainOutput: (() => void) | undefined;
   cancel.title = stopLabel;
   cancel.setAttribute("aria-label", stopLabel);
   cancel.append(icon("M6 6h12v12H6z"));
@@ -754,8 +755,12 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     workflowCancel.hidden = !running || !session.workflowTree || !!target;
     cancel.hidden = !running || session.workflowTree;
     cancel.disabled = workflowCancel.disabled = !!target || !canCancel();
-    send.hidden = !cancel.hidden && (!steering.editing || send.disabled);
+    send.hidden = !cancel.hidden && (!steering.editing || send.disabled && !steering.sending);
     cancel.className = send.hidden ? "danger stop" : "danger-outline stop compact";
+    const cancelling = running && session.caughtUp && (!!session.root?.cancelRequests?.has(session.root.tree_id)
+      || !!draft.cancel?.blocked && draft.cancel.run === session.root?.run_id && draft.cancelNotice?.request !== draft.cancel);
+    cancel.setAttribute("aria-busy", String(cancelling));
+    workflowCancel.classList.toggle("sc-busy", cancelling);
   }
 
   function confirmedTarget() {
@@ -856,6 +861,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     const mediaAck = connection.status === "connected" ? connection.negotiated : undefined;
     updateImageLimits(mediaAck);
     attachments.render(guiding ? [] : draft.attachment ?? [], mediaAck, mediaLocked(), canVideo ? "both" : "image", limits);
+    attachments.pick.setAttribute("aria-busy", String(attachments.checking));
     if (attachments.pick.disabled) leaveEditor();
     input.readOnly = deleting || workflowTree;
     const waiting = draft.unresolvedAt !== undefined;
@@ -992,6 +998,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     show(sendStatus, uncertain ? deliveryLabel
       : draft.sending ? t("发送中", "Sending") : !selectedTree && !last.hidden ? t("查看新会话回执", "View new chat receipt") : "");
     sendStatus.classList.toggle("warning", uncertain);
+    check.classList.toggle("sc-busy", !!draft.cancelNotice?.checking || !!draft.unresolvedHandoff?.checking);
     expand.title = noticeLabel;
     expand.hidden = !headline;
     expand.classList.toggle("warning", !!warning || waiting || delivery?.state === "unknown" || !!delivery?.historyFailed);
@@ -1005,7 +1012,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     notices.hidden = sendStatus.hidden && expand.hidden && activity.hidden;
     if (expand.hidden && sendStatus.hidden && messages.matches(":popover-open")) messages.hidePopover();
     input.setAttribute("aria-label", guiding ? t("文字引导", "Text guidance") : workflowTree ? t("未发送的普通草稿，只读", "Unsent regular draft, read-only") : selectedTree ? t("下一轮草稿", "Next turn draft") : t("新对话草稿", "New conversation draft"));
-    input.placeholder = guiding ? t("补充方向或要求", "Add instructions")
+    input.placeholder = guiding ? steering.queue ? t("排队补充下一轮要求", "Queue instructions for the next turn") : t("补充方向或要求", "Add instructions")
       : root?.state === "running" ? t("下一轮草稿", "Next turn draft")
       : draft.attachment ? t("添加说明（可选）", "Add a message (optional)") : t("描述任务", "Describe a task");
     const action = rewind ? t("回滚", "Rewind") : guiding ? steering.queue ? t("排到下一轮", "Queue for next turn") : t("立即引导", "Guide now")
@@ -1025,8 +1032,11 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     picker.option.setAttribute("aria-label", [t("选择主模型与强度", "Choose model and effort"), trigger.title].join(" · "));
     const alert = changed || transfer || automatic || awaiting || waiting;
     show(recipient, alert && !guiding && !workflowTree && !rewind && !session.worktreeCleaned ? trigger.title : "");
-    send.title = `${action} (Enter)`;
+    const sending = connection.status === "connected" && !uncertain && !deleting && (guiding ? steering.sending : !!draft.sending);
+    send.title = sending ? t("发送中", "Sending") : `${action} (Enter)`;
     send.setAttribute("aria-label", send.title);
+    send.setAttribute("aria-busy", String(sending));
+    send.classList.toggle("sc-busy", sending);
     if (guiding) send.setAttribute("aria-describedby", "steer-hint");
     else if (direct || switchHint || draft.profile?.automatic) send.setAttribute("aria-describedby", hint.id);
     else send.removeAttribute("aria-describedby");
@@ -1963,7 +1973,10 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
   function releasePress() {
     if (!pressing) return;
     pressing = false;
-    requestAnimationFrame(updateGuidanceLayout);
+    const { generation } = session, owner = draft, view = viewGeneration;
+    requestAnimationFrame(() => {
+      if (owner === draft && generation === session.generation && view === viewGeneration && !panel.hidden) updateGuidanceLayout();
+    });
   }
   window.addEventListener("pointerup", releasePress, true);
   window.addEventListener("pointercancel", releasePress, true);
@@ -2034,6 +2047,10 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     const owner = draft;
     owner.cancel = request;
     update();
+    // Drain the visible tail without putting rendering on the IPC path.
+    queueMicrotask(() => {
+      if (generation === session.generation && session.root?.run_id === run_id) drainOutput?.();
+    });
     try {
       await cancel_run({
         params: { tree_id, run_id }, ack: connection.negotiated,
@@ -2173,6 +2190,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     return { generation: draftStore.generation + editGeneration, blockers };
   }
   return { update, updateIdle, updateCheckpoint, leaveView, insertQuote, canChooseModel, chooseModel, canHandoff, sharedContext: handoff.materials, lookupHandoff: handoff.lookup,
+    set drainOutput(callback: () => void) { drainOutput = callback; },
     followOutput: () => handoff.update(false, profiledTrees.has(session.selectedTree)), watchProfile,
     modelLinks: picker.links, attachDefaults: agentOptions.attach, refreshModels, pinHistory: steering.pinHistory, archiveTree, forgetTree };
 }

@@ -15,6 +15,7 @@ import { InputMessages } from "./history-input";
 import { HandoffHistory } from "./handoff-history";
 import { MarkdownReply } from "./markdown";
 import { ReplyActivity, toolTotals } from "./reply-activity";
+import { ReplyFlow } from "./reply-flow";
 import { TaskActivity } from "./task-activity";
 import type { WorkflowSnapshot } from "./workflow-stream";
 import { issueLabel, ToolActivity, type ToolFolds } from "./tool-activity";
@@ -67,8 +68,14 @@ let observedWidth = 0;
 let lastScroll = 0;
 let readingLine: { node: Element; offset: number } | undefined;
 
+function selecting() {
+  const selection = window.getSelection();
+  return !!selection?.rangeCount && !selection.isCollapsed
+    && (viewport.contains(selection.anchorNode) || viewport.contains(selection.focusNode));
+}
+
 function canFollow() {
-  return !contextMenuInside(viewport) && !latest.classList.contains("return-live");
+  return !selecting() && !contextMenuInside(viewport) && !latest.classList.contains("return-live");
 }
 
 function widthChanged() {
@@ -207,6 +214,7 @@ class TranscriptTail extends LiveTail {
 // Markdown parser in between, including the open segment crossing H.
 class OutputList {
   readonly replyActivity: ReplyActivity;
+  readonly flow = new ReplyFlow();
   readonly tasks: TaskActivity;
   inputs: InputMessages | undefined;
   mediaAck: Negotiated | undefined;
@@ -218,7 +226,6 @@ class OutputList {
   private locate?: { run: string; seq: Sequence };
   private run = "";
   private host: HTMLElement = transcript;
-  private pendingBody = false;
   private copyable = false;
   private previous = "";
   private last: RootHistoryRecord | undefined;
@@ -279,6 +286,7 @@ class OutputList {
 
   private clearRows() {
     readingLine = undefined;
+    this.flow.clear();
     this.replyActivity.setPrefix();
     transcript.replaceChildren();
     this.sources.clear();
@@ -561,8 +569,9 @@ class OutputList {
       };
     }
 
-    this.pendingBody = !!turn && !turn.body;
-    this.copyable = !gap && !this.pendingBody && (!!turn || !!start);
+    // Keep a pending excerpt separate from the live suffix. Both remain
+    // non-copyable as a whole until the exact history prefix is available.
+    this.copyable = !gap && (turn ? !!turn.body : !!start);
     if (!turn?.body && initial && (initial.text || initial.truncated)) {
       const reply = new MarkdownReply();
       reply.body.classList.add("output-excerpt");
@@ -663,12 +672,23 @@ class OutputList {
     return this.last && BigInt(this.last.seq) > BigInt(seq);
   }
 
-  append(record: RootHistoryRecord, item?: TurnItem) {
-    const { seq, type, text, run_id } = record;
-    if (type === "delta" && this.pendingBody) {
-      this.previous = "";
-      return;
+  appendPending(live: TranscriptTail, pending: Set<RootHistoryRecord>, units: number, at: number) {
+    const before = units ? this.reply?.tail : undefined;
+    const offset = before?.length ?? 0;
+    for (const row of live.records) {
+      if (pending.has(row)) this.append(live.parts.get(row)?.at(-1) ?? row);
     }
+    if (!units || this.last?.type !== "delta") return;
+    const tail = this.reply!.tail;
+    const added = this.last.text!.slice(-units);
+    // Closing Markdown delimiters can match an old suffix without adding
+    // visible text. Skip the tint if parsing replaced the previous text node.
+    const grew = !before || (before === tail ? tail.length >= offset + added.length : before.isConnected);
+    this.flow.show(tail, grew ? added : "", at);
+  }
+
+  private append(record: RootHistoryRecord, item?: TurnItem) {
+    const { seq, type, text, run_id } = record;
     if (record === this.last) {
       // LiveTail extended the last text chunk in place.
       this.reply!.append(seq, text!);
@@ -783,18 +803,33 @@ class OutputList {
     actions.append(copy, more);
     message.append(body, actions);
     let reset: number;
+    let attempt = 0;
     copy.onclick = async () => {
       if (!copyable) return;
       const text = raw();
       if (!text) return;
+      const id = ++attempt;
+      window.clearTimeout(reset);
+      if (copy.dataset.result) iconButton(copy, "copy", copyTitle);
+      delete copy.dataset.result;
+      copy.setAttribute("aria-busy", "true");
       try {
         await navigator.clipboard.writeText(text);
+        if (id !== attempt || !copy.isConnected) return;
+        copy.dataset.result = "ok";
         iconButton(copy, "check", t("已复制", "Copied"));
       } catch {
+        if (id !== attempt || !copy.isConnected) return;
+        copy.dataset.result = "error";
         iconButton(copy, "issues", t("复制失败，请手动复制", "Copy failed. Copy manually."));
+      } finally {
+        if (id === attempt && copy.isConnected) copy.removeAttribute("aria-busy");
       }
-      window.clearTimeout(reset);
-      reset = window.setTimeout(() => iconButton(copy, "copy", copyTitle), 1400);
+      reset = window.setTimeout(() => {
+        if (id !== attempt || !copy.isConnected) return;
+        delete copy.dataset.result;
+        iconButton(copy, "copy", copyTitle);
+      }, 1400);
     };
     const copyItem = { label: copyTitle, run: () => copy.click() };
     bindContextMenu(message, () => this.turnMenu(run, more, assistant, copyable ? {
@@ -818,6 +853,8 @@ export class RootOutput {
   private excerpt!: Excerpt;
   private live = new TranscriptTail();
   private frame?: number;
+  private freshUnits = 0;
+  private arrivedAt = 0;
   private readonly pending = new Set<RootHistoryRecord>();
   private rebuildPending = false;
   private readonly list: OutputList;
@@ -861,6 +898,10 @@ export class RootOutput {
           turn?.end ? this.history.base.head_seq : undefined);
       }
     }, inspector.showTree);
+    composer.drainOutput = () => {
+      this.endFlow();
+      if (this.frame !== undefined) this.flush();
+    };
     turns.set(session, live => this.turns(live));
     iconButton(latest, "down", t("回到底部", "Scroll to bottom"));
     latest.append(element("span", t("返回实时对话", "Return to live chat")));
@@ -868,13 +909,24 @@ export class RootOutput {
     viewport.addEventListener("click", event => {
       if ((event.target as Element).closest("summary")) followBottom = false;
     }, true);
+    document.addEventListener("selectionchange", () => {
+      if (!selecting()) return;
+      followBottom = false;
+      this.endFlow();
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) this.endFlow();
+    });
     // A composer resize should only move readers already following live output.
     viewport.onscroll = () => {
       if (!viewport.clientHeight) return;
       if (widthChanged() && atBottom()) return this.syncScroll();
       const up = viewport.scrollTop < lastScroll;
       const down = viewport.scrollTop > lastScroll;
-      if (up) followBottom = false;
+      if (up) {
+        followBottom = false;
+        this.endFlow();
+      }
       if (up || down) {
         readingLine = undefined;
         this.pendingPosition = undefined;
@@ -885,7 +937,9 @@ export class RootOutput {
     };
     // A short page may have no scrollbar.
     viewport.addEventListener("wheel", event => {
-      if (event.ctrlKey || event.defaultPrevented || (event.target as Element).closest("pre, .md-table")) return;
+      if (event.ctrlKey || event.defaultPrevented) return;
+      if (event.deltaY < 0) followBottom = false;
+      if ((event.target as Element).closest("pre, .md-table")) return;
       if (event.deltaY < 0 && viewport.scrollTop <= 1) this.page("older");
       else if (event.deltaY > 0 && atBottom()) this.page("newer");
     }, { passive: true });
@@ -1006,7 +1060,13 @@ export class RootOutput {
     if (this.frame !== undefined) cancelAnimationFrame(this.frame);
     delete this.frame;
     this.pending.clear();
+    this.endFlow();
     this.rebuildPending = false;
+  }
+
+  private endFlow() {
+    this.freshUnits = 0;
+    this.list.flow.clear();
   }
 
   private rebuild(follow: boolean, position?: ReadingPosition) {
@@ -1030,14 +1090,22 @@ export class RootOutput {
     const frame = this.frame = requestAnimationFrame(() => {
       if (this.frame !== frame || this.history !== history || this.generation !== this.session.generation) return;
       delete this.frame;
-      followBottom = following();
-      if (this.rebuildPending) return this.rebuild(followBottom);
-      for (const row of this.live.records) {
-        if (this.pending.has(row)) this.list.append(this.live.parts.get(row)?.at(-1) ?? row);
-      }
-      this.pending.clear();
-      if (followBottom) viewport.scrollTop = viewport.scrollHeight;
+      this.flush();
     });
+  }
+
+  // End markers and cancellation also drain a suspended paint. Never queue
+  // characters behind an effect or play a delayed batch as a new reply.
+  private flush() {
+    if (this.frame !== undefined) cancelAnimationFrame(this.frame);
+    delete this.frame;
+    followBottom = following();
+    if (this.rebuildPending) return this.rebuild(followBottom);
+    const units = this.freshUnits && followBottom && viewport.clientHeight && !document.hidden ? this.freshUnits : 0;
+    this.list.appendPending(this.live, this.pending, units, this.arrivedAt);
+    this.pending.clear();
+    this.freshUnits = 0;
+    if (followBottom) viewport.scrollTop = viewport.scrollHeight;
   }
 
   // A reconnect replaces the projection. Retain only coordinates, never a
@@ -1055,7 +1123,9 @@ export class RootOutput {
 
   render(event?: TreeEvent, fresh = false) {
     if (event?.type === "turn.rewound") {
-      this.list.handoffs.clear();
+      this.cancelFrame();
+      this.list.clear(false);
+      this.live = new TranscriptTail();
       this.bookmark = undefined;
       this.history = undefined;
       this.pin("");
@@ -1099,6 +1169,7 @@ export class RootOutput {
     if (!event) {
       const active = this.list.replyActivity.active(root.run_id);
       this.list.replyActivity.update(this.history);
+      if (!this.list.replyActivity.active(root.run_id)) this.endFlow();
       const { connection, subscribed } = this.session;
       const enabled = subscribed && !this.session.deleteBlocked && hasInputHistory(connection);
       const ack = subscribed && !this.session.deleteBlocked ? mediaHistory(connection) : undefined;
@@ -1122,6 +1193,13 @@ export class RootOutput {
     // The last catch-up frame can be an event with no visible output.
     if (this.list.replyActivity.update(this.history, record, event.type)) queueMicrotask(() => this.controls());
     const active = this.list.replyActivity.active(root.run_id);
+    const stopping = root.cancelRequests?.has(root.tree_id);
+    if (!fresh || !active || document.hidden || stopping || root.pending.length || root.messagePreview || record && record.type !== "delta") {
+      this.endFlow();
+    } else if (record?.type === "delta") {
+      if (!this.freshUnits) this.arrivedAt = performance.now();
+      this.freshUnits += record.text!.length;
+    }
     if (wasActive !== active || handoffChanged) this.paint();
     if (event.type === "steer.state" && root.state === "running"
         && (event.payload as { run_id: string }).run_id === root.run_id
@@ -1130,7 +1208,10 @@ export class RootOutput {
       queueMicrotask(() => this.controls());
       return;
     }
-    if (!record) return;
+    if (!record) {
+      if (stopping && this.frame !== undefined) this.flush();
+      return;
+    }
     if (fresh && !latest.hidden) latest.classList.add("info-dot");
     const trimmed = this.live.append(record);
     if (trimmed && (this.history.newer || this.history.base.run_id)) {
@@ -1140,6 +1221,7 @@ export class RootOutput {
     if (record.type === "run.started" || record.type === "run.finished" || trimmed
       || this.live.records.length === 1 && record === this.live.records[0]) queueMicrotask(() => this.controls());
     this.paint(trimmed || !active || record.type === "run.started" ? undefined : this.live.records.at(-1));
+    if (this.frame !== undefined && (record.type === "run.finished" || stopping || record.type === "assistant_end")) this.flush();
   }
 
   private get available() {
@@ -1191,6 +1273,7 @@ export class RootOutput {
       || this.available && !this.busy && !this.retry && !this.live.truncated;
     dismiss.hidden = !history.ready || !this.retry;
     historyRead.disabled = this.busy;
+    historyRead.classList.toggle("sc-busy", this.busy);
     historyRead.textContent = this.busy ? t("正在读取历史…", "Loading history…")
       : !this.available ? t("本次连接不支持完整轮次 · 重新打开会话", "Turn history unavailable · Reopen conversation")
       : !this.retry && this.live.truncated ? t("实时输出有缺失 · 重新加载完整轮次", "Live output was dropped · Reload complete turns")

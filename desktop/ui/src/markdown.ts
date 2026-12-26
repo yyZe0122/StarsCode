@@ -120,6 +120,33 @@ function extendText(host: Element, text: string) {
   return true;
 }
 
+// Parsing may close a span, but the already parsed prefix of a mixed line
+// still owns its selection, focus and context menu. Replace only the suffix.
+function updateInline(host: Element, parsed: Element) {
+  let old = host.firstChild;
+  let next = parsed.firstChild;
+  while (old && next) {
+    if (old instanceof Text && next instanceof Text) {
+      if (next.data.startsWith(old.data)) {
+        if (next.length > old.length) old.appendData(next.data.slice(old.length));
+      } else if (old.data.startsWith(next.data)) old.deleteData(next.length, old.length - next.length);
+      else break;
+    } else if (!old.isEqualNode(next)) break;
+    old = old.nextSibling;
+    next = next.nextSibling;
+  }
+  while (old) {
+    const node = old;
+    old = old.nextSibling;
+    node.remove();
+  }
+  while (next) {
+    const node = next;
+    next = next.nextSibling;
+    host.append(node);
+  }
+}
+
 // Keep a stable source anchor per line. Only the unfinished line is reparsed
 // as deltas arrive. A closing fence is meaningful only on a line of its own.
 export class MarkdownReply {
@@ -134,6 +161,12 @@ export class MarkdownReply {
   private offset = 0;
   private blocks = 0;
 
+  get tail() {
+    let end = this.body.lastChild;
+    while (end?.lastChild) end = end.lastChild;
+    return end instanceof Text && end.length ? end : undefined;
+  }
+
   private prose(line: HTMLElement, value: string, complete: boolean, seq: string) {
     const paragraph = line.firstElementChild;
     if (!this.header && !this.table && paragraph?.tagName === "P"
@@ -141,34 +174,69 @@ export class MarkdownReply {
         && extendText(paragraph, value)) return;
     const cells = pipeCells(value);
     const header = this.header;
-    if (complete) delete this.header;
-    line.replaceChildren();
     if (this.table && cells && cells.length === this.table.align.length) {
+      const row = line.closest("tr");
+      if (row) {
+        cells.forEach((text, index) => {
+          const parsed = element("span");
+          inline(parsed, text.replace(/\\\|/g, "|"));
+          updateInline(index ? row.cells[index] : line, parsed);
+        });
+        return;
+      }
+      line.replaceChildren();
       this.table.rows.append(tableRow(cells, this.table.align, line));
       return;
     }
-    if (complete) delete this.table;
     if (header && cells && cells.length === header.cells.length && cells.every(cell => /^:?-+:?$/.test(cell))) {
       const align = cells.map(cell => cell.endsWith(":") ? cell.startsWith(":") ? "center" : "right" : "left");
-      const view = element("div", "", "md-table");
-      view.tabIndex = 0;
-      view.dataset.anchor = header.key;
-      view.setAttribute("role", "region");
-      view.setAttribute("aria-label", t("表格，可横向滚动", "Table, horizontally scrollable"));
-      const table = element("table");
-      table.createTHead().append(tableRow(header.cells, align));
-      const rows = table.createTBody();
-      view.append(line, table);
-      header.line.replaceChildren(view);
-      if (complete) this.table = { rows, align };
+      // The separator and its newline can arrive separately. Keep the
+      // provisional header, including its horizontal scroll and selection.
+      let table = header.line.querySelector("table");
+      if (table) {
+        const row = table.tHead!.rows[0];
+        align.forEach((value, index) => { row.cells[index].style.textAlign = value; });
+      } else {
+        const view = element("div", "", "md-table");
+        view.tabIndex = 0;
+        view.dataset.anchor = header.key;
+        view.setAttribute("role", "region");
+        view.setAttribute("aria-label", t("表格，可横向滚动", "Table, horizontally scrollable"));
+        table = element("table");
+        table.createTHead().append(tableRow(header.cells, align));
+        line.replaceChildren();
+        view.append(line, table);
+        header.line.replaceChildren(view);
+      }
+      if (complete) {
+        delete this.header;
+        this.table = { rows: table.createTBody(), align };
+      }
       return;
     }
-    if (!value.trim()) return;
+    this.detachRow(line);
+    if (complete) {
+      delete this.header;
+      delete this.table;
+    }
+    if (!value.trim()) return line.replaceChildren();
     const content = block(value);
-    line.append(content);
+    if (paragraph?.tagName === content.tagName) {
+      if (content.tagName === "OL" || content.tagName === "UL") {
+        updateInline(paragraph.firstElementChild!, content.firstElementChild!);
+      } else updateInline(paragraph, content);
+    } else line.replaceChildren(content);
     if (complete && cells?.length && content.tagName === "P") {
       this.header = { line, value, cells, key: seq + "-table-" + this.blocks++ };
     }
+  }
+
+  private detachRow(line: HTMLElement) {
+    if (line.parentElement === this.body) return;
+    const row = line.closest("tr");
+    this.body.append(line);
+    if (row) row.remove();
+    else this.header!.line.replaceChildren(block(this.header!.value));
   }
 
   append(seq: string, text: string) {
@@ -189,14 +257,6 @@ export class MarkdownReply {
       }
       const line = this.line;
       first ??= line;
-      // A delta can extend a previously valid separator or data row. Undo
-      // only its provisional layout before interpreting the longer line.
-      if (!this.code && line.parentElement !== this.body) {
-        const row = line.closest("tr");
-        this.body.append(line);
-        if (row) row.remove();
-        else this.header!.line.replaceChildren(block(this.header!.value));
-      }
       const marker = /^ {0,3}(\x60{3,}|~{3,})(.*)$/.exec(value);
       if (this.code) {
         const closing = marker && marker[1].startsWith(this.fence) && !marker[2].trim();
@@ -204,6 +264,7 @@ export class MarkdownReply {
         if (!extendText(line, source)) line.textContent = source;
         if (closing && complete) delete this.code;
       } else if (marker && (marker[1][0] !== "\x60" || !marker[2].includes("\x60"))) {
+        this.detachRow(line);
         const pre = element("pre");
         copyable(pre, copyCode);
         pre.dataset.anchor = seq + "-code-" + this.blocks;

@@ -215,6 +215,7 @@ export class ToolActivity {
     }
     this.rows.append(row);
     if (alert) {
+      row.classList.add("tool-alert");
       row.tabIndex = -1;
       this.warning.hidden = false;
       this.warning.dataset.anchor = seq + "-issue";
@@ -232,6 +233,9 @@ export class ToolActivity {
       row.firstElementChild!.append(" · " + t("已完成", "Completed"));
     }
     const { tool_start: calls, tool_progress: progress, tool_end: results } = this.counts;
+    if (this.failures) this.fold.dataset.result = "failed";
+    else if (type === "tool_end" && this.completed === results && calls <= results) this.fold.dataset.result = "completed";
+    else delete this.fold.dataset.result;
     const totals = t(`调用 ${calls} · 进度 ${progress} · 结果 ${results}`, `Calls ${calls} · Progress ${progress} · Results ${results}`);
     if (!last || this.actions.size > 1 && this.icon.dataset.kind !== "tool") {
       const icon = this.actions.size > 1 ? "tool" : tool === "ask_user" ? "question"

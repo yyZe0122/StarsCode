@@ -30,7 +30,16 @@
   overflow-wrap: anywhere;
   unicode-bidi: plaintext;
 }
-.rewind-choices { margin-block: 1rem; border: 1px solid var(--line); padding: 0.75rem; }
+.rewind-choices { margin-block: 1rem; border: 0; padding: 0.25rem 0; }
+.rewind-choices label { padding: 0.375rem 0.625rem; border-radius: var(--radius-control); background: var(--side); }
+.rewind-choices label:has(:checked) { color: var(--accent); background: var(--tint); box-shadow: var(--selected-mark); }
+.rewind-choices label:has(:enabled) { cursor: pointer; }
+.rewind-choices label:has(:enabled):hover { background-color: var(--hover); }
+.rewind-choices input { flex: none; min-height: 0; }
+.rewind-paths, .gate-text { border-radius: var(--radius-control); }
+@media (prefers-reduced-motion: no-preference) {
+  .rewind-choices label { transition: background-color var(--motion-feedback), color var(--motion-feedback), box-shadow var(--motion-feedback); }
+}
 .rewind-choices label:has(:disabled) { opacity: 0.5; }
 .rewind-choices input { accent-color: var(--accent); }
 .gate-review { min-width: 0; width: 100%; }

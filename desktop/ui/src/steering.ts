@@ -84,6 +84,7 @@ export function createSteering(session: ThreadSession, input: HTMLTextAreaElemen
   let pinned = "";
   const strip = element("div", "", "steer-strip");
   const mode = element("strong", "", "steer-mode");
+  const timing = element("span", "", "steer-timing");
   mode.tabIndex = 0;
   mode.setAttribute("aria-describedby", "steer-hint");
   const reason = element("span", "", "steer-reason");
@@ -110,7 +111,7 @@ export function createSteering(session: ThreadSession, input: HTMLTextAreaElemen
   items.setAttribute("aria-label", t("引导状态", "Guidance status"));
   const panel = document.getElementById("guidance-panel")!;
   const queue = document.getElementById("guidance-trigger")!;
-  strip.append(mode, hint, queue, reason, restore, retarget);
+  strip.append(mode, hint, timing, queue, reason, restore, retarget);
   document.getElementById("guidance")!.append(notice, actions, items);
 
   function current(v: View) {
@@ -335,10 +336,11 @@ export function createSteering(session: ThreadSession, input: HTMLTextAreaElemen
       card.snapshot = snapshot;
       rows.set(id, card);
       const { row, summary, status, origin, text, take, withdraw } = card;
+      row.dataset.delivery = item.state;
       if (items.children[index] !== row) items.insertBefore(row, items.children[index] ?? null);
       index++;
-      const message = item.state === "queued" && snapshot.mode === "live"
-        ? t("等待投递", "Awaiting delivery") : statuses[item.state];
+      const message = item.state === "queued" && snapshot.mode === "live" ? t("等待投递", "Awaiting delivery")
+        : item.state === "queued" && snapshot.mode === "queue" ? statuses.deferred : statuses[item.state];
       if (status.textContent !== message) status.textContent = message;
       status.classList.toggle("steer-warning", item.state === "unknown" || item.state === "held");
       const source = [v.past === snapshot && t("指定轮次 ", "Selected turn ") + snapshot.run_id,
@@ -524,6 +526,12 @@ export function createSteering(session: ThreadSession, input: HTMLTextAreaElemen
     const running = session.root?.state === "running";
     const destinationLabel = !editing ? t("草稿", "Draft") : next ? t("排队", "Queue") : t("引导", "Guide");
     if (mode.textContent !== destinationLabel) mode.textContent = destinationLabel;
+    const route = !editing ? "draft" : !enabled || stale ? "unavailable" : next ? "queue" : "live";
+    if (strip.dataset.route !== route) strip.dataset.route = route;
+    const when = !editing ? t("手动发送", "Send manually") : next
+      ? t("本轮正常结束后自动续轮", "Auto-send after a successful turn")
+      : t("优先送达本轮", "Current turn first");
+    if (timing.textContent !== when) timing.textContent = when;
     const explanation = !editing ? t("下一轮草稿不会自动发送。", "Next-turn drafts are not sent automatically.")
       : next ? queued : t("仅发送文字，优先交给当前 Agent。若转为排队，后续轮次可能另计费。",
         "Text goes to the current agent first. If queued for a later turn, extra charges may apply.");
@@ -543,6 +551,9 @@ export function createSteering(session: ThreadSession, input: HTMLTextAreaElemen
     if (notice.textContent !== message) notice.textContent = message;
     notice.hidden = !message;
     reason.hidden = !message;
+    timing.hidden = !!message;
+    reason.classList.toggle("sc-busy", busy && !!view);
+    verify.classList.toggle("sc-busy", !!view?.reading);
     if (reason.textContent !== message) reason.textContent = reason.title = message;
     queue.hidden = session.workflowTree || items.hidden && notice.hidden && actions.hidden;
     strip.hidden = session.workflowTree || !(running || editing || !queue.hidden);
@@ -588,6 +599,7 @@ export function createSteering(session: ThreadSession, input: HTMLTextAreaElemen
       update();
     },
     get editing() { return editing; },
+    get sending() { return !!view && !!local.write?.edit && !local.write.unknown; },
     get value() { return local.edit?.value ?? ""; },
     get disabled() { return !canSend(); },
     get queue() { return view?.snapshot?.mode === "queue"; },

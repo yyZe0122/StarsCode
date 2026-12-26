@@ -1,6 +1,7 @@
 import { readRunStart, type HistoryTurn, type HistoryWindow, type RunFinish, type RunStart } from "./history";
 import { closeContextMenu, contextMenuInside } from "./context-menu";
 import { t } from "./i18n";
+import type { DriverSnapshots } from "./projection";
 import type { ThreadSession } from "./session";
 import { starIcon } from "./star-icons";
 import { subtaskProgress } from "./task-labels";
@@ -35,10 +36,14 @@ type Turn = {
 export class ReplyActivity {
   readonly row = element("details", "", "reply-activity");
   private readonly heading = element("summary");
+  private readonly signal = element("span", "", "activity-signal");
   private readonly tool = starIcon("tool");
   private readonly toolLabel = element("span", t("工具调用 ", "Tool calls "), "visual-label");
   private readonly totals = element("span");
   private readonly breakdown = element("div", "", "activity-breakdown");
+  private readonly planCount = element("span", "", "plan-count");
+  private readonly planList = element("ol", "", "activity-plan");
+  private plan: DriverSnapshots["plan"];
   private readonly badge = toolBadge(this.row, () => {
     const issue = this.summary.issues.find(issue => issue.kind === "failed");
     if (issue) this.locate!(issue);
@@ -54,12 +59,17 @@ export class ReplyActivity {
   private interval?: number;
   private turn?: Turn;
   private phase = "";
+  private phaseKind = "working";
   private readonly durations = new WeakMap<RunFinish, string>();
 
   constructor(private readonly session: ThreadSession, transcript: HTMLElement, private readonly resize: (change: () => void) => void,
     inspect: (run: string, trigger: HTMLElement) => void) {
     this.row.hidden = true;
     this.label.setAttribute("role", "status");
+    this.signal.setAttribute("aria-hidden", "true");
+    this.planList.setAttribute("aria-label", t("模型计划", "Model plan"));
+    this.planList.tabIndex = 0;
+    this.planCount.hidden = this.planList.hidden = true;
     this.preview.hidden = true;
     this.preview.setAttribute("aria-live", "off");
     this.clock.setAttribute("role", "timer");
@@ -67,12 +77,12 @@ export class ReplyActivity {
     const summary = this.heading;
     summary.dataset.visualHint = "";
     const badge = this.badge;
-    summary.append(badge.count, badge.failures, this.label, this.preview, this.clock, starIcon("chevron"));
+    summary.append(this.signal, this.label, this.preview, this.planCount, badge.count, badge.failures, this.clock, starIcon("chevron"));
     const details = element("button", t("轮次详情", "Turn details"), "quiet");
     details.type = "button";
     details.onclick = () => inspect(this.turn!.run_id, details);
-    this.breakdown.append(this.totals, details);
-    this.row.append(summary, this.breakdown);
+    this.breakdown.append(element("strong", t("执行记录", "Execution")), this.totals, details);
+    this.row.append(summary, this.breakdown, this.planList);
     transcript.after(this.row);
   }
 
@@ -108,12 +118,29 @@ export class ReplyActivity {
     this.heading.title = [this.label.textContent, tools && this.totals.textContent].filter(Boolean).join("\n");
   }
 
+  // A driver plan is a replaceable snapshot, never evidence of execution.
+  private showPlan(plan?: DriverSnapshots["plan"]) {
+    if (plan === this.plan) return;
+    this.plan = plan;
+    const steps = plan?.entries ?? [];
+    this.planCount.hidden = this.planList.hidden = !steps.length;
+    this.planCount.textContent = steps.length ? t("模型计划 ", "Model plan ") + steps.length : "";
+    const labels = { pending: t("待办", "Pending"), in_progress: t("进行中", "In progress"), completed: t("已完成", "Completed") };
+    this.planList.replaceChildren(...steps.map(({ content, status }) => {
+      const step = element("li");
+      step.dataset.step = status;
+      step.append(element("span", labels[status]), element("bdi", content));
+      return step;
+    }));
+  }
+
   clear() {
     this.hide();
     delete this.turn;
     delete this.tree;
     this.taskLabel = "";
     this.phase = "";
+    this.phaseKind = "working";
   }
 
   private hide() {
@@ -129,6 +156,8 @@ export class ReplyActivity {
     this.label.textContent = this.clock.textContent = "";
     this.preview.hidden = true;
     this.preview.textContent = "";
+    this.showPlan();
+    delete this.row.dataset.phase;
     this.heading.title = "";
   }
 
@@ -151,6 +180,7 @@ export class ReplyActivity {
     }
     if (row.type === "run.finished") this.duration(row);
     if (row.seq !== this.session.root!.head_seq) return;
+    this.phaseKind = row.type === "tool_start" || row.type === "tool_progress" ? "tool" : row.type;
     this.phase = row.type === "delta" ? t("正在回复", "Replying")
       : row.type === "thinking" ? t("思考中", "Thinking")
       : row.type === "tool_start" || row.type === "tool_progress" || row.type === "tool_end"
@@ -185,18 +215,28 @@ export class ReplyActivity {
     if (root.pending.length || event === "interaction.answered" || event === "handoff.applied") this.phase = "";
     if (!caughtUp || deleteBlocked || root.state !== "running" || history.base.run_id || history.newer) return this.hide();
 
+    const plan = root.snapshots?.get(root.tree_id)?.plan;
+    if (this.row.open && this.plan !== plan) this.resize(() => this.showPlan(plan));
+    else this.showPlan(plan);
     if (this.tree !== root.tree_state) {
       this.tree = root.tree_state;
       const { total, active, completed, failure } = subtaskProgress(root);
-      this.taskLabel = total ? [t(`已完成 ${completed}/${total} · 活动 ${active}`, `${completed}/${total} completed · ${active} active`),
-        failure].filter(Boolean).join(" · ") : "";
+      this.taskLabel = total ? [
+        t(`已完成 ${completed}/${total}`, `${completed}/${total} completed`),
+        completed !== total && t(`活动 ${active}`, `${active} active`),
+        failure,
+      ].filter(Boolean).join(" · ") : "";
     }
     const preview = root.messagePreview ?? "";
     if (this.preview.textContent !== preview) {
       this.preview.textContent = preview;
       this.preview.hidden = !preview;
     }
-    const label = root.cancelRequests?.has(root.tree_id) ? t("正在取消", "Cancelling")
+    const cancelling = root.cancelRequests?.has(root.tree_id);
+    const phase = cancelling ? "cancelling" : root.pending.length ? "waiting"
+      : root.handoff_state === "pending" ? "handoff" : preview ? "preview" : this.phase ? this.phaseKind : "working";
+    if (this.row.dataset.phase !== phase) this.row.dataset.phase = phase;
+    const label = cancelling ? t("正在取消", "Cancelling")
       : root.pending.length ? t("待处理", "Pending")
       : root.handoff_state === "pending" ? handoffStatus.pending
       : preview ? t("临时预览", "Preview")
