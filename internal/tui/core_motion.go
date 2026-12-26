@@ -33,6 +33,7 @@ type coreMotion struct {
 
 	changedTask string
 	taskFrames  int
+	starFrames  int
 	block       coreBlockID
 	pendingText coreBlockID
 	blockFrames int
@@ -78,6 +79,12 @@ func (a *coreMotion) result(success bool) {
 }
 
 func (m *coreModel) waiting() bool {
+	if p := m.starProfiles.panel; p != nil {
+		return p.job != nil && p.current(m)
+	}
+	if m.stars.open {
+		return m.stars.waiting() || m.starActivityVisible()
+	}
 	return m.connectWaiting() || m.modelPicker != nil && m.modelPicker.stop != nil ||
 		m.sessions != nil && m.sessions.loading || m.rewind != nil && m.rewind.loading ||
 		m.handoff != nil && m.handoff.stop != nil || m.handoffInfo != nil && m.handoffInfo.loading ||
@@ -91,12 +98,12 @@ func (m *coreModel) scheduleMotion() tea.Cmd {
 	if !a.enabled {
 		return nil
 	}
-	if !m.hasPanel() {
+	if !m.stars.open && !m.hasPanel() {
 		a.panel = 0
 	}
 	if !m.waiting() {
 		a.spin = 0
-		if a.focus+a.panel+a.feedback+a.blockFrames+a.taskFrames == 0 {
+		if a.focus+a.panel+a.feedback+a.blockFrames+a.taskFrames+a.starFrames == 0 {
 			a.scheduled = false
 			return nil
 		}
@@ -125,6 +132,7 @@ func (m *coreModel) stepMotion(ticket coreMotionTick) tea.Cmd {
 	a.feedback = max(0, a.feedback-1)
 	a.blockFrames = max(0, a.blockFrames-1)
 	a.taskFrames = max(0, a.taskFrames-1)
+	a.starFrames = max(0, a.starFrames-1)
 	return m.scheduleMotion()
 }
 

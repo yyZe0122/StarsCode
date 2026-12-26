@@ -136,37 +136,39 @@ type coreModel struct {
 
 	initialModelError string
 
-	gen         uint64
-	blankGen    uint64
-	target      CoreTarget
-	root        localipc.RootViewSnapshot
-	binding     coreRootBinding
-	drafts      map[string]string
-	selections  map[string]coreTurnSelection
-	unresolved  map[string]string
-	draftKey    string
-	confirm     coreRunView
-	cancelSent  bool
-	partial     bool
-	truncated   bool
-	notice      string
-	panel       string
-	panelMode   corePanelMode
-	sessions    *coreSessionPicker
-	modelPicker *coreModelPicker
-	connect     coreConnectState
-	continuity  map[coreModelRow]*localipc.HandoffContinuity
-	slash       coreSlashState
-	slashReads  sync.RWMutex
-	handoff     *coreHandoffPanel
-	handoffInfo *coreHandoffInfo
-	importInfo  *coreHandoffInfo
-	rewind      *coreRewindPanel
-	shared      *coreSharedPanel
-	attempt     *coreSharedAttempt
-	tasks       coreTaskTree
-	treeSync    coreTreeSync
-	output      coreOutput
+	gen          uint64
+	blankGen     uint64
+	target       CoreTarget
+	root         localipc.RootViewSnapshot
+	binding      coreRootBinding
+	drafts       map[string]string
+	selections   map[string]coreTurnSelection
+	unresolved   map[string]string
+	draftKey     string
+	confirm      coreRunView
+	cancelSent   bool
+	partial      bool
+	truncated    bool
+	notice       string
+	panel        string
+	panelMode    corePanelMode
+	sessions     *coreSessionPicker
+	modelPicker  *coreModelPicker
+	connect      coreConnectState
+	starProfiles coreStarProfiles
+	stars        coreStars
+	continuity   map[coreModelRow]*localipc.HandoffContinuity
+	slash        coreSlashState
+	slashReads   sync.RWMutex
+	handoff      *coreHandoffPanel
+	handoffInfo  *coreHandoffInfo
+	importInfo   *coreHandoffInfo
+	rewind       *coreRewindPanel
+	shared       *coreSharedPanel
+	attempt      *coreSharedAttempt
+	tasks        coreTaskTree
+	treeSync     coreTreeSync
+	output       coreOutput
 
 	history          coreHistory
 	historyRequestID uint64
@@ -238,6 +240,8 @@ func (m *coreModel) Init() tea.Cmd {
 }
 
 func (m *coreModel) close() error {
+	m.closeStarProfiles()
+	m.closeStars()
 	m.closeConnect()
 	m.stop()
 	c := m.client
@@ -403,6 +407,26 @@ func (m *coreModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case coreConnectMsg:
 		cmd = m.receiveConnect(msg)
+	case starProfileMsg:
+		cmd = m.receiveStarProfile(msg)
+	case chainMsg:
+		cmd = m.receiveChain(msg)
+	case starGraphMsg:
+		cmd = m.receiveChainGraph(msg)
+	case starsListMsg:
+		cmd = m.receiveStarsList(msg)
+	case starsWatchMsg:
+		cmd = m.receiveStarsWatch(msg)
+	case starInspectMsg:
+		m.receiveStarInspect(msg)
+	case starsWriteMsg:
+		cmd = m.receiveStarsWrite(msg)
+	case starControlReadMsg:
+		cmd = m.receiveStarControlRead(msg)
+	case starMediaClosed:
+		// Losing the dedicated connection invalidates a visible preview.
+	case starControlWriteMsg:
+		cmd = m.receiveStarControlWrite(msg)
 	case coreTreeReply:
 		cmd = m.applyTreeReply(msg)
 	case coreInteractionReply:
@@ -418,7 +442,11 @@ func (m *coreModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case coreSlashReply:
 		m.applySlashCatalog(msg)
 	case tea.PasteMsg:
-		if m.connectActive() {
+		if m.starProfiles.panel != nil {
+			m.starProfilePaste(msg.Content)
+		} else if m.stars.open {
+			m.starsPaste(msg.Content)
+		} else if m.connectActive() {
 			m.connectPaste(msg.Content)
 		} else if p := m.shared; p != nil {
 			if p.editor != nil {
@@ -453,20 +481,32 @@ func (m *coreModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyPressMsg:
 		cmd = m.coreKey(msg)
 	default:
-		if !m.hasPanel() {
+		if !m.stars.open && !m.hasPanel() {
 			cmd = m.updateChatInput(msg)
 		}
 	}
-	return m, tea.Batch(cmd, m.checkInteraction(), m.checkImport(), m.updateSlash(), m.scheduleMotion())
+	if w := m.stars.watch; w != nil && w.inspect != nil && !m.starsGraphCurrent() {
+		w.clearInspect("执行图已失效，请重新读取")
+	}
+	if p := m.stars.controls.panel; p != nil && (p.media != nil || p.agentTurn.TreeID != "") && !p.current(m) {
+		p.show("expired")
+	}
+	return m, tea.Batch(cmd, m.syncStarsClient(), m.checkInteraction(), m.checkImport(), m.updateSlash(), m.scheduleMotion())
 }
 
 func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
 	pressed := msg.String()
 	if msg.IsRepeat {
 		switch pressed {
-		case "enter", "esc", "ctrl+l", "ctrl+s", "ctrl+o", "f2", "f5", "f6", "f7", "f8":
+		case "enter", "esc", "ctrl+l", "ctrl+s", "ctrl+o", "f2", "f4", "f5", "f6", "f7", "f8":
 			return nil
 		}
+	}
+	if m.starProfiles.panel != nil && pressed != "ctrl+c" {
+		return m.starProfileKey(msg)
+	}
+	if m.stars.open && pressed != "ctrl+c" {
+		return m.starsKey(msg)
 	}
 	if m.rewind != nil && pressed != "ctrl+c" {
 		return m.rewindKey(pressed)
@@ -475,6 +515,8 @@ func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
 	switch pressed {
 	case "ctrl+c":
 		return tea.Quit
+	case "f4":
+		return m.openStars()
 	case "ctrl+l":
 		if m.modelPicker != nil {
 			m.closePanel()
@@ -491,9 +533,12 @@ func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
 		m.togglePanel(coreTasksPanel)
 		return nil
 	case "f6":
-		m.toggleInteractions()
-		return nil
+		return m.toggleInteractions()
 	case "f7":
+		if m.root.TreeKind == localipc.TreeKindWorkflow {
+			m.selectionNotice(starsReadOnly)
+			return nil
+		}
 		return m.openHandoffInfo()
 	case "f8":
 		return m.openShared()
@@ -521,7 +566,7 @@ func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
 			return nil
 		}
 		if m.canCancel() {
-			if m.confirm == m.turnView() {
+			if m.agentStarControls() || m.confirm == m.turnView() {
 				return m.cancelRun()
 			}
 			m.confirm = m.turnView()
@@ -601,6 +646,14 @@ func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
 		case "/skills":
 			m.openSkills()
 			return nil
+		case "/stars":
+			if command != "/stars" {
+				m.selectionNotice("用法 /stars")
+				return nil
+			}
+			m.input.Reset()
+			m.hideSlash()
+			return m.openStars()
 		case "/sessions", "/resume":
 			return m.resumeCommand(strings.Fields(command))
 		case "/model":
@@ -661,6 +714,13 @@ func (m *coreModel) advance() tea.Cmd {
 }
 
 func (m *coreModel) startTurn(input string) tea.Cmd {
+	if m.draftKey == "" && m.starStartPending() {
+		return m.openStarPicker()
+	}
+	if m.root.TreeKind == localipc.TreeKindWorkflow {
+		m.selectionNotice(starsReadOnly)
+		return nil
+	}
 	if m.pendingHandoffs[m.draftKey] != nil {
 		m.selectionNotice(handoffCheckNotice)
 		return nil
@@ -725,6 +785,9 @@ func (m *coreModel) startTurn(input string) tea.Cmd {
 	if selection.mode != nil {
 		params.Mode = new(string(*selection.mode))
 	}
+	if selection.profile != nil {
+		return m.startStarTurn(params, selection)
+	}
 	return m.sendTurn(params, selection, nil)
 }
 
@@ -754,11 +817,13 @@ func (m *coreModel) sendTurn(params localipc.StartTurnParams, selection coreTurn
 }
 
 func (m *coreModel) cancelRun() tea.Cmd {
-	c, turn := m.client, m.turnView()
+	if m.agentStarControls() {
+		return m.openAgentStarControl(false)
+	}
+	turn := m.turnView()
 	m.confirm, m.cancelSent = coreRunView{}, true
-	cmd := m.begin(&coreWork{kind: coreCancel, turn: turn}, func(ctx context.Context) coreWorkResult {
-		next, err := c.CancelRun(ctx, turn.RunParams)
-		return coreWorkResult{client: next, err: err}
+	cmd := m.beginAgentControl(&coreWork{kind: coreCancel, turn: turn}, func(ctx context.Context, c *coreclient.Client) (*coreclient.Client, error) {
+		return c.CancelRun(ctx, turn.RunParams)
 	})
 	m.refresh(false)
 	return cmd

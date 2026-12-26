@@ -27,6 +27,7 @@ type coreSlashCandidate struct {
 var coreSlashBuiltins = []coreSlashCandidate{
 	{name: "/compact"}, {name: "/mode"}, {name: "/model"}, {name: "/new"},
 	{name: "/quit"}, {name: "/resume"}, {name: "/rewind", description: "预览轮次并回滚"}, {name: "/sessions"}, {name: "/skills"},
+	{name: "/stars", description: "打开群星工作台"},
 }
 
 func coreBuiltinSlashName(command string) string {
@@ -60,7 +61,7 @@ func readCoreSlashCatalog(configDir, workspace string, discover func([]skillcata
 	}
 	result := coreSlashCatalog{candidates: slices.Clone(coreSlashBuiltins), skillsEnabled: snapshot.Chat.SkillsEnabled()}
 	for name, command := range snapshot.Chat.Commands {
-		if providerconfig.ValidChatCommandName(name) {
+		if providerconfig.ValidChatCommandName(name) && name != "stars" {
 			result.candidates = append(result.candidates, coreSlashCandidate{"/" + name, command.Description, "自定义命令"})
 		}
 	}

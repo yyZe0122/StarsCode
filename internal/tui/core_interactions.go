@@ -213,7 +213,7 @@ func (m *coreModel) expireInteraction(p localipc.Pending) {
 }
 
 func (m *coreModel) supportsInteractions() bool {
-	return slices.Contains(m.client.Negotiated().Capabilities, localipc.GroupCore)
+	return !m.agentStarControls() && slices.Contains(m.client.Negotiated().Capabilities, localipc.GroupCore)
 }
 
 func (m *coreModel) currentInteraction() *coreInteractionCard {
@@ -225,12 +225,14 @@ func (m *coreModel) currentInteraction() *coreInteractionCard {
 
 const coreInteractionsUnsupported = "unsupported_command · 未协商 core 能力组"
 
-func (m *coreModel) toggleInteractions() {
+func (m *coreModel) toggleInteractions() tea.Cmd {
 	q := &m.interactions
 	switch {
+	case m.agentStarControls():
+		return m.openAgentStarControl(true)
 	case m.panelMode == coreInteractionPanel:
 		m.closePanel()
-		return
+		return nil
 	case !m.supportsInteractions():
 		m.notice = coreInteractionsUnsupported
 	case len(q.cards) == 0:
@@ -241,6 +243,7 @@ func (m *coreModel) toggleInteractions() {
 		q.cards[q.focus].retryDetail()
 	}
 	m.refresh(false)
+	return nil
 }
 
 func (c *coreInteractionCard) retryDetail() {

@@ -37,6 +37,7 @@ type coreWork struct {
 	turn        coreRunView
 	answer      coreInteractionKey
 	group       *coreQuestionGroup
+	starWrite   *starControlWrite
 	input       string
 	draftKey    string
 	selection   coreTurnSelection
@@ -152,6 +153,12 @@ func (m *coreModel) finishWork(w *coreWork) tea.Cmd {
 				oldCaps.Supports(localipc.GroupProfiles) != newCaps.Supports(localipc.GroupProfiles))
 		_ = m.client.Close()
 		m.client = r.client
+		if m.root.TreeKind == localipc.TreeKindWorkflow {
+			m.confirm = coreRunView{}
+			if r.instanceChanged || m.agentStarControls() {
+				m.resetAgentCards()
+			}
+		}
 		if w.kind == coreCheckConnect {
 			m.connect.panel.client = m.client
 			m.connect.panel.inspection = m.client.Negotiated().Allows(localipc.OfficialModelsDiscover)
@@ -203,6 +210,9 @@ func (m *coreModel) finishWork(w *coreWork) tea.Cmd {
 		if w.gen != m.gen && w.draftKey == m.draftKey {
 			m.refresh(false)
 		}
+	}
+	if w.starWrite != nil && m.holdAgentWrite(w, r.err) {
+		return listCmd
 	}
 	if w.kind == coreAnswer {
 		if w.group != nil {
@@ -572,6 +582,7 @@ func olderCoreTurn(latest, prior localipc.RootViewSnapshot, runID, state string)
 		}
 	}
 	prior.State, prior.HeadSeq, prior.Pending = state, latest.HeadSeq, nil
+	prior.TreeKind, prior.ArchivedAt = latest.TreeKind, latest.ArchivedAt
 	if prior.HandoffState == localipc.HandoffPending {
 		prior.HandoffState = localipc.HandoffUnconfirmed
 	}

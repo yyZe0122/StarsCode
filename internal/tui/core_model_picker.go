@@ -228,6 +228,11 @@ func (m *coreModel) modelPickerKey(msg tea.KeyPressMsg) tea.Cmd {
 		return nil
 	}
 	switch pressed {
+	case "f3":
+		if !msg.IsRepeat {
+			return m.openStarPicker()
+		}
+		return nil
 	case "f2":
 		return m.openConnect("", true)
 	case "+", "shift++":
@@ -247,6 +252,10 @@ func (m *coreModel) modelPickerKey(msg tea.KeyPressMsg) tea.Cmd {
 		}
 		row := p.rows[p.focus]
 		if row.clear {
+			if m.draftKey == "" && m.starStartPending() {
+				p.notice = "首轮待核实 · F3 查看"
+				return nil
+			}
 			m.setModelSelection(nil)
 			m.stopCatalog()
 			m.modelPicker = nil
@@ -402,6 +411,9 @@ func (m *coreModel) modelPickerText() string {
 	p := m.modelPicker
 	budget := max(1, m.outputAndPanelHeight()-1)
 	title := "选择下一轮模型"
+	if m.blankStarDraft() || m.starStartPending() {
+		title = "F3 恒星 · " + title
+	}
 	if len(p.rows) != 0 {
 		title += fmt.Sprintf("  %d/%d", p.focus+1, len(p.rows))
 	}

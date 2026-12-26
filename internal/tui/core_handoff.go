@@ -51,7 +51,7 @@ func (p *coreHandoffPanel) stopPrepare() {
 }
 
 func (m *coreModel) handoffBoundary() bool {
-	return m.root.TreeID != "" && m.root.TreeID == m.target.TreeID &&
+	return m.root.TreeKind != localipc.TreeKindWorkflow && m.root.TreeID != "" && m.root.TreeID == m.target.TreeID &&
 		m.root.RunID == m.binding.runID && driver.TaskTerminal(m.root.State).Valid() &&
 		m.binding.selection.BackendRef != "" && !m.busy()
 }
@@ -63,7 +63,7 @@ func (m *coreModel) openHandoff(input string, selection coreTurnSelection) tea.C
 func (m *coreModel) canCheckResume(selection coreTurnSelection) bool {
 	s := m.binding.selection
 	return m.cfg.Persistent && m.client.HandoffNegotiated() && m.handoffBoundary() &&
-		m.root.TreeKind != localipc.TreeKindWorkflow && m.root.ArchivedAt == "" && (m.root.EffortLocked == nil || !*m.root.EffortLocked) &&
+		m.root.ArchivedAt == "" && (m.root.EffortLocked == nil || !*m.root.EffortLocked) &&
 		(selection.model == nil || selection.model.ref == s.Model && selection.model.targetDriver(s.Driver) == s.Driver)
 }
 

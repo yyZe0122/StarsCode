@@ -164,7 +164,8 @@ func (m *coreModel) interactionKey(msg tea.KeyPressMsg) tea.Cmd {
 }
 
 func (m *coreModel) submitInteraction(card *coreInteractionCard) tea.Cmd {
-	if !m.readyToWrite() || !m.supportsInteractions() || !m.canEditInteraction(card) || !m.matchesInteraction(card, *card.detail) {
+	if !m.readyToWrite() || !m.supportsInteractions() || card != m.currentInteraction() || card.key.turn != m.turnView() ||
+		!m.canEditInteraction(card) || !m.matchesInteraction(card, *card.detail) {
 		return nil
 	}
 	if card.group != nil {
@@ -197,16 +198,12 @@ func (m *coreModel) submitInteraction(card *coreInteractionCard) tea.Cmd {
 		return nil
 	}
 	card.notice = ""
-	c, k := m.client, card.key
-	cmd := m.begin(&coreWork{kind: coreAnswer, answer: k}, func(ctx context.Context) coreWorkResult {
-		var next *coreclient.Client
-		var err error
+	k := card.key
+	cmd := m.beginAgentControl(&coreWork{kind: coreAnswer, answer: k}, func(ctx context.Context, c *coreclient.Client) (*coreclient.Client, error) {
 		if k.Kind == localipc.ApprovalKind {
-			next, err = c.AnswerApproval(ctx, localipc.ApprovalParams{TreeID: k.turn.TreeID, TaskID: k.TaskID, ApprovalID: k.ID, Decision: value})
-		} else {
-			next, err = c.AnswerQuestion(ctx, localipc.QuestionParams{TreeID: k.turn.TreeID, TaskID: k.TaskID, QuestionID: k.ID, Answer: value})
+			return c.AnswerApproval(ctx, localipc.ApprovalParams{TreeID: k.turn.TreeID, TaskID: k.TaskID, ApprovalID: k.ID, Decision: value})
 		}
-		return coreWorkResult{client: next, err: err}
+		return c.AnswerQuestion(ctx, localipc.QuestionParams{TreeID: k.turn.TreeID, TaskID: k.TaskID, QuestionID: k.ID, Answer: value})
 	})
 	m.refresh(false)
 	return cmd
@@ -274,10 +271,8 @@ func (m *coreModel) advanceQuestionGroup(card *coreInteractionCard) tea.Cmd {
 		return nil
 	}
 	card.notice = ""
-	client := m.client
-	cmd := m.begin(&coreWork{kind: coreAnswer, answer: card.key, group: group}, func(ctx context.Context) coreWorkResult {
-		next, err := client.AnswerQuestion(ctx, p)
-		return coreWorkResult{client: next, err: err}
+	cmd := m.beginAgentControl(&coreWork{kind: coreAnswer, answer: card.key, group: group}, func(ctx context.Context, c *coreclient.Client) (*coreclient.Client, error) {
+		return c.AnswerQuestion(ctx, p)
 	})
 	m.refresh(false)
 	return cmd

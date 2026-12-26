@@ -364,7 +364,8 @@ func (m *coreModel) projectEvent(event localipc.TreeEvent) (coreEventEffect, err
 			return coreEventOther, nil
 		}
 		root := localipc.RootViewSnapshot{
-			TreeID: event.TreeID, RunID: row.RunID, StartSeq: event.Seq, HeadSeq: event.Seq, State: "running", Selection: m.binding.selection,
+			TreeKind: m.root.TreeKind,
+			TreeID:   event.TreeID, RunID: row.RunID, StartSeq: event.Seq, HeadSeq: event.Seq, State: "running", Selection: m.binding.selection,
 			TreeState: []localipc.TreeNode{{TaskID: event.TreeID, State: "queued"}},
 		}
 		// An exact status may already have confirmed the replayed run's outcome.

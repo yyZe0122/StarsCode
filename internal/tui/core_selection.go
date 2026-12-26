@@ -11,9 +11,10 @@ import (
 // Each edit replaces one field. A start receipt consumes only the edits it sent,
 // even if the user picked the same value again while that receipt was pending.
 type coreTurnSelection struct {
-	model *coreModelTarget
-	mode  *driver.Mode
-	role  *string
+	profile *starTurnProfile
+	model   *coreModelTarget
+	mode    *driver.Mode
+	role    *string
 }
 
 type coreModelTarget struct {
@@ -48,13 +49,18 @@ func (m *coreModel) saveSelection(treeID string, s coreTurnSelection) {
 
 func (m *coreModel) moveBlankSelection(treeID string) {
 	if _, exists := m.selections[treeID]; !exists {
-		m.saveSelection(treeID, m.selections[""])
+		next := m.selections[""]
+		next.profile = nil // Only Core can resolve a continuation's frozen template.
+		m.saveSelection(treeID, next)
 	}
 	delete(m.selections, "")
 }
 
 func (m *coreModel) consumeSelection(w *coreWork) {
 	selection := m.selections[w.draftKey]
+	if selection.profile == w.selection.profile {
+		selection.profile = nil
+	}
 	if selection.model == w.selection.model {
 		selection.model = nil
 	}
@@ -75,6 +81,9 @@ func (m *coreModel) currentDriver() string {
 }
 
 func (m *coreModel) stageModel(ref, driverID string, declared []providerconfig.ProviderInstance) (string, error) {
+	if m.draftKey == "" && m.starStartPending() {
+		return "", fmt.Errorf("首轮待核实 · Ctrl+L → F3 核实原请求")
+	}
 	providerID, _, ok := driver.SplitModelRef(ref)
 	if !ok {
 		return "", fmt.Errorf("%w · provider/model 的两段均须为非空 UTF-8 且无首尾空白", driver.InvalidSelection)
@@ -100,6 +109,9 @@ func (m *coreModel) stageModel(ref, driverID string, declared []providerconfig.P
 		return "", fmt.Errorf("%s 需要持久 Core", driverID)
 	}
 	m.setModelSelection(&coreModelTarget{ref: ref, driverID: driverID, explicitDriver: explicit})
+	if m.selections[m.draftKey].profile != nil {
+		notice = "本次指定模型覆盖恒星主备候选。预检依据模板，实际权限由 Core 核验"
+	}
 	return notice, nil
 }
 
@@ -144,6 +156,10 @@ func (m *coreModel) toggleMode() {
 
 func (m *coreModel) stageMode(mode driver.Mode) {
 	selection := m.selections[m.draftKey]
+	if selection.profile != nil {
+		m.selectionNotice("模式由恒星模板指定 · Ctrl+L → F3 重选或清除")
+		return
+	}
 	selection.mode = new(mode)
 	m.saveSelection(m.draftKey, selection)
 	m.selectionNotice("")

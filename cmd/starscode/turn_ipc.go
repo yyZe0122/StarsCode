@@ -9,6 +9,9 @@ import (
 
 func openTurnIPC(ctx context.Context, connection *coreConnection, command string) (*coreclient.Client, error) {
 	optional := []string{localipc.GroupProfiles}
+	if command == "tui" {
+		optional = append(optional, localipc.GroupWorkflows)
+	}
 	var redial coreclient.Redial
 	if command == "tui" && connection.dialAgain != nil {
 		optional = append(optional, localipc.GroupInspection)

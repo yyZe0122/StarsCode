@@ -62,6 +62,9 @@ func (m *coreModel) togglePanel(mode corePanelMode) {
 }
 
 func (m *coreModel) hasPanel() bool {
+	if m.starProfiles.panel != nil {
+		return true
+	}
 	return m.connectActive() || m.rewind != nil || m.panel != "" || m.sessions != nil || m.modelPicker != nil || m.handoff != nil || m.handoffInfo != nil || m.shared != nil || m.panelMode != coreNoPanel
 }
 
@@ -200,8 +203,14 @@ func (m *coreModel) selectionText() string {
 		}
 	}
 	next := m.selections[m.draftKey]
+	if m.draftKey == "" && m.starStartPending() {
+		lines = append(lines, "首轮待核实 · Ctrl+L → F3 查看原请求")
+	}
 	if next != (coreTurnSelection{}) {
 		fields := []string{"下一轮"}
+		if star := next.profile; star != nil {
+			fields = append(fields, star.label(m))
+		}
 		if next.model != nil {
 			driverID := next.model.targetDriver(m.currentDriver())
 			if driverID == "" {
@@ -322,7 +331,9 @@ func (m *coreModel) header() string {
 		parts = append(parts, "权限 "+string(tier))
 	}
 	if id := m.root.RunID; id != "" {
-		parts = append(parts, "F7 交接")
+		if m.root.TreeKind != localipc.TreeKindWorkflow {
+			parts = append(parts, "F7 交接")
+		}
 		if m.client.Negotiated().Supports(localipc.GroupCore) {
 			parts = append(parts, "F8 共享")
 		}
@@ -349,6 +360,8 @@ func (m *coreModel) inputLine() string {
 	}
 	label := "下一轮 · 沿用当前绑定"
 	switch {
+	case m.root.TreeKind == localipc.TreeKindWorkflow:
+		label = starsReadOnly
 	case m.busy():
 		label = "本轮运行中，输入保留为下一轮草稿"
 	case m.selections[m.draftKey] != (coreTurnSelection{}):
@@ -397,6 +410,12 @@ func (m *coreModel) renderPanel(panel string) string {
 }
 
 func (m *coreModel) View() tea.View {
+	if m.starProfiles.panel != nil {
+		return m.starProfilesView()
+	}
+	if m.stars.open {
+		return m.starsView()
+	}
 	current, staged, _ := strings.Cut(m.selectionText(), "\n")
 	binding := accent
 	switch m.binding.handoffState {
@@ -491,8 +510,11 @@ func (m *coreModel) keyHints() string {
 	send := "PgUp/PgDn 滚动"
 	if m.canCancel() {
 		send = "Esc 取消"
-	} else if m.readyToWrite() && !m.busy() && m.initialModelError == "" {
+	} else if m.root.TreeKind != localipc.TreeKindWorkflow && m.readyToWrite() && !m.busy() && m.initialModelError == "" {
 		send = "Enter 发送"
+	}
+	if badge := m.starsBadge(); badge != "" {
+		send = badge + "  " + send
 	}
 	hints := send + "  Ctrl+L 模型  Tab 模式  Ctrl+S 会话  Ctrl+O 输出  F5 任务  F6 待办"
 	if m.width < 72 {

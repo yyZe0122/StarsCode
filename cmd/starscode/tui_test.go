@@ -23,7 +23,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/tui"
 )
 
-var tuiOffer = localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: []string{localipc.GroupCore, localipc.GroupInspection, localipc.GroupProfiles}}
+var tuiOffer = localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: []string{localipc.GroupCore, localipc.GroupInspection, localipc.GroupProfiles, localipc.GroupWorkflows}}
 
 func fixtureTUICommand(ctx context.Context, args []string, errOut io.Writer, connector coreConnector, render coreTUIRun) error {
 	_, flags := splitCommand(args)
@@ -301,6 +301,7 @@ func TestTUIHandshakeRequiresCore(t *testing.T) {
 		{name: "no core", major: 2, missing: localipc.GroupCore, code: "unsupported_command"},
 		{name: "no profiles", major: 2, missing: localipc.GroupProfiles},
 		{name: "no inspection", major: 2, missing: localipc.GroupInspection},
+		{name: "no workflows", major: 2, missing: localipc.GroupWorkflows},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -363,7 +364,7 @@ func TestTUIEphemeralHandshakeDoesNotOfferInspection(t *testing.T) {
 		done <- err
 	}()
 	frame, err := localipc.ReadFrame(peer)
-	want := localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: []string{localipc.GroupCore, localipc.GroupProfiles}}
+	want := localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: []string{localipc.GroupCore, localipc.GroupProfiles, localipc.GroupWorkflows}}
 	if err != nil || !reflect.DeepEqual(frame, want) {
 		t.Fatalf("ephemeral hello: %v, %v", frame, err)
 	}
