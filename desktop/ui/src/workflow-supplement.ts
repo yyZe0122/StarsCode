@@ -71,6 +71,7 @@ export function createWorkflowSupplement(session: ThreadSession, available: () =
     const label = [title, count && (t("待处理 ", "Pending ") + count),
       locked(draft?.attempt) && (draft?.attempt?.status === "sending" ? t("提交中", "Sending") : t("待核对", "Verify"))].filter(Boolean).join(" · ");
     if (trigger.textContent !== label) trigger.textContent = label;
+    trigger.dataset.receipt = draft?.attempt?.status ?? "";
     trigger.disabled = !available() || !view;
     trigger.title = hint;
     render?.();
@@ -120,6 +121,10 @@ export function createWorkflowSupplement(session: ThreadSession, available: () =
       unlock.hidden = a?.status !== "unknown" || !a.checked;
       unlock.disabled = !view;
       const invalid = !!draft.input && !valid;
+      status.dataset.receipt = a?.status ?? "";
+      const busy = !!view && (a?.status === "sending" || a?.status === "checking");
+      status.classList.toggle("sc-busy", busy);
+      status.setAttribute("aria-busy", String(busy));
       status.classList.toggle("warning", invalid || a?.status === "unknown" || a?.status === "rejected");
       const text = a ? message(a) : invalid ? t("请输入有效文字，最多 128 KiB。", "Enter valid text up to 128 KiB.")
         : input.disabled ? t("当前无法补充要求。", "Requirements cannot be added right now.") : "";

@@ -25,7 +25,13 @@
 }
 .preset-content:focus-visible { outline-offset: -3px; }
 .preset-content > :is(div, details, label, footer, p) { width: 100%; min-width: 0; }
-.preset-overview { display: grid; gap: .5rem; }
+.preset-overview {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: .625rem;
+  padding: 1rem 0;
+  background: var(--panel-glow) top left / 100% 12rem no-repeat;
+}
 .preset-upgrade {
   display: grid;
   gap: .375rem;
@@ -41,20 +47,20 @@
   align-items: center;
   gap: .5rem;
 }
-.preset-title h3, .preset-content > h3 { font-size: 1.25rem; font-weight: 600; }
+.preset-title h3, .preset-content > h3 { font-size: clamp(1.25rem, 3cqi, 1.625rem); letter-spacing: -.025em; font-weight: 650; }
 .preset-badge { font-size: .75rem; font-weight: 600; padding: .125rem .5rem; border-radius: var(--radius-control); }
 .preset-badge.safe { color: var(--ok); background: color-mix(in srgb, var(--ok) 9%, var(--surface)); }
 .preset-badge.warning { color: var(--warn); background: var(--note); }
 .preset-route { gap: .4rem; margin-block: .375rem; }
 .preset-step {
   gap: .375rem;
-  border: 1px solid var(--line);
-  background: var(--side);
+  background: var(--sheen), var(--raised);
+  box-shadow: inset 0 0 0 1px var(--hairline);
   border-radius: .625rem;
   padding: .5rem .625rem;
 }
 .preset-step strong { font-weight: 550; }
-.preset-arrow { color: var(--muted); }
+.preset-arrow { color: var(--accent); }
 .preset-step small { color: var(--ok); font-weight: 600; font-size: .75rem; }
 .preset-step .new { color: var(--accent); }
 .preset-effects, .preset-status { font-size: .8125rem; color: var(--warn); }

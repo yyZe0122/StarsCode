@@ -2,14 +2,20 @@
   overflow-wrap: anywhere;
   font-size: 0.8125rem;
 }
-.workflow-controls > details > summary { color: var(--accent); }
+.workflow-controls > details > summary { color: var(--accent); font-weight: 600; padding-block: .375rem; }
 .workflow-controls :is(fieldset, [role="status"]:not(:empty)):not(:where(.choice-menu *)) {
   min-width: 0;
   margin: 0.5rem 0 0;
-  border: 1px solid var(--line);
-  border-radius: 0.625rem;
-  padding: 0.625rem;
-  background: var(--surface);
+  border: 0;
+  padding: .5rem .75rem;
+}
+.workflow-controls > details > fieldset {
+  background: linear-gradient(110deg, var(--raised), var(--surface) 75%);
+  border-radius: var(--radius-card);
+}
+.workflow-controls .control-preview, .workflow-controls > [role="status"] {
+  border-inline-start: 2px solid currentColor;
+  background: color-mix(in srgb, currentColor 5%, transparent);
 }
 .workflow-controls :is(label, select, input:not([type="checkbox"]), textarea, button, strong):not(:where(.choice-menu *)) {
   display: block;
@@ -42,7 +48,23 @@
 .control-preview, .control-confirm, .workflow-controls fieldset > button { overflow-wrap: anywhere; }
 .control-preview strong, .control-confirm strong { white-space: pre-wrap; }
 .control-preview p:not(.control-warning) { color: var(--muted); }
-.workflow-controls details[open] { border-bottom: 1px solid var(--line); padding-bottom: 0.5rem; }
+.workflow-controls details[open] { padding-bottom: 0.5rem; }
 .workflow-controls .control-success { color: var(--ok); }
+.workflow-controls strong.sc-busy::before { margin-inline-end: .4375rem; }
 .workflow-controls .control-warning { color: var(--warn); }
 .workflow-controls fieldset:disabled { opacity: 0.65; }
+#workflow-progress-controls :is(.progress-pending, #workflow-gate) {
+  padding: .75rem 1rem;
+  border-inline-start: 3px solid var(--warn);
+  border-radius: 0 var(--radius-control) var(--radius-control) 0;
+  background: linear-gradient(95deg, var(--note), var(--raised));
+}
+.progress-pending > strong { font-size: .9375rem; }
+.progress-pending > .progress-note { color: var(--ink-secondary); }
+.progress-pending > .progress-shortcuts { flex-basis: 100%; margin-block: .25rem; }
+#workflow-progress-controls .progress-pending details summary { color: var(--ink-secondary); }
+#workflow-progress-controls .workflow-controls > details > fieldset > button {
+  width: fit-content;
+  min-width: min(100%, 11rem);
+  margin-inline-start: auto;
+}

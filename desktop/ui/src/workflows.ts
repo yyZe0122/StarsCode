@@ -289,6 +289,7 @@ export function createWorkflows(session: ThreadSession, extra: WorkflowDetailAct
       const token = ++previewEpoch;
       const current = () => token === previewEpoch && item.current() && supports("workflows");
       check.ariaDisabled = "true";
+      check.classList.add("sc-busy");
       output.textContent = t("正在核对有效版本…", "Checking the effective version…");
       let verified = false;
       try {
@@ -303,6 +304,7 @@ export function createWorkflows(session: ThreadSession, extra: WorkflowDetailAct
         if (code === "workflow_conflict" || code === "not_found" || code === "protocol_error") return unavailable(error);
         output.replaceChildren(workflowProblem(error, verified ? view.diagnostic : undefined));
       } finally {
+        check.classList.remove("sc-busy");
         check.ariaDisabled = "false";
       }
     }
@@ -316,7 +318,7 @@ export function createWorkflows(session: ThreadSession, extra: WorkflowDetailAct
     const current = reset();
     const ref = { scope: row.scope, workflow_id: row.workflow_id, revision: row.revision };
     directory.select(row);
-    detail.replaceChildren(element("p", t("正在读取星链…", "Loading chain…"), "workflow-muted"));
+    detail.replaceChildren(element("p", t("正在读取星链…", "Loading chain…"), "workflow-muted sc-busy"));
     detail.scrollTop = 0;
     try {
       const saved = await read(workspace, row.scope, ref);

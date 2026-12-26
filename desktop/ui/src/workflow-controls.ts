@@ -159,11 +159,14 @@ export function createWorkflowControls(session: ThreadSession) {
     options.hidden = !panel?.view.pending;
     feedback.replaceChildren();
     feedback.hidden = !record;
+    feedback.setAttribute("aria-busy", String(!!panel && record?.status === "sending"));
     shortcuts.disabled = form.disabled = !panel;
     if (!record) return;
     const unknown = record.status === "unknown";
     feedback.className = record.status === "accepted" ? "control-success" : "control-warning";
-    feedback.append(element("strong", record.operation), element("p", message(record)));
+    const heading = element("strong", record.operation);
+    heading.classList.toggle("sc-busy", !!panel && record.status === "sending");
+    feedback.append(heading, element("p", message(record)));
     const details = element("details");
     details.append(element("summary", t("回执详情", "Receipt details")), element("p", identity(record)));
     if (record.error) {

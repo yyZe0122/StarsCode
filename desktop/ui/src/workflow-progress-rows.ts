@@ -4,6 +4,7 @@ import type { ThreadSession } from "./session";
 import { task_history } from "./bridge";
 import { taskRows, type Invocation } from "./task-history-rows";
 import { taskLabel, thisExecution } from "./task-labels";
+import { starIcon } from "./star-icons";
 import { element } from "./turn";
 import type {
   ExecutionEdge, ExecutionGraph, ExecutionNode, TaskHistoryParams, WorkflowInput, WorkflowNodeState,
@@ -152,15 +153,62 @@ function attempt(n: WorkflowNodeState, node: ExecutionNode, view: WorkflowSnapsh
   return body;
 }
 
+// The frozen graph owns the geometry. Only the reported traversal and node
+// states change. Row order does not imply that one task ran after another.
+function progressMap(nodes: ExecutionNode[], graph: ExecutionGraph) {
+  const route = element("div", "", "progress-map");
+  route.setAttribute("role", "group");
+  route.setAttribute("aria-label", t("节点状态，选择节点查看执行细节", "Node status. Select a node for execution details."));
+  const ns = "http://www.w3.org/2000/svg";
+  const wires = document.createElementNS(ns, "svg");
+  wires.setAttribute("aria-hidden", "true");
+  wires.setAttribute("viewBox", `0 0 40 ${nodes.length * 40}`);
+  wires.setAttribute("preserveAspectRatio", "none");
+  route.append(wires);
+  const y = new Map(nodes.map((node, index) => [node.node_id, 20 + index * 40]));
+  const paths = graph.edges.map(edge => {
+    const start = y.get(edge.from)!;
+    const end = y.get(edge.to)!;
+    // Route a dashed return outside the dependency between the same nodes.
+    const bend = Math.max(0, 24 - Math.abs(start - end) / 8) - (edge.kind === "rework" ? 10 : 0);
+    const path = document.createElementNS(ns, "path");
+    path.setAttribute("d", `M40 ${start} C${bend} ${start} ${bend} ${end} 40 ${end}`);
+    path.dataset.kind = edge.kind;
+    wires.append(path);
+    return { path, edge };
+  });
+  function update(view: WorkflowSnapshot) {
+    for (const { path, edge } of paths) {
+      const state = view.edges.get(edge.edge_id)!;
+      path.classList.toggle("traversed", state.traversed);
+      path.classList.toggle("current", edge.to === view.state.in_flight && state.traversed && !view.pending
+        && !view.nodes.get(edge.to)!.cancel_requested);
+    }
+  }
+  return { route, update };
+}
+
 // Keep the disclosure and the history trigger mounted across graph updates.
 export function createProgressRows(graph: ExecutionGraph, visit: (n: WorkflowNodeState, button: HTMLButtonElement) => void,
-  session: ThreadSession) {
+  session: ThreadSession, execution: HTMLDetailsElement) {
   const list = element("div", "", "progress-nodes");
   let previous: WorkflowSnapshot | undefined;
   const ordered = [...graph.nodes].sort((a, b) => Number(b.kind === "star") - Number(a.kind === "star"));
+  const map = progressMap(ordered, graph);
   const rows = ordered.map(node => {
     const details = element("details");
     const heading = element("summary");
+    const target = element("button", "", "quiet progress-target");
+    const marker = element("span", "", "progress-marker");
+    marker.append(starIcon(node.kind === "human_gate" ? "question" : node.kind));
+    const result = element("span");
+    target.append(marker, element("bdi", node.node_id), result);
+    target.onclick = () => {
+      execution.open = details.open = true;
+      heading.focus({ preventScroll: true });
+      heading.scrollIntoView({ block: "nearest" });
+    };
+    map.route.append(target);
     const status = element("span", "", "state");
     const agent = element("span");
     const note = element("span", "", "progress-note");
@@ -184,13 +232,23 @@ export function createProgressRows(graph: ExecutionGraph, visit: (n: WorkflowNod
     history.onclick = () => visit(current, history);
     return (view: WorkflowSnapshot, canRead: boolean) => {
       const n = view.nodes.get(node.node_id)!;
+      const currentAction = n.status === "running" && !n.cancel_requested && !view.pending
+        && (!view.state.in_flight || view.state.in_flight === n.node_id);
+      target.classList.toggle("current", currentAction);
+      details.classList.toggle("current", currentAction);
       showAgent(agent, node.kind === "human_gate" ? undefined
         : session.callAgent(view.tree_id, n.run_id, n.task_id, n.admission_seq));
       const sourceChanged = incoming.some(e => view.nodes.get(e.from) !== previous?.nodes.get(e.from));
       if (n !== current || (sourceChanged && n.inputs?.length)) {
         current = n;
+        target.dataset.state = n.status;
+        const label = n.cancel_requested && n.status === "running" ? t("正在取消", "Cancelling") : states[n.status];
+        if (result.textContent !== label) result.textContent = label;
+        target.title = [kinds[node.kind], node.node_id, label, n.attempt_no && t("尝试 #", "Attempt #") + n.attempt_no,
+          t("查看执行细节", "View execution details")].filter(Boolean).join(" · ");
+        target.setAttribute("aria-label", target.title);
         status.dataset.state = n.status;
-        status.textContent = states[n.status];
+        status.textContent = label;
         note.textContent = [n.ready && t("已就绪", "Ready"), n.unmet && t("未达成", "Unmet"), n.valid ? t("有效", "Valid") : t("无有效结果", "No valid result"),
           n.cancel_requested && t("已请求取消", "Cancellation requested")].filter(Boolean).join(" · ");
         body.replaceChildren(attempt(n, node, view));
@@ -203,10 +261,11 @@ export function createProgressRows(graph: ExecutionGraph, visit: (n: WorkflowNod
     };
   });
   function update(view: WorkflowSnapshot, canRead: boolean) {
+    if (view !== previous) map.update(view);
     rows.forEach(row => row(view, canRead));
     previous = view;
   }
-  return { list, update };
+  return { list, route: map.route, update };
 }
 
 // Begin at this admission, including when the task belongs to a previous run.
@@ -253,6 +312,8 @@ export function invocationHistory(view: WorkflowSnapshot, node: WorkflowNodeStat
       t("截至 #", "As of #") + head_seq].join(" · ")),
       line(t("轮次 ID", "Turn ID")), element("code", run_id), line(t("任务 ID", "Task ID")), element("code", task_id));
     status.textContent = t("正在读取…", "Loading…");
+    status.classList.add("sc-busy");
+    status.setAttribute("aria-busy", "true");
     page.replaceChildren();
     page.focus({ preventScroll: true });
     try {
@@ -284,6 +345,11 @@ export function invocationHistory(view: WorkflowSnapshot, node: WorkflowNodeStat
       page.scrollTop = scroll;
     } catch {
       if (current()) status.textContent = t("读取失败，请返回进度重试。", "Could not load records. Return to progress and retry.");
+    } finally {
+      if (current()) {
+        status.classList.remove("sc-busy");
+        status.setAttribute("aria-busy", "false");
+      }
     }
   }
   return {

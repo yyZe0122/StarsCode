@@ -149,7 +149,7 @@ function renderStages(host: HTMLElement, graph: WorkflowV1) {
   const remaining = new Set(graph.nodes.map(node => node.node_id));
   const edges = graph.edges.filter(edge => edge.kind !== "rework");
   host.replaceChildren();
-  host.setAttribute("aria-label", t("执行步骤", "Execution steps"));
+  host.setAttribute("aria-label", t("星链预览", "Chain preview"));
   while (remaining.size) {
     const waiting = new Set(edges.filter(edge => remaining.has(edge.from)).map(edge => edge.to));
     const stage = graph.nodes.filter(node => remaining.has(node.node_id) && !waiting.has(node.node_id));
@@ -160,7 +160,7 @@ function renderStages(host: HTMLElement, graph: WorkflowV1) {
       remaining.delete(node_id);
       const step = element("span");
       step.title = node_id;
-      step.append(starIcon(kind === "human_gate" ? "check" : kind),
+      step.append(starIcon(kind === "human_gate" ? "question" : kind),
         element("bdi", profile_ref?.profile_id ?? t("人工审批", "Human approval")));
       group.append(step);
     }
@@ -848,6 +848,9 @@ export function createWorkflowStart(session: ThreadSession, openTree: (id: strin
       controls.strict.disabled = frozen;
       input.readOnly = frozen;
       recheck.disabled = checking || frozen;
+      recheck.setAttribute("aria-busy", String(checking));
+      send.setAttribute("aria-busy", String(draft.pending));
+      send.classList.toggle("sc-busy", draft.pending);
       const modelProblem = draft.mainModel !== undefined && model && !model.valid() ? t("本次主模型不可用，请重新核对或清除本次指定。",
         "The primary model for this run is unavailable. Check again or clear your selection.") : "";
       const problem = modelProblem || seedProblem || inputProblem(draft.input);

@@ -31,6 +31,8 @@ export function createWorkflowHome(session: ThreadSession, starts: ReturnType<ty
     host.hidden = true;
     heading.textContent = "";
     message.textContent = "";
+    message.classList.remove("sc-busy");
+    message.setAttribute("aria-busy", "false");
     if (!item || launch.hidden) return;
     const { connection, generation } = session;
     if (connection.status !== "connected" || !session.allows("workflow_get") || !session.allows("workflow_start")) {
@@ -49,9 +51,13 @@ export function createWorkflowHome(session: ThreadSession, starts: ReturnType<ty
       && session.generation === generation && session.connection === connection && connection.negotiated === ack
       && session.allows("workflow_start") && !session.deleteBlocked;
     const previous = document.activeElement;
+    message.classList.add("sc-busy");
+    message.setAttribute("aria-busy", "true");
     message.textContent = t("正在读取项目…", "Loading projects…");
     const data = await starts.targets.resolve(current, item.workspace);
     if (!data || !current()) return;
+    message.classList.remove("sc-busy");
+    message.setAttribute("aria-busy", "false");
     message.textContent = "";
     const { workspace } = data;
     target.append(starts.targets.controls(data, host, current, path => {

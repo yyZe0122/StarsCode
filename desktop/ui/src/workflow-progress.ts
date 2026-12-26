@@ -19,7 +19,7 @@ export interface WorkflowControls {
 
 const seedAvailable = t("恒星可发布种子", "The star can publish the seed");
 
-function outcome({ state, pending }: WorkflowSnapshot) {
+function outcome({ state, pending, nodes }: WorkflowSnapshot) {
   if (state.completed) {
     const a = state.acceptance;
     if (!a) return t("群星系统已完成", "Workflow completed");
@@ -30,7 +30,12 @@ function outcome({ state, pending }: WorkflowSnapshot) {
   if (state.terminated) return t("群星系统已终止", "Workflow terminated");
   if (pending?.reason === "supervisor_request" || pending?.reason === "write_unconfirmed") return workflowDecisionReasons[pending.reason];
   if (pending) return pending.kind === "lost_run" ? t("执行中断 · 待核实", "Interrupted · Check results") : t("等待人工决策", "Awaiting a human decision");
-  if (state.in_flight) return t("正在处理 · ", "Processing · ") + state.in_flight;
+  if (state.in_flight) {
+    const current = nodes.get(state.in_flight)!;
+    const action = current.status === "waiting" ? t("待审批 · ", "Pending approval · ")
+      : current.cancel_requested ? t("正在取消 · ", "Cancelling · ") : t("正在处理 · ", "Processing · ");
+    return action + state.in_flight;
+  }
   if (state.complete_requested) return t("正在汇总", "Finalizing");
   if (state.can_complete) return t("已满足完成条件", "Ready to complete");
   if (state.can_seed) return seedAvailable;
@@ -208,10 +213,13 @@ export function createWorkflowProgress(session: ThreadSession,
   function clearGraph() {
     if (body.contains(document.activeElement)) dismiss.focus({ preventScroll: true });
     clearHistory();
+    rows?.route.remove();
     rows = undefined;
     execution.replaceChildren();
     details.open = false;
     brief.hidden = acceptance.hidden = true;
+    delete brief.dataset.result;
+    delete title.dataset.result;
     brief.textContent = acceptance.textContent = executionTitle.textContent = "";
     identity.open = false;
     identity.querySelector("div")!.replaceChildren();
@@ -243,7 +251,10 @@ export function createWorkflowProgress(session: ThreadSession,
       const { max_total_attempts, default_node_retries, max_reworks_per_edge } = graph.limits;
       setText(title, outcome(view));
       const a = state.acceptance;
-      brief.dataset.result = a?.failed ? "failed" : a?.unverified || view.pending ? "warning" : state.completed ? "done" : "";
+      const current = state.in_flight ? view.nodes.get(state.in_flight) : undefined;
+      const warning = a?.unverified || view.pending || current?.status === "waiting" || current?.cancel_requested;
+      title.dataset.result = brief.dataset.result = a?.failed ? "failed" : warning
+        ? "warning" : state.completed ? "done" : state.terminated ? "stopped" : state.run_id ? "running" : "";
       setText(brief, outcome(view) + (a?.accepted_gaps ? t(" · 已接受缺口", " · Gaps accepted") : ""));
       setText(acceptance, acceptanceSummary(state));
       acceptance.hidden = !acceptance.textContent;
@@ -287,7 +298,8 @@ export function createWorkflowProgress(session: ThreadSession,
       failureDetails.onclick = failed ? () => visit(failed, failureDetails) : null;
       blocker.replaceChildren(...(pending ? [pendingSummary(pending, controls.shortcuts, failed?.admission_seq ? failureDetails : undefined)] : []));
       if (!rows) {
-        rows = createProgressRows(graph, visit, session);
+        rows = createProgressRows(graph, visit, session, details);
+        details.before(rows.route);
         execution.replaceChildren(rows.list);
       }
     }
@@ -317,6 +329,11 @@ export function createWorkflowProgress(session: ThreadSession,
       : row?.workflow_name ?? t("准备同类任务", "Prepare a similar task");
     const connected = session.connection.status === "connected";
     const active = connected && phase === "following";
+    const root = session.root;
+    panel.classList.toggle("following", active);
+    panel.classList.toggle("executing", active && !snapshot?.pending && !!snapshot?.state.run_id && session.caughtUp
+      && !!root && root.run_id === snapshot.state.run_id && root.state === "running" && !root.pending.length);
+    reload.setAttribute("aria-busy", String(connected && (phase === "reading" || phase === "opening")));
     brief.hidden = !active || !snapshot;
     setText(caption, error ? t("进度中断", "Progress paused") : t("进度", "Progress"));
     triggerLabel(active && snapshot?.pending
@@ -360,6 +377,9 @@ export function createWorkflowProgress(session: ThreadSession,
     if (!stream) return;
     stream.close();
     expand(false);
+    panel.classList.remove("following");
+    panel.classList.remove("executing");
+    reload.setAttribute("aria-busy", "false");
     stream = undefined;
     followed = snapshot = connection = undefined;
     interactions.progress(undefined);

@@ -100,6 +100,7 @@ export function createWorkflowSessionList(session: ThreadSession,
     };
     byId("tasks-notice").textContent = text(["active"]);
     byId("runs-notice").textContent = text(archived ? ["archived"] : ["active", "ended"]);
+    refreshHome.setAttribute("aria-busy", String(allowed && pages.active.loading));
     refreshHome.disabled = !allowed;
     search.disabled = archive.disabled = !allowed && !session.supports("workflows");
     iconReason(refreshHome, unavailable);
@@ -160,7 +161,7 @@ export function createWorkflowSessionList(session: ThreadSession,
       if (detailed) {
         button.append(element("bdi", workflow_name, "flow-name"),
           element("bdi", [projectLabel(row), branch].filter(Boolean).join(" · "), "flow-project"),
-          element("span", labels[status], "flow-status"));
+          element("span", state.title, "flow-status"));
       } else if (branch) button.append(element("bdi", branch, "flow-branch"));
       button.append(time);
       line.dataset.group = needsAttention(status) ? "attention" : ended(status) ? "ended" : "running";
@@ -233,15 +234,21 @@ export function createWorkflowSessionList(session: ThreadSession,
       for (const attention of [true, false]) {
         const group = visible.filter(row => needsAttention(row.status) === attention);
         if (!group.length) continue;
-        const label = attention ? t("待处理", "Pending") : t("正在执行", "Running");
+        const label = attention ? t("待处理", "Pending") : group.some(row => row.status === "between_turns")
+          ? t("进行中的任务", "Active tasks") : t("正在执行", "Running");
         const list = element("ul");
         for (const row of group) list.append(item(row, true));
-        home.append(element("h3", label + " · " + count(group.length)), list);
+        const heading = element("h3");
+        heading.dataset.group = attention ? "attention" : "running";
+        heading.append(starIcon(attention ? "bell" : "activity"), (allowed ? "" : t("上次 · ", "Last · ")) + label,
+          element("span", count(group.length)));
+        home.append(heading, list);
       }
       if (visible.length || !complete) return;
       const empty = element("div", "", "overview-empty");
       empty.dataset.project = String(key);
-      const browse = element("button", t("选择星链", "Choose a chain"), "quiet");
+      const browse = element("button", "", "primary");
+      browse.append(starIcon("workflow"), t("选择星链", "Choose a chain"));
       browse.onclick = () => {
         if (byId("navigation").hidden) byId("expand").click();
         if (byId("workflows-directory").hidden) byId("manage-workflows").click();
@@ -252,8 +259,13 @@ export function createWorkflowSessionList(session: ThreadSession,
       start.setAttribute("aria-haspopup", "menu");
       const actions = element("div", "", "line");
       actions.append(browse, start);
-      empty.append(starIcon("workflow"), element("p", local ? t("当前项目暂无活动任务。", "No active tasks in this project.")
-        : t("暂无待处理或正在执行的任务。", "No tasks need attention or are running.")), actions);
+      const sky = element("div", "", "chain-orbits");
+      sky.setAttribute("aria-hidden", "true");
+      sky.append(starIcon("star"), starIcon("planet"), starIcon("planet"));
+      empty.append(sky, element("strong", local ? t("当前项目暂无活动任务。", "No active tasks in this project.")
+        : t("暂无待处理或正在执行的任务。", "No tasks need attention or are running.")),
+        element("p", t("选择一条星链，或从预设中挑选分工，再指定运行项目。",
+          "Choose a chain or explore preset roles, then select a project to run it in.")), actions);
       home.append(empty);
     }
 

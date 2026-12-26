@@ -351,6 +351,7 @@ export function openWorkflowManagement(options: Management) {
     version.textContent = writing ? t("写入中…", "Writing…") : unsaved ?
       ack.mode === "persistent" && !edit.problem() ? t("草稿 · 未生效", "Draft · Not applied") : t("本窗草稿", "Window draft") : applied;
     version.classList.toggle("unsaved", unsaved);
+    version.classList.toggle("sc-busy", writing);
     version.title = revision;
     run.hidden = !saved;
     run.textContent = unsaved ? t("▶ 运行生效版", "▶ Run applied version") : t("▶ 运行", "▶ Run");
@@ -374,6 +375,7 @@ export function openWorkflowManagement(options: Management) {
     endRename();
     layer.hidden = scopeChoice.hidden = true;
     version.classList.remove("unsaved");
+    version.classList.remove("sc-busy");
     if (editingView) {
       heading.replaceChildren(renameButton);
       buttons.append(run, create, drop, close);
@@ -778,6 +780,7 @@ export function openWorkflowManagement(options: Management) {
       check.onclick = async event => {
         if (event.detail > 1 || check.disabled || !current()) return;
         check.disabled = true;
+        check.classList.add("sc-busy");
         detail.output.textContent = t("正在预检已生效版本…", "Checking the applied version…");
         try {
           const active = await effective();
@@ -786,6 +789,7 @@ export function openWorkflowManagement(options: Management) {
         } catch (error) {
           if (current()) detail.output.replaceChildren(workflowProblem(error));
         } finally {
+          check.classList.remove("sc-busy");
           check.disabled = false;
         }
       };

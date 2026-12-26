@@ -144,7 +144,8 @@
 .workflow-start .workflow-start-target > strong { white-space: pre-wrap; unicode-bidi: plaintext; }
 .workflow-start .workflow-report button:disabled { opacity: 1; cursor: default; }
 #workflow-launch .workflow-launch-title {
-  font-size: 1.5rem;
+  font-size: clamp(1.375rem, 3cqi, 1.75rem);
+  letter-spacing: -.025em;
   font-weight: 600;
   unicode-bidi: plaintext;
   overflow-wrap: anywhere;
@@ -156,14 +157,23 @@
   gap: .5rem;
 }
 .workflow-steps { color: var(--muted); font-size: .8125rem; margin-bottom: .5rem; }
+.workflow-steps:not(:empty)::before {
+  content: attr(aria-label);
+  color: var(--muted);
+  font-size: var(--text-meta);
+  margin-inline-end: .25rem;
+}
 .workflow-steps svg { flex: none; width: .9375rem; height: .9375rem; }
+.workflow-steps > svg { color: var(--muted); opacity: .8; }
 .workflow-launch-stage {
   min-width: 0;
-  padding: .375rem .625rem;
-  border-radius: var(--radius-control);
-  background: var(--tint);
-  color: var(--ink);
+  padding: .4375rem .6875rem;
+  border-radius: var(--radius-card);
+  background: var(--raised);
+  color: var(--ink-secondary);
 }
+.workflow-launch-stage:first-child { background: var(--tint); color: var(--accent); }
+.workflow-launch-stage:has(span + span) { display: grid; gap: .25rem; }
 .workflow-launch-stage span { display: inline-flex; align-items: center; gap: .375rem; min-width: 0; overflow-wrap: anywhere; }
 .workflow-launch-stage svg { color: var(--accent); }
 .workflow-start-options {
@@ -220,6 +230,38 @@
 .inline-start summary { overflow-wrap: anywhere; }
 .inline-start .workflow-report :is(span, code) { overflow-wrap: anywhere; }
 .workflow-start-fields p:empty { display: none; }
+#workflow-home #workflow-launch {
+  background: radial-gradient(ellipse 70% 35% at 50% 28%, color-mix(in srgb, var(--accent) 6%, transparent), transparent);
+}
+#workflow-launch .inline-start > details > summary {
+  font-weight: 500;
+  color: var(--ink-secondary);
+  padding-block: .375rem;
+}
+#workflow-launch .inline-start > details[open] > summary { color: var(--accent); }
+#workflow-launch .workflow-start-fields textarea:focus-visible {
+  border-color: var(--accent);
+  outline: 2px solid var(--focus-halo);
+  box-shadow: 0 .25rem 2rem var(--focus-halo);
+}
+#workflow-launch .inline-start .workflow-share {
+  border: none;
+  border-inline-start: 2px solid var(--edge);
+  border-radius: 0 var(--radius-control) var(--radius-control) 0;
+  background: linear-gradient(90deg, var(--raised), transparent);
+}
+#workflow-launch .inline-start .workflow-share[data-pending=true] { border-color: var(--warn); background: var(--note); }
+#workflow-launch .inline-start .workflow-share:has(:checked):not([data-pending=true]) { border-color: var(--accent); }
+#workflow-launch .inline-start footer > .line { margin-top: .5rem; }
+#workflow-launch .inline-start footer > .line .primary { min-height: 2.375rem; padding-inline: 1.125rem; }
+:root[data-density="compact"] #workflow-home #workflow-launch { gap: .625rem; padding-block: .75rem; }
+#workflow-launch > .sc-busy::before { margin-inline-end: .4375rem; }
+@media (prefers-reduced-motion: no-preference) {
+  #workflow-launch .workflow-start-fields textarea {
+    transition: border-color var(--motion-fast), box-shadow var(--motion-control);
+  }
+  .workflow-share-state { transition: color var(--motion-fast), background-color var(--motion-control); }
+}
 @container stars (max-width: 34rem) {
   #workflow-launch { padding-block: .5rem; gap: .375rem; }
   .workflow-start-options { grid-template-columns: minmax(0, 1fr); gap: .75rem; }

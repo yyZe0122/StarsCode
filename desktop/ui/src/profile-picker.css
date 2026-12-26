@@ -19,8 +19,8 @@
   color: var(--muted);
 }
 .profile-picker header, .profile-picker footer { grid-column: 1 / -1; padding: 0.625rem 1rem; }
-.profile-picker header { border-bottom: 1px solid var(--line); }
-.profile-picker footer { border-top: 1px solid var(--line); }
+.profile-picker header { border-bottom: 1px solid var(--hairline); background: var(--panel-glow), var(--raised); }
+.profile-picker footer { border-top: 1px solid var(--hairline); background: var(--raised); }
 .profile-picker footer span { min-width: 0; max-height: 5.5em; overflow: auto; scrollbar-width: thin; }
 .profile-picker .role-back { display: none; }
 .profile-picker h2 { flex: 0 1 auto; font-size: 1rem; color: var(--accent); }
@@ -37,9 +37,12 @@
   grid-template-rows: auto auto minmax(0, 1fr) auto;
   min-height: 0;
   background: var(--side);
-  border-right: 1px solid var(--line);
+  border-right: 1px solid var(--hairline);
+  --enter-x: -.5rem;
+  --enter-y: 0;
+  animation: sc-reveal var(--motion-control) var(--motion-ease);
 }
-.role-directory input { margin: 0.625rem 0.5rem 0; }
+.role-directory input { margin: .75rem .625rem 0; border-color: var(--hairline); }
 .role-group { padding: 0.5rem; color: var(--muted); font-size: 0.75rem; font-weight: 600; }
 .role-directory nav { padding: 0.25rem 0.625rem; flex-wrap: wrap; gap: 0.25rem; }
 .role-directory nav:last-child { border-top: 1px solid var(--line); }
@@ -57,9 +60,19 @@
 .role-directory li code, .role-directory li span { font-size: 0.75rem; color: var(--muted); }
 .role-directory strong, .role-directory li span { grid-column: 1 / -1; }
 .role-directory code:last-child { grid-area: 2 / 2; }
-.role-directory button[aria-current] { color: var(--accent); background: var(--tint); }
+.role-directory li button[aria-current] {
+  color: var(--ink);
+  background: var(--selection-fill);
+  box-shadow: var(--selected-mark);
+}
 .role-directory button[aria-current] > * { color: inherit; }
-.role-detail { padding: 1rem; }
+.role-detail {
+  padding: 1rem;
+  background: var(--surface);
+  --enter-x: .5rem;
+  --enter-y: 0;
+  animation: sc-reveal var(--motion-control) var(--motion-ease);
+}
 .role-detail:focus-visible { outline-offset: -2px; }
 .role-detail .profile-report { margin: 1rem 0 0; border-bottom: 0; }
 .role-detail .profile-prompt { max-height: none; overflow: visible; }

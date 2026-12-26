@@ -237,7 +237,7 @@ export function openWorkflowPresets(host: HTMLElement, session: ThreadSession, s
         : t("需要角色和工作流读取权限。", "Role and workflow read access required.")));
       return;
     }
-    const status = element("p", t("正在核对星链和角色…", "Checking chains and roles…"), "workflow-muted");
+    const status = element("p", t("正在核对星链和角色…", "Checking chains and roles…"), "workflow-muted sc-busy");
     status.setAttribute("role", "status");
     content.append(status);
     try {
@@ -373,6 +373,7 @@ export function openWorkflowPresets(host: HTMLElement, session: ThreadSession, s
       showTask();
       content.append(button(t("重试", "Retry"), () => void prepare(scope, selected, retry)));
     } finally {
+      status.classList.remove("sc-busy");
       if (token === epoch && !grant.current()) review();
     }
   }

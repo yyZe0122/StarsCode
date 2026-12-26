@@ -221,6 +221,7 @@ export function createWorkflowCanvas(draft: WorkflowDraft, options: CanvasOption
         redraw.get(from)!.push(refresh);
         redraw.get(to)!.push(refresh);
         path.dataset.kind = pair ? "summary" : edge.kind;
+        if (!highlighted && (from === selected || to === selected)) path.classList.add("related");
         if (edge === highlighted || pair && summary === highlighted) {
           active = path;
           path.classList.add("selected");
@@ -406,6 +407,7 @@ export function createWorkflowCanvas(draft: WorkflowDraft, options: CanvasOption
 
   function describe(node: WorkflowNode, index: number, card: HTMLButtonElement, valid: boolean) {
     const { x, y } = positions.get(node)!;
+    card.dataset.kind = node.kind;
     const terminal = valid && graph.terminal_ids.includes(node.node_id);
     const title = "#" + (index + 1) + " " + nodeKinds[node.kind] + (terminal ? t(" · 终点", " · Terminal") : "");
     const role = options.role(node);
