@@ -22,9 +22,10 @@ button.branch-name {
   min-height: 1.875rem;
   font-size: var(--text-ui);
   margin-block: 0.25rem;
-  background: color-mix(in srgb, var(--editor) 75%, var(--side));
-  border-color: var(--line);
-  border-radius: var(--radius-card);
+  padding-inline: .75rem;
+  background: color-mix(in srgb, var(--editor) 68%, var(--side));
+  border-color: var(--hairline);
+  border-radius: var(--radius-control);
 }
 #session-search:focus-visible { border-color: var(--accent); outline-offset: -1px; }
 #session-search-info { flex: none; }
@@ -40,6 +41,7 @@ button.branch-name {
   margin-bottom: 0.0625rem;
   color: var(--ink-secondary);
   font-weight: 400;
+  border-radius: var(--radius-control);
 }
 .session-rows .session-row .nav-name {
   flex: 1;
@@ -85,6 +87,29 @@ body:not(.show-chat-branch) :is(.session-branch, #runs-list .flow-branch) { disp
   display: flex;
   flex: none;
   color: var(--muted);
+}
+.session-indicator.stale { opacity: .7; }
+.session-rows .session-indicator[data-state="running"]:not(.stale) svg { visibility: hidden; }
+.session-rows .session-indicator[data-state="running"]:not(.stale)::before {
+  content: "";
+  position: absolute;
+  inset: 1px;
+  border-radius: 50%;
+  border: 2px solid color-mix(in srgb, currentColor 30%, transparent);
+  border-block-start-color: currentColor;
+  border-inline-end-color: currentColor;
+  animation: sc-spin 1s linear infinite;
+}
+.nav-list .more[aria-busy="true"] { color: var(--running); opacity: 1; }
+#project-tree .project-children {
+  --enter-y: -.3125rem;
+  --enter-x: 0;
+  animation: sc-reveal var(--motion-control) var(--motion-ease);
+}
+.project-row .tree-count {
+  padding-inline: .3125rem;
+  border-radius: .375rem;
+  background: var(--hairline);
 }
 /* The row's title also contains the precise time, status and model reference. */
 :is(.session-row, .run-link) :is(.session-indicator, time, .chat-model) { pointer-events: none; }

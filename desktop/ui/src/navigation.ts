@@ -118,6 +118,7 @@ function sessionRow(id: string, workspace: string, open: OpenTree, session: Thre
     const status = session.statusFor(id, workspace);
     const offline = session.connection.status !== "connected";
     const stale = offline || (session.selectedTree === id ? !session.caughtUp : session.sessionsFor(workspace)?.stale);
+    state.classList.toggle("stale", !!stale);
     const unresolved = session.unresolvedTree(id, workspace);
     const pinned = !!session.pinnedAt(id, workspace);
     button.disabled = offline;
@@ -190,6 +191,7 @@ function pageButton(button: HTMLButtonElement, list: NavigationList<{ updated_at
   offline: boolean, label: string) {
   button.hidden = !list?.failed && !list?.next;
   button.disabled = offline;
+  button.setAttribute("aria-busy", String(!offline && !!list?.busy));
   button.setAttribute("aria-disabled", String(offline || !!list?.busy));
   button.textContent = list?.failed ? t("重试加载", "Retry loading ") + label
     : list?.busy ? t("正在加载…", "Loading…") : t("加载更多", "Load more ") + label;
@@ -540,6 +542,10 @@ export function createNavigation(session: ThreadSession, switchProject: (path: s
     markViewed();
     const { workspace, selectedTree, projects } = session;
     const offline = !session.hasIndex;
+    const currentRow = '.project-children:not([hidden]) .session-row[aria-current="true"]';
+    const previous = !offline && tree && selectedTree && tree !== selectedTree && workspace === path
+      && !matchMedia("(prefers-reduced-motion: reduce)").matches
+      ? projectList.querySelector(currentRow)?.getBoundingClientRect() : undefined;
     const active = document.activeElement;
     const focused = active && projectList.contains(active) ? active.closest("li") : null;
     const anchor = focused ?? (treeView.scrollTop ? Array.from(projectList.children).find(item =>
@@ -547,6 +553,7 @@ export function createNavigation(session: ThreadSession, switchProject: (path: s
     const top = anchor?.getBoundingClientRect().top;
     refresh.hidden = !session.hasIndex;
     refresh.disabled = offline;
+    refresh.setAttribute("aria-busy", String(!offline && !!projects?.busy));
     refresh.setAttribute("aria-disabled", String(!!projects?.busy));
     iconReason(refresh, offline ? reconnect : projects?.busy ? t("正在刷新…", "Refreshing…") : "");
     create.disabled = !session.allows("root_worktree_create");
@@ -601,6 +608,16 @@ export function createNavigation(session: ThreadSession, switchProject: (path: s
     }
     if (anchor?.isConnected && top !== undefined && !anchor.closest("[hidden]") && treeView.scrollTop) {
       treeView.scrollTop += anchor.getBoundingClientRect().top - top;
+    }
+    if (previous?.height) {
+      const next = projectList.querySelector(currentRow);
+      if (next) {
+        const dy = previous.top - next.getBoundingClientRect().top;
+        if (dy && Math.abs(dy) < treeView.clientHeight) {
+          next.animate([{ translate: "0 " + dy + "px" }, { translate: "0 0" }],
+            { pseudoElement: "::before", duration: 150, easing: "cubic-bezier(.2,0,0,1)" });
+        }
+      }
     }
   }
   return { render, expand: (reveal = false) => {

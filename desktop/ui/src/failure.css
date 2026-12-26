@@ -4,9 +4,9 @@
   max-width: 100%;
   margin-block: var(--cell-pad);
   padding: var(--cell-pad) 0.625rem;
-  border-inline-start: 3px solid var(--tone);
-  background: color-mix(in srgb, var(--tone) 5%, var(--raised));
-  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  box-shadow: inset 3px 0 var(--tone);
+  background: linear-gradient(105deg, color-mix(in srgb, var(--tone) 9%, transparent), transparent 32rem), var(--raised);
+  border-radius: var(--radius-sm);
   font: var(--text-ui)/1.5 var(--ui);
   color: var(--ink);
   white-space: normal;
@@ -48,8 +48,7 @@
   gap: 0.125rem 1rem;
   padding: 0.4375rem 0.625rem;
   background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: var(--radius-xs);
+  border-radius: var(--radius-control);
   font: var(--text-meta)/1.55 var(--mono);
   font-variant-numeric: tabular-nums;
   margin: 0.25rem 0;
@@ -58,6 +57,13 @@
 .sc-diag-receipt .failure-fields :is(dt, dd) { display: block; font-size: inherit; min-width: 0; margin: 0; }
 .sc-diag-receipt .failure-fields dt { color: var(--muted); }
 .failure-fields dd { font-family: var(--mono); user-select: all; }
+@media (prefers-reduced-motion: no-preference) {
+  .sc-diag-block .sc-diag-receipt[open] dl.failure-fields {
+    --enter-x: 0;
+    --enter-y: -0.1875rem;
+    animation: sc-reveal var(--motion-control) var(--motion-ease);
+  }
+}
 .task > .failure-capsule { grid-column: 1 / -1; }
 .sc-diag-locked, #settings-panel:has(#settings-home[inert]) .failure-action { display: none; }
 #settings-panel:has(#settings-home[inert]) .sc-diag-locked { display: block; color: var(--muted); }

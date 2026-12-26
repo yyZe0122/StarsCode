@@ -1,13 +1,61 @@
-/* Layout, navigation, popovers and dismissal always take effect in the same frame. */
+/* Only the destination paints. Never keep a closed layer alive for its exit. */
 :root {
-  --motion-panel: 0ms;
-  --motion-page: 0ms;
-  --motion-feedback: 80ms linear;
+  --motion-fast: 100ms;
+  --motion-control: 150ms;
+  --motion-panel: 200ms;
+  --motion-page: var(--motion-panel);
+  --motion-ease: cubic-bezier(.2, 0, 0, 1);
+  --motion-feedback: var(--motion-fast) var(--motion-ease);
 }
+@keyframes sc-spin { to { rotate: 1turn; } }
+@keyframes sc-check {
+  from { clip-path: polygon(2% 52%, 13% 41%, 13% 41%, 13% 41%, 2% 52%, 2% 52%); }
+  40% { clip-path: polygon(2% 52%, 13% 41%, 38% 66%, 38% 66%, 38% 88%, 38% 88%); }
+}
+@keyframes sc-pop {
+  from { scale: .965; opacity: .55; }
+}
+@keyframes sc-dialog {
+  from { scale: .985; translate: 0 .65rem; opacity: .55; }
+}
+@keyframes sc-reveal {
+  from { translate: var(--enter-x, 0) var(--enter-y, .375rem); opacity: .55; }
+}
+@keyframes sc-scrim { from { opacity: 0; } }
+
 @media (prefers-reduced-motion: no-preference) {
   :where(button, summary, input, textarea, select, .editor, .model-row, .state,
          .workflow-card, .interaction-badge, #profiles-scopes span, #workflows-scopes span) {
     transition: background-color var(--motion-feedback), color var(--motion-feedback),
-      border-color var(--motion-feedback), outline-color var(--motion-feedback);
+      border-color var(--motion-feedback), box-shadow var(--motion-feedback), scale var(--motion-feedback);
   }
+  :where(button:enabled:not([aria-disabled="true"]):active) { scale: .985; }
+  :where(button.icon:enabled:not([aria-disabled="true"]):active) { scale: .92; }
+  :where(dialog[open]) { animation: sc-dialog var(--motion-panel) var(--motion-ease); }
+  dialog[open]::backdrop { animation: sc-scrim var(--motion-control) var(--motion-ease); }
+  :where([popover]:popover-open:not(#command-palette), .command-body) {
+    animation: sc-pop var(--motion-control) var(--motion-ease);
+  }
+  :where(.icon-hint, .context-copy-status) {
+    animation: sc-reveal var(--motion-fast) var(--motion-ease);
+  }
+  .sc-spinner, .sc-busy::before, button.icon[aria-busy="true"]::before,
+  #provider-check-all[aria-busy="true"] > svg,
+  .model-navigation:not([hidden]) > button.icon[disabled] > svg,
+  #archive-project + button.icon[disabled] > svg { animation: sc-spin 1s linear infinite; }
+  .sc-check, .sc-copied::before, .sc-done::before { animation: sc-check var(--motion-control) var(--motion-ease); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --motion-fast: 0ms;
+    --motion-control: 0ms;
+    --motion-panel: 0ms;
+  }
+  *, *::before, *::after, dialog::backdrop {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+  .session-row::before { translate: none !important; }
 }

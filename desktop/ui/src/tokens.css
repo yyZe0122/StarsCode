@@ -8,13 +8,13 @@
   --text-code: 14px;
   --text-ui: 0.8125rem;
   --text-meta: 0.75rem;
-  --radius-xs: 4px;
-  --radius-sm: 6px;
-  --radius-md: 8px;
-  --radius-lg: 14px;
+  --radius-xs: 5px;
+  --radius-sm: 9px;
+  --radius-md: 12px;
+  --radius-lg: 18px;
   --radius-control: var(--radius-sm);
   --radius-card: var(--radius-md);
-  --radius-overlay: 12px;
+  --radius-overlay: 16px;
   --radius-editor: var(--radius-lg);
   --control-height: 1.9375rem;
   --field-gap: 0.625rem;
@@ -24,11 +24,19 @@
   --tools-height: 2.5rem;
   --toolbar-height: 3.625rem;
   --task-width: clamp(19rem, 23vw, 24rem);
-  --control-border: var(--edge);
+  --hairline: color-mix(in srgb, var(--ink) 8%, transparent);
+  --control-border: color-mix(in srgb, var(--edge) 76%, transparent);
+  --control-fill: color-mix(in srgb, var(--editor) 65%, var(--popover));
+  --accent-line: color-mix(in srgb, var(--accent) 23%, transparent);
+  --accent-wash: color-mix(in srgb, var(--accent) 8%, transparent);
+  --selection-fill: color-mix(in srgb, var(--accent) 12%, var(--side));
+  --sheen: linear-gradient(165deg, var(--highlight), transparent 5rem);
+  --panel-glow: radial-gradient(ellipse at 10% 0%, var(--accent-wash), transparent 68%);
+  --ring: color-mix(in srgb, var(--accent) 65%, var(--ink));
   --primary: var(--accent);
   --note: color-mix(in srgb, var(--warn) 9%, var(--raised));
   --code-surface: color-mix(in srgb, var(--side) 80%, var(--surface));
-  --selected-mark: inset 2px 0 var(--accent);
+  --selected-mark: inset 3px 0 var(--accent), inset 0 0 0 1px var(--accent-line);
   --focus-halo: color-mix(in srgb, var(--accent) 15%, transparent);
 }
 @media (min-width: 90rem) and (min-height: 48rem) {
@@ -54,9 +62,10 @@
   --on-accent: #16151B;
   --danger-fill: #B53245;
   --danger-hover: #A3293C;
-  --shadow-card: 0 2px 6px #00000020;
-  --shadow-overlay: 0 14px 40px #0005, 0 2px 6px #0003;
-  --scrim: #08080B91;
+  --highlight: #ffffff07;
+  --shadow-card: 0 3px 10px #0002, inset 0 1px #ffffff06;
+  --shadow-overlay: 0 24px 72px #05040b61, 0 5px 16px #0004, inset 0 1px #ffffff0d;
+  --scrim: #07060c99;
 }
 [data-theme="light"] {
   color-scheme: light;
@@ -65,8 +74,9 @@
   --on-accent: #FFFFFF;
   --danger-fill: #AF2537;
   --danger-hover: #941A2A;
-  --shadow-card: 0 2px 6px #1915200A;
-  --shadow-overlay: 0 12px 36px #19152017, 0 2px 5px #1915200D;
+  --highlight: #ffffff70;
+  --shadow-card: 0 3px 10px #1915200b, inset 0 1px #fff9;
+  --shadow-overlay: 0 24px 64px #19152022, 0 4px 12px #19152012, inset 0 1px #fff;
   --scrim: #19152052;
 }
 

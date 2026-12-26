@@ -4,8 +4,8 @@
 }
 .session-dialog {
   color: inherit;
-  background: var(--surface);
-  border: 1px solid var(--line);
+  background: var(--sheen), var(--popover);
+  border: 1px solid var(--control-border);
   border-radius: var(--radius-overlay);
   box-shadow: var(--shadow-overlay);
   overflow: auto;
@@ -52,8 +52,10 @@
     transform: translateY(-50%);
     right: 0.1875rem;
     opacity: 0;
+    transition: opacity var(--motion-feedback);
     pointer-events: none;
   }
+  .session-rows .session-quick:focus-within { transition: none; }
   .session-rows li:is(:hover, :focus-within, :has(.context-trigger[aria-expanded="true"])) .session-quick { pointer-events: auto; opacity: 1; }
   .session-rows li:is(:hover, :focus-within, :has(.context-trigger[aria-expanded="true"])) :is(time, .session-branch) { display: none; }
   .session-rows li:is(:hover, :focus-within, :has(.context-trigger[aria-expanded="true"])) .session-row { padding-right: var(--quick-width, 5.25rem); }
@@ -164,8 +166,11 @@ body > .session-flashes {
   border-radius: var(--radius-control);
 }
 .session-flash {
-  padding: 0.375rem 0.625rem 0.375rem 0.875rem;
-  background: var(--raised);
+  --enter-x: 0;
+  --enter-y: .5rem;
+  animation: sc-reveal var(--motion-control) var(--motion-ease);
+  padding: .5rem .625rem .5rem .875rem;
+  background: var(--sheen), var(--popover);
   color: var(--ink);
 }
 .session-flash button.quiet { color: var(--accent); }

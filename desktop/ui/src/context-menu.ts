@@ -21,6 +21,7 @@ interface ContextMenu {
 type Source = HTMLElement | SVGElement;
 let active: { source: Source; cleanup(): void } | undefined;
 let singleton: HTMLDivElement | undefined;
+let copySequence = 0;
 function popup() {
   if (singleton) return singleton;
   const menu = element("div", "", "context-menu");
@@ -48,15 +49,17 @@ export function controlItem(button: HTMLButtonElement,
 export function copyItem(label: string, value: string): MenuItem {
   return { label, run: async () => {
     const host = singleton!.parentElement!;
+    const request = ++copySequence;
     const notice = element("div", "", "context-copy-status");
     notice.setAttribute("role", "status");
     try {
       await navigator.clipboard.writeText(value);
+      notice.classList.add("sc-copied");
       notice.textContent = t("已复制", "Copied");
     } catch {
       notice.textContent = t("复制失败，请手动复制", "Copy failed. Copy manually.");
     }
-    if (!host.isConnected || host !== document.body && !host.matches("dialog:modal, :popover-open")) return;
+    if (request !== copySequence || !host.isConnected || host !== document.body && !host.matches("dialog:modal, :popover-open")) return;
     host.querySelector(".context-copy-status")?.remove();
     host.append(notice);
     window.setTimeout(() => notice.remove(), 1400);
@@ -174,6 +177,7 @@ export function openContextMenu(source: Source, { items, current, titleFrom }: C
     if (source.classList.contains("context-trigger")) source.setAttribute("aria-expanded", "false");
     menu.onbeforetoggle = menu.onkeydown = null;
     if (description) menu.removeAttribute("aria-describedby");
+    delete menu.dataset.placed;
     menu.replaceChildren();
     if (!menu.isConnected) menu.remove();
   };
@@ -189,6 +193,8 @@ export function openContextMenu(source: Source, { items, current, titleFrom }: C
   const top = y + height > innerHeight - 8 ? (point?.clientY ?? rect.top - 4) - height : y;
   menu.style.left = Math.max(8, Math.min(left, innerWidth - width - 8)) + "px";
   menu.style.top = Math.max(8, Math.min(top, innerHeight - height - 8)) + "px";
+  menu.style.transformOrigin = (left < x ? "right" : "left") + (top < y ? " bottom" : " top");
+  menu.dataset.placed = "";
   if (source.classList.contains("context-trigger")) source.setAttribute("aria-expanded", "true");
   (buttons[0] ?? menu).focus({ preventScroll: true });
   observer.observe(document.body, { childList: true, subtree: true, attributeFilter: ["hidden", "inert", "open", "disabled"] });

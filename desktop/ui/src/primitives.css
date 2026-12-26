@@ -1,4 +1,5 @@
 :root {
+  --check-shape: polygon(2% 52%, 13% 41%, 38% 66%, 87% 17%, 98% 28%, 38% 88%);
   font: 100%/calc(var(--leading) - 0.2) var(--ui);
   color: var(--ink);
   background: var(--surface);
@@ -46,14 +47,22 @@ textarea { color: inherit; }
 input::placeholder, textarea::placeholder { color: var(--muted); }
 button, summary, select:enabled { cursor: pointer; }
 button { justify-content: center; flex: none; max-width: 100%; font-weight: 500; }
+:where(button:not(.quiet, .primary, .danger)) {
+  box-shadow: inset 0 1px var(--highlight);
+}
+button:not([aria-disabled="true"]):enabled:active { filter: brightness(.94); }
 :is(button, input, select, textarea):disabled,
 button[aria-disabled="true"] { cursor: default; opacity: 0.6; }
 button:enabled:hover:where(:not([aria-disabled="true"])) { background: var(--hover); }
 :where(input, select, textarea):enabled:hover { border-color: color-mix(in srgb, var(--muted) 45%, var(--edge)); }
 :where(input, select, textarea):focus-visible { border-color: var(--accent); }
+:where(input:not([type=checkbox], [type=radio]), select, textarea):focus-visible {
+  box-shadow: 0 0 0 3px var(--focus-halo);
+}
 
 /* Catalog rows share the switch appearance and keep native checkbox semantics. */
 input[type=checkbox]:is([role=switch], .catalog-toggle) {
+  --travel: .875rem;
   appearance: none;
   flex: none;
   width: 2.125rem;
@@ -63,30 +72,44 @@ input[type=checkbox]:is([role=switch], .catalog-toggle) {
   margin: 0;
   border: 0;
   border-radius: 1rem;
-  background: var(--muted);
-  &.catalog-toggle { width: 1.75rem; height: 1rem; }
+  background: color-mix(in srgb, var(--muted) 52%, var(--side));
+  box-shadow: inset 0 0 0 1px var(--hairline);
+  &.catalog-toggle { --travel: .75rem; width: 1.75rem; height: 1rem; }
   &::before {
     content: "";
     display: block;
     height: 100%;
     aspect-ratio: 1;
     border-radius: 50%;
-    background: var(--on-accent);
+    background: var(--ink);
+    box-shadow: 0 1px 3px #0003;
+    transition: translate var(--motion-control) var(--motion-ease), background-color var(--motion-feedback);
   }
   &:checked { background: var(--primary); }
-  &:checked::before { margin-inline-start: auto; }
+  &:checked::before { translate: var(--travel); background: var(--on-accent); }
+  &:enabled:hover { box-shadow: 0 0 0 3px var(--accent-wash); }
   &:enabled { cursor: pointer; }
   &:disabled { opacity: 0.5; }
 }
 label:has(> input[role=switch]:enabled) { cursor: pointer; }
 label:has(> input[role=switch]:disabled) { cursor: default; }
 
-button.primary { color: var(--on-accent); background: var(--primary); border-color: transparent; font-weight: 600; }
-button.primary:enabled:hover:where(:not([aria-disabled="true"])) { background: var(--accent-hover); }
+button.primary {
+  color: var(--on-accent);
+  background: var(--primary);
+  box-shadow: inset 0 1px #ffffff30, 0 2px 10px var(--accent-wash);
+  border-color: transparent;
+  font-weight: 600;
+}
+button.primary:enabled:hover:where(:not([aria-disabled="true"])) {
+  background: var(--accent-hover);
+  box-shadow: inset 0 1px #ffffff38, 0 3px 16px var(--accent-line);
+}
 button.primary:is(:disabled, [aria-disabled="true"]) {
   color: var(--muted);
   background: var(--hover);
   border-color: var(--control-border);
+  box-shadow: none;
   opacity: 1;
 }
 button.quiet { background: transparent; border: 0; }
@@ -130,11 +153,11 @@ button.icon > svg { pointer-events: none; }
   max-width: min(28rem, 100vw - 16px);
   max-height: 40vh;
   overflow: hidden;
-  padding: 0.25rem 0.5rem;
-  border: 1px solid var(--edge);
+  padding: 0.375rem 0.625rem;
+  border: 1px solid var(--control-border);
   border-radius: var(--radius-control);
-  box-shadow: var(--shadow-card);
-  background: var(--popover);
+  box-shadow: var(--shadow-overlay);
+  background: var(--sheen), var(--popover);
   color: var(--ink);
   font: var(--text-meta)/1.45 var(--ui);
   white-space: pre-line;
@@ -165,9 +188,46 @@ button svg {
   stroke-linejoin: round;
 }
 summary:hover { color: var(--accent); }
-:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
 button:is(.primary, .danger):focus-visible { box-shadow: 0 0 0 2px var(--surface); }
 button.primary:focus-visible { outline-offset: 2px; }
+
+/* The symbol occupies the same slot in both states. Keep the accessible
+   label and the source button's dimensions while a request is active. */
+.sc-spinner, .sc-busy::before, button.icon[aria-busy="true"]::before, .sc-check, .sc-copied::before, .sc-done::before {
+  content: "";
+  display: inline-block;
+  width: 1em;
+  height: 1em;
+  box-sizing: border-box;
+  flex: none;
+  vertical-align: -.125em;
+}
+.sc-spinner, .sc-busy::before, button.icon[aria-busy="true"]::before {
+  border: .14em solid color-mix(in srgb, currentColor 24%, transparent);
+  border-block-start-color: currentColor;
+  border-inline-end-color: currentColor;
+  border-radius: 50%;
+}
+.sc-check, .sc-copied::before, .sc-done::before {
+  background: currentColor;
+  clip-path: var(--check-shape);
+}
+button.icon:is(.sc-busy, .sc-copied), button.icon[aria-busy="true"] { position: relative; }
+button.icon:is(.sc-busy, .sc-copied, [aria-busy="true"])::before { position: absolute; }
+button.icon:is(.sc-busy, .sc-copied, [aria-busy="true"]) > svg { visibility: hidden; }
+button.icon.sc-copied { color: var(--ok); }
+.sc-match {
+  background: color-mix(in srgb, var(--accent) 17%, transparent);
+  color: var(--ink);
+  font-weight: 600;
+  border-radius: .2em;
+}
+@media (forced-colors: active) {
+  input[type=checkbox]:is([role=switch], .catalog-toggle) { appearance: auto; }
+  input[type=checkbox]:is([role=switch], .catalog-toggle)::before { display: none; }
+  [aria-current="page"], [aria-selected="true"] { border: 1px solid SelectedItem; }
+}
 
 
 kbd {

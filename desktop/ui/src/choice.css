@@ -11,6 +11,12 @@
   white-space: pre-wrap;
   unicode-bidi: plaintext;
   font-weight: 500;
+  background: var(--control-fill);
+  border-color: var(--control-border);
+}
+.choice-field:has(.choice-menu:popover-open) > .choice-trigger {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--focus-halo);
 }
 .choice-trigger::after {
   content: "";
@@ -22,6 +28,11 @@
   border-bottom: 1.5px solid;
   transform: rotate(45deg);
   color: var(--muted);
+  transition: transform var(--motion-control) var(--motion-ease);
+}
+.choice-field:has(.choice-menu:popover-open) > .choice-trigger::after {
+  transform: translateY(.1875rem) rotate(225deg);
+  color: var(--accent);
 }
 .choice-menu {
   position: fixed;
@@ -31,9 +42,9 @@
   max-height: min(34rem, 100vh - 2rem);
   height: fit-content;
   padding: 0.625rem;
-  background: var(--popover);
+  background: var(--sheen), var(--popover);
   color: inherit;
-  border: 1px solid var(--edge);
+  border: 1px solid var(--control-border);
   box-shadow: var(--shadow-overlay);
   border-radius: var(--radius-overlay);
   font-size: 0.8125rem;
@@ -42,9 +53,32 @@
   overscroll-behavior: contain;
   scrollbar-width: thin;
 }
+/* Compact choices stay by the control. Large model directories need both
+   sides of the viewport, so only their origin follows the button. */
+.choice-menu[data-placement]:not(.model-picker, .model-menu) {
+  --room: clamp(0px, var(--opener-y), 60vh);
+  --menu-width: min(26rem, 100vw - 1.5rem);
+  --menu-left: clamp(.75rem, var(--opener-x) - var(--menu-width) / 2, 100vw - var(--menu-width) - .75rem);
+  inset: auto auto auto var(--menu-left);
+  top: calc(var(--room) + .375rem);
+  width: var(--menu-width);
+  max-height: min(34rem, 100vh - var(--room) - 1.25rem);
+  margin: 0;
+  transform-origin: calc(var(--opener-x) - var(--menu-left)) top;
+}
+.choice-menu[data-placement="above"]:not(.model-picker, .model-menu) {
+  top: auto;
+  bottom: calc(var(--room) + .375rem);
+  transform-origin: calc(var(--opener-x) - var(--menu-left)) bottom;
+}
+.model-menu, .model-picker {
+  --origin-x: clamp(0px, 50% + var(--opener-x, 50vw) - 50vw, 100%);
+  transform-origin: var(--origin-x) bottom;
+}
+:is(.model-menu, .model-picker)[data-placement="below"] { transform-origin: var(--origin-x) top; }
 .choice-menu:popover-open { display: flex; flex-direction: column; gap: 0.375rem; }
 .choice-menu .line { display: flex; flex-wrap: nowrap; min-width: 0; }
-.choice-menu .line input { width: auto; min-width: 0; flex: 1; margin: 0; background: var(--side); }
+.choice-menu .line input { width: auto; min-width: 0; flex: 1; margin: 0; background: var(--side); border-color: var(--hairline); }
 .choice-menu .line button { width: auto; flex: none; }
 .choice-menu .quiet { color: var(--accent); }
 .choice-list {
@@ -55,7 +89,7 @@
 }
 .choice-list h3, .choice-list p, .choice-extra p:not(:empty), .choice-receipt:not(:empty) {
   display: block;
-  padding: 0.375rem 0.5rem;
+  padding: var(--cell-pad) .625rem;
   font-size: 0.75rem;
   line-height: 1.45;
   color: var(--muted);
@@ -82,12 +116,12 @@
 .model-list .model-row:has(.choice-model[aria-current]),
 #command-palette #command-options li[aria-selected="true"] {
   color: var(--ink);
-  background: var(--selected);
+  background: var(--selection-fill);
   box-shadow: var(--selected-mark);
   font-weight: 600;
 }
 .model-list .model-row .choice-model[aria-current] { color: var(--ink); background: transparent; }
-.model-list .model-row .choice-model[data-highlight] { outline: 2px solid var(--accent); outline-offset: -2px; }
+.model-list .model-row .choice-model[data-highlight] { outline: 2px solid var(--ring); outline-offset: -2px; }
 #command-palette #command-options li bdi:last-child,
 .choice-list button.choice-item[aria-current] small { font-weight: 400; }
 .choice-extra { border-top: 1px solid var(--line); padding-top: 0.375rem; }

@@ -158,8 +158,14 @@ export function createWorkbench(session: ThreadSession, watch: WatchProfile, sta
   // Usage and Settings never take ownership of the Agent return location.
   // A direct tree route owns its selection, including the target workspace.
   function show(panel: Panel, route = false, usageTab?: number, next: View = route ? "console" : "home") {
+    const previousFocus = document.activeElement;
+    const switching = panel !== active;
     const change = panel !== "usage" && workflow !== (panel === "workflow");
     const leavingUsage = active === "usage" && panel !== "usage";
+    if (switching) main.dataset.direction = panel === "agent" || leavingUsage ? "back" : "forward";
+    if (panel === "workflow" && (switching || next !== view)) {
+      home.dataset.direction = switching ? main.dataset.direction! : next === "home" ? "back" : "forward";
+    }
     if (panel !== "usage") workflow = panel === "workflow";
     toggleOptions(false);
     if (change) runs.resetFilter();
@@ -189,6 +195,12 @@ export function createWorkbench(session: ThreadSession, watch: WatchProfile, sta
     }
     panelChanged(active === "agent");
     if (panel === "usage") center.select(usageTab, usageTab !== undefined);
+    // A keyboard command can hide its own invoker without focusing the rail.
+    if (switching && previousFocus instanceof HTMLElement && previousFocus !== document.body
+        && (document.activeElement === document.body || document.activeElement === previousFocus
+          && (previousFocus.closest("[inert]") || !previousFocus.getClientRects().length))) {
+      groups[active].focus({ preventScroll: true });
+    }
   }
 
   function select(next: View, target?: ProfileScope | ProfileSummary) {
@@ -246,8 +258,9 @@ export function createWorkbench(session: ThreadSession, watch: WatchProfile, sta
     if (kind !== "usage") button.prepend(starIcon(kind));
     button.onclick = () => show(kind);
     button.onkeydown = event => {
-      if (kind === "usage" || event.isComposing) return;
-      if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+      if (kind === "usage" || event.isComposing || event.keyCode === 229) return;
+      const vertical = byId("navigation").hidden && (event.key === "ArrowUp" || event.key === "ArrowDown");
+      if (!vertical && !["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
       event.preventDefault();
       (event.key === "Home" || event.key !== "End" && kind === "workflow" ? groups.agent : groups.workflow).focus();
     };
@@ -321,6 +334,9 @@ export function createWorkbench(session: ThreadSession, watch: WatchProfile, sta
     get workflow() { return workflow; },
     agent: () => show("agent"),
     quotas() { show("usage", false, 0); },
-    focus() { (active === "workflow" && view === "profiles" ? manage : active === "workflow" && view === "chains" ? tabs.chains : groups[active]).focus(); },
+    focus() {
+      const detail = active === "workflow" && !byId("navigation").hidden;
+      (detail && view === "profiles" ? manage : detail && view === "chains" ? tabs.chains : groups[active]).focus();
+    },
     removed() { if (workflow) void runs.reload(); } };
 }

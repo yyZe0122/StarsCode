@@ -1,4 +1,5 @@
 import { t } from "./i18n";
+import { matchText } from "./menu-motion";
 import { iconButton } from "./star-icons";
 import { bindContextMenu, controlItem, copyItem } from "./context-menu";
 import { element } from "./turn";
@@ -157,8 +158,8 @@ export function createChoice<T extends string>(options: ChoiceOptions<T>) {
         if (item.group && group !== item.group) list.append(element("h3", item.group));
         group = item.group;
         const button = choiceButton("", "quiet choice-item");
-        button.append(element("bdi", item.label));
-        if (item.detail) button.append(element("small", item.detail));
+        button.append(matchText("bdi", item.label, query));
+        if (item.detail) button.append(matchText("small", item.detail, query));
         button.disabled = !!item.disabled;
         if (item.value === value()) button.setAttribute("aria-current", "true");
         button.onclick = () => pick(item.value);

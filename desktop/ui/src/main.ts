@@ -4,7 +4,9 @@ import { effortLabel } from "./effort";
 import { failureSlot } from "./failure";
 import { showAgent, statusNames } from "./agent-mark";
 import { createCommandPalette } from "./command-palette";
-import { closeContextMenu, installDesktopMenus } from "./context-menu";
+import { installMenuMotion } from "./menu-motion";
+import { installSettingsMotion } from "./settings-motion";
+import { closeContextMenu, contextMenuInside, installDesktopMenus } from "./context-menu";
 import { iconButton, iconReason, installIconHints, starIcon } from "./star-icons";
 import { createNavigation, projectName, shortId } from "./navigation";
 import { RootOutput } from "./output";
@@ -38,6 +40,7 @@ import { createInteractions } from "./interactions";
 
 localizePage();
 installDesktopMenus();
+installMenuMotion();
 installIconHints();
 document.querySelectorAll<HTMLButtonElement>('button[popovertargetaction="hide"]').forEach(button => {
   iconButton(button, "close", t("关闭", "Close"));
@@ -70,6 +73,8 @@ function message(id: string, text: string) {
 }
 
 const lastTrees = new Map<string, string>();
+const navigation = element("navigation");
+const rail = element("navigation-rail");
 const session = new ThreadSession(render, (tree) => {
   notifications.forget(tree);
   for (const [path, id] of lastTrees) if (id === tree) lastTrees.delete(path);
@@ -140,10 +145,10 @@ const workbench = createWorkbench(session, composer.watchProfile, starts, inspec
 const updateControlCenter = createControlCenter(session, composer, workbench.manageProfiles, pickWorkspace, {
   dock: inspector.dock, setDock: inspector.setDock, setNavigation: open => setNavigation(open, false),
 });
+installSettingsMotion();
 const newThread = element<HTMLButtonElement>("new-thread");
 const retry = element<HTMLButtonElement>("retry");
 const empty = element("empty");
-const navigation = element("navigation");
 const emptyAction = element<HTMLButtonElement>("empty-action");
 const narrow = matchMedia("(max-width: 42rem)");
 const progress = createWorkflowProgress(session, workflowControls, interactions, workbench.follow, inspector,
@@ -284,10 +289,27 @@ updateActivity();
 
 function setNavigation(open: boolean, remember = true) {
   const expand = element("expand");
-  const lost = open ? document.activeElement === expand : navigation.contains(document.activeElement);
-  navigation.hidden = !open;
-  expand.hidden = open;
-  if (lost) (open ? element("collapse") : expand).focus({ preventScroll: true });
+  const wasOpen = !navigation.hidden;
+  if (open !== wasOpen) {
+    const from = open ? rail : navigation;
+    if (contextMenuInside(from)) closeContextMenu();
+    if (!open && workspaceForm.matches(":popover-open")) workspaceForm.hidePopover();
+    const focused = document.activeElement;
+    const lost = focused instanceof HTMLElement && from.contains(focused);
+    // Keep one copy of the controls and their live state in both layouts.
+    const panels = element("panel-switch"), tools = element("nav-tools");
+    navigation.hidden = !open;
+    rail.hidden = expand.hidden = open;
+    if (open) {
+      element("panel-nav").prepend(panels);
+      navigation.append(tools);
+    } else rail.append(panels, tools);
+    for (const button of [element("open-agent"), element("open-workflows")]) {
+      button.title = open ? "" : button.querySelector("span")!.textContent!;
+    }
+    if (lost) (panels.contains(focused) || tools.contains(focused) ? focused : open ? element("collapse") : expand)
+      .focus({ preventScroll: true });
+  }
   if (remember) updateControlCenter.preferences?.navigation(open);
 }
 
@@ -453,6 +475,7 @@ function renderEmpty() {
   const title = element("empty-title");
   const hint = element("empty-hint");
   const { selectedTree, loading } = session;
+  title.classList.toggle("sc-busy", !!selectedTree && loading && session.connection.status === "connected");
   hint.removeAttribute("title");
   emptyPicker.hidden = !!session.workspace;
   emptyAction.classList.toggle("quiet", !session.workspace);
@@ -492,6 +515,7 @@ function renderThread(root: RootView) {
     : session.caughtUp ? t("实时跟随任务状态", "Following task status") : session.loading || session.subscribed ? t("正在同步…", "Syncing…") : t("未订阅", "Not subscribed"));
   const state = element("run-state");
   const latest = session.currentState;
+  state.classList.toggle("live", session.caughtUp && latest === "running");
   const label = (session.caughtUp ? "" : t("上次 · ", "Last · ")) + statusNames[latest];
   if (state.textContent !== label) {
     state.dataset.state = latest;
@@ -632,7 +656,7 @@ element("expand").onclick = () => {
 };
 element("collapse").onclick = collapseNavigation;
 navigation.onkeydown = (event) => {
-  if (event.key !== "Escape" || event.defaultPrevented || event.isComposing
+  if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || event.keyCode === 229
     || (event.target as Element).closest("dialog, :popover-open")) return;
   collapseNavigation();
 };

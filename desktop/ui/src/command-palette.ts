@@ -1,6 +1,7 @@
 import { supportsMethod } from "./protocol-helpers";
 import { palettes } from "./appearance";
 import { closeContextMenu } from "./context-menu";
+import { matchText } from "./menu-motion";
 import type { createComposer } from "./composer";
 import type { createControlCenter } from "./control-center";
 import { t } from "./i18n";
@@ -60,6 +61,9 @@ export function createCommandPalette(session: ThreadSession, desk: ReturnType<ty
   const { preferences } = settings;
   const title = t("命令面板", "Command palette");
   const trigger = iconButton(document.querySelector<HTMLButtonElement>("#command-trigger")!, "search", t("搜索命令", "Search commands") + " (Ctrl+K / ⌘K)");
+  const shortcut = element("kbd", "Ctrl K");
+  shortcut.setAttribute("aria-hidden", "true");
+  trigger.append(shortcut);
   const overlay = element("div");
   overlay.id = "command-palette";
   overlay.popover = "manual";
@@ -363,7 +367,8 @@ export function createCommandPalette(session: ThreadSession, desk: ReturnType<ty
   }
 
   function filter(keep?: string) {
-    matches = commands(search.value.trim().toLowerCase());
+    const query = search.value.trim().toLowerCase();
+    matches = commands(query);
     const index = session.projects;
     const partial = permitted(session) || index?.partial || index?.truncated || index?.failed || index?.busy
       || Array.from(index?.items.values() ?? []).some(({ workspace }) => {
@@ -380,9 +385,9 @@ export function createCommandPalette(session: ThreadSession, desk: ReturnType<ty
       option.id = "command-option-" + i;
       option.setAttribute("role", "option");
       option.setAttribute("aria-selected", "false");
-      const name = element("bdi", label);
+      const name = matchText("bdi", label, query);
       const key = id && preferences?.value.keys[id as Shortcut];
-      option.append(name, element("bdi", detail));
+      option.append(name, matchText("bdi", detail, query));
       if (key) option.append(element("kbd", keyName(key)));
       // The keyboard action is outside the listbox, on the selected option.
       // Give pointer users a direct hit target without nesting a tab stop.
