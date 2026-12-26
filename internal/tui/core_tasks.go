@@ -47,49 +47,53 @@ func (t *coreTaskTree) noteExecution(task string, admission, start int64) {
 	}
 }
 
-func taskName(tree, task string) string {
+func (l uiLanguage) taskName(tree, task string) string {
 	if task == tree {
-		return "主任务"
+		return l.text("主任务", "Main task")
 	}
-	return "子任务 " + task[:8] + "…"
+	return l.text("子任务 ", "Subtask ") + task[:8] + "…"
 }
 
-func executionSuffix(tree, task string, admission int64) string {
+func (l uiLanguage) executionSuffix(tree, task string, admission int64) string {
 	if admission == 0 {
 		return ""
 	}
 	if task == tree {
-		return fmt.Sprintf(" · 轮次起始 #%d", admission)
+		return fmt.Sprintf(l.text(" · 轮次起始 #%d", " · Turn start #%d"), admission)
 	}
-	return fmt.Sprintf(" · 执行 #%d", admission)
+	return fmt.Sprintf(l.text(" · 执行 #%d", " · Execution #%d"), admission)
 }
 
 func taskStateName(state string) string {
+	return uiLanguage(false).taskStateName(state)
+}
+
+func (l uiLanguage) taskStateName(state string) string {
 	switch state {
 	case "admitted":
-		return "已准入"
+		return l.text("已准入", "Admitted")
 	case "queued":
-		return "排队中"
+		return l.text("排队中", "Queued")
 	case "running":
-		return "运行中"
+		return l.text("运行中", "Running")
 	case "waiting":
-		return "等待中"
+		return l.text("等待中", "Waiting")
 	case "children":
-		return "等待子任务"
+		return l.text("等待子任务", "Waiting for subtasks")
 	case localipc.ApprovalKind:
-		return "待审批"
+		return l.text("待审批", "Pending approval")
 	case localipc.QuestionKind:
-		return "待回答"
+		return l.text("待回答", "Pending answer")
 	case "cancelling":
-		return "正在取消"
+		return l.text("正在取消", "Cancelling")
 	case "unknown":
-		return "未知"
+		return l.text("未知", "Unknown")
 	case "completed":
-		return "已完成"
+		return l.text("已完成", "Completed")
 	case "failed":
-		return "失败"
+		return l.text("失败", "Failed")
 	case "cancelled":
-		return "已取消"
+		return l.text("已取消", "Cancelled")
 	}
 	return state
 }
@@ -125,11 +129,11 @@ func (m *coreModel) taskProgress() string {
 		}
 	}
 	active := total - counts["completed"] - counts["failed"] - counts["cancelled"] - counts["unknown"]
-	text := fmt.Sprintf("本轮 %d 个子任务 · 已完成 %d · 活动 %d", total, counts["completed"], active)
+	text := fmt.Sprintf(m.ui().text("本轮 %d 个子任务 · 已完成 %d · 活动 %d", "Subtasks %d · Completed %d · Active %d"), total, counts["completed"], active)
 	for _, state := range []string{"failed", "cancelled", "running", "queued", "admitted", "children",
 		localipc.ApprovalKind, localipc.QuestionKind, "waiting", "cancelling", "unknown"} {
 		if count := counts[state]; count > 0 {
-			text += fmt.Sprintf(" · %s %d", taskStateName(state), count)
+			text += fmt.Sprintf(" · %s %d", m.ui().taskStateName(state), count)
 		}
 	}
 	return text
@@ -379,14 +383,14 @@ func (m *coreModel) taskCandidateRows() []string {
 
 func (m *coreModel) taskTreeText(maxHeight int) string {
 	t := &m.tasks
-	title := ansi.Hardwrap("任务树", m.width, true)
+	title := ansi.Hardwrap(m.ui().text("任务树", "Task tree"), m.width, true)
 	if len(t.visible) == 0 {
-		return title + "\n" + ansi.Hardwrap("暂无任务", m.width, true)
+		return title + "\n" + ansi.Hardwrap(m.ui().text("暂无任务", "No tasks yet"), m.width, true)
 	}
 	pos := t.position[t.focus]
-	detail := "任务 ID " + t.focus
+	detail := m.ui().text("任务 ID ", "Task ID ") + t.focus
 	if start := t.executions[t.focus].start; start > 0 {
-		detail += fmt.Sprintf(" · 尝试起始 #%d", start)
+		detail += fmt.Sprintf(m.ui().text(" · 尝试起始 #%d", " · Attempt start #%d"), start)
 	}
 	detail = ansi.Hardwrap(detail, m.width, true)
 	focus := m.taskTreeRow(pos) + "\n" + detail
@@ -395,7 +399,7 @@ func (m *coreModel) taskTreeText(maxHeight int) string {
 	if len(rows) != 0 {
 		height = maxHeight
 	}
-	if progress := ansi.Hardwrap("任务树 · "+m.taskProgress(), m.width, true); lipgloss.Height(progress)+lipgloss.Height(focus) <= height {
+	if progress := ansi.Hardwrap(m.ui().text("任务树 · ", "Task tree · ")+m.taskProgress(), m.width, true); lipgloss.Height(progress)+lipgloss.Height(focus) <= height {
 		title = progress
 	}
 	remaining := height - lipgloss.Height(title) - lipgloss.Height(focus)
@@ -453,10 +457,10 @@ func (m *coreModel) taskTreeRow(i int) string {
 		seq = m.root.StartSeq
 	}
 	state := m.taskStatus(node)
-	line := cursor + indent + branch + taskName(m.root.TreeID, node.TaskID) +
-		executionSuffix(m.root.TreeID, node.TaskID, seq) + " · " + taskStateName(state)
+	line := cursor + indent + branch + m.ui().taskName(m.root.TreeID, node.TaskID) +
+		m.ui().executionSuffix(m.root.TreeID, node.TaskID, seq) + " · " + m.ui().taskStateName(state)
 	if t.candidates[node.TaskID].exhausted {
-		line += " · 角色候选已耗尽"
+		line += m.ui().text(" · 角色候选已耗尽", " · No role candidates left")
 	}
 	line = ansi.Hardwrap(line, m.width, true)
 	if m.motion.taskFrames > 0 && node.TaskID == m.motion.changedTask {

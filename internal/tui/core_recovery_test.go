@@ -152,6 +152,65 @@ func tuiRecorded(t *testing.T, ctx context.Context, reqs <-chan localipc.Request
 	}
 }
 
+func tuiPendingRequest(t *testing.T, m *coreModel, original localipc.Request) localipc.GetCommandReceiptParams {
+	t.Helper()
+	key := localipc.GetCommandReceiptParams{OriginInstance: original.InstanceID, Method: original.Method, RequestID: original.RequestID}
+	if len(m.agentControl.pending) != 1 || m.agentControl.pending[0].receipt.Key() != key {
+		t.Fatalf("original lock changed or disappeared, want %+v", key)
+	}
+	return key
+}
+
+// The server deduplicates request IDs. Check the old wire as well as the
+// host count once the connection is gone, allowing stream teardown only.
+func tuiCheckDisconnectedWire(t *testing.T, reqs <-chan localipc.Request) {
+	t.Helper()
+	for len(reqs) != 0 {
+		if req := <-reqs; req.Method != "unsubscribe" {
+			t.Fatalf("extra request on original transport: %s %s", req.Method, req.RequestID)
+		}
+	}
+}
+
+// Reconnecting the stream never settles a write. Verify the actual wire
+// request from the card or the project receipt list, including after a switch.
+func tuiCheckOriginal(t *testing.T, m *coreModel, reqs <-chan localipc.Request, original localipc.Request, found bool) {
+	t.Helper()
+	key := tuiPendingRequest(t, m, original)
+	var check tea.Cmd
+	if card := m.currentInteraction(); card != nil {
+		if tuiPress(m, tea.KeyEnter) != nil || m.work != nil || m.canEditInteraction(card) {
+			t.Fatal("unverified card allowed another answer")
+		}
+		check = tuiGroupKey(m, 'r')
+	} else {
+		if queue := tuiPress(m, tea.KeyF9); queue != nil {
+			tuiStep(t, m, queue)
+			tuiRecorded(t, m.ctx, reqs, localipc.GetTurnSteers)
+			tuiPress(m, 'v')
+		}
+		check = tuiPress(m, 'r')
+	}
+	if tuiStep(t, m, check) != nil || m.work != nil {
+		t.Fatal("receipt lookup started another operation")
+	}
+	req := tuiRecorded(t, m.ctx, reqs, localipc.GetCommandReceipt)
+	if req.Params != key || req.RequestID == key.RequestID || req.InstanceID != m.client.Negotiated().InstanceID {
+		t.Fatalf("lookup = %+v, want original key %+v on current connection", req, key)
+	}
+	if found {
+		if len(m.agentControl.pending) != 0 {
+			t.Fatal("the original receipt did not settle its own request")
+		}
+		if original.Method == "start_turn" {
+			tuiViewContains(t, m, tuiTreeA, tuiRun1)
+		}
+	} else {
+		tuiPendingRequest(t, m, original)
+	}
+	tuiPress(m, tea.KeyEscape)
+}
+
 func TestCoreTUIRebuildsEvictedHistory(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		name := "newer run and head"
@@ -380,8 +439,12 @@ func TestCoreTUISubscriptionReconnectRefreshesOptionalCapabilities(t *testing.T)
 }
 
 func TestCoreTUIRetriesCancelAfterConfirmedFailure(t *testing.T) {
-	for _, name := range []string{"closed before send", "business rejection"} {
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct{ name, code string }{
+		{"closed before send", ""},
+		{"business rejection", localipc.CodeNotFound},
+		{"storage error before confirmed rejection", localipc.CodeStorageError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx := tuiTestContext(t)
 			nextConn, nextPeer := tuiPipe(t, ctx)
 			redial := func(context.Context) (net.Conn, error) { return nextConn, nil }
@@ -392,7 +455,7 @@ func TestCoreTUIRetriesCancelAfterConfirmedFailure(t *testing.T) {
 			tuiSubscribe(t, peer, tuiTreeA, 3, 3)
 			turn := m.turnView()
 
-			if name == "closed before send" {
+			if tc.code == "" {
 				_ = c.Close() // The model has yet to receive the stream error.
 			}
 			if tuiPress(m, tea.KeyEscape) != nil || m.confirm != turn {
@@ -402,15 +465,42 @@ func TestCoreTUIRetriesCancelAfterConfirmedFailure(t *testing.T) {
 			if write == nil || !m.cancelSent {
 				t.Fatal("second Esc did not start the cancel command")
 			}
-			if name == "business rejection" {
-				req := tuiRequest(t, peer, "cancel_run")
-				tuiSend(t, peer, localipc.Error{RequestID: req.RequestID, Code: "storage_error"})
+			var original localipc.Request
+			if tc.code != "" {
+				original = tuiRequest(t, peer, "cancel_run")
+				tuiSend(t, peer, localipc.Error{RequestID: original.RequestID, Code: tc.code})
 			}
-			if tuiStep(t, m, write) != nil || m.cancelSent || m.confirm.gen != 0 {
+			if tuiStep(t, m, write) != nil {
+				t.Fatal("failed cancellation started another command")
+			}
+			// A storage error can also follow a committed cancellation.
+			if tc.code == localipc.CodeStorageError {
+				if !m.cancelSent || tuiPress(m, tea.KeyEscape) != nil || m.confirm.gen != 0 {
+					t.Fatal("storage error allowed a second cancellation before verification")
+				}
+				key := tuiPendingRequest(t, m, original)
+				tuiPress(m, tea.KeyF9)
+				check := runConnectCmd(t, tuiPress(m, 'r'))
+				read := tuiRequest(t, peer, localipc.GetCommandReceipt)
+				if read.Params != key || read.RequestID == original.RequestID || read.InstanceID != tuiInstance {
+					t.Fatalf("cancel receipt query = %+v, want %+v", read, key)
+				}
+				raw, err := localipc.EncodeFrame(localipc.Error{RequestID: original.RequestID, Code: localipc.CodeNotFound})
+				if err != nil {
+					t.Fatal(err)
+				}
+				tuiSend(t, peer, localipc.Result{RequestID: read.RequestID, Value: localipc.GetCommandReceiptResult{
+					CommandReceipt: localipc.CommandReceipt{State: "done", Reply: string(raw[4:])}}})
+				if _, next := m.Update(<-check); next != nil {
+					t.Fatal("checking a rejection retried the cancellation")
+				}
+				tuiPress(m, tea.KeyEscape)
+			}
+			if m.cancelSent || m.confirm.gen != 0 || len(m.agentControl.pending) != 0 {
 				t.Fatal("confirmed failure left the cancellation latched")
 			}
 
-			if name == "closed before send" {
+			if tc.code == "" {
 				reconnect := tuiStep(t, m, stream)
 				tuiReplyHello(t, nextPeer, tuiInstance)
 				tuiStep(t, m, reconnect)
@@ -425,8 +515,8 @@ func TestCoreTUIRetriesCancelAfterConfirmedFailure(t *testing.T) {
 				t.Fatal("confirmed retry did not start a cancel command")
 			}
 			req := tuiRequest(t, peer, "cancel_run")
-			if req.Params != turn.RunParams {
-				t.Fatalf("cancel retry targeted %+v", req.Params)
+			if req.Params != turn.RunParams || req.RequestID == original.RequestID {
+				t.Fatalf("expected a fresh, explicitly confirmed cancellation of the original run, got %+v", req)
 			}
 			tuiSend(t, peer, localipc.Result{RequestID: req.RequestID, Value: localipc.Empty{}})
 			if tuiStep(t, m, write) != nil || !m.cancelSent || tuiPress(m, tea.KeyEscape) != nil || m.confirm.gen != 0 {
@@ -522,6 +612,7 @@ func TestCoreTUIRecoversLostWriteReceipts(t *testing.T) {
 				}
 			}
 			original := tuiRecorded(t, ctx, oldReqs, tc.method)
+			tuiPendingRequest(t, m, original)
 			select {
 			case <-dialStarted:
 			case <-ctx.Done():
@@ -537,11 +628,14 @@ func TestCoreTUIRecoversLostWriteReceipts(t *testing.T) {
 			if host.starts.Load()+host.cancels.Load() != 1 || dials.Load() != 1 {
 				t.Fatalf("host starts %d, cancels %d, dials %d", host.starts.Load(), host.cancels.Load(), dials.Load())
 			}
+			tuiCheckDisconnectedWire(t, oldReqs)
+			tuiPendingRequest(t, m, original)
 			if tc.changed {
 				if cmd != nil || !strings.Contains(m.notice, "run_unresolved") || !strings.Contains(m.input.Value(), "new draft") || m.client != c {
 					t.Fatalf("uncertain write: phase %v, notice %q, draft %q", m.phase, m.notice, m.input.Value())
 				}
-				if tc.method == "start_turn" && (m.input.Value() != "submitted\nnew draft" || m.draftKey != "") {
+				if tc.method == "start_turn" && (m.input.Value() != "new draft" || m.draftKey != "" ||
+					m.agentControl.pending[0].text != "submitted" || !m.agentStartBlocked()) {
 					t.Fatalf("uncertain start lost or migrated the blank draft: %q, %q", m.input.Value(), m.draftKey)
 				}
 				if tc.method == "cancel_run" && (!m.cancelSent || m.exitResult() != (CoreExit{})) {
@@ -554,22 +648,37 @@ func TestCoreTUIRecoversLostWriteReceipts(t *testing.T) {
 				}
 				return
 			}
-			retried := tuiRecorded(t, ctx, newReqs, tc.method)
-			if !reflect.DeepEqual(retried, original) || m.client == c || m.input.Value() != "new draft" {
-				t.Fatalf("receipt recovery: first %+v retry %+v, draft %q", original, retried, m.input.Value())
+			if m.client == c || m.input.Value() != "new draft" {
+				t.Fatalf("transport recovery lost the connection or new draft: %q", m.input.Value())
 			}
 			if tc.method == "start_turn" {
+				if cmd != nil || tuiPress(m, tea.KeyEnter) != nil || !m.agentStartBlocked() {
+					t.Fatal("unverified start was redirected or allowed a second submission")
+				}
+				tuiCheckOriginal(t, m, newReqs, original, true)
+				if m.root.TreeID != "" || m.input.Value() != "new draft" || m.agentStartBlocked() {
+					t.Fatal("lookup redirected the blank editor or consumed later edits")
+				}
+				// Following the returned turn is an explicit action.
+				cmd = tuiStep(t, m, m.resumeView(CoreTarget{TreeID: tuiTreeA, RunID: tuiRun1}))
 				tuiRecorded(t, ctx, newReqs, localipc.RootView)
-				cmd = tuiStep(t, m, cmd)
-			} else {
-				tuiViewContains(t, m, "已请求取消", "运行中")
-				if tuiPress(m, tea.KeyEscape) != nil || m.confirm.gen != 0 {
-					t.Fatal("cancel receipt enabled another cancellation")
+				if m.drafts[""] != "new draft" {
+					t.Fatal("opening the verified tree lost the newer blank draft")
 				}
 			}
 			follow := tuiRecorded(t, ctx, newReqs, "subscribe")
 			if follow.Params != (localipc.SubscribeParams{TreeID: tuiTreeA, AfterSeq: 3}) || follow.RequestID == oldSub {
 				t.Fatalf("receipt recovery subscribed with %+v", follow)
+			}
+			if tc.method == "cancel_run" {
+				if !m.cancelSent || tuiPress(m, tea.KeyEscape) != nil || m.confirm.gen != 0 {
+					t.Fatal("reconnecting enabled another cancellation")
+				}
+				tuiCheckOriginal(t, m, newReqs, original, true)
+				tuiViewContains(t, m, "取消已受理", "等待实际终态", "运行中")
+				if !m.cancelSent || tuiPress(m, tea.KeyEscape) != nil || m.confirm.gen != 0 {
+					t.Fatal("cancel receipt enabled another cancellation")
+				}
 			}
 			if tc.queued {
 				if _, stale := m.Update(queued); stale != nil || m.root.HeadSeq != 3 || m.root.RootReply.Text != "seed" {
@@ -581,6 +690,9 @@ func TestCoreTUIRecoversLostWriteReceipts(t *testing.T) {
 			_ = tuiStep(t, m, cmd)
 			if m.root.HeadSeq != 4 || m.root.State != "running" || m.root.RootReply.Text != "seed exactly once" {
 				t.Fatalf("after resumed subscription: %+v", m.root)
+			}
+			if host.starts.Load()+host.cancels.Load() != 1 || len(oldReqs) != 0 || len(newReqs) != 0 {
+				t.Fatal("recovery sent additional commands")
 			}
 		})
 	}

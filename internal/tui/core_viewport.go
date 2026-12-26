@@ -49,21 +49,21 @@ func (m *coreModel) refreshOutputFrame() {
 	v.invalidate()
 	v.header, v.footer = nil, nil
 	if m.root.RunID != "" && m.target.RunID == m.root.RunID {
-		v.header = coreWrappedLines("轮次 ID "+m.root.RunID, m.width)
+		v.header = coreWrappedLines(m.ui().text("轮次 ID ", "Turn ID ")+m.root.RunID, m.width)
 	}
 	if m.output.tailLost && !m.history.newer {
-		v.footer = append(v.footer, coreWrappedLines("… 实时输出较早部分已截断 …", m.width)...)
+		v.footer = append(v.footer, coreWrappedLines(m.ui().text("… 实时输出较早部分已截断 …", "… Earlier live output truncated …"), m.width)...)
 	}
 	var notices []string
 	if m.partial {
-		notices = append(notices, "部分会话无法读取，最近会话结果可能不完整")
+		notices = append(notices, m.ui().text("部分会话无法读取，最近会话结果可能不完整", "Some sessions could not be read. Recent results may be incomplete."))
 	}
 	if m.truncated {
-		notices = append(notices, "事件历史已截断")
+		notices = append(notices, m.ui().text("事件历史已截断", "Event history truncated"))
 	}
 	for _, candidate := range m.tasks.candidates {
 		if candidate.exhausted {
-			notices = append(notices, "子任务角色候选已耗尽 (profile_candidates_exhausted) · F5 查看详情")
+			notices = append(notices, m.ui().text("子任务角色候选已耗尽 (profile_candidates_exhausted) · F5 查看详情", "No subtask candidates left (profile_candidates_exhausted) · F5 details"))
 			break
 		}
 	}
@@ -74,7 +74,7 @@ func (m *coreModel) refreshOutputFrame() {
 		notices = append(notices, cleanCoreText(m.notice))
 	}
 	if m.initialModelError != "" {
-		notices = append(notices, "--model · "+cleanCoreText(m.initialModelError)+" · 使用 /model 或 Ctrl+L 改选或清除模型")
+		notices = append(notices, "--model · "+cleanCoreText(m.initialModelError)+m.ui().text(" · 使用 /model 或 Ctrl+L 改选或清除模型", " · Use /model or Ctrl+L to change or clear the model"))
 	}
 	if len(notices) != 0 {
 		v.footer = append(v.footer, strings.Split(ansi.Wrap(strings.Join(notices, "\n"), m.width, ""), "\n")...)

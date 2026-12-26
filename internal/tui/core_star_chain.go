@@ -12,6 +12,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/coreclient"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
+	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 	"github.com/yyZe0122/starscode/v2/internal/workflow"
 )
 
@@ -45,6 +46,7 @@ func (s *starChains) pendingCount() int {
 
 type starChain struct {
 	*starChains
+	language                            promptlang.Language
 	client                              *coreclient.Client
 	gen                                 uint64
 	host                                string
@@ -205,7 +207,7 @@ func (m *coreModel) openChain(row *localipc.WorkflowSessionSummary) tea.Cmd {
 	if lib.drafts == nil {
 		lib.drafts = make(map[chainTarget]*chainDraft)
 	}
-	p := &starChain{starChains: lib, client: m.client, gen: m.gen, host: m.cfg.Workspace, page: "list"}
+	p := &starChain{starChains: lib, client: m.client, gen: m.gen, host: m.cfg.Workspace, page: "list", language: m.promptLanguage()}
 	lib.panel = p
 	if row != nil {
 		if row.WorkflowRef == nil || !row.WorkflowRef.Valid() {

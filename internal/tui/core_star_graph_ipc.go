@@ -227,6 +227,12 @@ func (p *starGraph) submit(m *coreModel, method string) tea.Cmd {
 	if p.locked() || !p.manage(m, method) {
 		return nil
 	}
+	if p.scope == driver.ProjectScope {
+		if reason := m.terminalWorkspaceBlock(p.workspace); reason != "" {
+			p.notice = reason
+			return nil
+		}
+	}
 	w := cloneStarGraph(p.graph)
 	if method == localipc.WorkflowSave {
 		w.State = workflow.Active

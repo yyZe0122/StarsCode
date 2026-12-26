@@ -77,10 +77,10 @@ func (m *coreModel) retrySessions() tea.Cmd {
 		return nil
 	}
 	p.redial = false
-	client, cfg := p.client, m.cfg
+	client, cfg, lang := p.client, m.cfg, m.ui()
 	w := &coreWork{kind: coreListSessions, picker: p}
 	cmd := m.begin(w, func(ctx context.Context) coreWorkResult {
-		next, changed, err := redialCore(ctx, client, cfg.Redial)
+		next, changed, err := lang.redialCore(ctx, client, cfg.Redial)
 		r := coreWorkResult{client: next, instanceChanged: changed, err: err}
 		if err == nil {
 			r.list, r.err = next.ListRoots(ctx, localipc.ListRootsParams{Workspace: cfg.Workspace})
@@ -103,6 +103,9 @@ func (m *coreModel) finishSessions(p *coreSessionPicker, list localipc.ListRoots
 
 func (m *coreModel) sessionsKey(pressed string) tea.Cmd {
 	p := m.sessions
+	if pressed == "tab" {
+		return m.openSessionDirectory()
+	}
 	if w := m.resumeWork(); len(p.Roots) == 0 || w != nil && w.picker == p {
 		return nil
 	}
@@ -128,7 +131,7 @@ func (m *coreModel) resumeCommand(args []string) tea.Cmd {
 	}
 	if args[0] == "/sessions" || len(args) > 3 || !coreID.MatchString(args[1]) ||
 		len(args) == 3 && !coreID.MatchString(args[2]) {
-		m.resumeNotice("用法 /sessions 或 /resume [会话 ID [轮次 ID]]，ID 须为 32 位小写十六进制")
+		m.resumeNotice(m.ui().text("用法 /sessions 或 /resume [会话 ID [轮次 ID]]，ID 须为 32 位小写十六进制", "Use /sessions or /resume [session ID [turn ID]]. IDs are 32 lowercase hex digits."))
 		return nil
 	}
 	target := CoreTarget{TreeID: args[1]}
@@ -143,11 +146,11 @@ func (m *coreModel) resumeCommand(args []string) tea.Cmd {
 
 func (m *coreModel) resumeView(target CoreTarget) tea.Cmd {
 	if !m.canResume() {
-		m.resumeNotice("请等待当前 Core 请求完成")
+		m.resumeNotice(m.ui().text("请等待当前 Core 请求完成", "Wait for the current Core request."))
 		return nil
 	}
 	m.confirm = coreRunView{}
-	m.resumeNotice("正在打开会话")
+	m.resumeNotice(m.ui().text("正在打开会话", "Opening session"))
 	w := &coreWork{kind: coreResume, target: target, picker: m.sessions}
 	if target.RunID != "" && target.TreeID == m.root.TreeID && target.RunID == m.root.RunID {
 		w.turn = m.turnView()
@@ -156,13 +159,13 @@ func (m *coreModel) resumeView(target CoreTarget) tea.Cmd {
 }
 
 func (m *coreModel) lookupResume(w *coreWork) tea.Cmd {
-	c, cfg, prior := m.client, m.cfg, m.root
+	c, cfg, prior, lang := m.client, m.cfg, m.root, m.ui()
 	prior.TreeState = slices.Clone(prior.TreeState) // The current stream can still update its nodes.
 	target, canRedial := w.target, m.work == nil && cfg.Persistent && cfg.Redial != nil
 	return m.begin(w, func(ctx context.Context) coreWorkResult {
 		r := locateCoreView(ctx, c, cfg.Workspace, target, prior, "")
 		if canRedial && coreTransportLost(r.err) && ctx.Err() == nil {
-			next, changed, err := redialCore(ctx, c, cfg.Redial)
+			next, changed, err := lang.redialCore(ctx, c, cfg.Redial)
 			if err != nil {
 				r.err = err
 				return r
@@ -249,10 +252,14 @@ func (m *coreModel) resumeNotice(notice string) {
 
 func (m *coreModel) sessionsText() string {
 	p := m.sessions
-	lines := []string{"工作区会话"}
+	title := m.ui().text("工作区会话 · Tab 项目、搜索与管理", "Workspace sessions · Tab projects, search and manage")
+	if pending, cleanup := len(m.sessionBook.pending), len(m.sessionBook.cleanup); pending+cleanup != 0 {
+		title += fmt.Sprintf(m.ui().text(" · 待核实 %d · 待清理 %d", " · Verify %d · Cleanup %d"), pending, cleanup)
+	}
+	lines := []string{title}
 	switch {
 	case p.loading:
-		lines = append(lines, "正在读取会话")
+		lines = append(lines, m.ui().text("正在读取会话", "Loading sessions"))
 	case len(p.Roots) != 0:
 		visible := min(len(p.Roots), max(1, (m.height-m.input.Height())/2-4))
 		start := min(max(0, p.focus-visible/2), len(p.Roots)-visible)
@@ -260,7 +267,7 @@ func (m *coreModel) sessionsText() string {
 		for i := start; i < start+visible; i++ {
 			root := p.Roots[i]
 			at, _ := time.Parse(time.RFC3339Nano, root.UpdatedAt) // Validated by the IPC decoder.
-			row := root.RootID[:8] + " · " + relativeRootTime(now.Sub(at))
+			row := root.RootID[:8] + " · " + m.ui().relativeRootTime(now.Sub(at))
 			if i == p.focus {
 				lines = append(lines, "› "+row, "  "+root.RootID+" · "+root.UpdatedAt)
 			} else {
@@ -268,13 +275,13 @@ func (m *coreModel) sessionsText() string {
 			}
 		}
 	case p.notice == "":
-		lines = append(lines, "此工作区暂无会话")
+		lines = append(lines, m.ui().text("此工作区暂无会话", "No sessions in this workspace"))
 	}
 	if p.Truncated {
-		lines = append(lines, "仅显示最近 50 棵")
+		lines = append(lines, m.ui().text("仅显示最近 50 棵", "Showing the latest 50 only"))
 	}
 	if p.Partial {
-		lines = append(lines, "部分会话因损坏无法列出")
+		lines = append(lines, m.ui().text("部分会话因损坏无法列出", "Some damaged sessions could not be listed"))
 	}
 	if p.notice != "" {
 		lines = append(lines, p.notice)
@@ -282,19 +289,19 @@ func (m *coreModel) sessionsText() string {
 	return strings.Join(lines, "\n")
 }
 
-func relativeRootTime(age time.Duration) string {
-	direction := "前"
+func (l uiLanguage) relativeRootTime(age time.Duration) string {
+	direction := l.text("前", " ago")
 	if age < 0 {
-		age, direction = age.Abs(), "后"
+		age, direction = age.Abs(), l.text("后", " from now")
 	}
 	switch {
 	case age < time.Minute:
-		return "刚刚"
+		return l.text("刚刚", "Just now")
 	case age < time.Hour:
-		return fmt.Sprintf("%d 分钟%s", age/time.Minute, direction)
+		return fmt.Sprintf(l.text("%d 分钟%s", "%d min%s"), age/time.Minute, direction)
 	case age < 24*time.Hour:
-		return fmt.Sprintf("%d 小时%s", age/time.Hour, direction)
+		return fmt.Sprintf(l.text("%d 小时%s", "%d hr%s"), age/time.Hour, direction)
 	default:
-		return fmt.Sprintf("%d 天%s", age/(24*time.Hour), direction)
+		return fmt.Sprintf(l.text("%d 天%s", "%d d%s"), age/(24*time.Hour), direction)
 	}
 }

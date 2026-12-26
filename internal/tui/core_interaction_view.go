@@ -10,25 +10,29 @@ import (
 )
 
 func interactionName(p localipc.Pending) string {
+	return uiLanguage(false).interactionName(p)
+}
+
+func (l uiLanguage) interactionName(p localipc.Pending) string {
 	if p.Kind == localipc.ApprovalKind {
-		return "审批 #" + p.ID
+		return l.text("审批 #", "Approval #") + p.ID
 	}
-	return "提问 #" + p.ID
+	return l.text("提问 #", "Question #") + p.ID
 }
 
 func (m *coreModel) interactionHeader(card *coreInteractionCard) []string {
-	kind := interactionName(card.key.Pending)
+	kind := m.ui().interactionName(card.key.Pending)
 	if card.key.Kind == localipc.QuestionKind && card.detail != nil {
 		if card.group != nil {
-			kind += fmt.Sprintf(" · 第 %d/%d 题", card.group.index+1, len(card.group.drafts))
+			kind += fmt.Sprintf(m.ui().text(" · 第 %d/%d 题", " · Question %d/%d"), card.group.index+1, len(card.group.drafts))
 		}
 		switch q := card.question(); {
 		case q.ChoiceOnly:
-			kind += " · 仅点选"
+			kind += m.ui().text(" · 仅点选", " · Choices only")
 		case q.Multiple:
-			kind += " · 多选"
+			kind += m.ui().text(" · 多选", " · Multiple choice")
 		default:
-			kind += " · 单选"
+			kind += m.ui().text(" · 单选", " · Single choice")
 		}
 	}
 	path := m.interactionPath(card.key.TaskID)
@@ -36,13 +40,13 @@ func (m *coreModel) interactionHeader(card *coreInteractionCard) []string {
 		path = []string{card.key.TaskID}
 	}
 	for i, id := range path {
-		path[i] = taskName(card.key.turn.TreeID, id)
+		path[i] = m.ui().taskName(card.key.turn.TreeID, id)
 	}
 	q := &m.interactions
 	header := fmt.Sprintf("%d/%d · %s\n%s", q.focus+1, len(q.cards), kind, strings.Join(path, " → "))
 	if card.detail != nil {
 		entry := card.detail.Lineage[len(card.detail.Lineage)-1]
-		header += executionSuffix(card.key.turn.TreeID, entry.TaskID, entry.AdmissionSeq)
+		header += m.ui().executionSuffix(card.key.turn.TreeID, entry.TaskID, entry.AdmissionSeq)
 	}
 	return m.interactionLines(header)
 }
@@ -50,24 +54,26 @@ func (m *coreModel) interactionHeader(card *coreInteractionCard) []string {
 func (m *coreModel) interactionStatus(card *coreInteractionCard) string {
 	switch {
 	case card.unknown:
-		return "run_unresolved · 应答结果未知，请重新打开会话核实"
+		return m.ui().text("run_unresolved · 应答结果未知，请重新打开会话核实", "run_unresolved · Unknown answer outcome. Reopen session to verify.")
 	case card.submitted:
-		return "已提交，等待 Core 更新"
+		return m.ui().text("已提交，等待 Core 更新", "Submitted. Waiting for Core.")
 	case card.group != nil && card.group.requestID != "":
 		if m.answerInFlight(card) {
-			return "正在核实原回执"
+			return m.ui().text("正在核实原回执", "Verifying original receipt")
 		}
-		return "run_unresolved · 组答结果未知，按 Ctrl+R 核实原回执"
+		return m.ui().text("run_unresolved · 组答结果未知，按 Ctrl+R 核实原回执", "run_unresolved · Group outcome unknown. Ctrl+R for original receipt.")
 	case m.answerInFlight(card):
-		return "正在提交应答"
+		return m.ui().text("正在提交应答", "Submitting answer")
+	case m.agentInteractionLock(card.key) != nil:
+		return m.ui().text("run_unresolved · 应答结果未知 · Ctrl+R 只查原回执，或 F9 → V 逐笔核实", "run_unresolved · Unknown answer outcome · Ctrl+R check receipt only, F9 → V verify manually")
 	case m.phase == coreBlocked:
-		return "会话暂不可用"
+		return m.ui().text("会话暂不可用", "Session temporarily unavailable")
 	case m.phase != coreReady:
-		return "正在核实待处理项"
+		return m.ui().text("正在核实待处理项", "Verifying pending item")
 	case card.notice != "":
 		return card.notice
 	case card.detail == nil:
-		return "正在读取详情"
+		return m.ui().text("正在读取详情", "Loading details")
 	default:
 		return ""
 	}
@@ -83,7 +89,7 @@ func (m *coreModel) interactionRows(card *coreInteractionCard) (rows []string, f
 		return
 	}
 	add := func(s string) { rows = append(rows, m.interactionLines(s)...) }
-	add("任务 ID " + card.key.TaskID)
+	add(m.ui().text("任务 ID ", "Task ID ") + card.key.TaskID)
 	choice := func(i int, label string) {
 		prefix := "  "
 		if i == card.choice {
@@ -97,12 +103,18 @@ func (m *coreModel) interactionRows(card *coreInteractionCard) (rows []string, f
 	}
 	if card.key.Kind == localipc.ApprovalKind {
 		add(card.detail.Summary)
-		add("影响 · " + coreEffects(driver.Permission(*card.detail.Effects)))
-		choice(0, "允许")
-		choice(1, "拒绝")
+		add(m.ui().text("影响 · ", "Effects · ") + m.ui().coreEffects(driver.Permission(*card.detail.Effects)))
+		if m.root.TreeKind != localipc.TreeKindWorkflow {
+			add(m.ui().text("仅授权本项。允许后操作可立即执行，无法撤销已有影响。", "Approve only this action. Execution may start immediately. Existing effects cannot be undone."))
+		}
+		choice(0, m.ui().text("允许", "Allow"))
+		choice(1, m.ui().text("拒绝", "Deny"))
 		return
 	}
 	q := card.question()
+	if card.group == nil && m.root.TreeKind != localipc.TreeKindWorkflow {
+		add(m.ui().text("仅回复本题。答案将交给发起任务，后续执行可能产生费用。", "Answer only this question. The requesting task receives your answer. Further execution may incur charges."))
+	}
 	add(q.Question)
 	for i, option := range q.Options {
 		mark := "○"
@@ -123,7 +135,7 @@ func (m *coreModel) interactionRows(card *coreInteractionCard) (rows []string, f
 	if q.ChoiceOnly {
 		return
 	}
-	choice(len(card.selected), "手输答案")
+	choice(len(card.selected), m.ui().text("手输答案", "Type answer"))
 	if card.manuallyFocused() {
 		rows = append(rows, coreAnswerEditorText(card.editor, m.width))
 		end = len(rows)
@@ -214,28 +226,28 @@ func (m *coreModel) interactionText() string {
 
 func (m *coreModel) interactionHints() string {
 	card := m.currentInteraction()
-	hints := "←→ 切卡 · Esc/F6 收起"
+	hints := m.ui().text("←→ 切卡 · Esc/F6 收起", "←→ switch · Esc/F6 close")
 	switch {
 	case !m.canEditInteraction(card):
 		return hints
 	case card.key.Kind == localipc.ApprovalKind:
-		return hints + " · ↑↓ 选择 · Enter 确认 · PgUp/PgDn 滚动"
+		return hints + m.ui().text(" · ↑↓ 选择 · Enter 确认 · PgUp/PgDn 滚动", " · ↑↓ select · Enter confirm · PgUp/PgDn scroll")
 	}
-	action := "Enter 回答"
+	action := m.ui().text("Enter 回答", "Enter answer")
 	if card.group != nil {
-		hints += " · Ctrl+P/N 上/下一题"
-		action = "Enter 下一题"
+		hints += m.ui().text(" · Ctrl+P/N 上/下一题", " · Ctrl+P/N previous/next")
+		action = m.ui().text("Enter 下一题", "Enter next")
 		if card.group.index+1 == len(card.group.drafts) {
-			action = fmt.Sprintf("Enter 回复 %d 题", len(card.group.drafts))
+			action = fmt.Sprintf(m.ui().text("Enter 回复 %d 题", "Enter submit %d answers"), len(card.group.drafts))
 		}
 	}
 	if card.question().ChoiceOnly {
-		hints += " · ↑↓ 选项"
+		hints += m.ui().text(" · ↑↓ 选项", " · ↑↓ choices")
 	} else {
-		hints += " · ↑↓ 选项/手输"
+		hints += m.ui().text(" · ↑↓ 选项/手输", " · ↑↓ choices/type")
 	}
 	if card.question().Multiple {
-		hints += " · Space 勾选"
+		hints += m.ui().text(" · Space 勾选", " · Space toggle")
 	}
-	return hints + " · " + action + " · PgUp/PgDn 滚动"
+	return hints + " · " + action + m.ui().text(" · PgUp/PgDn 滚动", " · PgUp/PgDn scroll")
 }

@@ -68,6 +68,7 @@ func (m *coreModel) answerInFlight(card *coreInteractionCard) bool {
 
 func (m *coreModel) canEditInteraction(card *coreInteractionCard) bool {
 	return m.phase == coreReady && card.detail != nil && !card.submitted && !card.unknown && !m.answerInFlight(card) &&
+		m.agentInteractionLock(card.key) == nil &&
 		(card.group == nil || card.group.requestID == "" && card.group.key.instance == m.client.Negotiated().InstanceID)
 }
 
@@ -79,6 +80,12 @@ func (m *coreModel) interactionKey(msg tea.KeyPressMsg) tea.Cmd {
 	case "ctrl+r":
 		if !msg.IsRepeat && card.group != nil && card.group.requestID != "" {
 			return m.verifyQuestionGroup(card)
+		}
+		if a := m.agentInteractionLock(card.key); !msg.IsRepeat && a != nil && !m.answerInFlight(card) {
+			m.setPanel(coreNoPanel)
+			p := m.newAgentPanel()
+			p.showReceipt(a)
+			return m.agentReceiptKey(p, pressed)
 		}
 		return nil
 	case "left", "right":
@@ -179,17 +186,17 @@ func (m *coreModel) submitInteraction(card *coreInteractionCard) tea.Cmd {
 		case 1:
 			value = string(driver.Deny)
 		default:
-			card.notice = "请先选择允许或拒绝"
+			card.notice = m.ui().text("请先选择允许或拒绝", "Select Allow or Deny first.")
 		}
 	} else {
 		value = card.answer(card.question())
 		switch {
 		case value == "" && card.question().ChoiceOnly:
-			card.notice = "请选择一个选项"
+			card.notice = m.ui().text("请选择一个选项", "Select an option.")
 		case value == "":
-			card.notice = "请选择或输入答案"
+			card.notice = m.ui().text("请选择或输入答案", "Choose or enter an answer.")
 		case len(value) > coreAnswerLimit || !utf8.ValidString(value):
-			card.notice = "答案须为 UTF-8 且不超过 8192 字节"
+			card.notice = m.ui().text("答案须为 UTF-8 且不超过 8192 字节", "Use UTF-8, up to 8192 bytes.")
 			value = ""
 		}
 	}
@@ -198,6 +205,9 @@ func (m *coreModel) submitInteraction(card *coreInteractionCard) tea.Cmd {
 		return nil
 	}
 	card.notice = ""
+	if m.root.TreeKind != localipc.TreeKindWorkflow {
+		return m.answerAgentInteraction(card, value)
+	}
 	k := card.key
 	cmd := m.beginAgentControl(&coreWork{kind: coreAnswer, answer: k}, func(ctx context.Context, c *coreclient.Client) (*coreclient.Client, error) {
 		if k.Kind == localipc.ApprovalKind {
@@ -249,11 +259,11 @@ func (m *coreModel) advanceQuestionGroup(card *coreInteractionCard) tea.Cmd {
 			card.showQuestion(i)
 			switch {
 			case answer != "":
-				card.notice = "答案须为 UTF-8 且不超过 8192 字节"
+				card.notice = m.ui().text("答案须为 UTF-8 且不超过 8192 字节", "Use UTF-8, up to 8192 bytes.")
 			case q.ChoiceOnly:
-				card.notice = "请选择一个选项"
+				card.notice = m.ui().text("请选择一个选项", "Select an option.")
 			default:
-				card.notice = "请选择或输入答案"
+				card.notice = m.ui().text("请选择或输入答案", "Choose or enter an answer.")
 			}
 			m.refresh(false)
 			return nil
@@ -266,7 +276,7 @@ func (m *coreModel) advanceQuestionGroup(card *coreInteractionCard) tea.Cmd {
 		return nil
 	}
 	if !m.groupReady(card) {
-		card.notice = "正在核实待处理项"
+		card.notice = m.ui().text("正在核实待处理项", "Verifying pending item")
 		m.refresh(false)
 		return nil
 	}
@@ -337,14 +347,14 @@ func (m *coreModel) finishQuestionGroup(work *coreWork, err error) {
 	case err == nil || code == "interaction_not_pending":
 		m.expireInteraction(work.answer.Pending)
 		if err == nil {
-			m.notice = "已提交回答"
+			m.notice = m.ui().text("已提交回答", "Answers submitted")
 		}
 	case group.requestID != "":
-		m.notice = "run_unresolved · 组答结果未知，按 Ctrl+R 核实原回执"
+		m.notice = m.ui().text("run_unresolved · 组答结果未知，按 Ctrl+R 核实原回执", "run_unresolved · Group outcome unknown. Ctrl+R for original receipt.")
 	case card.group == group:
 		// A definite rejection permits editing only after a fresh, matching read.
 		card.detail, card.notice = nil, ""
-		m.notice = "提交失败，请核实原题组"
+		m.notice = m.ui().text("提交失败，请核实原题组", "Submission failed. Check the original question group.")
 	}
 	m.refresh(false)
 }
@@ -354,8 +364,8 @@ func (m *coreModel) finishInteractionAnswer(key coreInteractionKey, err error) {
 	code := coreErrorCode(err)
 	if key.turn.RunParams != turn.RunParams {
 		if code == "run_unresolved" {
-			m.unresolved[key.turn.TreeID] = fmt.Sprintf("run_unresolved · 应答结果未知（会话 %.8s…，轮次 %.8s…，%s，%s）",
-				key.turn.TreeID, key.turn.RunID, interactionName(key.Pending), taskName(key.turn.TreeID, key.TaskID))
+			m.unresolved[key.turn.TreeID] = fmt.Sprintf(m.ui().text("run_unresolved · 应答结果未知（会话 %.8s…，轮次 %.8s…，%s，%s）", "run_unresolved · Answer outcome unknown (session %.8s…, turn %.8s…, %s, %s)"),
+				key.turn.TreeID, key.turn.RunID, m.ui().interactionName(key.Pending), m.ui().taskName(key.turn.TreeID, key.TaskID))
 		}
 		return
 	}
@@ -368,7 +378,7 @@ func (m *coreModel) finishInteractionAnswer(key coreInteractionKey, err error) {
 			m.confirm = coreRunView{}
 			m.phase = coreRebuilding
 			if code == "run_unresolved" {
-				m.notice = "run_unresolved · 应答结果未知"
+				m.notice = m.ui().text("run_unresolved · 应答结果未知", "run_unresolved · Answer outcome unknown")
 			}
 			m.refresh(false)
 		}
@@ -377,11 +387,14 @@ func (m *coreModel) finishInteractionAnswer(key coreInteractionKey, err error) {
 	switch {
 	case code == "interaction_not_pending":
 		m.expireInteraction(key.Pending)
+		if m.root.TreeKind != localipc.TreeKindWorkflow {
+			m.notice = m.ui().text("该项已失效或被其他端处理，本笔未生效", "Item expired or handled elsewhere. No change.")
+		}
 	case code == "run_unresolved":
 		if i >= 0 {
 			m.interactionUnknown(q.cards[i])
 		} else {
-			m.notice = "run_unresolved · 应答结果未知"
+			m.notice = m.ui().text("run_unresolved · 应答结果未知", "run_unresolved · Answer outcome unknown")
 		}
 	case i >= 0:
 		card := q.cards[i]
@@ -399,7 +412,7 @@ func (m *coreModel) finishInteractionAnswer(key coreInteractionKey, err error) {
 
 func (m *coreModel) interactionUnknown(card *coreInteractionCard) {
 	card.unknown = true
-	m.notice = "run_unresolved · 应答结果未知，请重新打开会话核实"
+	m.notice = m.ui().text("run_unresolved · 应答结果未知，请重新打开会话核实", "run_unresolved · Unknown answer outcome. Reopen session to verify.")
 	m.detach()
 	m.phase = coreBlocked
 	// Keep the unknown card visible until the user reopens the view.

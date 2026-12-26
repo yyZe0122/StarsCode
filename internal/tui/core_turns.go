@@ -16,7 +16,7 @@ func turnInputAllowed(h localipc.HelloAck) bool {
 	return h.Supports(localipc.GroupCore)
 }
 
-func readCoreTurns(ctx context.Context, client *coreclient.Client, token coreHistoryToken, workspace string, before int64) coreHistoryReply {
+func (l uiLanguage) readCoreTurns(ctx context.Context, client *coreclient.Client, token coreHistoryToken, workspace string, before int64) coreHistoryReply {
 	p := localipc.RootTurnsParams{
 		Workspace: workspace, TreeID: token.view.TreeID, RunID: token.run, HeadSeq: token.head,
 		IncludeInput: turnInputAllowed(client.Negotiated()),
@@ -57,14 +57,14 @@ func readCoreTurns(ctx context.Context, client *coreclient.Client, token coreHis
 				return coreHistoryReply{token: token, err: err}
 			}
 		}
-		reply.appendTurnDisplay(turn)
+		reply.appendTurnDisplay(turn, l)
 	}
 	return reply
 }
 
 // Share the renderer and its scroll anchors with the event-history fallback.
 // The turn boundary is never split or truncated to the physical page size.
-func (reply *coreHistoryReply) appendTurnDisplay(t localipc.ConversationTurn) {
+func (reply *coreHistoryReply) appendTurnDisplay(t localipc.ConversationTurn, l uiLanguage) {
 	if t.Process.ItemCount > 0 {
 		reply.processes[t.RunID] = &coreTurnProcess{
 			tree: reply.page.TreeID, start: t.StartSeq, head: reply.page.HeadSeq, end: t.EndSeq, summary: t.Process,
@@ -73,9 +73,9 @@ func (reply *coreHistoryReply) appendTurnDisplay(t localipc.ConversationTurn) {
 	rows := reply.page.Records
 	start := localipc.RootHistoryRecord{RunID: t.RunID, Seq: t.StartSeq, At: t.StartedAt, Type: "run.started"}
 	if t.Source == "workflow_followup" {
-		start.Text = "工作流续轮"
+		start.Text = l.text("工作流续轮", "Workflow follow-up")
 	} else if t.Input != nil {
-		start.Text = turnInputText(t.Input)
+		start.Text = l.turnInputText(t.Input)
 	}
 	finish := localipc.RootHistoryRecord{
 		RunID: t.RunID, Seq: t.EndSeq, At: t.EndedAt, Type: "run.finished", State: t.State, Reason: t.Reason, Failure: t.Failure,
@@ -106,9 +106,9 @@ func (reply *coreHistoryReply) appendTurnDisplay(t localipc.ConversationTurn) {
 			}
 			row.Type, row.Candidate = localipc.CandidateSwitched, item.Candidate
 		case localipc.SteerApplied:
-			row.Text = "已应用引导"
+			row.Text = l.text("已应用引导", "Steering applied")
 			if item.Input != nil {
-				row.Text += "\n" + turnInputText(item.Input)
+				row.Text += "\n" + l.turnInputText(item.Input)
 			}
 		}
 		rows = append(rows, row)
@@ -119,17 +119,17 @@ func (reply *coreHistoryReply) appendTurnDisplay(t localipc.ConversationTurn) {
 	reply.page.Records = rows
 }
 
-func turnInputText(input *localipc.HistoryInput) string {
+func (l uiLanguage) turnInputText(input *localipc.HistoryInput) string {
 	switch input.State {
 	case "withheld":
-		return "用户输入已隐藏"
+		return l.text("用户输入已隐藏", "User input hidden")
 	case "unrecorded":
-		return "用户输入未记录"
+		return l.text("用户输入未记录", "User input not recorded")
 	}
 	if input.Text == "" {
-		return fmt.Sprintf("用户输入 · %d 字节，未内联", input.Bytes)
+		return fmt.Sprintf(l.text("用户输入 · %d 字节，未内联", "User input · %d bytes, not inlined"), input.Bytes)
 	}
-	return "用户\n" + input.Text
+	return l.text("用户\n", "User\n") + input.Text
 }
 
 var errTurnSection = errors.New("Core 返回的轮次分片与原轮次不匹配")
@@ -257,7 +257,7 @@ func (m *coreModel) applyTurnBoundary(reply coreTurnBoundaryReply) {
 	if !reply.continued {
 		m.output.seamClosed, m.output.seamSealed = true, true
 		if reply.err != nil {
-			m.history.notice = "无法核实实时输出的分段，请重新打开会话"
+			m.history.notice = m.ui().text("无法核实实时输出的分段，请重新打开会话", "Cannot verify live output boundaries. Reopen the session.")
 		}
 	}
 	// assistant_end may have sealed both halves while the query was in flight.

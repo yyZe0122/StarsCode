@@ -26,6 +26,7 @@ type coreModelRow struct {
 }
 
 type coreModelPicker struct {
+	options   *coreModelOptions
 	stop      context.CancelFunc
 	all       []coreModelRow
 	rows      []coreModelRow
@@ -139,6 +140,7 @@ type coreCatalogReply struct {
 }
 
 func (m *coreModel) stopCatalog() {
+	m.stopModelRead()
 	if p := m.modelPicker; p != nil && p.stop != nil {
 		p.stop()
 		p.stop = nil
@@ -157,12 +159,12 @@ func (m *coreModel) modelCommand(tail string) tea.Cmd {
 		var product string
 		if len(args) == 2 && !manage {
 			switch args[1] {
-			case "codex", "claude", "kimi", "antigravity", "openai", "anthropic", "gemini", "deepseek", "custom":
+			case "codex", "claude", "kimi", "antigravity", "acp", "openai", "anthropic", "gemini", "deepseek", "custom":
 				product = args[1]
 			}
 		}
 		if len(args) != 1 && product == "" {
-			m.selectionNotice("用法 /model add [codex|claude|kimi|antigravity|openai|anthropic|gemini|deepseek|custom] 或 /model manage")
+			m.selectionNotice(m.ui().text("用法 /model add [codex|claude|kimi|antigravity|acp|openai|anthropic|gemini|deepseek|custom] 或 /model manage", "Use /model add [codex|claude|kimi|antigravity|acp|openai|anthropic|gemini|deepseek|custom] or /model manage"))
 			return nil
 		}
 		m.input.Reset()
@@ -228,6 +230,11 @@ func (m *coreModel) modelPickerKey(msg tea.KeyPressMsg) tea.Cmd {
 		return nil
 	}
 	switch pressed {
+	case "f10", "ctrl+t":
+		if !msg.IsRepeat {
+			return m.openModelOptions()
+		}
+		return nil
 	case "f3":
 		if !msg.IsRepeat {
 			return m.openStarPicker()
@@ -253,7 +260,7 @@ func (m *coreModel) modelPickerKey(msg tea.KeyPressMsg) tea.Cmd {
 		row := p.rows[p.focus]
 		if row.clear {
 			if m.draftKey == "" && m.starStartPending() {
-				p.notice = "首轮待核实 · F3 查看"
+				p.notice = m.ui().text("首轮待核实 · F3 查看", "First turn unverified · F3 to check")
 				return nil
 			}
 			m.setModelSelection(nil)
@@ -264,7 +271,7 @@ func (m *coreModel) modelPickerKey(msg tea.KeyPressMsg) tea.Cmd {
 			return nil
 		}
 		if m.needsPersistentDriver(row.driverID) {
-			p.notice = row.driverID + " 需要持久 Core"
+			p.notice = row.driverID + m.ui().text(" 需要持久 Core", " requires persistent Core")
 			m.motion.result(false)
 			m.refresh(false)
 			return nil
@@ -329,7 +336,7 @@ func coreModelName(inst providerconfig.CatalogInstance, model string) string {
 	if label := inst.Models[model]; label != "" && label != model {
 		parts = append(parts, label)
 	}
-	return cleanCoreText(answerLine.Replace(strings.Join(parts, " · ")))
+	return modelSafeText(strings.Join(parts, " · "))
 }
 
 func (p *coreModelPicker) filter() {
@@ -357,20 +364,20 @@ func (m *coreModel) modelDetails(row coreModelRow, width int) []string {
 		lines = append(lines, name)
 	}
 	if !m.modelPicker.available {
-		lines = append(lines, "本地候选不可用")
+		lines = append(lines, m.ui().text("本地候选不可用", "Local candidates unavailable"))
 	} else {
-		lines = append(lines, "本地候选仅供参考，发送时由 Core 核验")
+		lines = append(lines, m.ui().text("本地候选仅供参考，发送时由 Core 核验", "Local suggestions. Core verifies on send."))
 	}
 	if !row.clear {
 		switch {
 		case !m.client.HandoffNegotiated():
-			lines = append(lines, continuityText(nil))
+			lines = append(lines, m.ui().continuityText(nil))
 		case m.modelPicker.stop != nil:
-			lines = append(lines, "正在读取模型目录")
+			lines = append(lines, m.ui().text("正在读取模型目录", "Loading model catalog"))
 		case m.continuity[row] != nil:
-			lines = append(lines, "目录上限 · "+continuityText(m.continuity[row]))
+			lines = append(lines, m.ui().text("目录上限 · ", "Catalog capability limits · ")+m.ui().continuityText(m.continuity[row]))
 		default:
-			lines = append(lines, "未取得该目标的目录能力，交接时由 Core 核实")
+			lines = append(lines, m.ui().text("未取得该目标的目录能力，交接时由 Core 核实", "Target capabilities unknown. Core checks at handoff."))
 		}
 	}
 	return coreWrappedLines(strings.Join(lines, "\n"), width)
@@ -397,10 +404,10 @@ func (m *coreModel) modelRow(i, width int) string {
 	prefix := fmt.Sprintf("%s%2d  ", cursor, i+1)
 	if row.ref != "" {
 		if cur := m.binding.selection; cur.Driver == row.driverID && cur.Model == row.ref {
-			prefix += "[当前] "
+			prefix += m.ui().text("[当前] ", "[Current] ")
 		}
 		if next := m.selections[m.draftKey].model; next != nil && next.ref == row.ref && next.targetDriver(m.currentDriver()) == row.driverID {
-			prefix += "[下轮] "
+			prefix += m.ui().text("[下轮] ", "[Next] ")
 		}
 	}
 	text := prefix + coreAbbreviate(m.modelPickerLabel(row), width-ansi.StringWidth(prefix))
@@ -409,10 +416,13 @@ func (m *coreModel) modelRow(i, width int) string {
 
 func (m *coreModel) modelPickerText() string {
 	p := m.modelPicker
+	if p.options != nil {
+		return m.modelOptionText()
+	}
 	budget := max(1, m.outputAndPanelHeight()-1)
-	title := "选择下一轮模型"
+	title := m.ui().text("选择下一轮模型", "Choose next model")
 	if m.blankStarDraft() || m.starStartPending() {
-		title = "F3 恒星 · " + title
+		title = m.ui().text("F3 恒星 · ", "F3 Star · ") + title
 	}
 	if len(p.rows) != 0 {
 		title += fmt.Sprintf("  %d/%d", p.focus+1, len(p.rows))
@@ -423,23 +433,23 @@ func (m *coreModel) modelPickerText() string {
 	}
 	if p.editor != nil {
 		row := p.rows[p.focus]
-		prompt := "输入 provider/model"
+		prompt := m.ui().text("输入 provider/model", "Enter provider/model")
 		if row.instanceID != "" {
-			prompt = "输入 " + row.instanceID + " 的模型名"
+			prompt = m.ui().text("输入 ", "Enter a model for ") + row.instanceID + m.ui().text(" 的模型名", "")
 		} else if row.driverID != "" {
 			prompt += " · " + row.driverID
 		}
-		lines = append(lines, coreAbbreviate(cleanCoreText(answerLine.Replace(prompt)), m.width), handoffEditorText(*p.editor, m.width))
+		lines = append(lines, coreAbbreviate(modelSafeText(prompt), m.width), m.ui().modelPickerInput(*p.editor, m.width))
 		lines = append(lines, m.modelDetails(row, m.width)...)
 		return strings.Join(lines[:min(len(lines), budget)], "\n")
 	}
-	query := "筛选  ▏助手、实例或模型"
+	query := m.ui().text("筛选  ▏助手、实例或模型", "Filter  ▏Agent, instance or model")
 	if p.search.text != "" {
-		query = "筛选" + handoffEditorText(p.search, max(4, m.width-4))
+		query = m.ui().text("筛选", "Find") + m.ui().modelPickerInput(p.search, max(4, m.width-4))
 	}
 	lines = append(lines, ansi.Truncate(query, m.width, "…"))
 	if len(p.rows) == 0 {
-		lines = append(lines, ansi.Truncate("无匹配 · Esc 清空筛选，或按 + 添加连接", m.width, "…"))
+		lines = append(lines, ansi.Truncate(m.ui().text("无匹配 · Esc 清空筛选，或按 + 添加连接", "No matches · Esc clear filter, + add connection"), m.width, "…"))
 		return strings.Join(lines[:min(len(lines), budget)], "\n")
 	}
 	wide := m.width >= corePickerColumns
@@ -450,7 +460,7 @@ func (m *coreModel) modelPickerText() string {
 	}
 	detail := m.modelDetails(p.rows[p.focus], detailWidth)
 	if wide {
-		detail = append([]string{"焦点 · " + coreAbbreviate(m.modelPickerLabel(p.rows[p.focus]), detailWidth-7)}, detail...)
+		detail = append([]string{m.ui().text("焦点 · ", "Focus · ") + coreAbbreviate(m.modelPickerLabel(p.rows[p.focus]), detailWidth-ansi.StringWidth(m.ui().text("焦点 · ", "Focus · ")))}, detail...)
 	}
 	visible := min(len(p.rows), m.modelPageSize(), max(1, budget-len(lines)))
 	start := min(max(0, p.focus-visible/2), len(p.rows)-visible)
@@ -477,23 +487,31 @@ func (m *coreModel) modelPickerText() string {
 	return strings.Join(lines[:min(len(lines), budget)], "\n")
 }
 
+func (l uiLanguage) modelPickerInput(e coreAnswerEditor, width int) string {
+	if modelSensitive(e.text) {
+		return ansi.Truncate(l.text("疑似凭据，已隐藏", "Possible secret hidden"), width, "…")
+	}
+	return handoffEditorText(e, width)
+}
+
 func (m *coreModel) modelPickerLabel(row coreModelRow) string {
-	label := "手输 provider/model"
+	l := m.ui()
+	label := l.text("手输 provider/model", "Enter provider/model")
 	switch {
 	case row.clear:
-		label = "清除模型选择"
+		label = l.text("清除模型选择", "Clear model selection")
 	case row.ref != "":
 		label = row.ref
 		if row.driverID != "" {
 			label += " · " + row.driverID
 		}
 	case row.instanceID != "":
-		label = "实例 " + row.instanceID + " · " + row.driverID
+		label = l.text("实例 ", "Instance ") + row.instanceID + " · " + row.driverID
 	case row.driverID != "":
-		label += " · 指定 " + row.driverID
+		label += l.text(" · 指定 ", " · Use ") + row.driverID
 	}
 	if m.needsPersistentDriver(row.driverID) {
-		label = "需要持久 Core · " + label
+		label = l.text("需要持久 Core · ", "Requires persistent Core · ") + label
 	}
-	return cleanCoreText(answerLine.Replace(label))
+	return modelSafeText(label)
 }

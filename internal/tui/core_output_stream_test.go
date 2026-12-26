@@ -22,7 +22,8 @@ func TestCoreTUIIncrementalPaintAndPanels(t *testing.T) {
 	root := tuiInteractionRoot()
 	m.replaceRoot(root)
 	m.binding = coreRootBinding{runID: root.RunID, selection: root.Selection, running: true}
-	m.stream = &coreStream{gen: m.gen, ctx: m.ctx, applied: make(chan string, 1)}
+	m.stream = &coreStream{gen: m.gen, ctx: m.ctx, applied: make(chan string, 1), subscribed: make(chan struct{})}
+	close(m.stream.subscribed) // This fixture injects events from an already established subscription.
 	// A completed history block stays resident during all of the live draws.
 	p := localipc.RootHistoryParams{TreeID: root.TreeID, HeadSeq: root.HeadSeq}
 	m.history = coreHistory{head: root.HeadSeq, initial: true, ready: true, pages: []localipc.RootHistoryPage{

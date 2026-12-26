@@ -50,22 +50,24 @@ func (m *coreModel) openShared() tea.Cmd {
 	}
 	ack := m.client.Negotiated()
 	if !ack.Supports(localipc.GroupCore) {
-		m.selectionNotice("unsupported_command · Core 未启用共享资料")
+		m.selectionNotice(m.ui().text("unsupported_command · Core 未启用共享资料", "unsupported_command · Shared context unavailable"))
 		return nil
 	}
 	if !m.readyToWrite() || m.root.TreeID == "" || m.root.HeadSeq == 0 {
-		m.selectionNotice("请先打开会话，等待读取完成")
+		m.selectionNotice(m.ui().text("请先打开会话，等待读取完成", "Open a session and wait for it to load."))
 		return nil
 	}
 	p := &coreSharedPanel{turn: m.turnView(), instance: ack.InstanceID,
-		params: localipc.ReadSharedContextParams{Workspace: m.cfg.Workspace, TreeID: m.root.TreeID, HeadSeq: m.root.HeadSeq}}
+		params: localipc.ReadSharedContextParams{Workspace: m.cfg.Workspace, TreeID: m.root.TreeID, HeadSeq: m.root.HeadSeq, PromptLanguage: m.promptLanguage()}}
 	if h := m.handoff; h != nil {
 		h.confirm = false
 		if !m.handoffReady(h) || h.prepared.Plan == nil {
-			m.selectionNotice("当前预览无法选择共享资料")
+			m.selectionNotice(m.ui().text("当前预览无法选择共享资料", "Cannot select shared context for this preview."))
 			return nil
 		}
 		v := h.prepared
+		p.params.SystemPrompt, p.params.SubagentModel = h.params.SystemPrompt, h.params.SubagentModel
+		p.params.PromptLanguage, p.params.SkipHistoryMedia = h.params.PromptLanguage, h.params.SkipHistoryMedia
 		p.params.Target = &localipc.SharedContextTarget{
 			Driver: v.Target.Driver, Model: v.Target.Model, Action: v.Plan.Action, Mode: v.Target.RequestedMode,
 		}
@@ -94,6 +96,7 @@ func (m *coreModel) queryShared(p *coreSharedPanel) tea.Cmd {
 func (m *coreModel) currentShared(p *coreSharedPanel) bool {
 	ack := m.client.Negotiated()
 	return p == m.shared && p.turn == m.turnView() && p.instance == ack.InstanceID && ack.Supports(localipc.GroupCore) &&
+		p.params.Workspace == m.cfg.Workspace && p.params.TreeID == m.draftKey &&
 		p.params.HeadSeq == m.root.HeadSeq && (p.params.Target == nil || m.handoff != nil && m.handoffReady(m.handoff))
 }
 
@@ -105,7 +108,7 @@ func (m *coreModel) applyShared(msg coreSharedReply) {
 	p.stop()
 	p.stop = nil
 	if msg.err != nil {
-		p.notice = coreTurnError(msg.err, p.params.Target != nil)
+		p.notice = m.ui().coreTurnError(msg.err, p.params.Target != nil)
 	} else if msg.page.HeadSeq == p.params.HeadSeq {
 		p.page = msg.page
 	}
@@ -191,11 +194,15 @@ func (m *coreModel) sharedKey(p *coreSharedPanel, msg tea.KeyPressMsg) tea.Cmd {
 				if key == "d" && slices.Contains(m.handoff.prepared.Plan.Skipped, item.Ref) {
 					key = "x" // A hand-edited omission can only be brought back by explicit inclusion.
 				}
-				p.pick(item.Ref, key)
+				p.pick(item.Ref, key, m.ui())
 			}
 		case "p", "c", "e", "w", "b", "s":
+			if reason := m.treeEditBlock(); reason != "" {
+				p.notice = reason
+				break
+			}
 			if !m.readyToWrite() || m.busy() {
-				p.notice = "请等本轮结束再修改共享资料"
+				p.notice = m.ui().text("请等本轮结束再修改共享资料", "Wait for the turn to finish before editing shared context.")
 				break
 			}
 			switch key {
@@ -238,11 +245,11 @@ func (m *coreModel) chooseSharedRun(current string, up bool) string {
 	return ids[(at+1)%len(ids)]
 }
 
-func (p *coreSharedPanel) pick(ref, key string) {
+func (p *coreSharedPanel) pick(ref, key string, l uiLanguage) {
 	ctx := &p.choices
 	if key != "d" && len(ctx.Include)+len(ctx.Exclude) >= localipc.MaxSharedContextRefs &&
 		!slices.Contains(ctx.Include, ref) && !slices.Contains(ctx.Exclude, ref) {
-		p.notice = fmt.Sprintf("最多选排 %d 片，请先取消其他点选", localipc.MaxSharedContextRefs)
+		p.notice = fmt.Sprintf(l.text("最多选排 %d 片，请先取消其他点选", "Up to %d items. Clear another selection first."), localipc.MaxSharedContextRefs)
 		return
 	}
 	ctx.Include, ctx.Exclude = removeSharedRef(ctx.Include, ref), removeSharedRef(ctx.Exclude, ref)
@@ -265,7 +272,7 @@ func (m *coreModel) commitSharedEdit(p *coreSharedPanel) tea.Cmd {
 		switch p.edit {
 		case "run":
 			if text != "" && !coreID.MatchString(text) {
-				p.notice = "请输入 32 位小写十六进制轮次 ID，或清空"
+				p.notice = m.ui().text("请输入 32 位小写十六进制轮次 ID，或清空", "Enter 32 lowercase hex digits for the turn ID or clear it.")
 				m.refresh(false)
 				return nil
 			}
@@ -273,7 +280,7 @@ func (m *coreModel) commitSharedEdit(p *coreSharedPanel) tea.Cmd {
 		case "path":
 			path := strings.ReplaceAll(text, "\\", "/")
 			if path != "" && !localipc.ValidDiffPath(path) {
-				p.notice = "请输入工作区相对路径，不能含 .. 或绝对路径"
+				p.notice = m.ui().text("请输入工作区相对路径，不能含 .. 或绝对路径", "Use a workspace-relative path without ..")
 				m.refresh(false)
 				return nil
 			}
@@ -285,23 +292,30 @@ func (m *coreModel) commitSharedEdit(p *coreSharedPanel) tea.Cmd {
 		return m.queryShared(p)
 	case "correct":
 		if strings.TrimSpace(text) == "" || len(text) > 4096 || !utf8.ValidString(text) {
-			p.notice = "更正需非空 UTF-8 正文，最多 4096 字节"
+			p.notice = m.ui().text("更正需非空 UTF-8 正文，最多 4096 字节", "Correction requires nonempty UTF-8 text up to 4096 bytes")
 			m.refresh(false)
 			return nil
 		}
 	}
-	if !m.readyToWrite() || m.busy() {
+	if reason := m.treeEditBlock(); reason != "" {
+		p.notice = reason
+		m.refresh(false)
 		return nil
 	}
+	if !m.readyToWrite() || m.busy() || !m.currentShared(p) || m.client.Disconnected() {
+		return nil
+	}
+	item := p.page.Items[p.index]
 	req := localipc.UpdateSharedContextParams{Workspace: p.params.Workspace, TreeID: p.params.TreeID, BaseHeadSeq: p.params.HeadSeq,
-		Ref: p.page.Items[p.index].Ref, Op: p.edit, Text: text}
-	c := m.client
-	m.setPanel(coreNoPanel)
-	m.notice = "正在更新共享资料"
-	cmd := m.begin(&coreWork{kind: coreUpdateShared, turn: p.turn}, func(ctx context.Context) coreWorkResult {
-		next, err := c.UpdateSharedContext(ctx, req)
-		return coreWorkResult{client: next, err: err}
+		Ref: item.Ref, Op: p.edit, Text: text}
+	tr := m.ui().text
+	operation := map[string]string{
+		"pin": tr("固定", "Pin"), "unpin": tr("取消固定", "Unpin"), "confirm": tr("确认决定", "Confirm decision"),
+		"correct": tr("更正", "Correct"), "withdraw": tr("永久撤回", "Withdraw permanently"),
+		"exclude": tr("全树排除", "Exclude from tree"), "restore": tr("恢复共享", "Restore sharing"),
+	}[req.Op]
+	return m.beginAgentWrite(&coreWork{kind: coreUpdateShared, turn: p.turn}, req, &agentWrite{
+		agentScope: m.agentScope(), run: item.RunID, task: item.TaskID, admission: item.AdmissionSeq, head: req.BaseHeadSeq,
+		label: tr("共享资料 · ", "Shared context · ") + operation + " · " + item.Ref,
 	})
-	m.refresh(false)
-	return cmd
 }

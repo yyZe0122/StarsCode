@@ -129,7 +129,7 @@ func (m *coreModel) recheckHandoff(a *coreSharedAttempt) tea.Cmd {
 		return nil
 	}
 	m.setPanel(coreNoPanel)
-	m.selectionNotice("正在核对原交接回执")
+	m.selectionNotice(m.ui().text("正在核对原交接回执", "Checking original handoff receipt"))
 	client, dial := m.client, m.cfg.Redial
 	reconnect := m.phase == coreBlocked && dial != nil
 	w := &coreWork{kind: coreCheckHandoff, attempt: a, draftKey: m.draftKey, selection: a.selection, turn: m.turnView()}
@@ -154,7 +154,7 @@ func (m *coreModel) recheckHandoff(a *coreSharedAttempt) tea.Cmd {
 func (m *coreModel) finishHandoffCheck(w *coreWork) tea.Cmd {
 	a, r := w.attempt, w.result
 	if a != m.pendingHandoffs[w.draftKey] || coreErrorCode(r.err) == "run_unresolved" {
-		m.notice = handoffCheckNotice
+		m.notice = m.ui().handoffCheckNotice()
 		return nil
 	}
 	delete(m.pendingHandoffs, w.draftKey)
@@ -164,7 +164,7 @@ func (m *coreModel) finishHandoffCheck(w *coreWork) tea.Cmd {
 		m.phase = coreRebuilding
 	}
 	if r.err != nil {
-		m.notice = coreTurnError(r.err, true)
+		m.notice = m.ui().coreTurnError(r.err, true)
 		return nil
 	}
 	// Retire only the restored copy. Edits made during verification belong
@@ -174,7 +174,7 @@ func (m *coreModel) finishHandoffCheck(w *coreWork) tea.Cmd {
 		m.input.CursorEnd()
 	}
 	m.consumeSelection(w)
-	m.notice = "已核实原轮次，交接签收以 F7 详情为准"
+	m.notice = m.ui().text("已核实原轮次，交接签收以 F7 详情为准", "Original turn verified. Check F7 for delivery.")
 	m.acceptStart(r.started, a.prevRun, a.meta.BaseSeq)
 	return m.finishSharedStart(w)
 }
@@ -212,7 +212,7 @@ func (m *coreModel) checkSharedReceipt(p *coreHandoffInfo) {
 	if outcome.reason != reason || !unsentHandoff(reason) {
 		outcome.reason = "handoff_delivery_unconfirmed"
 		m.handoffOutcomes[p.turn.RunParams] = outcome
-		p.notice = "交接投递未确认，请核实原回执，勿重发或改投"
+		p.notice = m.ui().text("交接投递未确认，请核实原回执，勿重发或改投", "Delivery unconfirmed. Check original receipt. Do not resend or redirect.")
 		return
 	}
 	if !original {
@@ -222,9 +222,9 @@ func (m *coreModel) checkSharedReceipt(p *coreHandoffInfo) {
 		m.input.SetValue(a.input)
 		m.input.CursorEnd()
 		m.saveSelection(m.draftKey, a.selection)
-		p.notice = "未投递，已恢复原问题与目标"
+		p.notice = m.ui().text("未投递，已恢复原问题与目标", "Not delivered. Original question and target restored.")
 	} else if m.input.Value() != a.input || m.selections[m.draftKey] != a.selection {
-		p.notice = "未投递，已保留较新的草稿和选择。清空后重开详情可恢复原问题"
+		p.notice = m.ui().text("未投递，已保留较新的草稿和选择。清空后重开详情可恢复原问题", "Not delivered. Newer draft and choices retained. Clear them and reopen details to restore the original question.")
 	}
 	if p == m.importInfo {
 		m.notice = p.notice
@@ -260,25 +260,29 @@ func (m *coreModel) reprepareHandoff(a *coreSharedAttempt, input, reason string)
 }
 
 func sharedReason(code string) string {
+	return uiLanguage(false).sharedReason(code)
+}
+
+func (l uiLanguage) sharedReason(code string) string {
 	switch code {
 	case "context_withdrawn":
-		return "原线程已收到撤回资料，无法抹去外部副本"
+		return l.text("原线程已收到撤回资料，无法抹去外部副本", "The original thread received withdrawn material. External copies cannot be erased.")
 	case localipc.CodeResumeUnavailable:
-		return "接手方无法恢复原会话，即使使用同一模型也将新开后端线程"
+		return l.text("接手方无法恢复原会话，即使使用同一模型也将新开后端线程", "The recipient cannot resume the original session. A new backend thread is required even with the same model.")
 	case "resume_unsupported":
-		return "切回时，接手方无法核实原线程末轮。普通续聊按原会话的恢复能力处理"
+		return l.text("切回时，接手方无法核实原线程末轮。普通续聊按原会话的恢复能力处理", "The recipient cannot verify the previous thread’s last turn. Normal continuation depends on that session’s resume support.")
 	case "resume_point_missing":
-		return "缺少可靠的原线程末轮记录"
+		return l.text("缺少可靠的原线程末轮记录", "Missing reliable record of the original thread’s last turn")
 	case "handoff_resume_unverified":
-		return "无法核实原线程末轮，可能已改动、回退或无法找到"
+		return l.text("无法核实原线程末轮，可能已改动、回退或无法找到", "Could not verify the original thread’s last turn. It may have changed, been rolled back or disappeared.")
 	case "handoff_history_unverified":
-		return "Codex 已签收交接，但原线程历史未通过核验。请勿重发原问题，核对资料后可确认新开线程"
+		return l.text("Codex 已签收交接，但原线程历史未通过核验。请勿重发原问题，核对资料后可确认新开线程", "Codex acknowledged handoff but the thread history could not be verified. Do not resend. Review the material before confirming a new thread.")
 	case "handoff_context_overflow":
-		return "窗口不足，请减少资料或缩短问题"
+		return l.text("窗口不足，请减少资料或缩短问题", "Insufficient context. Reduce material or shorten the question.")
 	case localipc.HandoffNotSent:
-		return "交接在发送前失败，请重新预览并确认"
+		return l.text("交接在发送前失败，请重新预览并确认", "Handoff failed before sending. Preview and confirm again.")
 	case "handoff_delivery_unconfirmed":
-		return "交接投递未确认，勿重复发送或改投"
+		return l.text("交接投递未确认，勿重复发送或改投", "Delivery unconfirmed. Do not resend or redirect.")
 	}
 	return ""
 }

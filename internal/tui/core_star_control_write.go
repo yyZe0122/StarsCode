@@ -43,6 +43,10 @@ func (p *starControl) commit(m *coreModel) tea.Cmd {
 		return nil
 	}
 	p.armed = false
+	if reason := m.terminalWorkspaceBlock(p.row.Workspace); reason != "" {
+		p.note = reason
+		return nil
+	}
 	switch v := r.params.(type) {
 	case localipc.MediaExportParams:
 		return p.commitExport(v)
@@ -53,6 +57,8 @@ func (p *starControl) commit(m *coreModel) tea.Cmd {
 	case localipc.WorkflowSupplementParams:
 		return p.send(m)
 	case localipc.WorkflowDecideParams:
+		v.PromptLanguage = m.promptLanguage()
+		r.params = v
 		if v.Args.Model == "" {
 			return p.send(m)
 		}

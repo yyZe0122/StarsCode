@@ -125,8 +125,6 @@ type coreRootBinding struct {
 }
 
 type coreModel struct {
-	preferences corePreferences
-
 	ctx    context.Context
 	stop   context.CancelFunc
 	cfg    CoreConfig
@@ -138,14 +136,20 @@ type coreModel struct {
 
 	initialModelError string
 
+	coreSessionDrafts
+	otherDrafts  map[string]coreSessionDrafts
+	directory    *sessionDirectory
+	sessionBook  sessionBook
+	agentControl coreAgentControl
+	chatMedia    coreChatMedia
+	terminal     coreTerminal
+	palette      corePalette
+	preferences  corePreferences
+
 	gen          uint64
-	blankGen     uint64
 	target       CoreTarget
 	root         localipc.RootViewSnapshot
 	binding      coreRootBinding
-	drafts       map[string]string
-	selections   map[string]coreTurnSelection
-	unresolved   map[string]string
 	draftKey     string
 	confirm      coreRunView
 	cancelSent   bool
@@ -156,6 +160,7 @@ type coreModel struct {
 	panelMode    corePanelMode
 	sessions     *coreSessionPicker
 	modelPicker  *coreModelPicker
+	models       coreModelState
 	connect      coreConnectState
 	starProfiles coreStarProfiles
 	stars        coreStars
@@ -209,17 +214,18 @@ func newCoreModel(ctx context.Context, cfg CoreConfig) *coreModel {
 	input.Focus()
 	return &coreModel{
 		ctx: ctx, stop: stop, cfg: cfg, client: cfg.Client,
-		historyCapable:  slices.Contains(cfg.Client.Negotiated().Capabilities, localipc.GroupCore),
-		turnsCapable:    cfg.Client.Negotiated().Supports(localipc.GroupCore),
-		handoffOutcomes: make(map[localipc.RunParams]coreHandoffOutcome),
-		pendingHandoffs: make(map[string]*coreSharedAttempt),
-		questionGroups:  make(map[coreQuestionGroupKey]*coreQuestionGroup),
-		drafts:          make(map[string]string), selections: make(map[string]coreTurnSelection), unresolved: make(map[string]string),
+		historyCapable:    slices.Contains(cfg.Client.Negotiated().Capabilities, localipc.GroupCore),
+		turnsCapable:      cfg.Client.Negotiated().Supports(localipc.GroupCore),
+		handoffOutcomes:   make(map[localipc.RunParams]coreHandoffOutcome),
+		pendingHandoffs:   make(map[string]*coreSharedAttempt),
+		questionGroups:    make(map[coreQuestionGroupKey]*coreQuestionGroup),
+		coreSessionDrafts: newSessionDrafts(), otherDrafts: make(map[string]coreSessionDrafts),
 		input: input, width: 80, height: 24,
 	}
 }
 
 func (m *coreModel) Init() tea.Cmd {
+	m.loadPreferences()
 	next := m.enterView(m.cfg.Target)
 	if role := m.cfg.InitialRole; role != "" {
 		m.saveSelection(m.draftKey, coreTurnSelection{role: &role})
@@ -238,10 +244,20 @@ func (m *coreModel) Init() tea.Cmd {
 	if m.cfg.Persistent && m.cfg.FirstSetup {
 		next = tea.Batch(next, m.openConnect("", false))
 	}
-	return tea.Batch(next, m.scheduleMotion())
+	return tea.Batch(next, m.syncDrafts(), m.scheduleMotion(), m.prefillModelDefault())
 }
 
 func (m *coreModel) close() error {
+	m.closePalette()
+	m.stopCatalog()
+	m.stopSessionDirectory()
+	// Closing a nonexistent panel would invalidate the composer's in-flight
+	// receipt before finishWork can restore a definitively rejected draft.
+	if m.agentControlActive() {
+		m.closeAgentControl()
+	}
+	m.closeChatMedia()
+	m.closeTerminal()
 	m.closeStarProfiles()
 	m.closeStars()
 	m.closeConnect()
@@ -262,6 +278,9 @@ func (m *coreModel) close() error {
 	// Local reads can outlive Bubble Tea. Wait before the host restores logging.
 	m.slashReads.Lock()
 	m.slashReads.Unlock()
+	if prefErr := m.closePreferences(); prefErr != nil {
+		return errors.Join(err, prefErr)
+	}
 	return err
 }
 
@@ -282,13 +301,22 @@ func (m *coreModel) enterView(target CoreTarget) tea.Cmd {
 }
 
 func (m *coreModel) resetView(target CoreTarget) {
+	m.closeAgentControl()
 	hadHandoff := m.handoff != nil
 	m.attempt = nil
 	m.gen++
-	// A lookup can finish mid-paste. Invalidate the old connection editor
+	// A lookup can finish mid-paste. Invalidate the old editor
 	// with its generation, but keep capturing input until the user leaves.
-	if m.connectActive() {
-		m.connect.panel.note = "会话已切换，连接输入已清除。按 Esc 返回"
+	if m.palette.panel != nil {
+		m.syncPalette()
+	} else if m.chatMedia.panel != nil {
+		m.syncChatMedia()
+	} else if m.terminalActive() {
+		m.syncTerminal()
+	} else if m.connectActive() {
+		m.connect.panel.note = m.ui().text("会话已切换，连接输入已清除。按 Esc 返回", "Session changed. Connection input cleared. Esc to return.")
+	} else if m.modelPicker != nil && m.modelPicker.options != nil {
+		m.expireModelOptions()
 	} else {
 		m.setPanel(coreNoPanel)
 	}
@@ -311,7 +339,7 @@ func (m *coreModel) resetView(target CoreTarget) {
 	m.initialModelError = ""
 	m.notice, m.partial, m.truncated = "", false, false
 	if hadHandoff {
-		m.notice = coreHandoffStale
+		m.notice = m.ui().handoffStale()
 	}
 	m.switchDraft(target.TreeID)
 	if notice := m.unresolved[m.draftKey]; notice != "" {
@@ -359,6 +387,7 @@ func (m *coreModel) busy() bool {
 }
 
 func (m *coreModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	m.syncModelOptions()
 	var cmd tea.Cmd
 	switch msg := msg.(type) {
 	case coreMotionTick:
@@ -386,6 +415,7 @@ func (m *coreModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		cmd = tea.Batch(cmd, m.retryResume(), m.retrySessions(), m.advance())
 	case coreStreamMsg:
+		m.observeSessionChange(msg)
 		cmd = m.applyStream(msg)
 	case coreHistoryReply:
 		m.applyHistory(msg)
@@ -401,6 +431,26 @@ func (m *coreModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case coreSessionsMsg:
 		m.applySessions(msg)
 		cmd = m.retrySessions()
+	case sessionReadMsg:
+		cmd = m.receiveSessionRead(msg)
+	case sessionWriteMsg:
+		cmd = m.receiveSessionWrite(msg)
+	case agentControlMsg:
+		cmd = m.receiveAgentControl(msg)
+	case chatMediaMsg:
+		cmd = m.receiveChatMedia(msg)
+	case terminalMsg:
+		cmd = m.receiveTerminal(msg)
+	case terminalWriteMsg:
+		cmd = m.receiveTerminalWrite(msg)
+	case draftSaveMsg:
+		m.receiveDraftSave(msg)
+	case paletteCopyMsg:
+		m.receivePaletteCopy(msg)
+	case coreModelReadMsg:
+		cmd = m.receiveModelRead(msg)
+	case coreModelRuleMsg:
+		m.receiveModelRuleSave(msg)
 	case coreCatalogReply:
 		if msg.picker != nil && msg.picker == m.modelPicker && msg.client == m.client && msg.picker.stop != nil {
 			m.continuity = msg.items
@@ -444,10 +494,21 @@ func (m *coreModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case coreSlashReply:
 		m.applySlashCatalog(msg)
 	case tea.PasteMsg:
-		if m.starProfiles.panel != nil {
+		m.cancelModelPrefill()
+		if m.palette.panel != nil {
+			m.palettePaste(msg.Content)
+		} else if m.starProfiles.panel != nil {
 			m.starProfilePaste(msg.Content)
 		} else if m.stars.open {
 			m.starsPaste(msg.Content)
+		} else if m.directory != nil {
+			m.directory.paste(msg.Content)
+		} else if m.chatMedia.panel != nil {
+			m.chatMediaPaste(msg.Content)
+		} else if m.terminalActive() {
+			m.terminalPaste(msg.Content)
+		} else if m.agentControlActive() {
+			m.agentControlPaste(msg.Content)
 		} else if m.connectActive() {
 			m.connectPaste(msg.Content)
 		} else if p := m.shared; p != nil {
@@ -463,7 +524,10 @@ func (m *coreModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.refresh(false)
 			}
 		} else if p := m.modelPicker; p != nil {
-			if p.editor != nil {
+			if p.options != nil {
+				m.modelOptionPaste(msg.Content)
+				break
+			} else if p.editor != nil {
 				p.editor.insert(msg.Content)
 			} else {
 				p.search.insert(msg.Content)
@@ -481,6 +545,7 @@ func (m *coreModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmd = m.updateChatInput(msg)
 		}
 	case tea.KeyPressMsg:
+		m.cancelModelPrefill()
 		cmd = m.coreKey(msg)
 	default:
 		if !m.stars.open && !m.hasPanel() {
@@ -488,24 +553,32 @@ func (m *coreModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	}
 	if w := m.stars.watch; w != nil && w.inspect != nil && !m.starsGraphCurrent() {
-		w.clearInspect("执行图已失效，请重新读取")
+		w.clearInspect(m.ui().text("执行图已失效，请重新读取", "Execution graph expired. Reload it to continue."))
 	}
 	if p := m.stars.controls.panel; p != nil && (p.media != nil || p.agentTurn.TreeID != "") && !p.current(m) {
 		p.show("expired")
 	}
-	return m, tea.Batch(cmd, m.syncStarsClient(), m.checkInteraction(), m.checkImport(), m.updateSlash(), m.scheduleMotion())
+	m.syncSessionDirectory()
+	m.syncChatMedia()
+	m.syncTerminal()
+	m.syncModelOptions()
+	m.syncPalette()
+	return m, tea.Batch(cmd, m.syncDrafts(), m.syncStarsClient(), m.checkInteraction(), m.checkImport(), m.updateSlash(), m.scheduleMotion(), m.prefillModelDefault())
 }
 
 func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
+	if cmd, handled := m.paletteKey(msg); handled {
+		return cmd
+	}
 	pressed := msg.String()
 	if msg.IsRepeat {
 		switch pressed {
-		case "enter", "esc", "ctrl+l", "ctrl+s", "ctrl+o", "f2", "f4", "f5", "f6", "f7", "f8":
+		case "enter", "esc", "ctrl+l", "ctrl+s", "ctrl+o", "f2", "f4", "f5", "f6", "f7", "f8", "f9":
 			return nil
 		}
 	}
 	if m.starProfiles.panel != nil && pressed != "ctrl+c" {
-		return m.starProfileKey(msg)
+		return m.modelProfileKey(msg)
 	}
 	if m.stars.open && pressed != "ctrl+c" {
 		return m.starsKey(msg)
@@ -514,6 +587,29 @@ func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
 		return m.rewindKey(pressed)
 	}
 	m.motion.key(pressed)
+	if m.directory != nil && pressed != "ctrl+c" {
+		return m.sessionDirectoryKey(msg)
+	}
+	if m.chatMedia.panel != nil && pressed != "ctrl+c" {
+		return m.chatMediaKey(msg)
+	}
+	if m.terminalActive() && pressed != "ctrl+c" {
+		return m.terminalKey(msg)
+	}
+	if m.agentControlActive() && pressed != "ctrl+c" {
+		return m.agentControlKey(msg)
+	}
+	if p := m.modelPicker; p != nil && p.options != nil && pressed != "ctrl+c" {
+		return m.modelOptionKey(msg)
+	}
+	if pressed != "ctrl+c" && m.connectActive() {
+		// Keep edits and confirmations modal, including a revoked editor
+		// that is still consuming the tail of a paste until Esc.
+		p := m.connect.panel
+		if p.edit != "" || p.client == nil || p.page == "review" || p.page == "query" || p.page == "unlock" {
+			return m.connectKey(msg)
+		}
+	}
 	switch pressed {
 	case "ctrl+c":
 		return tea.Quit
@@ -538,12 +634,17 @@ func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
 		return m.toggleInteractions()
 	case "f7":
 		if m.root.TreeKind == localipc.TreeKindWorkflow {
-			m.selectionNotice(starsReadOnly)
+			m.selectionNotice(m.ui().starsReadOnly())
 			return nil
 		}
 		return m.openHandoffInfo()
 	case "f8":
 		return m.openShared()
+	case "f9":
+		if !m.hasPanel() && (m.root.TreeKind != localipc.TreeKindWorkflow || m.agentSessionLocked(m.cfg.Workspace, m.root.TreeID)) {
+			return m.openAgentControl()
+		}
+		return nil
 	case "ctrl+o":
 		m.togglePanel(coreOutputPanel)
 		return nil
@@ -596,6 +697,12 @@ func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
 	case coreInteractionPanel:
 		return m.interactionKey(msg)
 	case coreTasksPanel:
+		if !msg.IsRepeat && m.root.TreeKind != localipc.TreeKindWorkflow {
+			switch key := strings.ToLower(pressed); key {
+			case "c":
+				return m.openAgentCancel()
+			}
+		}
 		m.tasksKey(pressed)
 		return nil
 	case coreSkillsPanel:
@@ -626,6 +733,10 @@ func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
 		}
 	case "enter":
 		if fields := strings.Fields(m.input.Value()); len(fields) > 0 && strings.EqualFold(fields[0], "/rewind") {
+			if m.sessionReadOnly() {
+				m.selectionNotice(m.sessionReadOnlyReason())
+				return nil
+			}
 			m.input.Reset()
 			return m.openRewind()
 		}
@@ -640,17 +751,18 @@ func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
 			return tea.Quit
 		case "/new":
 			m.input.Reset()
+			delete(m.models.blanks, m.cfg.Workspace)
 			return m.enterView(CoreTarget{})
 		case "/compact":
 			m.input.Reset()
-			m.selectionNotice("仅使用自动压缩")
+			m.selectionNotice(m.ui().text("仅使用自动压缩", "Only automatic compaction is available."))
 			return nil
 		case "/skills":
 			m.openSkills()
 			return nil
 		case "/stars":
 			if command != "/stars" {
-				m.selectionNotice("用法 /stars")
+				m.selectionNotice(m.ui().text("用法 /stars", "Usage /stars"))
 				return nil
 			}
 			m.input.Reset()
@@ -667,7 +779,7 @@ func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
 		if m.canCancel() && m.confirm == m.turnView() {
 			return m.cancelRun()
 		}
-		if command != "" && m.readyToWrite() {
+		if (command != "" || m.hasChatAttachments()) && m.readyToWrite() {
 			return m.startTurn(input)
 		}
 		return nil
@@ -716,15 +828,27 @@ func (m *coreModel) advance() tea.Cmd {
 }
 
 func (m *coreModel) startTurn(input string) tea.Cmd {
+	return m.startSelectedTurn(input, nil)
+}
+
+func (m *coreModel) startSelectedTurn(input string, reviewed *coreModelRef) tea.Cmd {
+	if m.agentStartBlocked() {
+		m.selectionNotice(m.ui().agentVerifyNotice())
+		return nil
+	}
+	if m.sessionReadOnly() {
+		m.selectionNotice(m.sessionReadOnlyReason())
+		return nil
+	}
 	if m.draftKey == "" && m.starStartPending() {
 		return m.openStarPicker()
 	}
 	if m.root.TreeKind == localipc.TreeKindWorkflow {
-		m.selectionNotice(starsReadOnly)
+		m.selectionNotice(m.ui().starsReadOnly())
 		return nil
 	}
 	if m.pendingHandoffs[m.draftKey] != nil {
-		m.selectionNotice(handoffCheckNotice)
+		m.selectionNotice(m.ui().handoffCheckNotice())
 		return nil
 	}
 	if m.initialModelError != "" {
@@ -733,13 +857,24 @@ func (m *coreModel) startTurn(input string) tea.Cmd {
 	}
 	c := m.client
 	selection := m.selections[m.draftKey]
-	if selection.role != nil && m.root.TreeID != "" && *selection.role != m.binding.selection.Role {
-		m.selectionNotice("binding_mismatch · 续轮不能更换职责")
+	if problem := m.chatMediaTurnProblem(selection); problem != "" {
+		m.selectionNotice(problem)
 		return nil
+	}
+	if selection.role != nil && m.root.TreeID != "" && *selection.role != m.binding.selection.Role {
+		m.selectionNotice(m.ui().text("binding_mismatch · 续轮不能更换职责", "binding_mismatch · A continuation must keep the original role."))
+		return nil
+	}
+	if problem := m.modelSelectionProblem(selection); problem != "" {
+		m.selectionNotice(problem)
+		return nil
+	}
+	if reviewed == nil && m.chatMediaDraft() == nil && !m.busy() && (selection.checksCatalog() || selection.systemPrompt != nil) {
+		return m.reviewModelTurn(input, selection)
 	}
 	if m.binding.handoffState == localipc.HandoffUnconfirmed && (c.Negotiated().Supports(localipc.GroupCore) || m.attempt != nil) {
 		if m.root.RunID != m.binding.runID {
-			m.selectionNotice("最近一轮交接投递未确认，请打开最新轮次后按 F7 核实")
+			m.selectionNotice(m.ui().text("最近一轮交接投递未确认，请打开最新轮次后按 F7 核实", "Handoff delivery unconfirmed. Open the latest turn and check with F7."))
 			return nil
 		}
 		outcome := m.handoffOutcomes[m.turnView().RunParams]
@@ -771,21 +906,13 @@ func (m *coreModel) startTurn(input string) tea.Cmd {
 		}
 	}
 	if selection != (coreTurnSelection{}) && !slices.Contains(c.Negotiated().Capabilities, localipc.GroupCore) {
-		m.selectionNotice("unsupported_command · 未协商 core 能力组")
+		m.selectionNotice(m.ui().unsupported())
 		return nil
 	}
-	params := localipc.StartTurnParams{Workspace: m.cfg.Workspace, Input: input, Role: selection.role}
-	if m.root.TreeID != "" {
-		params.SessionID = new(m.root.TreeID)
-	}
-	if target := selection.model; target != nil {
-		params.Model = new(target.ref)
-		if target.explicitDriver || target.driverID != "" && target.driverID != m.currentDriver() {
-			params.Driver = new(target.driverID)
-		}
-	}
-	if selection.mode != nil {
-		params.Mode = new(string(*selection.mode))
+	params := m.modelTurnParams(input, selection)
+	if reviewed != nil && reviewed.Model != "" && params.Model == nil && params.SessionID == nil && selection.profile == nil {
+		// Pin the default from the review without creating another draft edit.
+		params.Driver, params.Model = new(reviewed.Driver), new(reviewed.Model)
 	}
 	if selection.profile != nil {
 		return m.startStarTurn(params, selection)
@@ -794,21 +921,31 @@ func (m *coreModel) startTurn(input string) tea.Cmd {
 }
 
 func (m *coreModel) sendTurn(params localipc.StartTurnParams, selection coreTurnSelection, attempt *coreSharedAttempt) tea.Cmd {
+	if params.Handoff == nil {
+		return m.startAgentTurn(params, selection)
+	}
+	if m.chatMediaDraft() != nil || params.HasAttachments() || params.SkipHistoryMedia != nil {
+		m.selectionNotice(m.ui().mediaTextOnly())
+		return nil
+	}
+	if m.agentStartBlocked() {
+		m.selectionNotice(m.ui().agentVerifyNotice())
+		return nil
+	}
+	if m.sessionReadOnly() {
+		m.selectionNotice(m.sessionReadOnlyReason())
+		return nil
+	}
 	c := m.client
 	m.input.Reset()
 	m.notice = ""
 	work := &coreWork{
 		kind: coreStart, input: params.Input, draftKey: m.draftKey, selection: selection, attempt: attempt,
 		prevRun: m.root.RunID, head: m.root.HeadSeq, source: m.binding.selection,
+		handoffBase: params.Handoff.BaseSeq, turn: m.turnView(),
 	}
-	var matches func(*localipc.TurnHandoffRecord) bool
-	if params.Handoff != nil {
-		work.handoffBase = params.Handoff.BaseSeq
-		matches = attempt.matches
-	}
-	work.turn = m.turnView()
 	cmd := m.begin(work, func(ctx context.Context) coreWorkResult {
-		started, next, check, err := c.StartTurnChecked(ctx, params, matches)
+		started, next, check, err := c.StartTurnChecked(ctx, params, attempt.matches)
 		if err == nil && (!coreID.MatchString(started.RunID) || params.SessionID != nil && *params.SessionID != started.TreeID) {
 			err = localipc.Error{Code: "run_unresolved", Detail: "Core returned an invalid start_turn identity"}
 		}
@@ -819,6 +956,9 @@ func (m *coreModel) sendTurn(params localipc.StartTurnParams, selection coreTurn
 }
 
 func (m *coreModel) cancelRun() tea.Cmd {
+	if m.root.TreeKind != localipc.TreeKindWorkflow {
+		return m.cancelAgentRun()
+	}
 	if m.agentStarControls() {
 		return m.openAgentStarControl(false)
 	}

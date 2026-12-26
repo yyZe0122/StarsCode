@@ -65,7 +65,7 @@ func (m *coreModel) recheckQuestionGroups(instanceChanged bool) {
 		clear(m.questionGroups)
 	}
 	for _, card := range m.interactions.cards {
-		if card.group == nil {
+		if card.group == nil && (!instanceChanged || m.root.TreeKind == localipc.TreeKindWorkflow) {
 			continue
 		}
 		card.detail, card.notice = nil, ""
@@ -209,7 +209,7 @@ func (m *coreModel) expireInteraction(p localipc.Pending) {
 	// A root_view started before the rejection can still include the item.
 	m.interactions.expired[p] = true
 	m.removePending(func(item localipc.Pending) bool { return item == p })
-	m.notice = "该项已失效"
+	m.notice = m.ui().text("该项已失效", "This item has expired.")
 }
 
 func (m *coreModel) supportsInteractions() bool {
@@ -234,9 +234,9 @@ func (m *coreModel) toggleInteractions() tea.Cmd {
 		m.closePanel()
 		return nil
 	case !m.supportsInteractions():
-		m.notice = coreInteractionsUnsupported
+		m.notice = m.ui().unsupported()
 	case len(q.cards) == 0:
-		m.notice = "暂无待处理项"
+		m.notice = m.ui().text("暂无待处理项", "No pending items")
 	default:
 		m.setPanel(coreInteractionPanel)
 		q.hidden = false
@@ -286,11 +286,19 @@ func (m *coreModel) checkInteraction() tea.Cmd {
 		return nil
 	}
 	ctx, stop := context.WithCancel(m.ctx)
-	client, params := m.client, card.key.params()
+	client, stream, params := m.client, m.stream, card.key.params()
 	query := &coreInteractionQuery{card: card, instance: client.Negotiated().InstanceID, stop: stop}
 	q.query = query
 	return func() tea.Msg {
 		defer stop()
+		if stream != nil {
+			// Open the detail on the same stream after subscribe has been sent.
+			select {
+			case <-stream.subscribed:
+			case <-ctx.Done():
+				return coreInteractionReply{query: query, err: ctx.Err()}
+			}
+		}
 		result, err := client.GetInteraction(ctx, params)
 		return coreInteractionReply{query, result.Interaction, err}
 	}
@@ -321,7 +329,7 @@ func (m *coreModel) applyInteractionReply(msg coreInteractionReply) {
 	case msg.err != nil:
 		card.notice = msg.err.Error()
 	case !m.matchesInteraction(card, msg.detail) || card.key.Kind == localipc.QuestionKind && !m.bindQuestions(card, msg.detail, msg.query.instance):
-		card.notice = "交互详情与当前待处理项的身份或任务路径不符"
+		card.notice = m.ui().text("交互详情与当前待处理项的身份或任务路径不符", "Details do not match the pending item or task path.")
 	default:
 		card.detail, card.lineage = &msg.detail, msg.detail.Lineage
 	}

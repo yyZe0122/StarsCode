@@ -35,6 +35,14 @@ func (h *tuiInteractionHost) ListRoots(context.Context, localipc.ListRootsParams
 	return h.list, nil
 }
 
+func (h *tuiInteractionHost) GetTurnSteers(_ context.Context, p localipc.GetTurnSteersParams) (localipc.TurnSteersResult, error) {
+	if p.TreeID != h.other.TreeID || p.RunID != h.other.RunID {
+		return localipc.TurnSteersResult{}, localipc.CommandError("not_found")
+	}
+	return localipc.TurnSteersResult{HeadSeq: h.other.HeadSeq, RunID: h.other.RunID, StartSeq: h.other.StartSeq,
+		BindingSeq: h.other.StartSeq, Mode: "disabled", Items: []localipc.SteerItem{}}, nil
+}
+
 func (h *tuiInteractionHost) GetInteraction(params localipc.InteractionParams) (localipc.InteractionResult, error) {
 	if detail, exists := h.details[params]; exists {
 		return localipc.InteractionResult{Interaction: detail}, nil
@@ -307,6 +315,8 @@ func TestCoreTUIInteractionRecoversReceiptOnTheCurrentTree(t *testing.T) {
 			if writes.Load() != 1 || dials.Load() != 1 {
 				t.Fatalf("write executed %d times and redial ran %d times", writes.Load(), dials.Load())
 			}
+			tuiCheckDisconnectedWire(t, previousReqs)
+			tuiPendingRequest(t, m, initial)
 			if changed {
 				tuiViewContains(t, m, "run_unresolved", "应答结果未知")
 				if m.client != client || next != nil || tuiPress(m, tea.KeyEnter) != nil || m.work != nil {
@@ -319,16 +329,15 @@ func TestCoreTUIInteractionRecoversReceiptOnTheCurrentTree(t *testing.T) {
 				}
 				return
 			}
-			if replayed := tuiRecorded(t, ctx, nextReqs, "answer_question"); !reflect.DeepEqual(replayed, initial) {
-				t.Fatalf("receipt retrieval changed ID or params: %+v vs %+v", replayed, initial)
-			}
 			resumed := tuiRecorded(t, ctx, nextReqs, "subscribe")
 			if resumed.Params != (localipc.SubscribeParams{TreeID: tuiTreeB, AfterSeq: 6}) || m.client == client || len(m.root.Pending) != 0 {
 				t.Fatalf("answer recovery subscribed away from current applied cursor: %+v", resumed)
 			}
+			tuiCheckOriginal(t, m, nextReqs, initial, true)
 			tuiPublish(t, server, tuiDriverEvent(t, tuiTreeB, tuiRun2, 7, driver.Event{Type: "delta", Text: " view"}))
 			_ = tuiStep(t, m, next)
-			if m.root.TreeID != tuiTreeB || m.root.HeadSeq != 7 || m.root.RootReply.Text != "other tree current view" {
+			if m.root.TreeID != tuiTreeB || m.root.HeadSeq != 7 || m.root.RootReply.Text != "other tree current view" ||
+				writes.Load() != 1 || len(nextReqs) != 0 {
 				t.Fatalf("recovered client did not follow the current tree: %+v", m.root)
 			}
 		})
@@ -384,10 +393,11 @@ func TestCoreTUIInteractionExplicitReopenAfterUnknownAnswer(t *testing.T) {
 			}
 			client := tuiOpenInteractionServer(t, ctx, tuiServePipe(t, ctx, oldServer, oldReqs, "answer_question"), redial)
 			m := tuiTestModel(t, ctx, tuiConfig(t, client, CoreTarget{TreeID: root.TreeID}, redial))
-			_, write, _ := tuiSubmitQuestion(t, m, oldReqs)
+			_, write, initial := tuiSubmitQuestion(t, m, oldReqs)
 			if tuiStep(t, m, write) != nil || m.phase != coreBlocked || m.client != client || dials.Load() != 1 {
 				t.Fatal("lost receipt across a Core restart did not leave the original view blocked")
 			}
+			tuiCheckDisconnectedWire(t, oldReqs)
 			tuiViewContains(t, m, "run_unresolved", "应答结果未知")
 			if exit := m.exitResult(); exit != (CoreExit{}) {
 				t.Fatalf("unknown answer produced a takeover identity before verification: %+v", exit)
@@ -422,6 +432,10 @@ func TestCoreTUIInteractionExplicitReopenAfterUnknownAnswer(t *testing.T) {
 			if m.client.Negotiated().InstanceID != tuiRestarted || m.turnView().RunParams != turn || m.phase != coreReady ||
 				m.root.State != "completed" || len(m.root.Pending) != 0 || answers.Load() != 1 || dials.Load() != 2 {
 				t.Fatalf("reopen did not verify the old turn on the new Core: %+v, answers=%d dials=%d", m.root, answers.Load(), dials.Load())
+			}
+			tuiCheckOriginal(t, m, readReqs, initial, false)
+			if answers.Load() != 1 || m.root.State != "completed" || m.turnView().RunParams != turn {
+				t.Fatal("a missing receipt changed the confirmed turn or repeated its answer")
 			}
 			select {
 			case req := <-replayReqs:
@@ -475,7 +489,7 @@ func TestCoreTUIInteractionUnknownAnswerFollowsOriginalTree(t *testing.T) {
 	}
 	client := tuiOpenInteractionServer(t, ctx, tuiServePipe(t, ctx, oldServer, oldReqs, "answer_question"), redial)
 	m := tuiTestModel(t, ctx, tuiConfig(t, client, CoreTarget{TreeID: root.TreeID}, redial))
-	_, write, _ := tuiSubmitQuestion(t, m, oldReqs)
+	_, write, initial := tuiSubmitQuestion(t, m, oldReqs)
 	tuiPress(m, tea.KeyEscape)
 	m.input.SetValue("/resume " + other.TreeID)
 	stream := tuiStep(t, m, tuiPress(m, tea.KeyEnter))
@@ -498,6 +512,7 @@ func TestCoreTUIInteractionUnknownAnswerFollowsOriginalTree(t *testing.T) {
 	if !strings.Contains(m.unresolved[root.TreeID], "run_unresolved") || m.unresolved[other.TreeID] != "" {
 		t.Fatal("the unresolved answer was not saved with tree A")
 	}
+	tuiCheckDisconnectedWire(t, oldReqs)
 	tuiPress(m, tea.KeyEscape)
 	m.input.SetValue("/resume " + root.TreeID)
 	_, ask := tuiSplitInteraction(t, tuiStep(t, m, tuiPress(m, tea.KeyEnter)))
@@ -512,6 +527,10 @@ func TestCoreTUIInteractionUnknownAnswerFollowsOriginalTree(t *testing.T) {
 		t.Fatal("tree A's matching pending card was not verified without replaying its answer")
 	}
 	tuiViewContains(t, m, "run_unresolved", "应答结果未知", "提问 #9", "子任务 dddddddd…")
+	tuiCheckOriginal(t, m, readReqs, initial, false)
+	if answers.Load() != 1 || !slices.Equal(m.root.Pending, root.Pending) || m.agentInteractionLock(m.interactions.cards[0].key) == nil {
+		t.Fatal("an absent receipt retired or unlocked the reopened card")
+	}
 	select {
 	case req := <-replayReqs:
 		t.Fatalf("write replay on a changed Core: %+v", req)
@@ -593,8 +612,10 @@ func TestCoreTUIInteractionReceiptRecoveryKeepsSessionPicker(t *testing.T) {
 			}
 			close(release)
 			next := tuiStep(t, m, write)
-			if replayed := tuiRecorded(t, ctx, nextReqs, "answer_question"); !reflect.DeepEqual(replayed, initial) || answers.Load() != 1 || dials.Load() != 1 {
-				t.Fatalf("same-instance recovery changed the logical answer: %+v", replayed)
+			tuiCheckDisconnectedWire(t, oldReqs)
+			tuiPendingRequest(t, m, initial)
+			if answers.Load() != 1 || dials.Load() != 1 {
+				t.Fatal("same-instance recovery repeated the answer or dial")
 			}
 			if m.sessions != picker || m.client == client || picker.client != m.client {
 				t.Fatal("answer receipt closed the picker or left it on the old client")
@@ -628,6 +649,10 @@ func TestCoreTUIInteractionReceiptRecoveryKeepsSessionPicker(t *testing.T) {
 			if req := tuiRecorded(t, ctx, nextReqs, "subscribe"); req.Params != (localipc.SubscribeParams{TreeID: other.TreeID, AfterSeq: other.HeadSeq}) ||
 				m.root.TreeID != other.TreeID || m.sessions != nil || dials.Load() != 1 {
 				t.Fatalf("selection did not open tree B on the replacement: %+v", req)
+			}
+			tuiCheckOriginal(t, m, nextReqs, initial, true)
+			if m.root.TreeID != other.TreeID || answers.Load() != 1 || dials.Load() != 1 || len(nextReqs) != 0 {
+				t.Fatal("original receipt changed the selection or repeated an operation")
 			}
 		})
 	}

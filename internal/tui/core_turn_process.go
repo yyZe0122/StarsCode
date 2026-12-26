@@ -35,43 +35,43 @@ func (p *coreTurnProcess) matchesBlock(id coreBlockID) bool {
 	return p != nil && p.tree == id.TreeID && max(p.start, p.end) == id.seq
 }
 
-func processIssueLabel(kind string) string {
+func (l uiLanguage) processIssueLabel(kind string) string {
 	switch kind {
 	case "failed":
-		return "失败"
+		return l.text("失败", "Failed")
 	case "error":
-		return "异常"
+		return l.text("异常", "Error")
 	case "truncated":
-		return "已截断"
+		return l.text("已截断", "Truncated")
 	case "unknown":
-		return "结果未知"
+		return l.text("结果未知", "Unknown")
 	}
 	return ""
 }
 
-func (p *coreTurnProcess) label() string {
-	label := "执行过程"
+func (p *coreTurnProcess) label(l uiLanguage) string {
+	label := l.text("执行过程", "Execution details")
 	if p.end == 0 {
-		label = "执行中"
+		label = l.text("执行中", "Running")
 	}
 	s := p.summary
 	// Keep warnings ahead of routine counts on narrow terminals.
 	for _, issue := range s.Issues {
-		label += fmt.Sprintf(" · %s %d", processIssueLabel(issue.Kind), issue.Count)
+		label += fmt.Sprintf(" · %s %d", l.processIssueLabel(issue.Kind), issue.Count)
 		if issue.Kind == "failed" {
-			label += fmt.Sprintf("（首条事件 #%d）", issue.FirstSeq)
+			label += fmt.Sprintf(l.text("（首条事件 #%d）", " (first event #%d)"), issue.FirstSeq)
 		}
 	}
 	if s.ThinkingBlocks != 0 {
-		label += fmt.Sprintf(" · 思考 %d", s.ThinkingBlocks)
+		label += fmt.Sprintf(l.text(" · 思考 %d", " · Reasoning %d"), s.ThinkingBlocks)
 	}
 	if s.ToolCalls+s.ToolProgress+s.ToolResults != 0 {
-		label += fmt.Sprintf(" · 工具调用 %d · 进度 %d · 结果 %d", s.ToolCalls, s.ToolProgress, s.ToolResults)
+		label += fmt.Sprintf(l.text(" · 工具调用 %d · 进度 %d · 结果 %d", " · Calls %d · Progress %d · Results %d"), s.ToolCalls, s.ToolProgress, s.ToolResults)
 	}
 	return label
 }
 
-func (p *coreTurnProcess) layout(width int, stats *corePaintStats) {
+func (p *coreTurnProcess) layout(width int, stats *corePaintStats, l uiLanguage) {
 	switch {
 	case len(p.details.blocks) != 0:
 		p.lines = nil
@@ -82,7 +82,7 @@ func (p *coreTurnProcess) layout(width int, stats *corePaintStats) {
 	case p.problem != "":
 		p.lines = coreWrappedLines(cleanCoreText(p.problem), width)
 	default:
-		p.lines = []string{"正在读取执行过程…"}
+		p.lines = []string{l.text("正在读取执行过程…", "Loading execution details…")}
 	}
 }
 
@@ -113,12 +113,13 @@ func (m *coreModel) requestProcessFor(id coreBlockID) tea.Cmd {
 	}
 	stream, client := m.stream, m.client
 	p.loading, p.problem = stream, ""
-	p.layout(m.width, &m.paintStats)
+	p.layout(m.width, &m.paintStats, m.ui())
 	h.output.indexFrom(0)
 	params := localipc.RootTurnItemsParams{
 		Workspace: m.cfg.Workspace, TreeID: id.TreeID, RunID: id.RunID, HeadSeq: p.head, Section: "process",
 	}
 	start, end, summary := p.start, p.end, p.summary
+	l := m.ui()
 	return func() tea.Msg {
 		items, open, err := readTurnSection(stream.ctx, client, params, start, summary.ItemCount)
 		if err == nil {
@@ -134,24 +135,28 @@ func (m *coreModel) requestProcessFor(id coreBlockID) tea.Cmd {
 		}
 		reply := coreProcessReply{stream: stream, process: p, run: id.RunID, open: open, err: err}
 		if err == nil {
-			reply.blocks = processBlocks(id.RunParams, items, end != 0, open)
+			reply.blocks = l.processBlocks(id.RunParams, items, end != 0, open)
 		}
 		return reply
 	}
 }
 
 func processBlocks(turn localipc.RunParams, items []localipc.TurnItem, complete bool, open map[int64]coreToolCall) []coreOutputBlock {
+	return uiLanguage(false).processBlocks(turn, items, complete, open)
+}
+
+func (l uiLanguage) processBlocks(turn localipc.RunParams, items []localipc.TurnItem, complete bool, open map[int64]coreToolCall) []coreOutputBlock {
 	blocks := make([]coreOutputBlock, 0, len(items))
 	for _, item := range items {
 		b := coreOutputBlock{
-			id: coreBlockID{turn, item.FirstSeq}, lastSeq: item.LastSeq, kind: item.Type,
+			lang: l, id: coreBlockID{turn, item.FirstSeq}, lastSeq: item.LastSeq, kind: item.Type,
 			tool: item.Tool, toolCallSeq: item.ToolCallSeq, sealed: true,
 		}
 		if !hideToolText(item.Type, item.Tool) {
 			b.text = item.Text
 		}
 		for _, issue := range item.Issues {
-			b.toolNote += " · " + processIssueLabel(issue)
+			b.toolNote += " · " + l.processIssueLabel(issue)
 		}
 		if item.ToolCallSeq == 0 {
 			// Keep thoughts and unlinked records readable in full, including
@@ -161,7 +166,7 @@ func processBlocks(turn localipc.RunParams, items []localipc.TurnItem, complete 
 			}
 			b.text, b.kind = b.label()+b.text, "process"
 		} else if _, missing := open[item.ToolCallSeq]; complete && item.Type == "tool_start" && missing {
-			b.toolNote = " · 未见结果"
+			b.toolNote = l.text(" · 未见结果", " · No result seen")
 		}
 		blocks = append(blocks, b)
 	}
@@ -182,7 +187,7 @@ func (m *coreModel) applyProcess(reply coreProcessReply) {
 	}
 	restored := false
 	if reply.err != nil {
-		p.problem = "读取执行过程失败 · " + reply.err.Error()
+		p.problem = m.ui().text("读取执行过程失败 · ", "Cannot load execution details · ") + reply.err.Error()
 	} else {
 		// A live continuation may have been toggled during the read.
 		p.details.blocks = reply.blocks
@@ -196,7 +201,7 @@ func (m *coreModel) applyProcess(reply coreProcessReply) {
 			}
 		}
 	}
-	p.layout(m.width, &m.paintStats)
+	p.layout(m.width, &m.paintStats, m.ui())
 	m.history.output.indexFrom(0)
 	if restored {
 		m.refresh(false)

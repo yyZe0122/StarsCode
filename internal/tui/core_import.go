@@ -37,66 +37,66 @@ func (m *coreModel) checkImport() tea.Cmd {
 	return m.readHandoffInfo(m.importInfo)
 }
 
-func importReason(reason string) string {
+func (l uiLanguage) importReason(reason string) string {
 	switch reason {
 	case "empty":
-		return "没有可压缩资料"
+		return l.text("没有可压缩资料", "No material to compress")
 	case "unavailable":
-		return "压缩模型或调用预算不可用"
+		return l.text("压缩模型或调用预算不可用", "Compression model or call budget unavailable")
 	case "failed":
-		return "压缩模型调用失败"
+		return l.text("压缩模型调用失败", "Compression model call failed")
 	case "invalid":
-		return "模型摘要不可用"
+		return l.text("模型摘要不可用", "Model summary unavailable")
 	case "overflow":
-		return "压缩输入或摘要超出窗口"
+		return l.text("压缩输入或摘要超出窗口", "Input or summary exceeds context window")
 	}
 	return ""
 }
 
-func importRoute(mode, model, reason string) string {
+func (l uiLanguage) importRoute(mode, model, reason string) string {
 	if mode == "model" {
-		return "模型压缩 · " + model
+		return l.text("模型压缩 · ", "Model compression · ") + model
 	}
 	if reason != "" {
-		return "本地精简 · " + importReason(reason)
+		return l.text("本地精简 · ", "Local compression · ") + l.importReason(reason)
 	}
-	return "本地精简"
+	return l.text("本地精简", "Local compression")
 }
 
-func importResult(v *localipc.HandoffImport) string {
+func (l uiLanguage) importResult(v *localipc.HandoffImport) string {
 	r := v.Result
 	if r == nil {
-		return "尚无压缩成品"
+		return l.text("尚无压缩成品", "No compressed result yet")
 	}
-	text := importRoute(r.Mode, v.Model, r.Reason)
+	text := l.importRoute(r.Mode, v.Model, r.Reason)
 	if v.Mode == "model" && r.Mode == "local" {
 		if r.Attempted {
-			text += "，已调用模型后回退"
+			text += l.text("，已调用模型后回退", ", fell back after model call")
 		} else {
-			text += "，未调用模型"
+			text += l.text("，未调用模型", ", no model call")
 		}
 	}
-	return fmt.Sprintf("压缩完成 · %s · 成品 %d 字节", text, r.Bytes)
+	return fmt.Sprintf(l.text("压缩完成 · %s · 成品 %d 字节", "Compressed · %s · %d bytes"), text, r.Bytes)
 }
 
 func (m *coreModel) reportImport(p *coreHandoffInfo) {
 	v := p.record.Import
 	outcome := m.handoffOutcomes[p.turn.RunParams]
-	text := importResult(v)
+	text := m.ui().importResult(v)
 	if v.Result != nil {
 		outcome.product = new(*v.Result)
 	}
 	if p.record.State == localipc.HandoffUnconfirmed {
 		if unsentHandoff(outcome.reason) {
 			if p.record.Reason == "handoff_context_overflow" {
-				text += " · " + sharedReason(p.record.Reason)
+				text += " · " + m.ui().sharedReason(p.record.Reason)
 			}
-			text += " · 目标未收到，请重新预览并确认"
+			text += m.ui().text(" · 目标未收到，请重新预览并确认", " · Not delivered. Preview and confirm again.")
 			if v.Result == nil && v.Mode == "model" {
-				text += " · 压缩模型可能已调用并计费"
+				text += m.ui().text(" · 压缩模型可能已调用并计费", " · Compression model may have been called and billed")
 			}
 		} else {
-			text += " · 交接投递未确认，勿重发或改投"
+			text += m.ui().text(" · 交接投递未确认，勿重发或改投", " · Delivery unconfirmed. Do not resend or redirect.")
 		}
 	}
 	outcome.summary = text

@@ -88,7 +88,7 @@ func (p *starChain) changeIntent(back bool) {
 // tasks. Keep seed upload separate from read-only preflight.
 func (p *starChain) startParams() localipc.WorkflowStartParams {
 	d := p.draft
-	params := localipc.WorkflowStartParams{Workspace: p.dir.path, Ref: chainRef(p.detail), Input: d.task,
+	params := localipc.WorkflowStartParams{Workspace: p.dir.path, Ref: chainRef(p.detail), Input: d.task, PromptLanguage: p.language,
 		MainModel: d.model, StrictAcceptance: d.strict, ShareTaskReports: d.share}
 	for _, n := range p.detail.Workflow.Nodes {
 		if intent := d.intents[n.NodeID]; intent != "" {
@@ -108,7 +108,7 @@ func (p *starChain) startParams() localipc.WorkflowStartParams {
 func chainPreflightParams(params localipc.WorkflowStartParams) localipc.WorkflowPreflightParams {
 	return localipc.WorkflowPreflightParams{Workspace: params.Workspace, Ref: params.Ref, MainModel: params.MainModel,
 		PermissionIntents: params.PermissionIntents, ShareTaskReports: params.ShareTaskReports,
-		ReviewSharing: params.ReviewSharing, IncludeBudget: true}
+		ReviewSharing: params.ReviewSharing, IncludeBudget: true, PromptLanguage: params.PromptLanguage}
 }
 
 func (p *starChain) preflight(m *coreModel) tea.Cmd {
@@ -267,6 +267,12 @@ func (p *starChain) launch(m *coreModel) tea.Cmd {
 // remains available even when following the new tree immediately fails.
 func (p *starChain) start(m *coreModel, params localipc.WorkflowStartParams) tea.Cmd {
 	if p.existing(chainTarget{params.Workspace, params.Ref}) {
+		return nil
+	}
+	if reason := m.terminalWorkspaceBlock(params.Workspace); reason != "" {
+		p.show("prepare")
+		p.invalidate()
+		p.note = reason
 		return nil
 	}
 	if params.MediaOutput || p.draft.seed.path != "" {

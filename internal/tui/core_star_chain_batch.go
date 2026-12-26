@@ -285,6 +285,12 @@ func (p *starChain) beginBatch(m *coreModel, run bool) tea.Cmd {
 // stops the sequence. Resume rechecks committed steps, never recreates them.
 func (p *starChain) nextStep(m *coreModel) tea.Cmd {
 	b := p.batch
+	if b.graph.Scope == driver.ProjectScope {
+		if reason := m.terminalWorkspaceBlock(b.dir.path); reason != "" {
+			p.note = reason
+			return nil
+		}
+	}
 	if !p.current(m) || p.client.Disconnected() || b.dir.check() != nil || !sameStarsPath(b.dir.path, p.dir.path) {
 		p.note = "目录或连接已变，后续步骤已停止"
 		return nil

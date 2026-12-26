@@ -53,13 +53,13 @@ func (m *coreModel) starsBadge() string {
 	pending := len(s.pending) + len(s.controls.pending) + s.chains.pendingCount()
 	switch {
 	case pending > 0:
-		return fmt.Sprintf("F4 群星 · 待核实 %d", pending)
+		return fmt.Sprintf(m.ui().text("F4 群星 · 待核实 %d", "F4 Stars · Verify %d"), pending)
 	case !m.client.Negotiated().Allows(localipc.ListWorkflowSessions):
 		return ""
 	case m.root.TreeKind == localipc.TreeKindWorkflow:
-		return "F4 群星进度"
+		return m.ui().text("F4 群星进度", "F4 Workflow")
 	default:
-		return "F4 群星" + s.badge
+		return m.ui().text("F4 群星", "F4 Stars") + s.badge
 	}
 }
 
@@ -231,9 +231,9 @@ func (m *coreModel) receiveStarsList(msg starsListMsg) tea.Cmd {
 				running++
 			}
 		}
-		s.badge = fmt.Sprintf(" · 上次待办 %d 运行 %d", starsTodoCount(s.rows), running)
+		s.badge = fmt.Sprintf(m.ui().text(" 上次待办 %d 运行 %d", " Last pending %d running %d"), starsTodoCount(s.rows), running)
 		if s.partial {
-			s.badge += "（部分）"
+			s.badge += m.ui().text("（部分）", " (partial)")
 		}
 	}
 	m.filterStars()

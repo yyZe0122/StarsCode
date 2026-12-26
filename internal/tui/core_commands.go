@@ -27,6 +27,7 @@ const (
 	coreRewind
 	coreCheckHandoff
 	coreCheckConnect
+	coreAgentAction
 )
 
 // There is one command that can replace the connection at a time. The stream
@@ -38,6 +39,8 @@ type coreWork struct {
 	answer      coreInteractionKey
 	group       *coreQuestionGroup
 	starWrite   *starControlWrite
+	agentWrite  *agentWrite
+	agentPanel  *agentControlPanel
 	input       string
 	draftKey    string
 	selection   coreTurnSelection
@@ -74,6 +77,9 @@ type coreWorkResult struct {
 }
 
 func (m *coreModel) begin(w *coreWork, fn func(context.Context) coreWorkResult) tea.Cmd {
+	if w.kind == coreStart {
+		m.forgetDraft(agentScope{m.cfg.Workspace, w.draftKey})
+	}
 	w.gen, w.done = m.gen, make(chan struct{})
 	ctx := m.ctx
 	if w.kind == coreLoad || w.kind == coreResume || w.kind == coreListSessions || w.kind == coreCheckConnect {
@@ -97,6 +103,7 @@ func (m *coreModel) begin(w *coreWork, fn func(context.Context) coreWorkResult) 
 }
 
 func (m *coreModel) finishWork(w *coreWork) tea.Cmd {
+	tr := m.ui().text
 	follow := m.atOutputBottom()
 	m.work = nil
 	if w.stop != nil {
@@ -105,7 +112,7 @@ func (m *coreModel) finishWork(w *coreWork) tea.Cmd {
 	r := w.result
 	if w.kind == coreCheckConnect && r.client != nil {
 		if r.client.Disconnected() {
-			r.connect.outcome = connectOutcome{unknown: true, problem: "连接再次断开，请重新核实原请求"}
+			r.connect.outcome = connectOutcome{unknown: true, problem: tr("连接再次断开，请重新核实原请求", "Disconnected again. Verify the original request.")}
 		}
 		// A healthy main connection still owns its live subscriptions.
 		if !m.client.Disconnected() || r.connect.outcome.unknown || !m.currentConnectJob(r.connect.job) {
@@ -188,7 +195,7 @@ func (m *coreModel) finishWork(w *coreWork) tea.Cmd {
 				card.retryDetail()
 			} else {
 				m.closePanel()
-				m.notice = coreInteractionsUnsupported
+				m.notice = m.ui().unsupported()
 			}
 		}
 		if w.kind != coreLoad && m.phase == coreReconnecting {
@@ -197,6 +204,9 @@ func (m *coreModel) finishWork(w *coreWork) tea.Cmd {
 	}
 	if w.kind == coreCheckConnect {
 		return m.receiveConnect(*r.connect)
+	}
+	if w.agentWrite != nil && m.finishAgentWrite(w) {
+		return listCmd
 	}
 	if w.kind == coreStart {
 		if r.err != nil {
@@ -246,8 +256,10 @@ func (m *coreModel) finishWork(w *coreWork) tea.Cmd {
 		case coreCheckHandoff:
 			infoCmd = m.finishHandoffCheck(w)
 		case coreRewind:
-			m.closePanel()
-			m.notice = rewindOutcome(r)
+			m.notice = m.ui().rewindOutcome(r)
+			if coreErrorCode(r.err) == localipc.CodeRunUnresolved {
+				m.notice += " · " + m.ui().agentVerifyNotice()
+			}
 			m.target.RunID = ""
 			m.setHistoryHead(0)
 			m.resetOutput()
@@ -256,18 +268,18 @@ func (m *coreModel) finishWork(w *coreWork) tea.Cmd {
 		case coreUpdateShared:
 			if w.turn == m.turnView() {
 				if r.err == nil {
-					m.notice = "共享资料已更新，按 F8 重新读取"
+					m.notice = tr("共享资料已更新，按 F8 重新读取", "Shared material updated. Press F8 to reload.")
 				} else {
 					m.writeError(r.err, false)
-					if coreErrorCode(r.err) == "run_unresolved" {
-						m.notice = "共享资料更改结果未知，请重新打开会话核实，勿重复提交"
-					}
 				}
 			}
 		case coreCancel:
 			if w.turn == m.turnView() && m.root.State == "running" {
 				if r.err == nil {
-					m.notice = "已请求取消"
+					m.notice = tr("已请求取消", "Cancellation requested")
+					if w.agentWrite != nil {
+						m.notice += tr("，等待实际终态", ". Waiting for the final state.")
+					}
 				} else {
 					// coreclient reports a lost write receipt as run_unresolved.
 					m.cancelSent = coreErrorCode(r.err) == "run_unresolved"
@@ -281,6 +293,7 @@ func (m *coreModel) finishWork(w *coreWork) tea.Cmd {
 }
 
 func (m *coreModel) restoreRejectedDraft(w *coreWork) {
+	tr := m.ui().text
 	err := w.result.err
 	code := coreErrorCode(err)
 	current, late := w.draftKey == m.draftKey, w.gen != m.gen
@@ -305,11 +318,11 @@ func (m *coreModel) restoreRejectedDraft(w *coreWork) {
 	}
 	switch {
 	case !current || late && code == "run_unresolved":
-		m.unresolved[w.draftKey] = coreTurnError(err, w.handoffBase != 0)
+		m.unresolved[w.draftKey] = m.ui().coreTurnError(err, w.handoffBase != 0)
 	case !late || code == string(driver.BindingMismatch) && w.draftKey != "" && w.draftKey == m.root.TreeID:
 		m.writeError(err, w.handoffBase != 0)
 	case rejected:
-		m.notice = coreTurnError(err, w.handoffBase != 0)
+		m.notice = m.ui().coreTurnError(err, w.handoffBase != 0)
 	}
 	if w.handoffBase == 0 {
 		return
@@ -317,7 +330,7 @@ func (m *coreModel) restoreRejectedDraft(w *coreWork) {
 	switch code {
 	case "handoff_delivery_unconfirmed":
 		if current && !late {
-			m.notice = "交接投递未确认，请重新打开会话后按 F7 核实，勿重复发送或改投"
+			m.notice = tr("交接投递未确认，请重新打开会话后按 F7 核实，勿重复发送或改投", "Handoff delivery unconfirmed. Reopen the session and press F7 to verify. Do not resend or redirect.")
 			m.phase = coreBlocked
 			m.detach()
 		}
@@ -328,11 +341,11 @@ func (m *coreModel) restoreRejectedDraft(w *coreWork) {
 			m.pendingHandoffs[w.draftKey] = a
 		}
 		if late || !current {
-			m.notice = fmt.Sprintf("run_unresolved · 会话 %.8s… 的交接投递未确认", w.draftKey)
+			m.notice = fmt.Sprintf(tr("run_unresolved · 会话 %.8s… 的交接投递未确认", "run_unresolved · Handoff delivery unconfirmed for session %.8s…"), w.draftKey)
 			m.refresh(false)
 		}
 	case "run_busy", string(driver.InvalidHandoff):
-		notice := err.Error() + " · " + coreHandoffStale
+		notice := err.Error() + " · " + m.ui().handoffStale()
 		if current {
 			m.notice = notice
 			if !late && !m.hasPanel() {
@@ -345,53 +358,54 @@ func (m *coreModel) restoreRejectedDraft(w *coreWork) {
 	}
 }
 
-func coreTurnError(err error, handoff bool) string {
+func (l uiLanguage) coreTurnError(err error, handoff bool) string {
+	tr := l.text
 	switch code := coreErrorCode(err); code {
 	case "run_unresolved":
 		if handoff {
-			return handoffCheckNotice
+			return l.handoffCheckNotice()
 		}
 		return err.Error()
 	case "head_conflict", "invalid_cursor":
-		return "共享资料已更新，请按 F8 重新读取 · " + code
+		return tr("共享资料已更新，请按 F8 重新读取 · ", "Shared material changed. Press F8 to reload · ") + code
 	case "invalid_shared_context":
-		return "共享资料或选排不可用，请核对权限、排除项和当前版本 · " + code
+		return tr("共享资料或选排不可用，请核对权限、排除项和当前版本 · ", "Shared material or selection unavailable. Check permissions, exclusions and revision · ") + code
 	case "handoff_delivery_unconfirmed":
-		return "交接投递未确认，按 F7 核实原回执，勿重复发送或改投 · " + code
+		return tr("交接投递未确认，按 F7 核实原回执，勿重复发送或改投 · ", "Delivery unconfirmed. F7 checks the original receipt. Do not resend or redirect · ") + code
 	case "handoff_context_overflow":
-		return "交接超出上下文窗口，请减少资料或缩短问题 · " + code
+		return tr("交接超出上下文窗口，请减少资料或缩短问题 · ", "Handoff exceeds context window. Reduce material or shorten the question · ") + code
 	case "handoff_resume_unverified":
-		return "无法核实原线程末轮，交接暂停 · " + code
+		return tr("无法核实原线程末轮，交接暂停 · ", "Handoff paused. Could not verify the original thread’s last turn · ") + code
 	case "handoff_history_unverified":
-		return sharedReason(code) + " · " + code
+		return l.sharedReason(code) + " · " + code
 	case "context_withdrawn":
-		return "原线程含撤回资料，不能继续使用，外部已收到的副本无法抹去 · " + code
+		return tr("原线程含撤回资料，不能继续使用，外部已收到的副本无法抹去 · ", "The original thread contains withdrawn material and cannot be reused. External copies cannot be erased · ") + code
 	case "profile_candidates_exhausted":
-		return "角色候选已耗尽，请检查角色配置和可用额度 · " + code
+		return tr("角色候选已耗尽，请检查角色配置和可用额度 · ", "No profile candidates left. Check profile settings and available quota · ") + code
 	case "session_archived":
-		return "会话已归档，只能查看。请先恢复会话，或用 /new 新建会话 · " + code
+		return tr("会话已归档，只能查看。请先恢复会话，或用 /new 新建会话 · ", "Archived session is read-only. Restore it or start a session with /new · ") + code
 	case "session_binding_missing":
-		return "缺少连接身份摘要，历史只读。请用 /new 新建会话 · " + code
+		return tr("缺少连接身份摘要，历史只读。请用 /new 新建会话 · ", "Connection identity missing. History is read-only. Start a session with /new · ") + code
 	case "session_connection_changed":
-		return "原连接已删除或变更，续聊暂停。可选择其他连接并确认文字交接，或恢复原连接。不会自动重发 · " + code
+		return tr("原连接已删除或变更，续聊暂停。可选择其他连接并确认文字交接，或恢复原连接。不会自动重发 · ", "Session paused. Original connection removed or changed. Restore it or confirm a text handoff to another connection. No automatic resend · ") + code
 	case localipc.CodeResumeUnavailable:
-		return "无法恢复原会话，问题未发送。请核对交接预览，确认后才会新开后端线程 · " + code
+		return tr("无法恢复原会话，问题未发送。请核对交接预览，确认后才会新开后端线程 · ", "Cannot resume. Question unsent. Review the handoff and confirm before opening a new backend thread · ") + code
 	case string(driver.ResumeUnsupported):
 		if handoff {
-			return sharedReason(code) + " · " + code
+			return l.sharedReason(code) + " · " + code
 		}
-		return "程序不支持恢复会话，已有历史会保留。可换模型交接或用 /new 新建，不会自动重发 · " + code
+		return tr("程序不支持恢复会话，已有历史会保留。可换模型交接或用 /new 新建，不会自动重发 · ", "Program cannot resume sessions. History is preserved. Hand off to another model or use /new. No automatic resend · ") + code
 	case "runtime_directory_error":
-		return "无法使用本机 Codex 运行目录，请检查目录和访问权限 · " + code
+		return tr("无法使用本机 Codex 运行目录，请检查目录和访问权限 · ", "Cannot use the local Codex runtime directory. Check the path and permissions · ") + code
 	case "official_permission_unavailable":
-		return "官方程序未确认所选权限，请核对连接的权限模式和官方策略 · " + code
+		return tr("官方程序未确认所选权限，请核对连接的权限模式和官方策略 · ", "The official program did not confirm permissions. Check the permission mode and program policy · ") + code
 	default:
 		return err.Error()
 	}
 }
 
 func (m *coreModel) writeError(err error, handoff bool) {
-	m.notice = coreTurnError(err, handoff)
+	m.notice = m.ui().coreTurnError(err, handoff)
 	switch coreErrorCode(err) {
 	case "run_unresolved":
 		m.detach()
@@ -412,6 +426,7 @@ func (m *coreModel) writeError(err error, handoff bool) {
 }
 
 func (m *coreModel) loadView() tea.Cmd {
+	l := m.ui()
 	phase, cfg, c := m.phase, m.cfg, m.client
 	target, prior := m.target, m.root
 	return m.begin(&coreWork{kind: coreLoad}, func(ctx context.Context) coreWorkResult {
@@ -421,12 +436,12 @@ func (m *coreModel) loadView() tea.Cmd {
 			verifyRun = prior.RunID
 		}
 		if phase != coreReconnecting {
-			r = locateCoreView(ctx, c, cfg.Workspace, target, prior, verifyRun)
+			r = l.locateCoreView(ctx, c, cfg.Workspace, target, prior, verifyRun)
 			if !cfg.Persistent || cfg.Redial == nil || !coreTransportLost(r.err) || ctx.Err() != nil {
 				return r
 			}
 		}
-		next, changed, err := redialCore(ctx, c, cfg.Redial)
+		next, changed, err := l.redialCore(ctx, c, cfg.Redial)
 		if err != nil {
 			r.err = err
 			return r
@@ -439,10 +454,10 @@ func (m *coreModel) loadView() tea.Cmd {
 		if changed {
 			verifyRun = prior.RunID
 		}
-		r = locateCoreView(ctx, next, cfg.Workspace, target, prior, verifyRun)
+		r = l.locateCoreView(ctx, next, cfg.Workspace, target, prior, verifyRun)
 		r.client, r.instanceChanged = next, changed
 		if changed && verifyRun != "" && r.err != nil {
-			r.err = fmt.Errorf("run_unresolved: Core 已换代，无法确认轮次 %s: %w", verifyRun, r.err)
+			r.err = fmt.Errorf(l.text("run_unresolved: Core 已换代，无法确认轮次 %s: %w", "run_unresolved: Core instance changed. Cannot verify turn %s: %w"), verifyRun, r.err)
 		}
 		return r
 	})
@@ -520,6 +535,10 @@ func (m *coreModel) markRunUnavailable(state string) {
 // The root query is also the workspace check. A run-specific status alone
 // cannot authorize opening the tree or identify the owner of its projection.
 func locateCoreView(ctx context.Context, c *coreclient.Client, workspace string, target CoreTarget, prior localipc.RootViewSnapshot, verifyRun string) coreWorkResult {
+	return uiLanguage(false).locateCoreView(ctx, c, workspace, target, prior, verifyRun)
+}
+
+func (l uiLanguage) locateCoreView(ctx context.Context, c *coreclient.Client, workspace string, target CoreTarget, prior localipc.RootViewSnapshot, verifyRun string) coreWorkResult {
 	var partial bool
 	if target.Continue {
 		latest, err := c.LatestRoot(ctx, localipc.LatestRootParams{Workspace: workspace})
@@ -568,7 +587,7 @@ func locateCoreView(ctx context.Context, c *coreclient.Client, workspace string,
 			return r
 		}
 		if status.State != "running" || attempt != 0 {
-			return coreWorkResult{partial: partial, err: localipc.Error{Code: "run_unresolved", Detail: "无法确认轮次 " + wanted + " 的首屏"}}
+			return coreWorkResult{partial: partial, err: localipc.Error{Code: "run_unresolved", Detail: fmt.Sprintf(l.text("无法确认轮次 %s 的首屏", "Cannot verify the initial view of turn %s"), wanted)}}
 		}
 		// The requested turn started between root_view and status. Read a
 		// fresh projection, then check the exact status if it already ended.

@@ -22,12 +22,12 @@ func (q inspectQuery) turns(ctx context.Context, c *coreclient.Client, workspace
 	if err != nil {
 		return inspectPage{}, err
 	}
-	p := inspectPage{title: "选择轮次 · 用量", next: r.RootTurns.NextBeforeStartSeq, empty: "没有可查轮次"}
+	p := inspectPage{title: q.lang.text("选择轮次 · 用量", "Choose turn · Usage"), next: r.RootTurns.NextBeforeStartSeq, empty: q.lang.text("没有可查轮次", "No turns available")}
 	if q.section == localipc.TurnDiff {
-		p.title = "选择轮次 · 检查点差异"
+		p.title = q.lang.text("选择轮次 · 检查点差异", "Choose turn · Checkpoint diff")
 	}
 	for _, t := range slices.Backward(r.RootTurns.Turns) {
-		label := fmt.Sprintf("#%d %s · %s · %s", t.StartSeq, taskStateName(t.State), t.StartedAt, t.RunID)
+		label := fmt.Sprintf("#%d %s · %s · %s", t.StartSeq, q.lang.taskStateName(t.State), t.StartedAt, t.RunID)
 		p.items = append(p.items, inspectItem{label: label, open: &inspectQuery{method: q.section, run: t.RunID, admission: t.StartSeq}})
 	}
 	return p, nil

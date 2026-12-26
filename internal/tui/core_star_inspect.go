@@ -14,6 +14,7 @@ import (
 // Only cursor positions survive a page change. Back never restores a cached
 // body, and one new request pointer identifies each visit to the same page.
 type inspectQuery struct {
+	lang                              uiLanguage
 	method, task, run, section, entry string
 	head, admission, offset           int64
 	before                            bool

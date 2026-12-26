@@ -25,6 +25,7 @@ type coreOutputSource struct {
 }
 
 type coreOutputBlock struct {
+	lang             uiLanguage
 	id               coreBlockID
 	lastSeq          int64
 	toolCallSeq      int64
@@ -161,7 +162,7 @@ func (m *coreModel) addReplyExcerpt() {
 		// The excerpt has a head but carries no original block boundaries.
 		b := coreOutputBlock{
 			id: coreBlockID{m.turnView().RunParams, m.root.HeadSeq}, lastSeq: m.root.HeadSeq,
-			kind: "excerpt", text: reply.Text, sealed: true, truncated: reply.Truncated,
+			lang: m.ui(), kind: "excerpt", text: reply.Text, sealed: true, truncated: reply.Truncated,
 		}
 		b.layout(m.width, &m.paintStats)
 		o.bytes += len(b.text)
@@ -186,6 +187,7 @@ func (m *coreModel) addBlock(seq int64, b coreOutputBlock) *coreOutputBlock {
 			m.paintTail()
 		}
 	}
+	b.lang = m.ui()
 	b.id, b.lastSeq = coreBlockID{m.turnView().RunParams, seq}, seq
 	if streaming {
 		b.stream = &coreTextStream{}
@@ -389,15 +391,15 @@ func (b *coreOutputBlock) row(i, width int, focused bool) string {
 
 func (b *coreOutputBlock) label() string {
 	if b.process != nil {
-		return b.process.label()
+		return b.process.label(b.lang)
 	}
 	switch b.kind {
 	case "thinking":
-		return "思考"
+		return b.lang.text("思考", "Reasoning")
 	case "tool_start", "tool_progress", "tool_end":
-		label := toolEventLabel(b.kind, b.tool, b.toolCallSeq, b.id.seq)
+		label := b.lang.toolEventLabel(b.kind, b.tool, b.toolCallSeq, b.id.seq)
 		if b.kind == "tool_end" && b.text == "" && (b.tool == "mcp__starscode__task" || b.tool == "mcp__starscode__task_batch" || b.tool == "task_batch") {
-			label += " · 未附分派明细"
+			label += b.lang.text(" · 未附分派明细", " · No delegation details")
 		}
 		return label + b.toolNote
 	default:
@@ -415,33 +417,37 @@ func hideToolText(kind, name string) bool {
 }
 
 func toolEventLabel(kind, name string, call, seq int64) string {
-	label := "工具调用 · 关联不确定"
+	return uiLanguage(false).toolEventLabel(kind, name, call, seq)
+}
+
+func (l uiLanguage) toolEventLabel(kind, name string, call, seq int64) string {
+	label := l.text("工具调用 · 关联不确定", "Tool call · Uncertain link")
 	if call > 0 {
-		label = fmt.Sprintf("工具调用 #%d", call)
+		label = fmt.Sprintf(l.text("工具调用 #%d", "Tool call #%d"), call)
 	}
 	switch kind {
 	case "tool_start":
-		label += " · 开始"
+		label += l.text(" · 开始", " · Start")
 	case "tool_progress":
-		label += " · 进度"
+		label += l.text(" · 进度", " · Progress")
 	case "tool_end":
-		label += " · 结果"
+		label += l.text(" · 结果", " · Result")
 		if recallTool(name) {
-			label += " · 内容已隐藏"
+			label += l.text(" · 内容已隐藏", " · Content hidden")
 		}
 	}
-	return appendOutputLabel(label, outputToolName(name)) + fmt.Sprintf(" · 事件 #%d", seq)
+	return appendOutputLabel(label, l.outputToolName(name)) + fmt.Sprintf(l.text(" · 事件 #%d", " · Event #%d"), seq)
 }
 
-func outputToolName(name string) string {
+func (l uiLanguage) outputToolName(name string) string {
 	switch name {
 	case "task", "mcp__starscode__task":
-		return "分派子任务 (task)"
+		return l.text("分派子任务 (task)", "Delegate task (task)")
 	case "task_batch", "mcp__starscode__task_batch":
-		return "批量分派子任务 (task_batch)"
+		return l.text("批量分派子任务 (task_batch)", "Delegate tasks (task_batch)")
 	}
 	if strings.TrimSpace(cleanCoreText(name)) == "" {
-		return "工具（名称未记录）"
+		return l.text("工具（名称未记录）", "Tool (name unavailable)")
 	}
 	return name
 }
@@ -490,23 +496,23 @@ func (b *coreOutputBlock) layout(width int, stats *corePaintStats) {
 	}
 	body := cleanCoreText(b.text)
 	if b.process != nil {
-		b.process.layout(width, stats)
+		b.process.layout(width, stats, b.lang)
 	}
 	switch b.kind {
 	case driver.ModelFallback:
 		switch b.text {
 		case "session":
-			body = "Claude Code 会话发生过模型回退。StarsCode 保留原模型选择。"
+			body = b.lang.text("Claude Code 会话发生过模型回退。StarsCode 保留原模型选择。", "Claude Code fell back to another model. StarsCode kept the selected model.")
 		case "local":
-			body = "Claude Code 局部回复发生过模型回退。StarsCode 保留原模型选择。"
+			body = b.lang.text("Claude Code 局部回复发生过模型回退。StarsCode 保留原模型选择。", "Claude Code used a fallback for part of this reply. StarsCode kept the selected model.")
 		default:
 			b.lines = nil
 			return
 		}
 	case "excerpt":
-		body = "历史节选\n" + body
+		body = b.lang.text("历史节选\n", "History excerpt\n") + body
 		if b.truncated {
-			body += "\n… 根回复节选已截断 …"
+			body += b.lang.text("\n… 根回复节选已截断 …", "\n… Root reply excerpt truncated …")
 		}
 	case "tool_progress":
 		if b.toolCallSeq == 0 {
@@ -526,9 +532,9 @@ func (b *coreOutputBlock) layout(width int, stats *corePaintStats) {
 		if body != "" {
 			body = "\n" + body
 		}
-		body = "轮次 ID " + b.id.RunID + body
+		body = b.lang.text("轮次 ID ", "Turn ID ") + b.id.RunID + body
 	case "run.finished":
-		body = "轮次 · " + body
+		body = b.lang.text("轮次 · ", "Turn · ") + body
 	}
 	if b.candidate != "" {
 		if body != "" {

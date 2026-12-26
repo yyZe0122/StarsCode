@@ -122,6 +122,10 @@ func (m *coreModel) starsWriteKey(key string) tea.Cmd {
 				s.note = "任务或授权已变化，请重新核实"
 				return nil
 			}
+			if reason := m.terminalWorkspaceBlock(r.Workspace); reason != "" {
+				s.note = reason
+				return nil
+			}
 			s.pending = append(s.pending, w)
 			return m.submitStarsWrite(w, false)
 		}

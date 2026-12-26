@@ -7,6 +7,7 @@ import (
 	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/yyZe0122/starscode/v2/internal/coreclient"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 )
@@ -14,6 +15,7 @@ import (
 const coreHandoffStale = "交接确认已失效，请重新准备"
 
 type coreHandoffPanel struct {
+	client      *coreclient.Client
 	turn        coreRunView
 	instance    string
 	input       string
@@ -52,6 +54,7 @@ func (p *coreHandoffPanel) stopPrepare() {
 
 func (m *coreModel) handoffBoundary() bool {
 	return m.root.TreeKind != localipc.TreeKindWorkflow && m.root.TreeID != "" && m.root.TreeID == m.target.TreeID &&
+		!m.sessionReadOnly() && !m.client.Disconnected() &&
 		m.root.RunID == m.binding.runID && driver.TaskTerminal(m.root.State).Valid() &&
 		m.binding.selection.BackendRef != "" && !m.busy()
 }
@@ -76,23 +79,36 @@ func (m *coreModel) previewReplacement(input string, selection coreTurnSelection
 }
 
 func (m *coreModel) prepareSwitch(input string, selection coreTurnSelection, choices *localipc.HandoffContext) tea.Cmd {
+	if m.chatMediaDraft() != nil {
+		m.selectionNotice(m.ui().mediaTextOnly())
+		return nil
+	}
 	ack := m.client.Negotiated()
+	if problem := m.modelSelectionProblem(selection); problem != "" {
+		m.selectionNotice(problem)
+		return nil
+	}
 	switch {
+	case selection.profile != nil || selection.role != nil && *selection.role != m.binding.selection.Role:
+		m.selectionNotice(m.ui().text("交接不能更换恒星或职责，草稿已保留", "Handoff cannot change Star or role. Draft kept."))
 	case m.pendingHandoffs[m.draftKey] != nil:
-		m.selectionNotice(handoffCheckNotice)
+		m.selectionNotice(m.ui().handoffCheckNotice())
 	case !ack.Supports(localipc.GroupCore):
-		m.selectionNotice("unsupported_command · Core 未协商 core")
+		m.selectionNotice(m.ui().text("unsupported_command · Core 未协商 core", "unsupported_command · Core capability unavailable"))
 	case m.busy():
-		m.selectionNotice("run_busy · 当前轮次仍在运行")
+		m.selectionNotice(m.ui().text("run_busy · 当前轮次仍在运行", "run_busy · Turn still running"))
 	case !m.handoffBoundary():
-		m.selectionNotice("invalid_handoff · 请在最新轮次结束后准备交接")
+		m.selectionNotice(m.ui().text("invalid_handoff · 请在最新轮次结束后准备交接", "invalid_handoff · Wait for the latest turn to finish."))
 	case len(input) > driver.MaxHandoffInputBytes || !utf8.ValidString(input):
-		m.selectionNotice(fmt.Sprintf("invalid_input · 新问题须为 UTF-8，最多 %d 字节", driver.MaxHandoffInputBytes))
+		m.selectionNotice(fmt.Sprintf(m.ui().text("invalid_input · 新问题须为 UTF-8，最多 %d 字节", "invalid_input · New question must be UTF-8, up to %d bytes"), driver.MaxHandoffInputBytes))
 	case choices != nil && !ack.Supports(localipc.GroupCore):
-		m.selectionNotice("unsupported_command · 不支持共享资料，无法新开线程")
+		m.selectionNotice(m.ui().text("unsupported_command · 不支持共享资料，无法新开线程", "unsupported_command · Cannot create a new thread without shared context"))
 	default:
+		turn := m.modelTurnParams(input, selection)
 		params := localipc.PrepareHandoffParams{
-			Workspace: m.cfg.Workspace, TreeID: m.root.TreeID,
+			Workspace: turn.Workspace, TreeID: m.root.TreeID,
+			Mode: turn.Mode, Effort: turn.Effort, SystemPrompt: turn.SystemPrompt, SubagentModel: turn.SubagentModel,
+			PromptLanguage: turn.PromptLanguage, SkipHistoryMedia: turn.SkipHistoryMedia, PermissionTier: turn.PermissionTier,
 			Driver: m.binding.selection.Driver, Model: m.binding.selection.Model,
 		}
 		if target := selection.model; target != nil {
@@ -105,11 +121,8 @@ func (m *coreModel) prepareSwitch(input string, selection coreTurnSelection, cho
 				params.Context.Include, params.Context.Exclude = choices.Include, choices.Exclude
 			}
 		}
-		if selection.mode != nil {
-			params.Mode = new(string(*selection.mode))
-		}
 		m.setPanel(coreNoPanel)
-		p := &coreHandoffPanel{turn: m.turnView(), instance: ack.InstanceID, input: input, selection: selection, params: params, head: m.root.HeadSeq}
+		p := &coreHandoffPanel{client: m.client, turn: m.turnView(), instance: ack.InstanceID, input: input, selection: selection, params: params, head: m.root.HeadSeq}
 		m.handoff = p
 		m.notice = ""
 		return m.prepareHandoff(p, nil)
@@ -146,17 +159,17 @@ func (m *coreModel) applyHandoffPrepared(msg coreHandoffPrepared) {
 	result := msg.result
 	switch {
 	case msg.err != nil:
-		p.notice = coreTurnError(msg.err, true)
+		p.notice = m.ui().coreTurnError(msg.err, true)
 	case p.replaceOnly && (result.Plan == nil || result.Plan.Action != "replace" || result.Plan.Reason != localipc.CodeResumeUnavailable ||
 		result.Continuity == nil || result.Continuity.Resume.State != "blocked" || result.Target.BackendRef != ""):
-		m.invalidateHandoff("invalid_handoff · 未能核实原会话的恢复限制")
+		m.invalidateHandoff(m.ui().text("invalid_handoff · 未能核实原会话的恢复限制", "invalid_handoff · Could not verify resume restrictions"))
 	default:
 		body, err := driver.NewHandoff(result.Body)
 		if err != nil || result.Bytes != len(result.Body) || result.SHA256 != body.SHA256() || !driver.ValidProfileRevision(result.ConfirmationSHA256) ||
 			result.Source.Seq < 1 || result.Source.Seq > result.BaseSeq ||
 			result.Target.Driver != p.params.Driver || result.Target.Model != p.params.Model ||
 			(p.params.Mode != nil && result.Target.RequestedMode != *p.params.Mode) {
-			m.invalidateHandoff("invalid_handoff · Core 返回的交接预览与请求不符")
+			m.invalidateHandoff(m.ui().text("invalid_handoff · Core 返回的交接预览与请求不符", "invalid_handoff · Core preview does not match request"))
 		} else if p.params.Context != nil && result.BaseSeq != p.head {
 			m.invalidateHandoff("")
 		} else {
@@ -173,7 +186,7 @@ func (m *coreModel) invalidateHandoff(reason string) {
 		p.stopPrepare()
 		p.rows = nil
 		p.prepared, p.editor, p.confirm, p.stale, p.scroll = nil, nil, false, true, 0
-		p.notice = coreHandoffStale
+		p.notice = m.ui().handoffStale()
 		if reason != "" {
 			p.notice = reason + " · " + p.notice
 		}
@@ -184,8 +197,9 @@ func (m *coreModel) reconcileHandoff() {
 	if p := m.handoff; p != nil && !p.stale {
 		switch {
 		case m.binding.running:
-			m.invalidateHandoff("run_busy · 当前轮次已开始")
-		case p.turn != m.turnView() || p.instance != m.client.Negotiated().InstanceID ||
+			m.invalidateHandoff(m.ui().text("run_busy · 当前轮次已开始", "run_busy · Turn already started"))
+		case p.client != m.client || p.params.Workspace != m.cfg.Workspace || m.modelSelectionProblem(p.selection) != "" ||
+			p.turn != m.turnView() || p.instance != m.client.Negotiated().InstanceID ||
 			p.params.Context != nil && (m.root.HeadSeq != p.head || !m.client.Negotiated().Supports(localipc.GroupCore)) ||
 			p.selection != m.selections[m.draftKey] || p.input != m.input.Value() || !m.handoffBoundary():
 			m.invalidateHandoff("")
@@ -206,6 +220,9 @@ func (m *coreModel) handoffReady(p *coreHandoffPanel) bool {
 
 func (m *coreModel) handoffKey(p *coreHandoffPanel, msg tea.KeyPressMsg) tea.Cmd {
 	pressed := msg.String()
+	if msg.IsRepeat && (pressed == "enter" || pressed == "right" || pressed == "tab") {
+		return nil
+	}
 	if pressed == "tab" && p.editor == nil && !p.stale {
 		m.toggleMode()
 		return nil
@@ -220,7 +237,7 @@ func (m *coreModel) handoffKey(p *coreHandoffPanel, msg tea.KeyPressMsg) tea.Cmd
 			if _, err := driver.NewHandoff(body); err == nil {
 				return m.prepareHandoff(p, &body)
 			}
-			p.notice = fmt.Sprintf("invalid_handoff · 正文须为非空白 UTF-8，最多 %d 字节", driver.MaxHandoffBytes)
+			p.notice = fmt.Sprintf(m.ui().text("invalid_handoff · 正文须为非空白 UTF-8，最多 %d 字节", "invalid_handoff · Use nonblank UTF-8 text up to %d bytes"), driver.MaxHandoffBytes)
 		case "ctrl+u":
 			*p.editor = coreAnswerEditor{}
 			p.notice = ""
@@ -271,6 +288,8 @@ func (m *coreModel) confirmHandoff(p *coreHandoffPanel) tea.Cmd {
 	params := localipc.StartTurnParams{
 		Workspace: request.Workspace, SessionID: &request.TreeID, Input: p.input,
 		Driver: &request.Driver, Model: &request.Model, Provider: request.Provider, Mode: request.Mode, Role: p.selection.role,
+		Effort: request.Effort, SystemPrompt: request.SystemPrompt, SubagentModel: request.SubagentModel,
+		PromptLanguage: request.PromptLanguage, SkipHistoryMedia: request.SkipHistoryMedia, PermissionTier: request.PermissionTier,
 		Handoff: &localipc.HandoffConfirmation{
 			Confirmed: true, BaseSeq: result.BaseSeq, Body: result.Body, ConfirmationSHA256: result.ConfirmationSHA256,
 		},
@@ -338,7 +357,7 @@ func (m *coreModel) refreshHandoffInfo() tea.Cmd {
 
 func (m *coreModel) queryHandoffInfo(turn coreRunView, scroll int) tea.Cmd {
 	m.stopHandoffInfo()
-	p := &coreHandoffInfo{turn: turn, notice: "正在读取交接详情", scroll: scroll}
+	p := &coreHandoffInfo{turn: turn, notice: m.ui().text("正在读取交接详情", "Loading handoff details"), scroll: scroll}
 	m.handoffInfo = p
 	m.refresh(false)
 	return m.readHandoffInfo(p)
@@ -376,16 +395,16 @@ func (m *coreModel) applyHandoffInfo(msg coreHandoffInfoReply) {
 	case msg.err != nil:
 		p.notice = msg.err.Error()
 	case p.record == nil:
-		p.notice = "此轮无交接记录"
+		p.notice = m.ui().text("此轮无交接记录", "No handoff for this turn")
 	case m.client.Negotiated().Supports(localipc.GroupCore) && !m.matchesSharedAttempt(p):
 		if p.state == localipc.HandoffUnconfirmed && p.head == m.root.HeadSeq {
 			outcome := m.handoffOutcomes[p.turn.RunParams]
 			outcome.reason = "handoff_delivery_unconfirmed"
-			outcome.summary = "回执与原请求不符 · 交接投递未确认，勿重发或改投"
+			outcome.summary = m.ui().text("回执与原请求不符 · 交接投递未确认，勿重发或改投", "Receipt mismatch · Delivery unconfirmed. Do not resend or redirect.")
 			m.handoffOutcomes[p.turn.RunParams] = outcome
 		}
 		p.record = nil
-		p.notice = "交接详情已失效或与原请求不符，请重新核实"
+		p.notice = m.ui().text("交接详情已失效或与原请求不符，请重新核实", "Handoff expired or mismatched. Verify again.")
 	default:
 		r := p.record
 		m.observeHandoffOutcome(p.turn.RunParams, r.State, r.Effective)
@@ -397,7 +416,7 @@ func (m *coreModel) applyHandoffInfo(msg coreHandoffInfoReply) {
 		}
 	}
 	if p == m.importInfo && p.record == nil {
-		m.notice = "未能核实压缩结果，按 F7 查询原回执，勿重复发送"
+		m.notice = m.ui().text("未能核实压缩结果，按 F7 查询原回执，勿重复发送", "Compression unverified. F7 for the original receipt. Do not resend.")
 	}
 	m.refresh(false)
 }
@@ -447,7 +466,7 @@ func (m *coreModel) observeHandoffOutcome(turn localipc.RunParams, state string,
 			p.record.Reason = ""
 			if p.record.Import != nil && p.record.Import.Result == nil {
 				p.record = nil
-				p.notice = "交接已生效，压缩结果正在核实"
+				p.notice = m.ui().text("交接已生效，压缩结果正在核实", "Handoff applied. Verifying compression.")
 			} else if outcome.effective.Seq > 0 {
 				if outcome.effective.Selection.Driver == "" {
 					outcome.effective.Selection = p.record.Target

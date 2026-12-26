@@ -12,6 +12,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/coreclient"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
+	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 )
 
 // The overlay never takes ownership of the underlying conversation, model
@@ -24,6 +25,7 @@ type coreStarProfiles struct {
 type starProfilePanel struct {
 	client                   *coreclient.Client
 	workspace, hostWorkspace string
+	language                 promptlang.Language
 	graph                    *starGraph
 	graphRole                *starGraphRoleRequest
 	gen                      uint64
@@ -74,7 +76,7 @@ func (m *coreModel) openStarPicker() tea.Cmd   { return m.openProfilePanel(true)
 
 func (m *coreModel) newProfilePanel(picker bool) *starProfilePanel {
 	m.closeStarProfiles()
-	p := &starProfilePanel{client: m.client, workspace: m.cfg.Workspace, hostWorkspace: m.cfg.Workspace, gen: m.gen, picker: picker, page: "list"}
+	p := &starProfilePanel{client: m.client, workspace: m.cfg.Workspace, hostWorkspace: m.cfg.Workspace, gen: m.gen, picker: picker, page: "list", language: m.promptLanguage()}
 	m.starProfiles.panel = p
 	m.motion.openPanel()
 	return p
@@ -246,7 +248,7 @@ func starDetailRef(d localipc.ProfileGetResult) driver.ProfileRef {
 
 func (p *starProfilePanel) inspect(ctx context.Context) tea.Cmd {
 	row := p.rows[p.listFocus]
-	c, ws, scope := p.client, p.workspace, p.scope
+	c, ws, scope, language := p.client, p.workspace, p.scope, p.language
 	return p.read(ctx, "角色详情", func(ctx context.Context) (msg starProfileMsg) {
 		d, err := c.ProfileGet(ctx, localipc.ProfileGetParams{Workspace: ws, Scope: scope, ProfileID: row.ProfileID})
 		if err != nil {
@@ -264,13 +266,13 @@ func (p *starProfilePanel) inspect(ctx context.Context) tea.Cmd {
 		} else if row.ShadowedBy != "" {
 			msg.checkNote = "被" + starScope(row.ShadowedBy) + "层遮蔽，不能选用"
 		} else {
-			msg.check, msg.checkNote = preflightStarProfile(ctx, c, ws, d, scope != "")
+			msg.check, msg.checkNote = preflightStarProfile(ctx, c, ws, d, scope != "", language)
 		}
 		return
 	})
 }
 
-func preflightStarProfile(ctx context.Context, c *coreclient.Client, workspace string, d localipc.ProfileGetResult, physical bool) (localipc.ProfilePreflightResult, string) {
+func preflightStarProfile(ctx context.Context, c *coreclient.Client, workspace string, d localipc.ProfileGetResult, physical bool, language promptlang.Language) (localipc.ProfilePreflightResult, string) {
 	ref := starDetailRef(d)
 	var zero localipc.ProfilePreflightResult
 	if !c.Negotiated().Allows(localipc.ProfilePreflight) {
@@ -285,7 +287,7 @@ func preflightStarProfile(ctx context.Context, c *coreclient.Client, workspace s
 			return zero, "该版本已失效或被遮蔽，请刷新目录"
 		}
 	}
-	v, err := c.ProfilePreflight(ctx, localipc.ProfilePreflightParams{Workspace: workspace, Ref: ref, IncludeBudget: true})
+	v, err := c.ProfilePreflight(ctx, localipc.ProfilePreflightParams{Workspace: workspace, Ref: ref, IncludeBudget: true, PromptLanguage: language})
 	if err != nil {
 		return zero, starProfileError(err)
 	}

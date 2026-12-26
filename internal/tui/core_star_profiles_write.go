@@ -39,6 +39,12 @@ func (m *coreModel) submitStarProfile(p *starProfilePanel, method string) tea.Cm
 	case localipc.ProfileSave:
 		target = driver.ProfileRef{Scope: save.Scope, ProfileID: save.ProfileID, Revision: save.ExpectedRevision}
 	}
+	if method == "start_turn" || target.Scope == driver.ProjectScope {
+		if reason := m.terminalWorkspaceBlock(ws); reason != "" {
+			p.armed, p.note = false, reason
+			return nil
+		}
+	}
 	if method != "start_turn" {
 		if !p.canManage(m, method) {
 			p.note = "需要持久 Core 与角色管理权限"
@@ -164,15 +170,7 @@ func (m *coreModel) settleStarProfile(p *starProfilePanel, w *starProfileWrite, 
 		}
 		// Checking from another view must not move that view, its input or
 		// its model selection into the accepted conversation.
-		if m.selections[""] == w.selection {
-			m.consumeSelection(&coreWork{selection: w.selection})
-			if m.drafts[""] == w.input {
-				delete(m.drafts, "")
-			}
-			if m.blankStarDraft() && m.input.Value() == w.input && w.selection.profile.gen == m.gen {
-				m.input.Reset()
-			}
-		}
+		m.consumeStarDraft(w)
 		p.page, p.note = "stop", "已核实首轮 · 会话 "+started.TreeID+" · 轮次 "+started.RunID+"，请从会话列表打开"
 		return nil
 	}

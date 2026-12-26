@@ -38,9 +38,9 @@ func (s *starTurnProfile) current(m *coreModel) bool {
 
 func (s *starTurnProfile) label(m *coreModel) string {
 	if !s.current(m) {
-		return "恒星待重选 · Ctrl+L → F3"
+		return m.ui().text("恒星待重选 · Ctrl+L → F3", "Reselect Star · Ctrl+L → F3")
 	}
-	return "恒星 " + starScope(s.ref.Scope) + " / " + starText(s.ref.ProfileID) + " · " + s.selection.Mode
+	return m.ui().text("恒星 ", "Star ") + m.ui().text(starScope(s.ref.Scope), string(s.ref.Scope)) + " / " + starText(s.ref.ProfileID) + " · " + s.selection.Mode
 }
 
 func allowedStar(d localipc.ProfileGetResult, v localipc.ProfilePreflightResult) bool {
@@ -57,7 +57,7 @@ func allowedStar(d localipc.ProfileGetResult, v localipc.ProfilePreflightResult)
 func (m *coreModel) chooseStarProfile(p *starProfilePanel) {
 	if !p.picker || !p.current(m) || !m.blankStarDraft() || !m.readyToWrite() || m.starProfiles.pending != nil ||
 		!allowedStar(p.detail, p.check) || m.needsPersistentDriver(p.check.Selection.Driver) || !m.client.Negotiated().Allows("start_turn") {
-		p.note = "仅可选用预检允许、继承目录、支持文本的生效恒星"
+		p.note = m.ui().text("仅可选用预检允许、继承目录、支持文本的生效恒星", "Choose an active, approved text Star that inherits the workspace.")
 		return
 	}
 	s := &starTurnProfile{client: p.client, workspace: p.workspace, gen: p.gen, ref: p.check.Ref,
@@ -66,7 +66,7 @@ func (m *coreModel) chooseStarProfile(p *starProfilePanel) {
 	m.closePanel()
 	m.saveSelection("", coreTurnSelection{profile: s})
 	m.initialModelError = ""
-	m.selectionNotice("已选恒星 · Ctrl+L → F3 重选或清除，仅首轮发送引用")
+	m.selectionNotice(m.ui().text("已选恒星 · Ctrl+L → F3 重选或清除，仅首轮发送引用", "Star selected for the first turn only · Ctrl+L → F3 to reselect or clear"))
 }
 
 func (m *coreModel) clearStarProfile() {
@@ -78,7 +78,7 @@ func (m *coreModel) clearStarProfile() {
 	m.saveSelection("", next)
 	m.closeStarProfiles()
 	m.closePanel()
-	m.selectionNotice("已清除恒星，保留对话草稿")
+	m.selectionNotice(m.ui().text("已清除恒星，保留对话草稿", "Star cleared. Draft retained."))
 }
 
 func (m *coreModel) startStarTurn(params localipc.StartTurnParams, selection coreTurnSelection) tea.Cmd {
@@ -87,20 +87,20 @@ func (m *coreModel) startStarTurn(params localipc.StartTurnParams, selection cor
 		return m.openStarPicker()
 	}
 	if !s.current(m) || params.SessionID != nil || !m.readyToWrite() {
-		m.selectionNotice("恒星选择已过期 · Ctrl+L → F3 重新核对或清除")
+		m.selectionNotice(m.ui().text("恒星选择已过期 · Ctrl+L → F3 重新核对或清除", "Star expired · Ctrl+L → F3 to recheck or clear"))
 		return nil
 	}
 	p := m.newProfilePanel(true)
 	params.ProfileRef = new(s.ref)
 	p.page, p.start, p.selection = "start", params, selection
 	c, ws, ref := p.client, p.workspace, s.ref
-	return p.read(m.ctx, "发送前复核恒星", func(ctx context.Context) (msg starProfileMsg) {
+	return p.read(m.ctx, m.ui().text("发送前复核恒星", "Checking Star before sending"), func(ctx context.Context) (msg starProfileMsg) {
 		msg.detail, msg.err = c.ProfileGet(ctx, localipc.ProfileGetParams{Workspace: ws, ProfileID: ref.ProfileID})
 		if msg.err == nil {
 			if starDetailRef(msg.detail) != ref {
 				msg.err = localipc.Error{Code: "profile_conflict"}
 			} else {
-				msg.check, msg.checkNote = preflightStarProfile(ctx, c, ws, msg.detail, false)
+				msg.check, msg.checkNote = preflightStarProfile(ctx, c, ws, msg.detail, false, params.PromptLanguage)
 			}
 		}
 		return
@@ -113,12 +113,12 @@ func (m *coreModel) finishStarPreflight(p *starProfilePanel, msg starProfileMsg)
 		m.starProfiles.pending != nil || msg.err != nil || !allowedStar(msg.detail, msg.check) || s.ref != msg.check.Ref ||
 		m.needsPersistentDriver(msg.check.Selection.Driver) || !s.matches(*msg.check.Selection) {
 		s.stale = true
-		p.page, p.note = "stop", "草稿、角色、模型或权限已变更，请重选恒星。未发送"
+		p.page, p.note = "stop", m.ui().text("草稿、角色、模型或权限已变更，请重选恒星。未发送", "Draft, profile, model or permissions changed. Reselect Star. Nothing sent.")
 		if msg.err != nil {
-			p.note = starProfileError(msg.err) + " · 未发送，请重选恒星"
+			p.note = starProfileError(msg.err) + m.ui().text(" · 未发送，请重选恒星", " · Nothing sent. Reselect Star.")
 		}
 		if msg.checkNote != "" {
-			p.note = msg.checkNote + " · 未发送，请重选恒星"
+			p.note = msg.checkNote + m.ui().text(" · 未发送，请重选恒星", " · Nothing sent. Reselect Star.")
 		}
 		m.selectionNotice(p.note)
 		return nil

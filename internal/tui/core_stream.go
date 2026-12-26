@@ -240,7 +240,7 @@ func (m *coreModel) applyStream(msg coreStreamMsg) tea.Cmd {
 			}
 			m.finishRun(msg.status.runID, msg.status.state, "")
 		default:
-			m.notice = fmt.Sprintf("Core 返回未知轮次状态 %q", msg.status.state)
+			m.notice = fmt.Sprintf(m.ui().text("Core 返回未知轮次状态 %q", "Unknown turn state from Core: %q"), msg.status.state)
 		}
 	}
 	switch frame := msg.frame.(type) {
@@ -263,7 +263,7 @@ func (m *coreModel) applyStream(msg coreStreamMsg) tea.Cmd {
 		m.root.HeadSeq = frame.Event.Seq
 		if m.rewind != nil && !m.rewind.writing {
 			m.closePanel()
-			m.notice = "会话已变更，请重新预览回滚"
+			m.notice = m.ui().text("会话已变更，请重新预览回滚", "Session changed. Preview rewind again.")
 		}
 		if frame.Event.Type == "turn.rewound" {
 			m.target.RunID = ""
@@ -276,7 +276,7 @@ func (m *coreModel) applyStream(msg coreStreamMsg) tea.Cmd {
 		}
 		if m.shared != nil {
 			m.stopShared()
-			m.notice = "会话已更新，按 F8 重新读取共享资料"
+			m.notice = m.ui().text("会话已更新，按 F8 重新读取共享资料", "Session updated. Press F8 to reload shared context.")
 		}
 		treeChanged := m.applyTreeAtHead()
 		textOnly = effect == coreEventText && !treeChanged
@@ -409,7 +409,7 @@ func (m *coreModel) projectEvent(event localipc.TreeEvent) (coreEventEffect, err
 				m.history.pendingHead, m.history.notice = event.Seq, ""
 			}
 			if m.supportsRootHistory() || event.Candidate != nil {
-				m.addBlock(event.Seq, coreOutputBlock{kind: event.Type, text: taskStateName(row.State), sealed: true, candidate: rootCandidateText(event.Candidate, event.Seq)})
+				m.addBlock(event.Seq, coreOutputBlock{kind: event.Type, text: m.ui().taskStateName(row.State), sealed: true, candidate: rootCandidateText(event.Candidate, event.Seq)})
 			}
 		}
 		return coreEventOther, nil
@@ -564,7 +564,7 @@ func (m *coreModel) finishRun(runID, state, detail string) {
 		m.notice = detail
 	}
 	if m.root.HandoffState == localipc.HandoffUnconfirmed && m.client.Negotiated().Supports(localipc.GroupCore) {
-		m.notice = "交接投递未确认，按 F7 核实原回执，请勿重复发送"
+		m.notice = m.ui().text("交接投递未确认，按 F7 核实原回执，请勿重复发送", "Handoff delivery unconfirmed. Check the original receipt with F7. Do not resend.")
 	}
 	if m.root.State == state {
 		m.sealOutput()
