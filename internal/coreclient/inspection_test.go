@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/yyZe0122/starscode/v2/internal/coreclient"
@@ -98,8 +99,42 @@ func TestInspectionsAreOptionalAndGatedBeforeSend(t *testing.T) {
 	checkCode(t, err, "unsupported_command")
 	_, err = client.OfficialCLICheck(ctx, localipc.OfficialCLICheckParams{ProviderID: "p"})
 	checkCode(t, err, "unsupported_command")
+	_, err = client.OfficialAccountRead(ctx, localipc.OfficialAccountReadParams{ProviderID: "p"})
+	checkCode(t, err, "unsupported_command")
 	// Status must still work and be the first business frame on the pipe.
 	statusReceipt(t, ctx, client, peer)
+}
+
+func TestOfficialAccountReadChecksProviderRevisionAndPrivacy(t *testing.T) {
+	ctx := testContext(t)
+	client, peer := inspectionPeer(t, ctx, localipc.GroupInspection)
+	p := localipc.OfficialAccountReadParams{ProviderID: "p", ExpectedRevision: strings.Repeat("a", 64), TimeoutMS: 1000}
+	want := localipc.OfficialAccountReadResult{OfficialAccountRead: localipc.OfficialAccountReport{
+		InspectionSource: localipc.InspectionSource{ProviderID: p.ProviderID, SavedRevision: p.ExpectedRevision, CheckedAt: inspectionTime},
+		State:            "ok", Product: "codex", AuthType: "chatgpt", Plan: "plus", MaskedEmail: "p***@example.invalid",
+	}}
+	checkInspection(t, ctx, peer, localipc.OfficialAccountRead, client.OfficialAccountRead, p, want)
+	for _, tc := range []string{"provider", "revision", "private error"} {
+		done := async(func() (localipc.OfficialAccountReadResult, error) { return client.OfficialAccountRead(ctx, p) })
+		req := readRequest(t, peer, localipc.OfficialAccountRead)
+		result := want
+		if tc == "provider" {
+			result.OfficialAccountRead.ProviderID = "other"
+		} else {
+			result.OfficialAccountRead.SavedRevision = strings.Repeat("b", 64)
+		}
+		expected := localipc.Error{Code: "invalid_result"}
+		if tc == "private error" {
+			sendFrame(t, peer, localipc.Error{RequestID: req.RequestID, Code: "private_token", Detail: "private@example.invalid"})
+			expected = localipc.Error{RequestID: req.RequestID, Code: "command_failed"}
+		} else {
+			sendFrame(t, peer, localipc.Result{RequestID: req.RequestID, Value: result})
+		}
+		got := wait(t, ctx, done)
+		if got.err != expected || got.value != (localipc.OfficialAccountReadResult{}) {
+			t.Fatalf("%s: account response escaped target or privacy checks", tc)
+		}
+	}
 }
 
 type refreshHost struct {

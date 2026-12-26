@@ -1,8 +1,10 @@
 package coreclient
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"net"
@@ -23,6 +25,22 @@ func (c *Client) GetCommandReceipt(ctx context.Context, p localipc.GetCommandRec
 		err = v.CommandReceipt.ValidateFor(p.RequestID)
 	}
 	return v, err
+}
+
+// GetCommandReceipt checks the original request ID and size. Only pass a
+// complete base frame to the method-specific result check.
+func (c *Client) receiptFrame(ctx context.Context, p localipc.GetCommandReceiptParams) localipc.Frame {
+	result, err := c.GetCommandReceipt(ctx, p)
+	r := result.CommandReceipt
+	if err != nil || r.State != "done" {
+		return nil
+	}
+	header := binary.BigEndian.AppendUint32(nil, uint32(len(r.Reply)))
+	frame, err := localipc.ReadFrame(bytes.NewReader(append(header, r.Reply...)))
+	if err != nil {
+		return nil
+	}
+	return frame
 }
 
 func (c *Client) LatestRoot(ctx context.Context, params localipc.LatestRootParams) (localipc.LatestRootResult, error) {

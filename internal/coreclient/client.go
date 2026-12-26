@@ -185,6 +185,16 @@ func (c *Client) HandoffNegotiated() bool { return c.handoff }
 // ToolCallsNegotiated applies only to this physical connection.
 func (c *Client) ToolCallsNegotiated() bool { return c.toolCalls }
 
+// Disconnected reports whether this transport has already shut down.
+func (c *Client) Disconnected() bool {
+	select {
+	case <-c.done:
+		return true
+	default:
+		return false
+	}
+}
+
 // Close releases the connection and its subscriptions. It is safe to repeat.
 func (c *Client) Close() error { return c.shutdown(net.ErrClosed, true) }
 

@@ -32,6 +32,15 @@ func (c *Client) OfficialQuotaRead(ctx context.Context, p localipc.OfficialQuota
 	return result, inspectionError(err)
 }
 
+func (c *Client) OfficialAccountRead(ctx context.Context, p localipc.OfficialAccountReadParams) (localipc.OfficialAccountReadResult, error) {
+	result, _, err := query[localipc.OfficialAccountReadResult](ctx, c, localipc.OfficialAccountRead, p)
+	r := result.OfficialAccountRead
+	if err == nil && (r.ProviderID != p.ProviderID || r.SavedRevision != p.ExpectedRevision) {
+		return localipc.OfficialAccountReadResult{}, localipc.Error{Code: "invalid_result"}
+	}
+	return result, inspectionError(err)
+}
+
 func (c *Client) ProviderProbe(ctx context.Context, p localipc.ProviderProbeParams) (localipc.ProviderProbeResult, error) {
 	result, _, err := query[localipc.ProviderProbeResult](ctx, c, localipc.ProviderProbe, p)
 	return result, inspectionError(err)

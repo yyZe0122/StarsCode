@@ -1,10 +1,8 @@
 package coreclient
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/binary"
 	"fmt"
 	"regexp"
 	"slices"
@@ -68,20 +66,9 @@ func (c *Client) CheckHandoffStart(ctx context.Context, want *HandoffCheck) (loc
 	defer want.mu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	result, err := c.GetCommandReceipt(ctx, localipc.GetCommandReceiptParams{
+	frame := c.receiptFrame(ctx, localipc.GetCommandReceiptParams{
 		OriginInstance: want.origin.InstanceID, RequestID: id, Method: "start_turn",
 	})
-	r := result.CommandReceipt
-	if err != nil || r.State != "done" {
-		return zero, nil, unknown
-	}
-	// GetCommandReceipt already checked the original request ID and size.
-	// Use the wire decoder again to distinguish a start result from other replies.
-	header := binary.BigEndian.AppendUint32(nil, uint32(len(r.Reply)))
-	frame, err := localipc.ReadFrame(bytes.NewReader(append(header, r.Reply...)))
-	if err != nil {
-		return zero, nil, unknown
-	}
 	if e, ok := frame.(localipc.Error); ok {
 		if want.runID != "" || uncertainHandoff(e.Code) || e.Code == "not_found" || e.Code == "handoff_delivery_unconfirmed" ||
 			!slices.Contains(localipc.Methods["start_turn"].Errors, e.Code) ||
