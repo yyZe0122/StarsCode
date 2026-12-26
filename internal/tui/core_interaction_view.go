@@ -144,25 +144,29 @@ func coreAnswerEditorText(editor coreAnswerEditor, width int) string {
 }
 
 func coreEffects(effects driver.Permission) string {
+	return uiLanguage(false).coreEffects(effects)
+}
+
+func (l uiLanguage) coreEffects(effects driver.Permission) string {
 	var names []string
 	for _, effect := range []struct {
 		bit   driver.Permission
 		label string
 	}{
-		{driver.FileWrite, "写入文件"}, {driver.Shell, "执行命令"},
-		{driver.MCP, "调用 MCP"}, {driver.Task, "分派子任务"},
+		{driver.FileWrite, l.text("写入文件", "Write files")}, {driver.Shell, l.text("执行命令", "Run commands")},
+		{driver.MCP, l.text("调用 MCP", "Call MCP")}, {driver.Task, l.text("分派子任务", "Delegate subtasks")},
 	} {
 		if effects&effect.bit != 0 {
 			names = append(names, effect.label)
 		}
 	}
 	if unknown := effects &^ driver.AllEffects; unknown != 0 {
-		names = append(names, fmt.Sprintf("未知影响 0x%x", unknown))
+		names = append(names, fmt.Sprintf(l.text("未知影响 0x%x", "Unknown effects 0x%x"), unknown))
 	}
 	if len(names) == 0 {
-		return "无"
+		return l.text("无", "None")
 	}
-	return strings.Join(names, "、")
+	return strings.Join(names, l.text("、", ", "))
 }
 
 func (m *coreModel) interactionPage(card *coreInteractionCard) int {

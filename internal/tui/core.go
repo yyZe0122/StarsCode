@@ -125,6 +125,8 @@ type coreRootBinding struct {
 }
 
 type coreModel struct {
+	preferences corePreferences
+
 	ctx    context.Context
 	stop   context.CancelFunc
 	cfg    CoreConfig

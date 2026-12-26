@@ -36,13 +36,26 @@ var connectProducts = []connectProduct{
 	{"custom", "自定义 HTTP(S)", "", nil},
 }
 
+// Local commands have a different trust and permission model from Kimi.
+var connectACP = connectProduct{"acp", "通用 ACP", "", []string{"@default"}}
+
 var connectProtocols = []string{
 	providerconfig.ProtocolOpenAIResponses, providerconfig.ProtocolOpenAIChat,
 	providerconfig.ProtocolAnthropicMessages, providerconfig.ProtocolGeminiGenerate,
 }
 
+func (p connectProduct) label(lang uiLanguage) string {
+	switch p.id {
+	case "custom":
+		return lang.text(p.name, "Custom HTTP(S)")
+	case "acp":
+		return lang.text(p.name, "Generic ACP")
+	}
+	return p.name
+}
+
 func (p connectProduct) driverID() string {
-	if p.id == "kimi" {
+	if p.id == "kimi" || p.id == "acp" {
 		return providerconfig.ACPDriver
 	}
 	if p.program != "" {
@@ -52,6 +65,7 @@ func (p connectProduct) driverID() string {
 }
 
 type connectForm struct {
+	lang                           uiLanguage
 	product                        connectProduct
 	original                       *providerconfig.ProviderView
 	id, program, login, permission string
@@ -64,9 +78,37 @@ type connectForm struct {
 	manual                         []string
 	remote                         []string
 	programs                       []localipc.OfficialProgram
+	display                        string
+	enabled, usage                 bool
+	path, format, version          string
+	headers                        connectRefs
+	aliases                        map[string]string
+	args, modes                    []string
+	hiddenArgs                     bool
+	mode                           string
+	observedModel                  string
+	observedLevels                 []string
+	trusted                        bool
 }
 
 func (f *connectForm) native() bool { return f.product.driverID() == driver.NativeID }
+func (f *connectForm) acp() bool    { return f.product.id == "acp" }
+
+func (f *connectForm) commandChanged() bool {
+	return f.original == nil || f.program != f.original.Executable || f.hiddenArgs && f.args != nil || !slices.Equal(f.args, f.original.ACPArgs)
+}
+
+// As with MCP, nil keeps a hidden argument list and [] explicitly clears it.
+func (f *connectForm) keepsPrivateArgs() bool {
+	return f.hiddenArgs && f.args == nil
+}
+
+func (f *connectForm) commandText() string {
+	if f.keepsPrivateArgs() {
+		return f.program + f.lang.text(" · •••• 保留已存参数，替换或清空并保存后才能检查", " · •••• Saved arguments kept. Replace or clear and save before checking.")
+	}
+	return connectList(append([]string{f.program}, f.args...))
+}
 
 func (f *connectForm) preset() string {
 	if f.product.id == "openai" {
@@ -83,7 +125,7 @@ func (f *connectForm) suggestions() []string {
 }
 
 func newConnectForm(product connectProduct, items []localipc.CatalogItem) connectForm {
-	f := connectForm{product: product, id: product.id, program: product.program, login: "local", permission: "full",
+	f := connectForm{product: product, id: product.id, program: product.program, login: "local", permission: "full", enabled: true, usage: true,
 		levels: map[string][]string{}, efforts: map[string]string{}}
 	used := make(map[string]bool)
 	for _, item := range items {
@@ -100,6 +142,8 @@ func newConnectForm(product connectProduct, items []localipc.CatalogItem) connec
 		} else {
 			f.protocol, f.auth = providerconfig.ProtocolOpenAIChat, "none"
 		}
+	} else if f.acp() {
+		f.selectModel("@default", true)
 	}
 	return f
 }
@@ -122,39 +166,50 @@ func connectPermission(provider *providerconfig.ProviderView) string {
 }
 
 func savedConnectForm(v localipc.ConfigView, items []localipc.CatalogItem) (connectForm, string) {
+	return uiLanguage(false).savedConnectForm(v, items)
+}
+
+func (l uiLanguage) savedConnectForm(v localipc.ConfigView, items []localipc.CatalogItem) (connectForm, string) {
+	tr := l.text
 	provider := v.Provider
 	product := provider.Driver
 	switch product {
 	case "":
 		if provider.Options == nil {
-			return connectForm{}, "无法读取已保存的 HTTP 实例"
+			return connectForm{}, tr("无法读取已保存的 HTTP 实例", "Cannot read the saved HTTP instance.")
 		}
 		product = "custom"
 	case providerconfig.ACPDriver:
-		if provider.ACPProfile != providerconfig.KimiCodeACPProfile {
-			return connectForm{}, "通用 ACP 请在桌面端管理，仍可从模型选择器选用"
+		switch provider.ACPProfile {
+		case providerconfig.LocalCommandACPProfile:
+			if provider.Executable == "" || provider.AuthMode != "local" {
+				return connectForm{}, tr("通用 ACP 程序或登录范围不完整", "Generic ACP program or sign-in scope is incomplete.")
+			}
+		case providerconfig.KimiCodeACPProfile:
+			product = "kimi"
+		default:
+			return connectForm{}, tr("无法识别 ACP 配置", "Unrecognized ACP settings.")
 		}
-		product = "kimi"
 	}
-	idx := slices.IndexFunc(connectProducts, func(p connectProduct) bool { return p.id == product })
-	if idx < 0 || !provider.Enabled {
-		return connectForm{}, "实例已停用或不支持编辑，请在桌面端核对"
+	choice := connectACP
+	if product != choice.id {
+		idx := slices.IndexFunc(connectProducts, func(p connectProduct) bool { return p.id == product })
+		if idx < 0 {
+			return connectForm{}, tr("无法识别连接类型", "Unrecognized connection type.")
+		}
+		choice = connectProducts[idx]
 	}
-	f := newConnectForm(connectProducts[idx], nil)
+	f := newConnectForm(choice, nil)
+	f.lang = l
 	f.original, f.id = provider, provider.ID
+	f.display, f.enabled, f.usage = provider.DisplayName, provider.Enabled, provider.UsageAccess
 	maps.Copy(f.levels, provider.SupportedEfforts)
 	if f.native() {
-		f.address, f.protocol = provider.Options.BaseURL, provider.Protocol
+		f.address, f.protocol = provider.Options.BaseURL, connectSavedProtocol(provider)
+		f.path, f.format, f.version = provider.Options.CompletionPath, provider.Options.ResponseFormat, provider.Options.AnthropicVersion
+		f.headers.saved = provider.Options.Headers
 		if provider.Options.URLRedacted {
-			f.address = "（地址已脱敏）"
-		} else if !connectAddress(f.address) {
-			return connectForm{}, "无法核对 HTTP 地址，请先在桌面端检查"
-		}
-		if f.protocol == "" {
-			f.protocol = provider.Type
-		}
-		if f.protocol == "" {
-			f.protocol = providerconfig.ProtocolOpenAIChat
+			f.address, f.path = "", ""
 		}
 		// A saved endpoint always uses the provider/revision query. An exact
 		// preset match supplies only the label and its offline suggestions.
@@ -176,7 +231,16 @@ func savedConnectForm(v localipc.ConfigView, items []localipc.CatalogItem) (conn
 		}
 	} else {
 		f.login, f.permission, f.program = connectLogin(provider), connectPermission(provider), provider.Executable
-		f.selected = slices.Clone(provider.ModelIDs)
+		if f.acp() && connectPrivateArgs(provider.ACPArgs) {
+			safe := *provider
+			safe.ACPArgs = nil
+			f.original, f.hiddenArgs = &safe, true
+		}
+		f.args, f.mode = slices.Clone(f.original.ACPArgs), provider.ACPMode
+		f.selected, f.use = slices.Clone(provider.ModelIDs), ""
+		if f.acp() && f.selected == nil {
+			f.selectModel("@default", true)
+		}
 		maps.Copy(f.efforts, provider.ModelEfforts)
 	}
 	if len(f.selected) > 0 {
@@ -214,12 +278,45 @@ func (f *connectForm) toggleModel(id string) {
 
 func (f *connectForm) resetSource() {
 	f.remote, f.programs = nil, nil
+	f.trusted, f.modes = false, nil
+	f.observedModel, f.observedLevels = "", nil
+	if f.acp() && f.original != nil {
+		f.mode = ""
+		if !f.commandChanged() {
+			f.mode = f.original.ACPMode
+		}
+	}
 	f.levels = map[string][]string{}
 	f.efforts = map[string]string{}
-	if p := f.original; p != nil && !f.native() && f.program == p.Executable && f.login == connectLogin(p) {
+	if p := f.original; p != nil && !f.native() && !f.commandChanged() && f.login == connectLogin(p) {
 		maps.Copy(f.levels, p.SupportedEfforts)
 		maps.Copy(f.efforts, p.ModelEfforts)
 	}
+}
+
+func connectSavedProtocol(p *providerconfig.ProviderView) string {
+	value := strings.TrimSpace(p.Protocol)
+	if value == "" {
+		value = strings.TrimSpace(p.Type)
+	}
+	switch strings.ToLower(value) {
+	case "openai", "responses", providerconfig.ProtocolOpenAIResponses:
+		return providerconfig.ProtocolOpenAIResponses
+	case "anthropic", "anthropic-compatible", "claude", providerconfig.ProtocolAnthropicMessages:
+		return providerconfig.ProtocolAnthropicMessages
+	case "gemini", "google", "google-generative-ai", providerconfig.ProtocolGeminiGenerate:
+		return providerconfig.ProtocolGeminiGenerate
+	default:
+		return providerconfig.ProtocolOpenAIChat
+	}
+}
+
+func (f *connectForm) endpointChanged() bool {
+	o := f.original.Options
+	if o.URLRedacted {
+		return f.address != "" || f.path != "" || f.protocol != connectSavedProtocol(f.original)
+	}
+	return f.address != o.BaseURL || f.path != o.CompletionPath || f.protocol != connectSavedProtocol(f.original)
 }
 
 func connectLine(s string) bool {
@@ -244,14 +341,15 @@ func connectNewEnv() string {
 }
 
 func (f *connectForm) validateID(id string, items []localipc.CatalogItem) string {
+	tr := f.lang.text
 	if !driver.SelectionValue(id) || !connectLine(id) || strings.Contains(id, "/") {
-		return "实例 ID 不能为空，不能含 /、控制字符或首尾空白"
+		return tr("实例 ID 不能为空，不能含 /、控制字符或首尾空白", "Enter an instance ID without /, control characters or surrounding spaces.")
 	}
 	if !f.native() && (!driver.ValidMachineID(id) || connectReservedID.MatchString(id)) {
-		return "官方实例 ID 以小写字母开头，限小写字母、数字、_ 和 -，最多 64 位，避开系统保留名"
+		return tr("官方实例 ID 以小写字母开头，限小写字母、数字、_ 和 -，最多 64 位，避开系统保留名", "Start with a lowercase letter. Use up to 64 lowercase letters, digits, _ or -. Avoid reserved names.")
 	}
 	if slices.ContainsFunc(items, func(item localipc.CatalogItem) bool { return item.ProviderID == id }) {
-		return "实例 ID 已存在，请换一个 ID 或从管理入口编辑"
+		return tr("实例 ID 已存在，请换一个 ID 或从管理入口编辑", "ID in use. Choose another or edit the existing instance under Manage.")
 	}
 	return ""
 }

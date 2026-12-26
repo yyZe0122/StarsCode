@@ -449,9 +449,13 @@ func (m *coreModel) loadView() tea.Cmd {
 }
 
 func redialCore(ctx context.Context, c *coreclient.Client, redial coreclient.Redial) (*coreclient.Client, bool, error) {
+	return uiLanguage(false).redialCore(ctx, c, redial)
+}
+
+func (l uiLanguage) redialCore(ctx context.Context, c *coreclient.Client, redial coreclient.Redial) (*coreclient.Client, bool, error) {
 	next, err := c.Reconnect(ctx, redial)
 	if err != nil {
-		return nil, false, fmt.Errorf("重新连接 Core: %w", err)
+		return nil, false, fmt.Errorf(l.text("重新连接 Core: %w", "Reconnecting to Core: %w"), err)
 	}
 	if err := ctx.Err(); err != nil {
 		_ = next.Close()
